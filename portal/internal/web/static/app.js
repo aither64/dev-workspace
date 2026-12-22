@@ -6117,8 +6117,9 @@
       const historyFilter = conversation && (!earlierHistory || filter === "messages" || filter === "all");
       older.hidden = filter === "team" ? !roomPage?.before : !historyFilter || !history.hasOlder || history.gap || Boolean(retryKind);
       repair.hidden = !conversation || !history.repairCursor && !retryKind;
-      older.disabled = historyStale || (filter === "team" ? Boolean(roomRead) : Boolean(historyRead || pendingEarlier));
-      repair.disabled = historyStale || Boolean(historyRead || pendingEarlier);
+      const historyPagingHeld = Boolean(earlierHistory && !earlierHistory.bound || historyRead || pendingEarlier);
+      older.disabled = historyStale || (filter === "team" ? Boolean(roomRead) : historyPagingHeld);
+      repair.disabled = historyStale || historyPagingHeld;
       controls.hidden = older.hidden && repair.hidden;
     };
     const pauseHistoryReads = (passiveDelivery = false) => {
@@ -6136,16 +6137,24 @@
       invalidateHistoryOffer(passiveDelivery);
       renderHistoryControls();
     };
+    const withdrawEarlierHistory = () => {
+      if (!earlierHistory?.bound) return;
+      earlierHistory = {};
+      pendingEarlier = "";
+      removeSourceRows(history.rows);
+      history.clear(threadID);
+      if (historyStale) {
+        for (const row of [...entries.children]) if (row.dataset.transcriptDateKey) row.remove();
+      } else {
+        paintRows();
+      }
+      sourceWarning();
+      renderHistoryControls();
+    };
     const setHistoryStale = stale => {
       historyStale = stale;
       entries.inert = stale;
-      if (stale && earlierHistory?.bound) {
-        earlierHistory = {};
-        removeSourceRows(history.rows);
-        for (const row of [...entries.children]) if (row.dataset.transcriptDateKey) row.remove();
-        history.clear(threadID);
-        sourceWarning();
-      }
+      if (stale) withdrawEarlierHistory();
       renderHistoryControls();
     };
     const holdHistoryRead = (passiveDelivery = false) => {
@@ -7344,8 +7353,12 @@
         displayedOffer = null;
         composer?.update();
         if (earlierHistory) {
-          holdHistoryRead();
-          showConnectionLoss(conversationReconnecting, retryHistory);
+          if ([401, 403, 404].includes(error.status)) {
+            loseHistory(false);
+          } else {
+            withdrawEarlierHistory();
+            showConnectionLoss(conversationReconnecting, retryHistory);
+          }
           sync.scheduleRefresh(0);
         } else if (error.code === "transcript_reset_required") {
           loseHistory();
@@ -7562,12 +7575,24 @@
           const changed = error === changedHistory || error.code === "transcript_reset_required";
           const unavailable = error.status === 503 && !error[protectedHistoryRetry];
           const transient = historyTransportLost(error) || unavailable;
-          if (transient && canCheckHistoryBinding()) {
-            holdHistoryRead(passiveDelivery);
+          const verifyingEarlierBinding = Boolean(earlierHistory) && !denied;
+          if ((transient || verifyingEarlierBinding) && canCheckHistoryBinding()) {
+            if (verifyingEarlierBinding) withdrawEarlierHistory();
+            else holdHistoryRead(passiveDelivery);
             const proofFence = newestFence.signal;
-            const binding = await readFreshBinding(AbortSignal.any([signal, proofFence]), true);
+            const proof = readFreshBinding(AbortSignal.any([signal, proofFence]), true);
+            const binding = await (verifyingEarlierBinding ? proof.catch(() => null) : proof);
             if (proofFence.aborted || signal.aborted || !currentHistoryScope()) return null;
-            if (binding?.scope === scope) throw error;
+            if (binding?.scope === scope) {
+              if (verifyingEarlierBinding) {
+                if (historyStale) {
+                  setHistoryStale(false);
+                  paintRows();
+                }
+                if (!read.countRefresh && leadConversation()) void updateRoom();
+              }
+              throw error;
+            }
             if (binding) { retire(); return {binding}; }
             // A generic refusal does not establish continued authority.
             loseHistory(true, passiveDelivery);
@@ -7639,7 +7664,8 @@
         }
         if (state.status === "offline") deliveryRefresh = null;
         if (historyLost) return;
-        if (!historyStale && (state.status === "offline" || state.status === "reconnecting" && !state.httpStatus)) {
+        if (!historyStale && (state.status === "offline" ||
+            state.status === "reconnecting" && !state.httpStatus && (!earlierHistory || earlierHistory.bound))) {
           holdHistoryRead(Boolean(deliveryRefresh));
         }
         if (state.showWarning && (state.status === "offline" || state.status === "reconnecting" &&

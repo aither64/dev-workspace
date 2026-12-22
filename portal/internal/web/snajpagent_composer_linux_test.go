@@ -258,7 +258,7 @@ func TestProtectedComposerBrowser(t *testing.T) {
 		"durable-composer-earlier-history",
 		"durable-composer-passive-activity", "durable-composer-passive-retry", "durable-composer-history-denial",
 		"public-v1", "tool-details", "ordinary-recovery", "renewable-fifo", "automatic-send", "member",
-		"member-irc", "irc-lookup", "member-direct", "member-caption", "tabs", "tabs-history-hold", "tabs-member-return-hold", "read-steps", "whole-fork", "peer-status",
+		"member-irc", "irc-lookup", "member-direct", "member-caption", "tabs", "tabs-history-hold", "tabs-member-return-hold", "tabs-earlier-history-hold", "read-steps", "whole-fork", "peer-status",
 		"automatic-send-manual-first", "automatic-send-retained-steer",
 		"automatic-send-denied-401", "automatic-send-denied-403", "automatic-send-denied-404", "automatic-send-denied-owner",
 		"automatic-send-member-lead", "automatic-send-member-lead-retained", "automatic-send-denied-capability",
@@ -321,7 +321,8 @@ func testProtectedComposerBrowser(t *testing.T, scenario string) {
 	memberLead := strings.HasPrefix(scenario, "automatic-send-member-lead")
 	queueReturn := scenario == "layout-queue-return"
 	offerOrder := scenario == "layout-composer-offer-order"
-	roomTabs := scenario == "tabs" || scenario == "tabs-history-hold" || scenario == "tabs-member-return-hold" || scenario == "read-steps"
+	roomTabs := scenario == "tabs" || scenario == "tabs-history-hold" || scenario == "tabs-member-return-hold" ||
+		scenario == "tabs-earlier-history-hold" || scenario == "read-steps"
 	foregroundLayout := strings.HasPrefix(scenario, "layout-browser-return")
 	steadyTranscript := strings.HasPrefix(scenario, "steady-transcript-")
 	web.Config.Handler = http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -376,7 +377,8 @@ func testProtectedComposerBrowser(t *testing.T, scenario string) {
 				data.ProtectedContinuity = strings.Repeat("b", 64)
 				data.ProtectedSendLookupRenewal = data.SelectedMember == "" && scenario == "automatic-send-member-lead"
 			}
-			if scenario == "member-direct" || scenario == "tabs-member-return-hold" || scenario == "read-steps" {
+			if scenario == "member-direct" || scenario == "tabs-member-return-hold" ||
+				scenario == "tabs-earlier-history-hold" || scenario == "read-steps" {
 				data.ProtectedContinuity = strings.Repeat("b", 64)
 			}
 			if queueReturn {

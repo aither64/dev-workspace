@@ -389,12 +389,14 @@ The response carries `X-Workspace-History-Projection: earlier-v1` and an
 opaque prefix identity. Its cursor applies only to that prefix. Validated
 paging progress uses the existing read-step protocol.
 
-Only masked message rows are published in this projection. The current
-audience, files, owner and delivery census are checked through publication.
-One unproved plain Direct with the exact current predecessor can be outside
-the prefix. It remains in the delivery ledger for independent recovery.
-Pages with this projection supply neither a Send frontier nor a delivery
-receipt. The browser replaces the rows and cursor together on recovery.
+Only masked message rows are published in this projection. The final check
+of the current audience, files, owner and delivery census runs before the
+message body can be written. Losing the earlier prefix clears its Messages
+rows and cursor. A verified same-scope landing lets signed Room continue
+under its own checks. One unproved plain Direct with the exact current
+predecessor can be outside the prefix. It remains in the delivery ledger
+for independent recovery. Pages with this projection supply neither a
+Send frontier nor a delivery receipt. The browser replaces the rows and cursor together on recovery.
 Older clients continue to receive ordinary History responses or refusals.
 
 When the conversation lock is busy, an authorized Stop can ask a

@@ -2127,7 +2127,7 @@ type snajpagentHistoryTransport struct {
 	jsonEnd          [2]byte
 	stagedBody       []byte
 	stageBody        bool
-	stageJSONEnd     bool
+	checkBodyFirst   bool
 	single           bool
 	status           int
 	wrote            bool
@@ -2244,11 +2244,11 @@ func (w *snajpagentHistoryTransport) Write(data []byte) (int, error) {
 		// The shared JSON encoder supplies the complete response, including
 		// the newline, in one Write. Encode reuses its buffer after return.
 		header.Set("Content-Length", strconv.Itoa(size))
-		if w.stageJSONEnd || w.rememberTiming != nil {
+		if (w.checkBodyFirst || w.rememberTiming != nil) && !bytes.HasSuffix(data, []byte("}\n")) {
+			w.abort()
+		}
+		if w.rememberTiming != nil {
 			// Leave the JSON incomplete until the final publication proof.
-			if !bytes.HasSuffix(data, []byte("}\n")) {
-				w.abort()
-			}
 			end := size - len(w.jsonEnd)
 			copy(w.jsonEnd[:], data[end:])
 			data = data[:end]
@@ -2286,15 +2286,19 @@ func (w *snajpagentHistoryTransport) finish() {
 	if !w.wrote && !w.started || w.finished || w.deadline == nil || w.deadline.ctx.Err() != nil {
 		w.abort()
 	}
+	// A staged Earlier body can reach the peer during Write. Its last
+	// authority check must run while only the opening brace is writable.
 	w.checkAdditionalPublication()
 	if w.stagedBody != nil {
 		n, err := w.ResponseWriter.Write(w.stagedBody)
 		if err != nil || n != len(w.stagedBody) || w.deadline.ctx.Err() != nil {
 			w.abort()
 		}
-		w.checkAdditionalPublication()
+		if !w.checkBodyFirst {
+			w.checkAdditionalPublication()
+		}
 	}
-	if w.stageJSONEnd || w.rememberTiming != nil {
+	if w.rememberTiming != nil {
 		n, err := w.ResponseWriter.Write(w.jsonEnd[:])
 		if err != nil || n != len(w.jsonEnd) || w.deadline.ctx.Err() != nil {
 			w.abort()
@@ -3659,7 +3663,11 @@ func (p *snajpagentProtectedHistoryPage) ReadPage(ctx context.Context, id backen
 	}
 	if p.readEarlier != nil && (cursor == "" || earlierCursor) {
 		page, handled, err := p.readEarlier(cursor)
-		if handled {
+		// A typed discovery refusal can fall through on a fresh Newest
+		// with no public selection. Strict still has to verify at W.
+		mayReadStrict := cursor == "" && (p.step == nil || p.step.Lane() == 0) && !p.preferPublic &&
+			errors.Is(err, errSnajpagentEarlierDiscoveryUnsupported)
+		if handled && !mayReadStrict {
 			return page, err
 		}
 	}

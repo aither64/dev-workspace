@@ -29,6 +29,8 @@ const (
 
 type snajpagentEarlierHistoryKey struct{}
 
+var errSnajpagentEarlierDiscoveryUnsupported = errors.New("earlier history discovery found no usable prefix")
+
 func (s *Server) readSnajpagentEarlierHistory(ctx context.Context, grant *snajpagentHistoryGrant, lead *snajpagentHistoryLead,
 	pinned snajpagentPinnedHistory, id backend.Identity, writer, executable, group string, selected *snajpagentPublicHistoryReader,
 	cursor backend.HistoryCursor, step *history.ReadStep, transport *snajpagentHistoryTransport, unlockPublication, closeStore *func(),
@@ -87,12 +89,10 @@ func (s *Server) readSnajpagentEarlierHistory(ctx context.Context, grant *snajpa
 		InitialSequence: custody.Input.Sequence, InitialID: custody.Input.RequestID,
 	}, executable, census)
 	if err != nil {
-		// A complete strict page can still be available through the
-		// original path. A refusal never establishes an earlier prefix.
-		if cursor == "" && (step == nil || step.Lane() == 0) && errors.Is(err, history.ErrProtectedUnsupported) && selected == nil {
+		if errors.Is(err, history.ErrProtectedUnsupported) {
 			(*closeStore)()
 			*closeStore = nil
-			return empty, false, nil
+			return empty, true, errSnajpagentEarlierDiscoveryUnsupported
 		}
 		return empty, true, err
 	}
@@ -170,7 +170,7 @@ func (s *Server) readSnajpagentEarlierHistory(ctx context.Context, grant *snajpa
 	*unlockPublication = runtime.publication.RUnlock
 	transport.checkPublication = check
 	transport.stageBody = true
-	transport.stageJSONEnd = true
+	transport.checkBodyFirst = true
 	transport.single = true
 	transport.firstWriteCtx = ctx
 	token := sha256.Sum256(key[:])

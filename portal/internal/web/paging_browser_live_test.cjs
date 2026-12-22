@@ -5606,7 +5606,11 @@ async function checkProtectedReadSteps(page, baseURL, slug) {
   assert.deepEqual(errors, []);
 }
 
-async function checkProtectedTabRetention(page, baseURL, slug, coldHistoryHold = false, memberReturn = false) {
+async function checkProtectedTabRetention(page, baseURL, slug, scenario) {
+  const memberReturn = scenario === "tabs-member-return-hold";
+  const coldHistoryHold = scenario === "tabs-history-hold" || memberReturn;
+  let earlier = scenario === "tabs-earlier-history-hold";
+  const earlierHold = earlier;
   const turn = "1".repeat(32), threadId = "2".repeat(32), frontier = "f".repeat(64);
   const scope = "e".repeat(64), teamScope = "b".repeat(64), generation = "c".repeat(32);
   const entries = Array.from({length: 55}, (_, index) => ({
@@ -5623,18 +5627,31 @@ async function checkProtectedTabRetention(page, baseURL, slug, coldHistoryHold =
   page.setDefaultTimeout(5000);
   await page.clock.install();
   page.on("pageerror", error => errors.push(error.message));
-  await page.route("**/thread/page", async route => {
+  await page.route(earlierHold ? "**/thread/page*" : "**/thread/page", async route => {
     assert.equal(route.request().headers()["x-workspace-conversation-scope"], scope);
     ++reads;
+    if (earlierHold) {
+      assert.equal(route.request().headers()["x-workspace-history-accept"], "earlier-v1");
+      const cursor = new URL(route.request().url()).searchParams.get("cursor");
+      if (cursor) {
+        assert.equal(cursor, "earlier-room-control");
+        earlier = false;
+        historyHeld = true;
+      }
+    }
     const held = pending;
     if (held) await held.promise;
     await route.fulfill(deny ? {status: 403, json: {error: "Denied"}} :
       historyHeld ? {status: 503, json: {error: "Unavailable"}} :
-      {json: history, headers: {"X-Workspace-Send-Frontier": frontier}}).catch(() => {});
+      earlier ? {json: {...history, entries: entries.slice(0, 1), status: "unknown", hasOlder: true,
+        olderCursor: "earlier-room-control"}, headers: {"X-Workspace-History-Projection": "earlier-v1",
+        "X-Workspace-History-Earlier-Bound": "7".repeat(64)}} :
+      {json: history, headers: {"X-Workspace-Send-Frontier": frontier,
+        ...(earlierHold ? {"X-Workspace-History-Projection": "strict-v1"} : {})}}).catch(() => {});
   });
   await page.route("**/activity", route => route.fulfill({json: {threadId, currentState: "idle", observedAtMs: Date.now()}}));
   await page.route("**/queue", route => route.fulfill({json: []}));
-  if (memberReturn) {
+  if (memberReturn || earlierHold) {
     const memberScope = "a".repeat(64), owner = "b".repeat(64);
     await page.route(url => url.pathname === `/${slug}/`, async route => {
       if (route.request().isNavigationRequest()) return route.continue();
@@ -5739,6 +5756,38 @@ async function checkProtectedTabRetention(page, baseURL, slug, coldHistoryHold =
     await page.clock.fastForward(300);
     await page.evaluate(() => window.dispatchEvent(new Event("online")));
   };
+  if (earlierHold) {
+    await expect(sourceNotice).toContainText("Only earlier messages are shown.");
+    await expect(rows).toHaveCount(1);
+    await draft.fill("Keep the draft after losing the earlier proof");
+    await expect(send).toBeDisabled();
+    const refused = page.waitForResponse(response => response.url().includes("cursor=earlier-room-control") &&
+      response.status() === 503);
+    await page.locator("#load-older").click();
+    await refused;
+    await expect(rows).toHaveCount(0);
+    await expect(page.locator("#load-older")).toBeHidden();
+    await expect.poll(() => landingReads).toBeGreaterThan(0);
+    await roomRead(0, () => filter("Team").click());
+    await expect(roomMessages).toHaveCount(10);
+    await expect(page.locator("#transcript-entries")).not.toHaveAttribute("inert", "");
+    await expect(send).toBeDisabled();
+    await expect(draft).toHaveValue("Keep the draft after losing the earlier proof");
+
+    authorizationLost = true;
+    await roomResponse(0, 403, refreshRoom);
+    await expect(roomMessages).toHaveCount(0);
+    await expect(sourceNotice).toHaveText("The team room is unavailable.");
+    await filter("Messages").click();
+    await expect(rows).toHaveCount(0);
+    historyHeld = false;
+    await refreshRoom();
+    await expect(rows).toHaveCount(entries.length);
+    await expect(send).toBeEnabled();
+    await expect(draft).toHaveValue("Keep the draft after losing the earlier proof");
+    assert.deepEqual(errors, []);
+    return;
+  }
   if (coldHistoryHold) {
     const notice = page.locator("#conversation-connection");
     const heldHistory = () => page.waitForResponse(response => response.url().endsWith("/thread/page") && response.status() === 503);
@@ -8187,10 +8236,9 @@ async function checkReadOnlyDelivery(page, baseURL, slug, attempt) {
       await checkProtectedReadSteps(page, baseURL, protectedSlug);
       return;
     }
-    if (protectedSlug && ["tabs", "tabs-history-hold", "tabs-member-return-hold"].includes(process.argv[4])) {
+    if (protectedSlug && ["tabs", "tabs-history-hold", "tabs-member-return-hold", "tabs-earlier-history-hold"].includes(process.argv[4])) {
       const page = await browser.newPage({ignoreHTTPSErrors: true});
-      await checkProtectedTabRetention(page, baseURL, protectedSlug, process.argv[4] !== "tabs",
-        process.argv[4] === "tabs-member-return-hold");
+      await checkProtectedTabRetention(page, baseURL, protectedSlug, process.argv[4]);
       return;
     }
     if (protectedSlug && process.argv[4]?.startsWith("durable-composer")) {
