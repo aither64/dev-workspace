@@ -942,7 +942,7 @@ func TestPortalServingSavedPrimaryHistoryReader(t *testing.T) {
 }
 
 func TestPortalServingPairedWriterDirectCapabilities(t *testing.T) {
-	const n = "a411f4b9c5ded6b6ceec8785687880e85d76e45f7cff265c271720a0f58dff7e"
+	const n = "bcd9a8ddc4fb8412a42c682eac5195623be2fa81bf8b59cf1327ecfd80ae785e"
 	const h = "0c25f0d216b43dc8204d86b852371c8b0340cdf9e22b5985bf51e65bc5eec8e1"
 	const d = "576f4bf307bae53acd06040f8fd381dfc4bd025eeacac94f56d4d09a8932dbc3"
 	layered := portalServingSelection{declaredPrimary: "N", savedPrimary: "H", previousPrimary: "D", packageRoot: "B"}
@@ -963,7 +963,8 @@ func TestPortalServingPairedWriterDirectCapabilities(t *testing.T) {
 		{"legacy D", legacy, "D", d, false, true, false},
 		{"incumbent B", layered, "B", "", false, false, false},
 		{"missing N digest", layered, "N", "", false, false, true},
-		{"previous N digest", layered, "N", "654a07299ee2f796aa3f28791636dc40086520622fc916ef8e22f1fc1ce3ae46", false, false, true},
+		{"previous N digest", layered, "N", "a411f4b9c5ded6b6ceec8785687880e85d76e45f7cff265c271720a0f58dff7e", false, false, true},
+		{"older N digest", layered, "N", "654a07299ee2f796aa3f28791636dc40086520622fc916ef8e22f1fc1ce3ae46", false, false, true},
 		{"wrong N digest", layered, "N", strings.Repeat("0", 64), false, false, true},
 		{"H digest in N slot", layered, "N", h, false, false, true},
 		{"N digest in saved H slot", layered, "H", n, false, false, true},
@@ -1035,7 +1036,7 @@ func TestPortalServingFailedDirectReaderModes(t *testing.T) {
 	const (
 		incumbent   = "5a1c448ffb345ddd3b7984a140972736d285e87aa41a3d1973fc7da43d8b2562"
 		legacy      = "2f16a1234febfdfeef0328b847edd9f6ce720d1252342fb8866393a8cae50e1b"
-		boundWriter = "a411f4b9c5ded6b6ceec8785687880e85d76e45f7cff265c271720a0f58dff7e"
+		boundWriter = "bcd9a8ddc4fb8412a42c682eac5195623be2fa81bf8b59cf1327ecfd80ae785e"
 		boundReader = "6924e59d074d2ebed099d1cebefb1ec69c923c5ecb2bcf39af362ac1e3dd0b3b"
 	)
 	root := t.TempDir()
