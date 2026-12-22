@@ -85,6 +85,9 @@ func (c Coordinator) Reconcile(ctx context.Context, target Target, operationID s
 type Selected struct {
 	OperationID string
 	Authorize   func(context.Context, *Intent, sessionview.State) error
+	// BeginCancel may move only a freshly proved active Stop to its second
+	// child of the same ingress request. Publication uses that same child.
+	BeginCancel func(context.Context) (context.Context, error)
 	// VerifyPredecessor proves a settled Stop from a different owner through
 	// the coordinator's current observation. It never authorizes replay.
 	VerifyPredecessor func(context.Context, Intent, sessionview.State) error
@@ -107,8 +110,9 @@ func (c Coordinator) ReconcileSelected(ctx context.Context, target Target, opera
 }
 
 type attempt struct {
-	coordinator Coordinator
-	intent      Intent
+	coordinator      Coordinator
+	intent           Intent
+	pauseLeaseClosed bool
 }
 
 func (c Coordinator) run(ctx context.Context, target Target, operationID string, selection *Selected, exactReplay, continueUnissued bool) (Outcome, error) {
@@ -191,8 +195,26 @@ func (c Coordinator) run(ctx context.Context, target Target, operationID string,
 		}
 		return Outcome{a.intent.OperationID, a.intent.result()}, err
 	}
-	if err := a.advance(ctx, operationID == "" || continueUnissued); err != nil {
+	issue := operationID == "" || continueUnissued
+	if err := a.pause(ctx, issue); err != nil {
 		return withStorageError(a.intent, err)
+	}
+	if a.intent.pauseComplete() {
+		if selection != nil && selection.BeginCancel != nil && saved.Goals.TurnID != "" && a.pauseLeaseClosed {
+			// Recheck the original authority while the first child is alive.
+			// Neither a saved old Pause nor a passive lookup can reach here.
+			if err := c.Admit(ctx, target); err != nil {
+				return Outcome{a.intent.OperationID, a.intent.result()}, err
+			}
+			next, err := selection.BeginCancel(ctx)
+			if err != nil {
+				return Outcome{a.intent.OperationID, a.intent.result()}, err
+			}
+			ctx = next
+		}
+		if err := a.advanceCancel(ctx, issue); err != nil {
+			return withStorageError(a.intent, err)
+		}
 	}
 	outcome := Outcome{a.intent.OperationID, a.intent.result()}
 	if err := ctx.Err(); err != nil {
@@ -307,10 +329,7 @@ func (a *attempt) reconcileError(problem Problem) error {
 	return a.checkpoint(next)
 }
 
-func (a *attempt) advance(ctx context.Context, issue bool) error {
-	if err := a.pause(ctx, issue); err != nil || !a.intent.pauseComplete() {
-		return err
-	}
+func (a *attempt) advanceCancel(ctx context.Context, issue bool) error {
 	if err := a.cancel(ctx, issue); err != nil {
 		return err
 	}
@@ -335,7 +354,7 @@ func (a *attempt) pause(ctx context.Context, issue bool) error {
 		i.Pause.Problem = ControllerHeld
 		return a.checkpoint(i)
 	}
-	defer lease.Close()
+	defer func() { a.pauseLeaseClosed = lease.Close() == nil }()
 	if err := c.Admit(ctx, i.Target); err != nil || ctx.Err() != nil {
 		return a.reconcileError(AuthorityChanged)
 	}

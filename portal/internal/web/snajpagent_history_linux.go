@@ -202,11 +202,12 @@ func (s *Server) snajpagentHistoryHandler() (http.Handler, error) {
 	if s.snajpagentHistory == nil {
 		return nil, nil
 	}
-	handler, err := conversation.NewBackendHandler(conversation.BackendOptions{
+	options := conversation.BackendOptions{
 		Resolver:       conversation.BackendResolverFunc(s.resolveSnajpagentHistory),
 		AllowedOrigins: s.trustedOrigins, BasePath: "/codex", Shutdown: s.stopping, Logger: s.config.Logger,
 		MaxBodyBytes: session.MaxJSONRequestBodyBytes, MaxMessageBytes: session.MaxMessageBytes,
-	})
+	}
+	handler, err := conversation.NewBackendHandler(options)
 	if err != nil {
 		return nil, err
 	}
@@ -222,7 +223,24 @@ func (s *Server) snajpagentHistoryHandler() (http.Handler, error) {
 				return nil, err
 			}
 		}
-		return s.snajpagentHistory.protectedHandler(handler), nil
+		options.OperationTimeout = 2 * stop.SelectedOperationTimeout
+		selectedStop, err := conversation.NewBackendHandler(options)
+		if err != nil {
+			return nil, err
+		}
+		return s.snajpagentHistory.protectedHandler(http.HandlerFunc(func(w http.ResponseWriter, req *http.Request) {
+			ctx := req.Context()
+			staged, _ := ctx.Value(snajpagentWebStopKey{}).(bool)
+			selector, _ := ctx.Value(snajpagentStopSelectorKey{}).(string)
+			ingress, _ := ctx.Value(snajpagentStopIngressKey{}).(time.Time)
+			if staged && selector != "" && !ingress.IsZero() {
+				parent, cancel := context.WithDeadline(ctx, ingress.Add(2*stop.SelectedOperationTimeout))
+				defer cancel()
+				selectedStop.ServeHTTP(w, req.WithContext(parent))
+				return
+			}
+			handler.ServeHTTP(w, req)
+		})), nil
 	}
 	return handler, nil
 }
@@ -1370,6 +1388,7 @@ func (s *Server) stageSnajpagentWebDirect(w http.ResponseWriter, req *http.Reque
 }
 
 type snajpagentWebStopKey struct{}
+type snajpagentStopIngressKey struct{}
 type snajpagentWebDirectRetryKey struct{}
 type snajpagentWebSendLookupRenewalKey struct{}
 type snajpagentWebTextDeliveryKey struct{}
@@ -1379,6 +1398,7 @@ type snajpagentWebDirectFileLookupKey struct{}
 type snajpagentWebQueueMutationKey struct{}
 
 func (s *Server) stageSnajpagentWebStop(w http.ResponseWriter, req *http.Request) bool {
+	ingress := time.Now()
 	origins := req.Header.Values("Origin")
 	frontier := req.Header.Values(snajpagentStopFrontierHeader)
 	transport := newSnajpagentHistoryTransport(w)
@@ -1399,6 +1419,7 @@ func (s *Server) stageSnajpagentWebStop(w http.ResponseWriter, req *http.Request
 	ctx := context.WithValue(req.Context(), snajpagentWebStopKey{}, true)
 	if s.snajpagentSelectedStop() {
 		ctx = context.WithValue(ctx, snajpagentStopSelectorKey{}, frontier[0])
+		ctx = context.WithValue(ctx, snajpagentStopIngressKey{}, ingress)
 	}
 	*req = *req.WithContext(ctx)
 	return true

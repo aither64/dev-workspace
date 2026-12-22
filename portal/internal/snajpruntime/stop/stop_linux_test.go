@@ -7,6 +7,7 @@ import (
 	"os"
 	"strings"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/aither64/dev-workspace/portal/internal/agentbackend"
@@ -94,6 +95,7 @@ type fixture struct {
 	lookups        []string
 	lease          bool
 	released       bool
+	closeErr       error
 	beforeTerminal func()
 }
 
@@ -252,7 +254,7 @@ func (f *fixture) Close() error {
 		f.t.Error("closed nonexistent lease")
 	}
 	f.lease, f.released = false, true
-	return nil
+	return f.closeErr
 }
 
 func cancelReceipt(req sessionview.TurnRequest, status sessionview.ReceiptStatus, seq uint64) sessionview.TurnReceipt {
@@ -794,5 +796,106 @@ func TestStopContextLossAfterIssueMarkerPreventsDispatch(t *testing.T) {
 	if _, err := f.coordinator.Stop(t.Context(), f.target); err != ErrHeld ||
 		len(f.lookups) != 1 || len(f.mutations) != 0 {
 		t.Fatalf("canceled issue replayed: %v", err)
+	}
+}
+
+func TestSelectedStopMovesOnlyAfterFreshCompletePause(t *testing.T) {
+	for _, mode := range []string{
+		"zero goals", "active goals", "goals only", "pending", "close failure", "first deadline",
+		"caller deadline", "cancel before handoff", "cancel after handoff", "authority withdrawn",
+	} {
+		t.Run(mode, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				turnID, goals := turn, uint64(0)
+				if mode == "active goals" || mode == "goals only" {
+					goals = 2
+				}
+				if mode == "goals only" {
+					turnID = ""
+				}
+				f := newFixture(t, turnID, goals)
+				parent, cancel := context.WithCancel(t.Context())
+				defer cancel()
+				if mode == "caller deadline" {
+					var end context.CancelFunc
+					parent, end = context.WithTimeout(parent, 25*time.Second)
+					defer end()
+				}
+				if mode == "close failure" {
+					f.closeErr = ErrHeld
+				}
+				admit := f.coordinator.Admit
+				f.coordinator.Admit = func(ctx context.Context, target Target) error {
+					return errors.Join(ctx.Err(), admit(ctx, target))
+				}
+				pause := f.pauseEffect
+				f.pauseEffect = func(req sessionview.GoalPauseRequest) (sessionview.GoalPauseReceipt, error) {
+					if mode == "pending" {
+						f.pauseLookup = sessionview.GoalPauseReceipt{Request: req, Status: sessionview.Pending}
+						return f.pauseLookup, nil
+					}
+					if mode == "first deadline" {
+						time.Sleep(SelectedOperationTimeout)
+					} else {
+						time.Sleep(18 * time.Second)
+					}
+					if mode == "cancel before handoff" {
+						cancel()
+					}
+					return pause(req)
+				}
+				observe := f.coordinator.Observe
+				f.coordinator.Observe = func(ctx context.Context, target Target) (sessionview.State, error) {
+					if len(f.mutations) == 1 {
+						select {
+						case <-time.After(7 * time.Second):
+						case <-ctx.Done():
+							return sessionview.State{}, ctx.Err()
+						}
+					}
+					return observe(ctx, target)
+				}
+				transfers := 0
+				phaseEnd := func() {}
+				defer func() { phaseEnd() }()
+				selection := Selected{OperationID: strings.Repeat("a", 32), Authorize: func(ctx context.Context, _ *Intent, _ sessionview.State) error {
+					return ctx.Err()
+				}, BeginCancel: func(first context.Context) (context.Context, error) {
+					transfers++
+					if f.lease || !f.released || !f.load().pauseComplete() || first.Err() != nil {
+						t.Fatal("phase transfer without a synced Pause, released lease, and live first child")
+					}
+					next, end := context.WithTimeout(parent, SelectedOperationTimeout)
+					phaseEnd = end
+					if mode == "cancel after handoff" {
+						cancel()
+					}
+					if mode == "authority withdrawn" {
+						f.admitError = ErrHeld
+					}
+					return next, nil
+				}}
+				start := time.Now()
+				outcome, err := f.coordinator.StartSelected(parent, f.target, selection)
+				saved := f.load()
+				switch mode {
+				case "zero goals", "active goals":
+					if err != nil || !outcome.Result.Complete() || transfers != 1 ||
+						time.Since(start) != 32*time.Second || !saved.interruptionProved() || len(f.mutations) != 2 {
+						t.Fatalf("complete two-phase Stop: %+v, %v, transfers %d", outcome, err, transfers)
+					}
+				case "goals only":
+					if err != nil || !outcome.Result.Complete() || transfers != 0 || len(f.mutations) != 1 {
+						t.Fatalf("idle goal Stop: %+v, %v, transfers %d", outcome, err, transfers)
+					}
+				default:
+					wantTransfer := mode == "cancel after handoff" || mode == "authority withdrawn" || mode == "caller deadline"
+					if err == nil || outcome.Result.Complete() || transfers > 1 || (transfers == 1) != wantTransfer ||
+						saved.Cancel.Stage != Unissued || len(f.mutations) != 1 {
+						t.Fatalf("unsafe second phase: %+v, %v, transfers %d, Cancel %s", outcome, err, transfers, saved.Cancel.Stage)
+					}
+				}
+			})
+		})
 	}
 }

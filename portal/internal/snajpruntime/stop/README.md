@@ -54,6 +54,16 @@ return a saved terminal result after transfer when the original attempt and
 indexed claim match the sealed issuer. An accepted event must lie within that
 issuer's interval. These reads use the ledger and verified custody alone.
 
+The Web adapter bounds fresh selected Stops by one 60-second ingress
+request. The first 30-second phase includes resolution and Pause. On an
+active turn, a complete Pause must be verified, persisted, and released
+from its native lease while the first phase and action authority are
+still current. Only then can Cancel and its terminal, idle, and HTTP
+publication checks use a second phase of at most 30 seconds. Both
+phases share the caller, grant, and shutdown lifetime. Recovery and
+unselected Stop retain their single phase. This adds no dispatch or
+lookup, and the same independent verification and write limits apply.
+
 The transport has no atomic goal-revision argument on cancel. It compares
 the exact turn and refuses active goals. The coordinator rechecks the pause
 revision under the acquired lease and at final reconciliation. A goal

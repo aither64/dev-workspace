@@ -254,7 +254,7 @@ func TestProtectedComposerBrowser(t *testing.T) {
 	}
 	for _, scenario := range []string{
 		"normal-return-link", "normal-return-back", "normal-return-copy",
-		"composer", "durable-composer", "durable-composer-foreground", "durable-composer-owner-order",
+		"composer", "selected-stop", "durable-composer", "durable-composer-foreground", "durable-composer-owner-order",
 		"durable-composer-earlier-history",
 		"durable-composer-passive-activity", "durable-composer-passive-retry", "durable-composer-history-denial",
 		"public-v1", "tool-details", "ordinary-recovery", "renewable-fifo", "automatic-send", "member",
@@ -301,7 +301,7 @@ func testProtectedComposerBrowser(t *testing.T, scenario string) {
 	installed.ManagedSessionV1 = true
 	installed.CheckOperator = func(ctx context.Context) error { return ctx.Err() }
 	switch scenario {
-	case "renewable-fifo", "composer", "layout-queue-receipt-first", "layout-queue-history-first",
+	case "renewable-fifo", "composer", "selected-stop", "layout-queue-receipt-first", "layout-queue-history-first",
 		"timer-wake-send", "timer-wake-send-drop", "timer-wake-pinned",
 		"automatic-send-reservation", "automatic-send-reservation-drop", "automatic-send-reservation-race":
 		enableSnajpagentSendLookupRenewal(f, true)

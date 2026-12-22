@@ -42,7 +42,8 @@ type snajpagentWebStop struct {
 	continueUnissued bool
 	predecessor      *stop.Intent
 	ctx              context.Context
-	cancel           context.CancelFunc
+	cancelPhase      context.CancelFunc
+	selectedParent   context.Context
 	actionCtx        context.Context
 	actionCancel     context.CancelFunc
 	recoveryCtx      context.Context
@@ -68,12 +69,21 @@ func (s *Server) resolveSnajpagentWebStop(ctx context.Context, slug string) (tar
 	if selector != "" {
 		timeout = stop.SelectedOperationTimeout
 	}
-	ctx, cancel := context.WithTimeout(ctx, timeout)
+	ingress, _ := ctx.Value(snajpagentStopIngressKey{}).(time.Time)
+	parent, cancelParent := context.WithCancel(ctx)
+	var selectedParent context.Context
+	firstEnd := time.Now().Add(timeout)
+	if selector != "" && !ingress.IsZero() {
+		selectedParent = parent
+		firstEnd = ingress.Add(stop.SelectedOperationTimeout)
+	}
+	ctx, cancelPhase := context.WithDeadline(parent, firstEnd)
 	actionCtx, actionCancel := context.WithCancel(grant.ctx)
 	recoveryCtx, recoveryCancel := context.WithCancel(grant.ctx)
-	stopServer := context.AfterFunc(s.operationContext, cancel)
-	stopGrant := context.AfterFunc(grant.ctx, cancel)
-	op := &snajpagentWebStop{server: s, runtime: runtime, grant: grant, transport: transport, selector: selector, ctx: ctx, cancel: cancel,
+	stopServer := context.AfterFunc(s.operationContext, cancelParent)
+	stopGrant := context.AfterFunc(grant.ctx, cancelParent)
+	op := &snajpagentWebStop{server: s, runtime: runtime, grant: grant, transport: transport, selector: selector,
+		ctx: ctx, cancelPhase: cancelPhase, selectedParent: selectedParent,
 		actionCtx: actionCtx, actionCancel: actionCancel, recoveryCtx: recoveryCtx, recoveryCancel: recoveryCancel}
 	var unlockTransition, unlockDestination func()
 	op.release = func() {
@@ -98,7 +108,8 @@ func (s *Server) resolveSnajpagentWebStop(ctx context.Context, slug string) (tar
 		recoveryCancel()
 		stopServer()
 		stopGrant()
-		cancel()
+		op.cancelPhase()
+		cancelParent()
 		if op.withdraw != 0 {
 			runtime.clearHistoryGrants(op.withdraw, false)
 		} else if op.retire {
@@ -428,6 +439,9 @@ func (op *snajpagentWebStop) Stop(ctx context.Context, identity backend.Identity
 				}
 				return op.checkAdmission(ctx, false)
 			}}
+			if op.selectedParent != nil {
+				access.selection.BeginCancel = op.beginCancel
+			}
 			if op.predecessor != nil && op.predecessor.Target != op.target {
 				access.selection.VerifyPredecessor = func(ctx context.Context, prior stop.Intent, state sessionview.State) error {
 					if prior != *op.predecessor {
@@ -446,6 +460,8 @@ func (op *snajpagentWebStop) Stop(ctx context.Context, identity backend.Identity
 	} else {
 		outcome, err = op.server.reconcileSnajpagentStop(ctx, op.target, op.operationID, access)
 	}
+	// A verified Pause may have handed this request to a second child.
+	ctx = op.ctx
 	if closeErr := op.closeStore(ctx); closeErr != nil {
 		return backend.StopResult{}, errors.Join(err, closeErr)
 	}
@@ -468,6 +484,30 @@ func (op *snajpagentWebStop) Stop(ctx context.Context, identity backend.Identity
 	}
 	op.publishing = true
 	return outcome.Result, err
+}
+
+// beginCancel is called once, after the coordinator has synced the complete
+// Pause, closed its lease and re-admitted the exact operation on the first child.
+func (op *snajpagentWebStop) beginCancel(first context.Context) (context.Context, error) {
+	op.runtime.publication.RLock()
+	defer op.runtime.publication.RUnlock()
+	if op.selectedParent == nil || !op.currentGrantLocked(first) || op.actionCtx.Err() != nil ||
+		op.grant.ctx.Err() != nil || op.selectedParent.Err() != nil || op.server.operationContext.Err() != nil {
+		return nil, sessionlaunch.ErrHeld
+	}
+	firstEnd, bounded := first.Deadline()
+	if !bounded || !time.Now().Before(firstEnd) {
+		return nil, context.DeadlineExceeded
+	}
+	next, cancel := context.WithTimeout(op.selectedParent, stop.SelectedOperationTimeout)
+	if first.Err() != nil || op.ctx.Err() != nil || next.Err() != nil || !time.Now().Before(firstEnd) {
+		cancel()
+		return nil, sessionlaunch.ErrHeld
+	}
+	op.cancelPhase()
+	op.ctx, op.cancelPhase = next, cancel
+	op.selectedParent = nil
+	return next, nil
 }
 
 // The caller keeps its original transition SH and exact admitted workspace
@@ -670,6 +710,9 @@ func (s *Server) runSnajpagentStop(ctx context.Context, target stop.Target, oper
 		outcome, err = coordinator.StartSelected(ctx, target, *access.selection)
 	default:
 		outcome, err = coordinator.Stop(ctx, target)
+	}
+	if access.web != nil {
+		ctx = access.web.ctx
 	}
 	if errors.Is(err, stop.ErrConflict) {
 		return stop.Outcome{}, err

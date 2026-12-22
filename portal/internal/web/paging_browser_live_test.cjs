@@ -7952,20 +7952,49 @@ async function checkPostSendStop(page, baseURL, slug, order) {
   const historyHold = {status: 503, json: {}, headers: {"X-Workspace-History-Retry": "1"}};
   const refusal = order === "retired" ? {status: 404, json: {code: "conversation_scope_retired"}} :
     order === "denied" ? {status: 404} : order === "unproved-history" ? {status: 503} : null;
+  const heldStop = ["stop-json", "stop-expired", "stop-superseded"].includes(order);
   if (withdrawOffer) await page.clock.install();
-  await page.addInitScript(({trackBody, holdOffer, trackStopTimeout}) => {
+  await page.addInitScript(({trackBody, holdOffer, trackStopTimeout, heldStop, supersedeStop}) => {
     const fetch = window.fetch;
     if (trackStopTimeout) {
       const timeout = AbortSignal.timeout;
       window.fixtureTimeouts = [];
       AbortSignal.timeout = milliseconds => {
         window.fixtureTimeouts.push(milliseconds);
-        return timeout(milliseconds);
+        if (!heldStop || (milliseconds !== 35000 && milliseconds !== 65000)) return timeout(milliseconds);
+        // Advance only the Stop deadline. Other browser polling runs on its
+        // normal clock while the actual mounted click awaits JSON.
+        const controller = new AbortController();
+        let elapsed = 0;
+        window.advanceStopDeadline = delta => {
+          elapsed += delta;
+          if (elapsed >= milliseconds) controller.abort(new DOMException("Stop deadline", "TimeoutError"));
+        };
+        return controller.signal;
       };
     }
     const bodyGate = holdOffer && Promise.withResolvers();
     if (bodyGate) window.releaseActivityBody = bodyGate.resolve;
     window.fetch = async (input, options) => {
+      if (heldStop && String(input).endsWith("/interrupt")) {
+        window.fixtureStopSignal = options.signal;
+        const response = await fetch(input, options);
+        const json = response.json.bind(response);
+        response.json = async () => {
+          const gate = Promise.withResolvers();
+          const abort = () => gate.reject(options.signal.reason);
+          window.releaseStopJSON = gate.resolve;
+          if (!supersedeStop) options.signal.addEventListener("abort", abort, {once: true});
+          try {
+            await gate.promise;
+            return await json();
+          } finally {
+            options.signal.removeEventListener("abort", abort);
+            window.fixtureStopJSONFinished = true;
+          }
+        };
+        return response;
+      }
       if (!String(input).endsWith("/activity")) return fetch(input, options);
       window.fixtureActivitySignal = options.signal;
       const read = window.fixtureActivityRead = {};
@@ -7992,7 +8021,7 @@ async function checkPostSendStop(page, baseURL, slug, order) {
       return response;
     };
   }, {trackBody: delayed || order === "scope-change-pending", holdOffer: order === "scope-change-pending",
-    trackStopTimeout: order === "click"});
+    trackStopTimeout: order === "click" || heldStop, heldStop, supersedeStop: order === "stop-superseded"});
   if (order === "unproved-history") {
     await page.route(`**/${slug}/`, async route => {
       if (!sends.length) return route.continue();
@@ -8007,7 +8036,7 @@ async function checkPostSendStop(page, baseURL, slug, order) {
     return route.fulfill(await historyReply.promise);
   });
   await page.route(`**/codex/conversations/${slug}/activity`, async route => {
-    if (!sends.length) return route.fulfill({json: {currentState: "idle", currentTurnId: ""}});
+    if (!sends.length && !heldStop) return route.fulfill({json: {currentState: "idle", currentTurnId: ""}});
     const headers = route.request().headers();
     assert.equal(headers["x-workspace-conversation-scope"], scope);
     if (++activityReads > 1) {
@@ -8034,7 +8063,7 @@ async function checkPostSendStop(page, baseURL, slug, order) {
     const request = route.request(), headers = request.headers();
     stops.push({method: request.method(), body: request.postDataJSON(), scope: headers["x-workspace-conversation-scope"],
       frontier: headers["x-workspace-stop-frontier"]});
-    return route.fulfill({json: {goalPaused: true, interrupted: true}});
+    return route.fulfill({status: 202, json: {goalPaused: true, interrupted: true, idle: true}});
   });
 
   await page.goto(`${baseURL}/${slug}/`);
@@ -8047,6 +8076,40 @@ async function checkPostSendStop(page, baseURL, slug, order) {
   await expect(rows).toHaveText("Last settled answer");
   await expect(stop).toBeDisabled();
   await expect(queue).toContainText("Pending follow-up");
+  if (heldStop) {
+    const status = page.locator("#message-stop-status");
+    activityReply.resolve(stopOffer);
+    await expect(stop).toBeEnabled();
+    await stop.click();
+    await expect.poll(() => page.evaluate(() => typeof window.releaseStopJSON)).toBe("function");
+    await page.evaluate(() => window.advanceStopDeadline(36_000));
+    assert.equal(await page.evaluate(() => window.fixtureStopSignal.aborted), false);
+    await expect(status).toHaveText("Stopping…");
+    if (order === "stop-expired") {
+      await page.evaluate(() => window.advanceStopDeadline(28_999));
+      assert.equal(await page.evaluate(() => window.fixtureStopSignal.aborted), false);
+      await page.evaluate(() => window.advanceStopDeadline(1));
+      await expect.poll(() => page.evaluate(() => window.fixtureStopSignal.reason?.name)).toBe("TimeoutError");
+      await expect.poll(() => page.evaluate(() => window.fixtureStopJSONFinished)).toBe(true);
+    } else {
+      if (order === "stop-superseded") {
+        await page.evaluate(() => { document.body.dataset.conversationScope = "0".repeat(64); });
+        await expect.poll(() => page.evaluate(() => window.fixtureStopSignal.aborted)).toBe(true);
+      }
+      await page.evaluate(() => window.releaseStopJSON());
+      await expect.poll(() => page.evaluate(() => window.fixtureStopJSONFinished)).toBe(true);
+    }
+    if (order === "stop-expired" || order === "stop-superseded") {
+      await expect(status).not.toHaveText("Stop confirmed.");
+    } else {
+      await expect(status).toHaveText("Stop confirmed.");
+    }
+    await expect(stop).toBeDisabled();
+    assert.deepEqual(stops, [{method: "POST", body: {}, scope, frontier: stopFrontier}]);
+    assert.deepEqual(sends, []);
+    console.log(`Mounted selected Stop: ${order} sent one exact scoped interrupt`);
+    return;
+  }
   await draft.fill("Start a turn");
   await send.click();
   await expect(page.locator("#message-submission-status")).toBeHidden();
@@ -8166,7 +8229,7 @@ async function checkPostSendStop(page, baseURL, slug, order) {
   await expect(page.locator("#message-stop-status")).toHaveText("Stop confirmed.");
   await expect(stop).toBeDisabled();
   if (order === "click") {
-    assert((await page.evaluate(prior => window.fixtureTimeouts.slice(prior), priorTimeouts)).includes(35000));
+    assert((await page.evaluate(prior => window.fixtureTimeouts.slice(prior), priorTimeouts)).includes(65000));
   }
   assert.deepEqual(stops, [{method: "POST", body: {}, scope, frontier: stopFrontier}]);
   assert.equal(sends.length, 1);
@@ -8792,6 +8855,14 @@ async function checkReadOnlyDelivery(page, baseURL, slug, attempt) {
     }
     if (protectedSlug && process.argv[4]?.startsWith("durable-composer")) {
       await checkProtectedDurableComposer(browser, baseURL, protectedSlug, process.argv[4]);
+      return;
+    }
+    if (protectedSlug && process.argv[4] === "selected-stop") {
+      for (const order of ["stop-json", "stop-expired", "stop-superseded"]) {
+        const page = await browser.newPage({ignoreHTTPSErrors: true});
+        try { await checkPostSendStop(page, baseURL, protectedSlug, order); }
+        finally { await page.close(); }
+      }
       return;
     }
     if (protectedSlug && process.argv[4] === "composer") {

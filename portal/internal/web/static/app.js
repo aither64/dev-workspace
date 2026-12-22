@@ -5848,7 +5848,7 @@
       view?.setInterruptPending(true);
       show("Stopping…");
       try {
-        const result = await client.interrupt(selection, AbortSignal.any([request.signal, AbortSignal.timeout(35000)]));
+        const result = await client.interrupt(selection, AbortSignal.any([request.signal, AbortSignal.timeout(65000)]));
         if (stopping !== request || !currentScope()) return;
         show(stopOutcomeMessage(result));
         frontier = "";
