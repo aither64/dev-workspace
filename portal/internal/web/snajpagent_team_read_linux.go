@@ -392,7 +392,7 @@ func (s *Server) snajpagentTeamThreadAPI(w http.ResponseWriter, r *http.Request,
 		http.NotFound(w, r)
 		return true
 	}
-	proof, err := op.VerifyReadyMember(ctx, address[0], s.config.SnajpagentNew.HostHelper)
+	proof, err := runtime.verifyHistoryMember(ctx, op, address[0])
 	if err != nil {
 		http.NotFound(w, r)
 		return true
@@ -875,7 +875,7 @@ func (s *Server) snajpagentMemberActivity(ctx context.Context, w http.ResponseWr
 		if attached == "0" && snapshot.CurrentState == "idle" {
 			offerCtx, cancel := context.WithDeadline(ctx, offerDeadline)
 			defer cancel()
-			host, _ := s.snajpagentHistory.services.protected.host.(snajpagentRoomObserver)
+			host, _ := s.snajpagentHistory.services.protected.host.(snajpagentMemberOfferHost)
 			if host != nil {
 				offer = snajpagentSampleMemberOffer(offerCtx, func(ctx context.Context) string {
 					var selection string

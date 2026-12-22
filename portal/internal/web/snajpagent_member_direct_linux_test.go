@@ -40,6 +40,14 @@ func (f memberOfferRoomFixture) ExchangeIRC(ctx context.Context, fresh hostcontr
 	return f.roomStatus(ctx, fresh, ready, uid, request)
 }
 
+func (f memberOfferRoomFixture) BeginMemberOfferStatus(ctx, serving context.Context, fresh hostcontroller.HostObservation,
+	ready supervisor.Observation, uid uint32, request supervisor.IRCWireRequest,
+) (func() (supervisor.IRCWireReply, error), error) {
+	return func() (supervisor.IRCWireReply, error) {
+		return f.ExchangeIRC(ctx, fresh, ready, uid, request)
+	}, ctx.Err()
+}
+
 func TestSnajpagentMemberActivityOfferUsesOneHostInspect(t *testing.T) {
 	testSnajpagentMemberActivityOffer(t, sessionview.Committed)
 }
@@ -295,7 +303,7 @@ func testSnajpagentMemberActivityOffer(t *testing.T, terminal sessionview.Receip
 	}
 	canceled, stop := context.WithCancel(ctx)
 	stop()
-	if err := verifySnajpagentMemberOfferRoom(canceled, host, team, proof, fresh); !errors.Is(err, context.Canceled) || roomCalls != 1 {
+	if err := f.server.verifySnajpagentMemberOfferRoom(canceled, host, team, proof, fresh); !errors.Is(err, context.Canceled) || roomCalls != 1 {
 		t.Fatalf("canceled offer reached Room Status: calls=%d, err=%v", roomCalls, err)
 	}
 	if got := sampleOffer(); got != want || roomCalls != 2 || f.host.hostInspects.Load() != inspectBefore+1 {
@@ -309,11 +317,11 @@ func testSnajpagentMemberActivityOffer(t *testing.T, terminal sessionview.Receip
 	}
 	changed := fresh
 	changed.MainPID++
-	if err := verifySnajpagentMemberOfferRoom(sample, host, team, proof, changed); err == nil {
+	if err := f.server.verifySnajpagentMemberOfferRoom(sample, host, team, proof, changed); err == nil {
 		t.Fatal("Room status accepted a different supervisor")
 	}
 	room.State = "revoked"
-	if err := verifySnajpagentMemberOfferRoom(sample, host, team, proof, fresh); err == nil || roomCalls != 2 {
+	if err := f.server.verifySnajpagentMemberOfferRoom(sample, host, team, proof, fresh); err == nil || roomCalls != 2 {
 		t.Fatal("Room withdrawal reached the native status exchange")
 	}
 

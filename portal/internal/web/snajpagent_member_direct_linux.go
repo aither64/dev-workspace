@@ -95,20 +95,6 @@ func (s *Server) snajpagentMemberDirectSelection(op *SnajpagentTeamScope, proof 
 	return hex.EncodeToString(mac.Sum(nil))
 }
 
-func checkSnajpagentMemberDirectRun(ctx context.Context, host snajpagentRoomObserver, op *SnajpagentTeamScope,
-	proof teamruntime.SnajpagentReadyMember, fresh hostcontroller.HostObservation,
-) error {
-	room := snajpagentMemberDirectRoom(op, proof)
-	if room == nil {
-		return sessionlaunch.ErrHeld
-	}
-	ready, _, err := observeSnajpagentRunningOwner(ctx, host, op.Custody, fresh)
-	if err != nil {
-		return err
-	}
-	return exchangeObservedSnajpagentIRCRoom(ctx, host, op.Custody, fresh, ready, *room, true)
-}
-
 func snajpagentMemberDirectRoom(op *SnajpagentTeamScope, proof teamruntime.SnajpagentReadyMember) *teamruntime.SnajpagentIRCRoom {
 	room := op.Roster.RoomIRC
 	if room == nil || room.State != "enabled" || room.RosterRevision != op.Roster.Revision {
@@ -124,24 +110,85 @@ func snajpagentMemberDirectRoom(op *SnajpagentTeamScope, proof teamruntime.Snajp
 	return nil
 }
 
-func verifySnajpagentMemberOfferRoom(ctx context.Context, host snajpagentRoomObserver, op *SnajpagentTeamScope,
+type snajpagentMemberOfferHost interface {
+	snajpagentHistoryHost
+	BeginMemberOfferStatus(context.Context, context.Context, hostcontroller.HostObservation, supervisor.Observation, uint32,
+		supervisor.IRCWireRequest) (func() (supervisor.IRCWireReply, error), error)
+}
+
+func (s *Server) verifySnajpagentMemberOfferRoom(ctx context.Context, host snajpagentMemberOfferHost, op *SnajpagentTeamScope,
 	proof teamruntime.SnajpagentReadyMember, fresh hostcontroller.HostObservation,
 ) error {
-	if snajpagentMemberDirectRoom(op, proof) == nil || op.teams == nil {
+	room := snajpagentMemberDirectRoom(op, proof)
+	if room == nil || op.teams == nil {
 		return sessionlaunch.ErrHeld
+	}
+	release, err := s.snajpagentHistory.memberReady.acquire(ctx, op.Custody.Supervisor, true)
+	if err != nil {
+		return err
 	}
 	// Room Status uses the supervisor mutation generation. Let an
 	// exclusive delivery or Whole Fork prove its worker without overlap.
 	ref := snajpagentMemberDirectRef(proof)
 	unlock, err := op.teams.TryLockConversationShared(ctx, ref.Session.Slug, ref.Session.Incarnation+"/"+ref.Incarnation)
 	if err != nil {
+		release()
 		return err
 	}
-	defer unlock()
-	return checkSnajpagentMemberDirectRun(ctx, host, op, proof, fresh)
+	var registered, transferred bool
+	defer func() {
+		if !transferred {
+			unlock()
+			release()
+			if registered {
+				s.operationWG.Done()
+			}
+		}
+	}()
+	ready, _, err := observeSnajpagentRunningOwner(ctx, host, op.Custody, fresh)
+	if err != nil {
+		return err
+	}
+	if room.SupervisorSHA256 != inputdelivery.Digest(ready.WorkerHost()) {
+		return teamruntime.ErrSnajpagentTeamHeld
+	}
+	request := supervisor.IRCWireRequest{Version: 2, Operation: supervisor.IRCRoomStatus,
+		Host: ready.WorkerHost(), Generation: room.Generation}
+	s.operationMu.Lock()
+	if s.closing {
+		s.operationMu.Unlock()
+		return sessionlaunch.ErrHeld
+	}
+	s.operationWG.Add(1)
+	s.operationMu.Unlock()
+	registered = true
+	finish, err := host.BeginMemberOfferStatus(ctx, s.operationContext, fresh, ready, op.Custody.Spec.WorkspaceUID, request)
+	if err != nil {
+		return err
+	}
+	transferred = true
+	result := make(chan error, 1)
+	// Only the already-written exchange and its two releases survive a
+	// canceled offer. Authority and response publication stay with Activity.
+	go func() {
+		defer s.operationWG.Done()
+		reply, err := finish()
+		unlock()
+		release()
+		if reply.Outcome != "running" {
+			err = errors.Join(err, teamruntime.ErrSnajpagentTeamHeld)
+		}
+		result <- err
+	}()
+	select {
+	case <-ctx.Done():
+		return ctx.Err()
+	case err := <-result:
+		return errors.Join(ctx.Err(), err)
+	}
 }
 
-func (s *Server) snajpagentMemberDirectOffer(ctx context.Context, host snajpagentRoomObserver, op *SnajpagentTeamScope, proof teamruntime.SnajpagentReadyMember,
+func (s *Server) snajpagentMemberDirectOffer(ctx context.Context, host snajpagentMemberOfferHost, op *SnajpagentTeamScope, proof teamruntime.SnajpagentReadyMember,
 	fresh hostcontroller.HostObservation, client *sessionview.Client, state sessionview.State, scope string) (selection string, checkDirectory bool) {
 	member, exists := op.member(proof.Caller.Member)
 	bound := sessionview.DirectWatermark{Sequence: state.Sequence, End: state.End, SHA256: state.SHA256}
@@ -156,7 +203,7 @@ func (s *Server) snajpagentMemberDirectOffer(ctx context.Context, host snajpagen
 		readMemberOfferFailure(ctx, "authority")
 		return "", false
 	}
-	if err := verifySnajpagentMemberOfferRoom(ctx, host, op, proof, fresh); err != nil {
+	if err := s.verifySnajpagentMemberOfferRoom(ctx, host, op, proof, fresh); err != nil {
 		if !errors.Is(err, unix.EWOULDBLOCK) {
 			readMemberOfferFailure(ctx, "room")
 		}
