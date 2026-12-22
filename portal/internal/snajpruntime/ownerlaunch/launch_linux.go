@@ -86,6 +86,8 @@ type Request struct {
 	ForkRolePayload []byte
 	// Launch consumes these fresh-writer endpoints on every result. They
 	// are never represented in a retained owner receipt.
+	TaskTool          *os.File
+	TaskDigest        string
 	HostTool          *os.File
 	HostToolSHA256    string
 	HostContextSHA256 string
@@ -184,6 +186,10 @@ const (
 // caller's cgroup. Launch reaps only the frontend it started.
 func Launch(ctx context.Context, req Request) (Owner, error) {
 	closePrivate := func() {
+		if req.TaskTool != nil {
+			_ = req.TaskTool.Close()
+			req.TaskTool = nil
+		}
 		if req.HostTool != nil {
 			_ = req.HostTool.Close()
 			req.HostTool = nil
@@ -244,6 +250,13 @@ func Launch(ctx context.Context, req Request) (Owner, error) {
 		}
 		defer report.Close()
 		command.ExtraFiles, forkFile, err = req.managedFiles(child)
+		if err == nil && req.TaskTool != nil {
+			// FD 3 is the startup receipt. Fork, report and IRC use FDs 4 through 6.
+			for len(command.ExtraFiles) < 4 {
+				command.ExtraFiles = append(command.ExtraFiles, nil)
+			}
+			command.ExtraFiles = append(command.ExtraFiles, req.TaskTool)
+		}
 		if err != nil {
 			child.Close()
 			return result, err
@@ -446,6 +459,9 @@ func (r Request) validate() error {
 		!ValidResumeCut(r.ResumeCut) || !r.Fork.IsZero() || !r.ForkRole.IsZero()) {
 		return errors.New("held update requires a managed stopped cut and operation")
 	}
+	if (r.TaskTool == nil) != (r.TaskDigest == "") || r.TaskTool != nil && (!r.managed() || !lowerHex(r.TaskDigest, 64)) {
+		return errors.New("invalid managed task channel")
+	}
 	roleFork := !r.ForkRole.IsZero()
 	if roleFork {
 		seed, err := VerifyForkRoleSeed(r.ForkRolePayload, r.ForkRole)
@@ -589,6 +605,9 @@ func (r Request) command() *exec.Cmd {
 				args = append(args, "--irc-control-v1")
 			}
 		}
+	}
+	if r.TaskTool != nil {
+		args = append(args, "--host-tasks-v1", r.TaskDigest)
 	}
 	cmd := exec.Command(r.Executable, args...)
 	cmd.Dir = r.WorkingDirectory

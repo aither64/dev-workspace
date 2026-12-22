@@ -26,6 +26,52 @@ import (
 	"golang.org/x/sys/unix"
 )
 
+func TestSessionTasksWriterChannel(t *testing.T) {
+	ctx, cancel := context.WithTimeout(t.Context(), 3*time.Second)
+	defer cancel()
+	parent, child, err := newWriterChannel()
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer child.Close()
+	witness := workerOutcomeWitness{receipt: WorkerReceipt{State: WorkerReady, Owner: ownerlaunch.Owner{
+		SessionID: "test", InstanceID: "instance", PID: int32(os.Getpid())}}}
+	call := strings.Repeat("a", 32)
+	turn := strings.Repeat("b", 32)
+	packet := []byte(fmt.Sprintf(`{"v":1,"type":"call","session":"test","instance":"instance","name":"session_tasks","turn":%q,"call_id":%q,"arguments":{"action":"list"}}`, turn, call))
+	done := make(chan struct{})
+	var calls int
+	go func() {
+		defer close(done)
+		serveTaskCalls(ctx, parent, witness, func(_ context.Context, id string, args json.RawMessage) (string, bool) {
+			calls++
+			if id != turn || string(args) != `{"action":"list"}` {
+				return "wrong call", true
+			}
+			return "test item", false
+		})
+	}()
+	if _, err := child.Write(packet); err != nil {
+		t.Fatal(err)
+	}
+	var buf [1024]byte
+	n, err := child.Read(buf[:])
+	if err != nil || !bytes.Contains(buf[:n], []byte(`"text":"test item"`)) {
+		t.Fatal(n, err, string(buf[:n]))
+	}
+	if _, err := child.Write(packet); err != nil {
+		t.Fatal(err)
+	}
+	select {
+	case <-done:
+		if calls != 1 {
+			t.Fatal("replayed call")
+		}
+	case <-ctx.Done():
+		t.Fatal("repeated call did not retire the channel")
+	}
+}
+
 func TestFullWorkerUsesOnlyItsWriterSessionTool(t *testing.T) {
 	root := t.TempDir()
 	app := filepath.Join(root, "writer")

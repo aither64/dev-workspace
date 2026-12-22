@@ -35,7 +35,7 @@ func TestManagedNewLaunchAndDetach(t *testing.T) {
 	if err != nil || group == "/" || filepath.Clean(group) != group {
 		t.Skipf("requires an existing non-root cgroup v2: %q, %v", group, err)
 	}
-	for _, mode := range []string{"exact", "lost-report", "wrong-session", "wrong-config", "no-policy", "wrong-cgroup",
+	for _, mode := range []string{"exact", "tasks", "lost-report", "wrong-session", "wrong-config", "no-policy", "wrong-cgroup",
 		"select-exact", "select-no-policy", "select-wrong-policy", "select-both-policy", "select-malformed-policy",
 		"select-no-capability", "select-missing-revision", "select-flip-policy", "select-lost-attachment",
 		"direct-exact", "direct-wrong-provider", "direct-wrong-directory"} {
@@ -64,6 +64,15 @@ func TestManagedNewLaunchAndDetach(t *testing.T) {
 			if req.AllowPrimarySelection {
 				want = append(want, "--allow-primary-selection")
 			}
+			if mode == "tasks" {
+				var err error
+				req.TaskTool, err = os.Open(req.ConfigPath)
+				if err != nil {
+					t.Fatal(err)
+				}
+				req.TaskDigest = req.ConfigDigest
+				want = append(want, "--host-tasks-v1", req.TaskDigest)
+			}
 			if cmd := req.command(); !slices.Equal(cmd.Args, want) || cmd.Dir != req.WorkingDirectory {
 				t.Fatal("managed bootstrap changed its pinned argv or work root")
 			}
@@ -74,7 +83,7 @@ func TestManagedNewLaunchAndDetach(t *testing.T) {
 				t.Cleanup(func() { cleanupNativeOwner(t, owner) })
 			}
 			switch mode {
-			case "exact", "select-exact", "direct-exact":
+			case "exact", "tasks", "select-exact", "direct-exact":
 				if err != nil || owner.SessionID != observeSession || owner.InstanceID != observeInstance ||
 					owner.PID <= 0 || owner.StartTicks == 0 || owner.BootID == "" {
 					t.Fatalf("managed launch = %+v, %v", owner, err)
@@ -281,6 +290,18 @@ func TestManagedGoalForkUsesDistinctSealedCommitment(t *testing.T) {
 }
 
 func managedFrontendFixture(mode string) int {
+	if mode == "tasks" {
+		if len(os.Args) != 16 || os.Args[14] != "--host-tasks-v1" {
+			return 90
+		}
+		task := os.NewFile(7, "task fixture")
+		data, err := io.ReadAll(task)
+		task.Close()
+		if err != nil || fmt.Sprintf("%x", sha256.Sum256(data)) != os.Args[15] {
+			return 90
+		}
+		os.Args = os.Args[:14]
+	}
 	allowSelection := len(os.Args) == 15 && os.Args[14] == "--allow-primary-selection"
 	if len(os.Args) != 14 && !allowSelection || !slices.Equal([]string{os.Args[1], os.Args[2], os.Args[4], os.Args[6], os.Args[8], os.Args[10], os.Args[12]},
 		[]string{"--internal-managed-new-v1", "--dotdir", "--config", "--auth-dir", "--name", "--config-sha256", "--initial-sha256"}) {

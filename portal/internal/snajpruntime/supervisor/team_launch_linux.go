@@ -18,6 +18,7 @@ import (
 // policy as appropriate to the wire operation. Neither worker JSON nor the
 // uid of the control socket client supplies this authority.
 type TeamAuthority struct {
+	Tasks   *TaskTool
 	Contact ContactAuthority
 	Member  func(context.Context, Observation, WorkerWireRequest, WorkerRequest) (MemberLaunchAdmission, error)
 	Report  MemberReport
@@ -94,13 +95,14 @@ func (s *workerServer) checkMember(ctx context.Context, wire WorkerWireRequest, 
 }
 
 type startedWriterChannels struct {
+	tasks   *net.UnixConn
 	context *net.UnixConn
 	report  *net.UnixConn
 	irc     *net.UnixConn
 }
 
 func (channels *startedWriterChannels) close() {
-	closeWriterChannels(channels.context, channels.report, channels.irc)
+	closeWriterChannels(channels.context, channels.report, channels.irc, channels.tasks)
 }
 
 func (channels startedWriterChannels) prove(request WorkerRequest) bool {
@@ -139,8 +141,9 @@ func pollWriterFDs(fds []unix.PollFd, poll func([]unix.PollFd, int) (int, error)
 
 func (s *workerServer) launchRequest(ctx context.Context, request WorkerRequest, proof MemberLaunchAdmission) (WorkerReceipt, startedWriterChannels, error) {
 	var channels startedWriterChannels
+	tasks := request.managed() && s.team != nil && s.team.Tasks != nil
 	updatedLead := request.Member == "lead" && request.ManagedResume.UpdateOperationID != ""
-	if request.HostToolSHA256 == "" && !request.IRCControl && !updatedLead {
+	if request.HostToolSHA256 == "" && !request.IRCControl && !updatedLead && !tasks {
 		receipt, err := s.launch(ctx, s.scope, request)
 		return receipt, channels, err
 	}
@@ -203,6 +206,26 @@ func (s *workerServer) launchRequest(ctx context.Context, request WorkerRequest,
 				return ownerlaunch.Owner{}, err
 			}
 		}
+		if tasks {
+			channels.tasks, native.TaskTool, createErr = newWriterChannel()
+			if createErr == nil {
+				definition := s.team.Tasks.Definition
+				native.TaskDigest = sumHex(definition)
+				createErr = writeWriterPacket(ctx, channels.tasks, definition)
+			}
+			if createErr != nil {
+				if native.TaskTool != nil {
+					native.TaskTool.Close()
+				}
+				if native.HostTool != nil {
+					native.HostTool.Close()
+				}
+				if native.IRCControl != nil {
+					native.IRCControl.Close()
+				}
+				return ownerlaunch.Owner{}, createErr
+			}
+		}
 		return ownerlaunch.Launch(ctx, native)
 	}, ownerlaunch.VerifyDetached)
 	return receipt, channels, err
@@ -215,10 +238,14 @@ func (s *workerServer) retainWriterChannels(ctx context.Context, witness workerO
 	if require && !channels.prove(request) {
 		return witness, ErrWorkerHeld
 	}
-	if channels.report == nil && channels.irc == nil {
+	if channels.report == nil && channels.irc == nil && channels.tasks == nil {
 		return witness, nil
 	}
 	dotdir := filepath.Join(s.scope.InstanceDirectory, "members", ref.Member, "dotdir")
+	if channels.tasks != nil {
+		go s.serveTasks(channels.tasks, witness, dotdir)
+		channels.tasks = nil
+	}
 	recheck := func(ctx context.Context) error {
 		view, check, err := ownerlaunch.ConnectView(ctx, dotdir, s.scope.Executable, receipt.Owner, s.scope.Host.ControlGroup)
 		if err != nil {
