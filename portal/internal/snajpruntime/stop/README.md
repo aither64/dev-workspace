@@ -58,11 +58,17 @@ The Web adapter bounds fresh selected Stops by one 60-second ingress
 request. The first 30-second phase includes resolution and Pause. On an
 active turn, a complete Pause must be verified, persisted, and released
 from its native lease while the first phase and action authority are
-still current. Only then can Cancel and its terminal, idle, and HTTP
-publication checks use a second phase of at most 30 seconds. Both
-phases share the caller, grant, and shutdown lifetime. Recovery and
-unselected Stop retain their single phase. This adds no dispatch or
-lookup, and the same independent verification and write limits apply.
+still current. Only then can Cancel, terminal verification, and the
+synced final idle checkpoint use a second phase of at most 30 seconds.
+After the coordinator returns the exact completed interruption with
+Pause and final idle proved, the Web adapter can move passive HTTP
+publication once to the remaining original request budget. Both phase
+and request must still be live at the handoff, with the original grant,
+action authority, and server lifetime current. The adapter still verifies
+the idle pin before and after fresh admission and bounds the write and
+flush. Natural end and incomplete outcomes stay on their current phase.
+Recovery and unselected Stop retain their single phase. Native dispatch,
+lookup, and independent verification limits remain the same.
 
 The transport has no atomic goal-revision argument on cancel. It compares
 the exact turn and refuses active goals. The coordinator rechecks the pause
