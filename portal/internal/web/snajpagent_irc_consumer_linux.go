@@ -55,7 +55,11 @@ func (s *Server) snajpagentIRCAction(ctx context.Context, w http.ResponseWriter,
 	if read && request.MessageID == "" && request.Address == "lead" && snajpagentNativeID.MatchString(request.IRC.Generation) {
 		stage = "team_scope"
 		start := time.Now()
-		defer func() { s.logSnajpagentRoomRead(ctx, stage, time.Since(start), resultErr) }()
+		// The step's deferred cleanup cancels its own context before this
+		// runs. Keep the caller context, which still records real cancellation.
+		defer func(caller context.Context) {
+			s.logSnajpagentRoomRead(caller, stage, time.Since(start), resultErr)
+		}(ctx)
 	}
 	op, err := OpenSnajpagentTeamScope(ctx, config, send, false, "", nil)
 	if err != nil {

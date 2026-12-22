@@ -221,15 +221,12 @@ func (s *Server) publishSnajpagentPublicRoom(ctx context.Context, w http.Respons
 		}
 		return check(ctx)
 	}
-	step("paired_publication")
 	var progress *history.ReadProgress
-	if readStep != nil && errors.As(err, &progress) {
-		return s.publishSnajpagentRoomReadResult(ctx, w, grant, page, boundary, progress, recheck)
-	}
-	if err != nil {
+	if err != nil && (readStep == nil || !errors.As(err, &progress)) {
 		return err
 	}
-	return s.publishSnajpagentRoomReadResult(ctx, w, grant, page, boundary, nil, recheck)
+	step("paired_publication")
+	return s.publishSnajpagentRoomReadResult(ctx, w, grant, page, boundary, progress, recheck)
 }
 
 func (s *Server) publishSnajpagentRoomReadResult(ctx context.Context, w http.ResponseWriter, grant *snajpagentHistoryGrant,
