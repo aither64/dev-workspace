@@ -13,6 +13,7 @@ import (
 	"sync"
 	"time"
 
+	"github.com/aither64/dev-workspace/portal/internal/snajpruntime/supervisor"
 	"github.com/aither64/dev-workspace/portal/internal/teamruntime"
 	"golang.org/x/sys/unix"
 )
@@ -25,25 +26,43 @@ const ircAuthorityInterval = 500 * time.Millisecond
 // One watch belongs to one pair. Parents observe replacement of files and
 // symlink hops, including a change reverted before the next authority read.
 type ircAuthorityWatch struct {
-	fd    int
-	names map[int32]map[string]bool
-	mu    sync.Mutex
-	lost  bool
+	fd          int
+	names       map[int32]map[string]supervisor.IRCRoomWatchComponent
+	observeLoss func(error)
+	mu          sync.Mutex
+	loss        error
+}
+
+type IRCAuthorityPath struct {
+	Path      string
+	Component supervisor.IRCRoomWatchComponent
+}
+
+func ircWatchLoss(kind supervisor.IRCRoomLossKind, component supervisor.IRCRoomWatchComponent, event supervisor.IRCRoomWatchEvent) error {
+	return errors.Join(teamruntime.ErrSnajpagentTeamHeld, &supervisor.IRCRoomLoss{Kind: kind, Component: component, Event: event})
 }
 
 func watchIRCAuthority(paths []string) (*ircAuthorityWatch, error) {
+	entries := make([]IRCAuthorityPath, len(paths))
+	for i, path := range paths {
+		entries[i].Path = path
+	}
+	return watchIRCAuthorityPaths(entries)
+}
+
+func watchIRCAuthorityPaths(paths []IRCAuthorityPath) (*ircAuthorityWatch, error) {
 	if len(paths) == 0 {
 		return nil, teamruntime.ErrSnajpagentTeamHeld
 	}
 	fd, err := unix.InotifyInit1(unix.IN_NONBLOCK | unix.IN_CLOEXEC)
 	if err != nil {
-		return nil, err
+		return nil, errors.Join(err, ircWatchLoss(supervisor.IRCRoomWatchSetup, 0, 0))
 	}
-	watch := &ircAuthorityWatch{fd: fd, names: make(map[int32]map[string]bool)}
-	for _, path := range paths {
-		if err := watch.add(path); err != nil {
+	watch := &ircAuthorityWatch{fd: fd, names: make(map[int32]map[string]supervisor.IRCRoomWatchComponent)}
+	for _, entry := range paths {
+		if err := watch.add(entry); err != nil {
 			unix.Close(fd)
-			return nil, err
+			return nil, errors.Join(err, ircWatchLoss(supervisor.IRCRoomWatchSetup, entry.Component, 0))
 		}
 	}
 	return watch, nil
@@ -52,11 +71,14 @@ func watchIRCAuthority(paths []string) (*ircAuthorityWatch, error) {
 func (w *ircAuthorityWatch) close() {
 	w.mu.Lock()
 	defer w.mu.Unlock()
-	w.lost = true
+	if w.loss == nil {
+		w.loss = teamruntime.ErrSnajpagentTeamHeld
+	}
 	_ = unix.Close(w.fd)
 }
 
-func (w *ircAuthorityWatch) add(path string) error {
+func (w *ircAuthorityWatch) add(entry IRCAuthorityPath) error {
+	path := entry.Path
 	if !filepath.IsAbs(path) || filepath.Clean(path) != path || path == "/" {
 		return teamruntime.ErrSnajpagentTeamHeld
 	}
@@ -74,10 +96,14 @@ func (w *ircAuthorityWatch) add(path string) error {
 		}
 		names := w.names[int32(descriptor)]
 		if names == nil {
-			names = make(map[string]bool)
+			names = make(map[string]supervisor.IRCRoomWatchComponent)
 			w.names[int32(descriptor)] = names
 		}
-		names[name] = true
+		component := entry.Component
+		if prior, ok := names[name]; ok && prior != component {
+			component = supervisor.IRCRoomComponentShared
+		}
+		names[name] = component
 		current := filepath.Join(parent, name)
 		info, err := os.Lstat(current)
 		if errors.Is(err, os.ErrNotExist) {
@@ -110,8 +136,8 @@ func (w *ircAuthorityWatch) add(path string) error {
 func (w *ircAuthorityWatch) drain() error {
 	w.mu.Lock()
 	defer w.mu.Unlock()
-	if w.lost {
-		return teamruntime.ErrSnajpagentTeamHeld
+	if w.loss != nil {
+		return w.loss
 	}
 	var buffer [16 * 1024]byte
 	for range 8 {
@@ -119,38 +145,95 @@ func (w *ircAuthorityWatch) drain() error {
 		if errors.Is(err, unix.EAGAIN) {
 			return nil
 		}
-		if err != nil || count <= 0 || w.changed(buffer[:count]) {
-			break
+		if err != nil || count <= 0 {
+			return w.rememberLossLocked(ircWatchLoss(supervisor.IRCRoomWatchRead, 0, 0))
+		}
+		if loss := w.changed(buffer[:count]); loss != nil {
+			return w.rememberLossLocked(loss)
 		}
 	}
-	w.lost = true
-	return teamruntime.ErrSnajpagentTeamHeld
+	return w.rememberLossLocked(ircWatchLoss(supervisor.IRCRoomWatchDrainLimit, 0, 0))
 }
 
-func (w *ircAuthorityWatch) changed(events []byte) bool {
+// The waiting and per-effect readers share the first terminal watch result.
+func (w *ircAuthorityWatch) rememberLoss(err error) error {
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	return w.rememberLossLocked(err)
+}
+
+func (w *ircAuthorityWatch) rememberLossLocked(err error) error {
+	if w.loss == nil {
+		// Record the Room reason before a transfer can overtake this
+		// terminal observation while Watch is returning.
+		if w.observeLoss != nil {
+			w.observeLoss(err)
+		}
+		w.loss = err
+	}
+	return w.loss
+}
+
+func (w *ircAuthorityWatch) changed(events []byte) error {
 	for len(events) >= unix.SizeofInotifyEvent {
 		wd := int32(binary.NativeEndian.Uint32(events))
 		mask := binary.NativeEndian.Uint32(events[4:])
 		length := binary.NativeEndian.Uint32(events[12:])
 		events = events[unix.SizeofInotifyEvent:]
+		if uint64(length) > uint64(len(events)) {
+			return ircWatchLoss(supervisor.IRCRoomWatchMalformed, 0, 0)
+		}
+		if mask&unix.IN_Q_OVERFLOW != 0 {
+			return ircWatchLoss(supervisor.IRCRoomWatchOverflow, 0, 0)
+		}
 		names, known := w.names[wd]
-		if uint64(length) > uint64(len(events)) || !known || mask&(unix.IN_Q_OVERFLOW|unix.IN_IGNORED|unix.IN_UNMOUNT|unix.IN_DELETE_SELF|unix.IN_MOVE_SELF) != 0 || length == 0 {
-			return true
+		if !known {
+			return ircWatchLoss(supervisor.IRCRoomWatchLost, supervisor.IRCRoomComponentUnknown, ircWatchEvent(mask))
+		}
+		if mask&(unix.IN_IGNORED|unix.IN_UNMOUNT|unix.IN_DELETE_SELF|unix.IN_MOVE_SELF) != 0 || length == 0 {
+			return ircWatchLoss(supervisor.IRCRoomWatchLost, supervisor.IRCRoomComponentAncestor, ircWatchEvent(mask))
 		}
 		name, _, terminated := bytes.Cut(events[:length], []byte{0})
-		if !terminated || names[string(name)] {
-			return true
+		if !terminated {
+			return ircWatchLoss(supervisor.IRCRoomWatchMalformed, 0, 0)
+		}
+		if component, matches := names[string(name)]; matches {
+			return ircWatchLoss(supervisor.IRCRoomWatchComponentChanged, component, ircWatchEvent(mask))
 		}
 		events = events[length:]
 	}
-	return len(events) != 0
+	if len(events) != 0 {
+		return ircWatchLoss(supervisor.IRCRoomWatchMalformed, 0, 0)
+	}
+	return nil
+}
+
+func ircWatchEvent(mask uint32) supervisor.IRCRoomWatchEvent {
+	switch {
+	case mask&unix.IN_UNMOUNT != 0:
+		return supervisor.IRCRoomEventUnmount
+	case mask&unix.IN_IGNORED != 0:
+		return supervisor.IRCRoomEventIgnored
+	case mask&(unix.IN_MOVED_FROM|unix.IN_MOVED_TO|unix.IN_MOVE_SELF) != 0:
+		return supervisor.IRCRoomEventMove
+	case mask&(unix.IN_DELETE|unix.IN_DELETE_SELF) != 0:
+		return supervisor.IRCRoomEventDelete
+	case mask&unix.IN_CREATE != 0:
+		return supervisor.IRCRoomEventCreate
+	case mask&unix.IN_ATTRIB != 0:
+		return supervisor.IRCRoomEventAttribute
+	case mask&unix.IN_MODIFY != 0:
+		return supervisor.IRCRoomEventModify
+	default:
+		return supervisor.IRCRoomEventUnknown
+	}
 }
 
 func (w *ircAuthorityWatch) wait(ctx context.Context, recheck func(context.Context) error) error {
 	next := time.Now().Add(ircAuthorityInterval)
 	wake, err := unix.Eventfd(0, unix.EFD_NONBLOCK|unix.EFD_CLOEXEC)
 	if err != nil {
-		return err
+		return w.rememberLoss(errors.Join(err, ircWatchLoss(supervisor.IRCRoomWatchPoll, 0, 0)))
 	}
 	defer unix.Close(wake)
 	closed := make(chan struct{})
@@ -170,7 +253,7 @@ func (w *ircAuthorityWatch) wait(ctx context.Context, recheck func(context.Conte
 		wait := max(0, time.Until(next))
 		_, err := unix.Poll(fds, int((wait+time.Millisecond-1)/time.Millisecond))
 		if !errors.Is(err, unix.EINTR) && (err != nil || fds[0].Revents & ^int16(unix.POLLIN) != 0) {
-			return teamruntime.ErrSnajpagentTeamHeld
+			return w.rememberLoss(ircWatchLoss(supervisor.IRCRoomWatchPoll, 0, 0))
 		}
 		if err := w.drain(); err != nil {
 			return err
@@ -184,7 +267,7 @@ func (w *ircAuthorityWatch) wait(ctx context.Context, recheck func(context.Conte
 			continue
 		}
 		if err := recheck(ctx); err != nil {
-			return err
+			return w.rememberLoss(err)
 		}
 		next = time.Now().Add(ircAuthorityInterval)
 	}

@@ -9,7 +9,6 @@ import (
 	"errors"
 	"os"
 	"path/filepath"
-	"slices"
 
 	"github.com/aither64/dev-workspace/portal/internal/inputdelivery"
 	"github.com/aither64/dev-workspace/portal/internal/session"
@@ -202,7 +201,7 @@ func SnajpagentSupervisorTeam(config SnajpagentTeamConfig, helper string) *super
 			workspace := config.Scope.Workspace
 			digest := sha256.Sum256([]byte(workspace))
 			locks := filepath.Join(workspace, "worktrees", ".locks")
-			paths := append(slices.Clone(config.IRCWatchPaths),
+			paths := append(config.ircWatchPathNames(),
 				filepath.Join(config.Scope.UserStateRoot, "session-backends", hex.EncodeToString(digest[:]), slug+".json"),
 				filepath.Join(userstate.WorkspaceDirectory(config.Scope.UserStateRoot, "codex-teams", workspace), slug+".json"),
 				filepath.Join(config.AuthorityDir, slug+".lock"), filepath.Join(locks, slug+".archive.json"),

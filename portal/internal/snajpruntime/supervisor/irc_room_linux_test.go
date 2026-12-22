@@ -3,9 +3,11 @@
 package supervisor
 
 import (
+	"bytes"
 	"context"
 	"errors"
 	"io"
+	"log"
 	"net"
 	"os"
 	"path/filepath"
@@ -56,7 +58,7 @@ func TestIRCRoomOnlyReplacementRunGetsLongerExchange(t *testing.T) {
 						admitted = time.Until(deadline)
 						return ErrIdentity
 					},
-					Watch: func(context.Context, Observation, IRCWireRequest, func() bool, func(func() error)) error {
+					Watch: func(context.Context, Observation, IRCWireRequest, func() bool, func(func() error), func(error)) error {
 						return ErrIdentity
 					},
 					Fence: func(context.Context, Observation, IRCWireRequest) error { return ErrIdentity },
@@ -80,6 +82,7 @@ func TestIRCRoomInitialReplacementAttachAdmissions(t *testing.T) {
 		replacement bool
 		refuseAt    int
 		loseAck     bool
+		watchLoss   bool
 		want        int
 	}{
 		{name: "replacement", replacement: true, want: 6},
@@ -90,6 +93,7 @@ func TestIRCRoomInitialReplacementAttachAdmissions(t *testing.T) {
 		{name: "second activation refused", replacement: true, refuseAt: 5, want: 5},
 		{name: "confirmation refused", replacement: true, refuseAt: 6, want: 6},
 		{name: "second offer acknowledgement lost", replacement: true, loseAck: true, want: 3},
+		{name: "watch loss while the second offer is outstanding", replacement: true, loseAck: true, watchLoss: true, want: 3},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			team, cancelTeam := context.WithCancel(t.Context())
@@ -114,6 +118,8 @@ func TestIRCRoomInitialReplacementAttachAdmissions(t *testing.T) {
 				Member: memberRef.Member, Generation: strings.Repeat("a", 32)}
 			admissions := 0
 			fences := 0
+			offerSent, lossObserved, finishWatch := make(chan struct{}), make(chan struct{}), make(chan struct{})
+			defer close(finishWatch)
 			var packetBudgets []time.Duration
 			firstPacket := 3
 			if tc.replacement {
@@ -138,12 +144,31 @@ func TestIRCRoomInitialReplacementAttachAdmissions(t *testing.T) {
 						err := issue(grant)
 						if tc.loseAck && admissions == 3 {
 							// The second writer has no responder. End the wait after its offer.
+							if tc.watchLoss {
+								close(offerSent)
+								select {
+								case <-lossObserved:
+								case <-ctx.Done():
+									t.Error("watch did not record the loss during the offer")
+								}
+							}
 							cancel()
 						}
 						return err
 					},
-					Watch: func(ctx context.Context, _ Observation, _ IRCWireRequest, _ func() bool, arm func(func() error)) error {
+					Watch: func(ctx context.Context, _ Observation, _ IRCWireRequest, _ func() bool, arm func(func() error), observeLoss func(error)) error {
 						arm(func() error { return nil })
+						if tc.watchLoss {
+							select {
+							case <-offerSent:
+								loss := &IRCRoomLoss{Kind: IRCRoomWatchComponentChanged, Component: IRCRoomComponentRegistry, Event: IRCRoomEventMove}
+								observeLoss(loss)
+								close(lossObserved)
+								<-finishWatch
+								return loss
+							case <-ctx.Done():
+							}
+						}
 						<-ctx.Done()
 						return ctx.Err()
 					},
@@ -180,8 +205,20 @@ func TestIRCRoomInitialReplacementAttachAdmissions(t *testing.T) {
 				if !fenced && !writerChannelOpen(lead.channel) {
 					t.Fatal("refusal before first offer closed the lead control")
 				}
-				if fenced && (worker.ircRoom.live() || writerChannelOpen(lead.channel) || writerChannelOpen(member.channel)) {
-					t.Fatal("partial transfer did not cut the Room and both writer controls")
+				if fenced {
+					if worker.ircRoom.live() || writerChannelOpen(lead.channel) || writerChannelOpen(member.channel) {
+						t.Fatal("partial transfer did not cut the Room and both writer controls")
+					}
+					wantLoss := IRCRoomUncertainOffer
+					if tc.watchLoss {
+						wantLoss = IRCRoomWatchComponentChanged
+					}
+					if loss := worker.ircRoom.loss.Load(); loss == nil || loss.Kind != wantLoss {
+						t.Fatalf("partial transfer loss = %+v, want %d", loss, wantLoss)
+					}
+					if worker.ircRoom.released {
+						t.Fatal("incomplete transfer gained a release")
+					}
 				}
 				return
 			}
@@ -282,7 +319,7 @@ func testIRCRoomRunAfterJoin(t *testing.T, change string, direct bool) {
 			}
 			return issue(room.grant)
 		},
-		Watch: func(context.Context, Observation, IRCWireRequest, func() bool, func(func() error)) error {
+		Watch: func(context.Context, Observation, IRCWireRequest, func() bool, func(func() error), func(error)) error {
 			return ErrIdentity // The fixture starts after the watch is armed.
 		},
 		Fence: func(context.Context, Observation, IRCWireRequest) error {
@@ -541,5 +578,114 @@ func TestIRCRoomLateRUNReceiptCannotAuthorizeAnotherCommand(t *testing.T) {
 	}
 	if err := assertNoIRCRoomFrame(receiver.channel); err != nil {
 		t.Fatal("late-receipt recovery sent a second frame", err)
+	}
+}
+
+func TestIRCRoomWatchReportsFirstLossAfterFence(t *testing.T) {
+	for _, cause := range []string{"component", "writer", "cancel", "transfer after watch loss"} {
+		t.Run(cause, func(t *testing.T) {
+			var output bytes.Buffer
+			previous := log.Writer()
+			log.SetOutput(&output)
+			t.Cleanup(func() { log.SetOutput(previous) })
+
+			synctest.Test(t, func(t *testing.T) {
+				team, cancel := context.WithCancel(t.Context())
+				defer cancel()
+				start := make(chan struct{})
+				observed, finishWatch := make(chan struct{}), make(chan struct{})
+				loss := &IRCRoomLoss{Kind: IRCRoomWatchComponentChanged, Component: IRCRoomComponentRegistry, Event: IRCRoomEventMove}
+				grant := IRCRoomGrant{Endpoint: "private-fixture-endpoint", Owners: []IRCRoomOwner{
+					{Ref: WorkerRequestRef{Member: "lead"}},
+					{Ref: WorkerRequestRef{Member: "implementer0"}},
+				}}
+				worker := workerServer{teamContext: team, ircWriters: map[string]*ircWriter{
+					"lead": {}, "implementer0": {},
+				}}
+				request := IRCWireRequest{Generation: "private-fixture-generation"}
+				var fences int
+				authority := IRCRoomAuthority{
+					Admit: func(context.Context, Observation, IRCWireRequest, func(IRCRoomGrant) error) error {
+						t.Error("diagnosing loss attempted fresh admission")
+						return ErrIdentity
+					},
+					Watch: func(ctx context.Context, _ Observation, _ IRCWireRequest, alive func() bool, arm func(func() error), observeLoss func(error)) error {
+						arm(func() error { return nil })
+						<-start
+						if cause == "component" || cause == "transfer after watch loss" {
+							observeLoss(loss)
+							close(observed)
+							if cause == "transfer after watch loss" {
+								<-finishWatch
+							}
+							return loss
+						}
+						if cause == "cancel" {
+							return ctx.Err()
+						}
+						if cause == "writer" && alive() {
+							t.Error("closed writer control was still live")
+						}
+						return errors.New("private-fixture-error")
+					},
+					Fence: func(_ context.Context, _ Observation, got IRCWireRequest) error {
+						if cause == "transfer after watch loss" && got.Operation != IRCRoomAttach {
+							t.Error("the watcher replaced the incomplete transfer's fence")
+						}
+						if worker.ircRoom.live() || output.Len() != 0 {
+							t.Error("Room streams or diagnostics preceded the fence")
+						}
+						fences++
+						if cause == "writer" {
+							return errors.New("private-fixture-fence-error")
+						}
+						return nil
+					},
+				}
+				worker.team = &TeamAuthority{RoomIRC: authority}
+				worker.ircRoom = worker.startIRCRoom(t.Context(), request, grant, authority)
+				if worker.ircRoom == nil {
+					t.Fatal("Room did not arm")
+				}
+				if cause == "cancel" {
+					cancel()
+				}
+				close(start)
+				if cause == "transfer after watch loss" {
+					<-observed
+					// The exchange began while authority was live. It now reaches
+					// its failure path while Watch is still paused before return.
+					worker.fenceIncompleteIRCRoom(worker.ircRoom, "implementer0", IRCRoomUncertainOffer)
+					synctest.Wait()
+					if fences != 1 || !strings.Contains(output.String(), "reason=component_changed") {
+						t.Errorf("before Watch returned: %d fences, diagnostic %q", fences, output.String())
+					}
+					close(finishWatch)
+				}
+				synctest.Wait()
+				if cause == "cancel" {
+					if fences != 0 || output.Len() != 0 {
+						t.Fatal("expected cancellation fenced or emitted a diagnostic")
+					}
+					return
+				}
+				want := "reason=component_changed component=registry event=move fence=accepted release=released"
+				switch cause {
+				case "writer":
+					want = "reason=writer_control_closed component=unknown event=unknown fence=unknown release=unknown"
+				case "transfer after watch loss":
+					want = "reason=component_changed component=registry event=move fence=accepted release=unknown"
+					if worker.ircRoom.released {
+						t.Error("incomplete transfer gained a release")
+					}
+				}
+				want = "snajpagent_room_fence " + want
+				line := output.String()
+				if fences != 1 || strings.Count(line, "\n") != 1 ||
+					!strings.HasSuffix(line, want+"\n") || strings.Contains(line, "private-fixture") {
+					t.Fatalf("unexpected diagnostics (%d fences): %q", fences, line)
+				}
+			})
+		})
 	}
 }

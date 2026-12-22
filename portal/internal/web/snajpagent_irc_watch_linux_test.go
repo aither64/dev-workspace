@@ -4,6 +4,7 @@ package web
 
 import (
 	"context"
+	"encoding/binary"
 	"encoding/json"
 	"errors"
 	"os"
@@ -154,9 +155,12 @@ func TestFullIRCRoomWatchTransitionContention(t *testing.T) {
 			var controlLost, maintenanceHeld atomic.Bool
 			checks := 0
 			config := SnajpagentTeamConfig{PackageRoot: app, HostStateRoot: state, AuthorityDir: filepath.Join(state, "authority"),
-				Catalog:       &agentteams.Catalog{SchemaVersion: 6, ExecutionAccess: "full_access"},
-				Scope:         SnajpagentReceiptScope{WorkspaceName: "fixture", UserStateRoot: state, Workspace: workspace},
-				IRCWatchPaths: []string{path, authorityPath},
+				Catalog: &agentteams.Catalog{SchemaVersion: 6, ExecutionAccess: "full_access"},
+				Scope:   SnajpagentReceiptScope{WorkspaceName: "fixture", UserStateRoot: state, Workspace: workspace},
+				IRCWatchPaths: []IRCAuthorityPath{
+					{Path: path, Component: supervisor.IRCRoomComponentTransition},
+					{Path: authorityPath, Component: supervisor.IRCRoomComponentAuthority},
+				},
 				Check: func(checkCtx context.Context, _ *os.File, _ bool) error {
 					checks++
 					if mode == "authority" && checks > 1 {
@@ -189,10 +193,13 @@ func TestFullIRCRoomWatchTransitionContention(t *testing.T) {
 			}
 			authority := snajpagentRoomAuthority(config, "")
 			done := make(chan error, 1)
+			observed := make(chan error, 1)
 			go func() {
 				done <- authority.Watch(ctx, host, request, func() bool {
 					return !controlLost.Load()
-				}, func(func() error) { close(armed) })
+				}, func(func() error) { close(armed) }, func(err error) {
+					observed <- err
+				})
 			}()
 			if mode == "startup" {
 				if err := awaitPairedNewSplit(t, done); !errors.Is(err, unix.EWOULDBLOCK) {
@@ -329,6 +336,26 @@ func TestFullIRCRoomWatchTransitionContention(t *testing.T) {
 				t.Fatalf("watch returned %v, want %v", held, want)
 			}
 			if want != context.Canceled {
+				if published := awaitPairedNewSplit(t, observed); !errors.Is(held, published) {
+					t.Fatalf("published watch cause %v differs from returned cause %v", published, held)
+				}
+			}
+			var loss *supervisor.IRCRoomLoss
+			switch mode {
+			case "control":
+				requireIRCRoomWatchLoss(t, held, supervisor.IRCRoomWatchWriterControl, 0, 0)
+			case "maintenance", "authority":
+				requireIRCRoomWatchLoss(t, held, supervisor.IRCRoomWatchAuthority, 0, 0)
+			case "lifecycle":
+				requireIRCRoomWatchLoss(t, held, supervisor.IRCRoomWatchComponentChanged, supervisor.IRCRoomComponentLifecycle, supervisor.IRCRoomEventCreate)
+			case "restored":
+				requireIRCRoomWatchLoss(t, held, supervisor.IRCRoomWatchComponentChanged, supervisor.IRCRoomComponentAuthority, supervisor.IRCRoomEventMove)
+			default:
+				if errors.As(held, &loss) {
+					t.Fatalf("ordinary cancellation returned a loss: %+v", loss)
+				}
+			}
+			if want != context.Canceled {
 				if err := authority.Fence(ctx, host, request); err != nil {
 					t.Fatal(err)
 				}
@@ -356,7 +383,10 @@ func TestIRCAuthorityWatchHoldsRestoredLinkAndIgnoresSibling(t *testing.T) {
 	if err := os.WriteFile(lock, nil, 0600); err != nil {
 		t.Fatal(err)
 	}
-	watch, err := watchIRCAuthority([]string{watched, lock})
+	watch, err := watchIRCAuthorityPaths([]IRCAuthorityPath{
+		{Path: watched, Component: supervisor.IRCRoomComponentProfile},
+		{Path: lock, Component: supervisor.IRCRoomComponentTransition},
+	})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -385,9 +415,8 @@ func TestIRCAuthorityWatchHoldsRestoredLinkAndIgnoresSibling(t *testing.T) {
 		t.Fatal("fixture did not restore the same authority target")
 	}
 	for range 2 {
-		if err := watch.drain(); err == nil {
-			t.Fatal("same-target replacement did not irreversibly disarm the pair")
-		}
+		requireIRCRoomWatchLoss(t, watch.drain(), supervisor.IRCRoomWatchComponentChanged,
+			supervisor.IRCRoomComponentProfile, supervisor.IRCRoomEventMove)
 	}
 }
 
@@ -416,4 +445,90 @@ func TestIRCAuthorityWatchHoldsBoundPathAndParentLoss(t *testing.T) {
 			t.Fatal("relevant creation or parent loss did not disarm the pair")
 		}
 	}
+}
+
+func requireIRCRoomWatchLoss(t *testing.T, err error, kind supervisor.IRCRoomLossKind, component supervisor.IRCRoomWatchComponent, event supervisor.IRCRoomWatchEvent) {
+	t.Helper()
+	var loss *supervisor.IRCRoomLoss
+	want := supervisor.IRCRoomLoss{Kind: kind, Component: component, Event: event}
+	if !errors.Is(err, teamruntime.ErrSnajpagentTeamHeld) || !errors.As(err, &loss) || *loss != want {
+		t.Fatalf("watch loss = %+v (%v), want %+v", loss, err, want)
+	}
+}
+
+func TestIRCAuthorityWatchSharedAndLocalLoss(t *testing.T) {
+	root := t.TempDir()
+	shared := filepath.Join(root, "shared")
+	local := filepath.Join(root, "local")
+	for _, path := range []string{shared, local} {
+		if err := os.WriteFile(path, nil, 0600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	paths := []IRCAuthorityPath{{Path: shared, Component: supervisor.IRCRoomComponentRegistry}}
+	a, err := watchIRCAuthorityPaths(append(paths, IRCAuthorityPath{Path: local, Component: supervisor.IRCRoomComponentRoster}))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer a.close()
+	b, err := watchIRCAuthorityPaths(paths)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer b.close()
+	for _, path := range []string{shared, local} {
+		if _, err := os.ReadFile(path); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if a.drain() != nil || b.drain() != nil {
+		t.Fatal("inspection cut a Room")
+	}
+	if err := os.Chmod(local, 0400); err != nil {
+		t.Fatal(err)
+	}
+	requireIRCRoomWatchLoss(t, a.drain(), supervisor.IRCRoomWatchComponentChanged, supervisor.IRCRoomComponentRoster, supervisor.IRCRoomEventAttribute)
+	if err := b.drain(); err != nil {
+		t.Fatalf("unrelated Room cut: %v", err)
+	}
+	renewed, err := watchIRCAuthorityPaths(append(paths, IRCAuthorityPath{Path: local, Component: supervisor.IRCRoomComponentRoster}))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer renewed.close()
+	if err := renewed.drain(); err != nil {
+		t.Fatalf("new fixture watch did not arm: %v", err)
+	}
+	if err := os.Chmod(shared, 0400); err != nil {
+		t.Fatal(err)
+	}
+	results := make(chan error, 4)
+	for range 2 {
+		go func() { results <- a.drain() }()
+		go func() { results <- b.drain() }()
+	}
+	for i := 0; i < cap(results); i++ {
+		err := <-results
+		var loss *supervisor.IRCRoomLoss
+		if !errors.As(err, &loss) || loss.Event != supervisor.IRCRoomEventAttribute ||
+			(loss.Component != supervisor.IRCRoomComponentRoster && loss.Component != supervisor.IRCRoomComponentRegistry) {
+			t.Fatalf("concurrent drain lost first cause: %+v (%v)", loss, err)
+		}
+	}
+	requireIRCRoomWatchLoss(t, a.drain(), supervisor.IRCRoomWatchComponentChanged, supervisor.IRCRoomComponentRoster, supervisor.IRCRoomEventAttribute)
+	requireIRCRoomWatchLoss(t, b.drain(), supervisor.IRCRoomWatchComponentChanged, supervisor.IRCRoomComponentRegistry, supervisor.IRCRoomEventAttribute)
+	requireIRCRoomWatchLoss(t, renewed.drain(), supervisor.IRCRoomWatchComponentChanged, supervisor.IRCRoomComponentRegistry, supervisor.IRCRoomEventAttribute)
+}
+
+func TestIRCAuthorityWatchMalformedOverflowAndParentEvent(t *testing.T) {
+	w := &ircAuthorityWatch{names: map[int32]map[string]supervisor.IRCRoomWatchComponent{1: nil}}
+	record := make([]byte, unix.SizeofInotifyEvent)
+	binary.NativeEndian.PutUint32(record, 1)
+	binary.NativeEndian.PutUint32(record[4:], unix.IN_ATTRIB)
+	requireIRCRoomWatchLoss(t, w.changed(record), supervisor.IRCRoomWatchLost, supervisor.IRCRoomComponentAncestor, supervisor.IRCRoomEventAttribute)
+	binary.NativeEndian.PutUint32(record[4:], unix.IN_Q_OVERFLOW)
+	binary.NativeEndian.PutUint32(record, ^uint32(0))
+	requireIRCRoomWatchLoss(t, w.changed(record), supervisor.IRCRoomWatchOverflow, 0, 0)
+	binary.NativeEndian.PutUint32(record[12:], 4)
+	requireIRCRoomWatchLoss(t, w.changed(record), supervisor.IRCRoomWatchMalformed, 0, 0)
 }

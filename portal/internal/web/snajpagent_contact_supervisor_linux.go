@@ -8,7 +8,6 @@ import (
 	"encoding/hex"
 	"errors"
 	"path/filepath"
-	"slices"
 	"time"
 
 	"github.com/aither64/dev-workspace/portal/internal/agentbackend"
@@ -50,7 +49,7 @@ func SnajpagentSupervisorContact(config SnajpagentTeamConfig) supervisor.Contact
 			return store.WithSnajpagentContact(ctx, request.Binding.Grant, refs(request), effect)
 		},
 		Watch: func(ctx context.Context, request supervisor.ContactRequest, arm func(func() error)) error {
-			paths := slices.Clone(config.IRCWatchPaths)
+			paths := config.ircWatchPathNames()
 			owners := make([]unix.PollFd, 0, 4)
 			defer func() {
 				for _, owner := range owners {
