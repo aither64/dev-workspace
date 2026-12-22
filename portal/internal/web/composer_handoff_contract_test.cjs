@@ -37,6 +37,7 @@ function fixture(attachmentIds = [], saved = storage(), retained = {}) {
     body: {dataset: retained.owner ? {sessionObservation: retained.owner, conversationId: "conversation"} : {}}, document: {hidden: false,dispatchEvent(){}},CustomEvent:class{},piWorkflows:null,goalView:null,goalPolicyView:null,stopNotice:null,invalidateGoalPage(){},resetMode(){},resetImageViewer(){},
     selectedMemberProviderID:"",bindSelectedMemberProviderRoute(){context.selectedMemberProviderID="";return true;},
     requestInputDrafts:new Map(),promptStatuses:new Map(),answeredOffers:new Set(),transcriptHistory:null,piLiveEntries:[],historyError:"",historyFailure:null,
+    codexReadingPosition: null, latestThreadPayload: null,
     navigator: {onLine: true}, pageReads: {paused: false}, dispatchReadReady: true, transcriptActivityRead: null, codexMemberReady: true,
     retryFailedMessage: null, discardFailedMessage: null, dropPendingMessage: null, replaceFailedWithDraft: null, enqueueMessageCopy: null, confirm: () => true, failedMessageDrafts: new Map(),
     form, textarea, composerUploads: uploads, pendingMessages, receiptEnquiries: new Set(), inFlightMessageIDs: new Set(),
@@ -1023,7 +1024,7 @@ if (require.main === module) (async () => {
   }
   {
     // Display rendering is independent of this mounted admission callback.
-    const c = vm.createContext({piBackend: true, piPageScope: {current: () => true}, messageDispatchInFlight: false, isPiDelivery: helpers.isPiDelivery,
+    const c = vm.createContext({codexBackend: false, latestThreadPayload: null, piBackend: true, piPageScope: {current: () => true}, messageDispatchInFlight: false, isPiDelivery: helpers.isPiDelivery,
       threadActive: false, checkCodexRecovery() {}, resetCodexRecovery() {}, transcriptReadFailed: false, transcriptActivityRead: null, AbortController, activityDisplayBinding: () => "fixture-binding",
       updateCodexWork() {}, refreshActivityForTranscript() {}, renderThread() {}, piWorkflows: null, goalView: null, goalPolicyView: null, refreshPending() {}, refreshQueue() {},
       scheduleHistoryRepair() {}, scheduleCodexRecovery() {}, updateMessageActions() {}, messageDispatcher: {drain() {}}});
