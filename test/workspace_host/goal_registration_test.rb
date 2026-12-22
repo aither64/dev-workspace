@@ -11,6 +11,7 @@ class WorkspaceHostTest < Minitest::Test
       path = File.join(package, 'share/workspace-portal/runtime-contract.json')
       contract = JSON.parse(File.read(path)).merge('workspaceReportingPolicy' => 4)
       contract.delete('codexAutomaticGoals')
+      contract.delete('sessionTasks')
       File.write(path, JSON.generate(contract))
       invocation = host.send(:reporting_server_invocation, entry, package:)
       encode = lambda do |tools|
@@ -18,6 +19,12 @@ class WorkspaceHostTest < Minitest::Test
         values.concat(tools.map { |tool| ["tools.#{tool}.approval_mode", 'approve'] })
         values.flat_map { |key, value| ['-c', "mcp_servers.team_reporting.#{key}=#{JSON.generate(value)}"] }
       end
+      tasks = encode.call(%w[report_to_lead session_communication monitor_operation maintain_goal session_tasks])
+      [1, nil, true, 1.0, 0, '1'].each do |marker|
+        File.write(path, JSON.generate(contract.merge('codexAutomaticGoals' => 1, 'sessionTasks' => marker)))
+        assert_equal marker.eql?(1), host.send(:valid_reporting_registration_argv?, tasks, entry, package)
+      end
+      File.write(path, JSON.generate(contract))
       old_argv = encode.call(%w[report_to_lead session_communication monitor_operation])
       assert host.send(:valid_reporting_registration_argv?, old_argv, entry, package)
       host.responses = {entry.fetch('name') => registration_response(argv: old_argv)}

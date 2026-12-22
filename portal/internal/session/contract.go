@@ -15,21 +15,29 @@ var runtimeContractJSON []byte
 // DecodeCodexAutomaticGoals is additive package support, never session consent.
 // Absence keeps the exact predecessor registration; unknown values fail closed.
 func DecodeCodexAutomaticGoals(data []byte) (bool, error) {
+	return reportingFeature(data, "codexAutomaticGoals")
+}
+
+func DecodeSessionTasks(data []byte) (bool, error) {
+	return reportingFeature(data, "sessionTasks")
+}
+
+func reportingFeature(data []byte, key string) (bool, error) {
 	var contract map[string]json.RawMessage
 	if err := DecodePiCreationJSON(data, &contract, 64<<10); err != nil {
 		return false, err
 	}
-	raw, present := contract["codexAutomaticGoals"]
+	raw, present := contract[key]
 	if !present {
 		return false, nil
 	}
 	var policy int
 	if json.Unmarshal(raw, &policy) != nil || policy != 1 {
-		return false, fmt.Errorf("unsupported Codex automatic goal contract")
+		return false, fmt.Errorf("unsupported %s contract", key)
 	}
 	var reporting int
 	if json.Unmarshal(contract["workspaceReportingPolicy"], &reporting) != nil || reporting != 4 {
-		return false, fmt.Errorf("Codex automatic goals require reporting policy 4")
+		return false, fmt.Errorf("%s requires reporting policy 4", key)
 	}
 	return true, nil
 }

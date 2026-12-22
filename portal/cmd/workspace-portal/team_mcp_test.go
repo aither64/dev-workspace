@@ -7,6 +7,7 @@ import (
 	"errors"
 	"fmt"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"strings"
 	"testing"
@@ -241,7 +242,7 @@ func TestTeamMCPProtocolAndBoundHostInvocation(t *testing.T) {
 		t.Fatalf("initialize result = %#v", responses[0])
 	}
 	tools, ok := teamMCPResult(t, responses[1])["tools"].([]any)
-	if !ok || len(tools) != 4 {
+	if !ok || len(tools) != 5 || tools[4].(map[string]any)["name"] != "session_tasks" {
 		t.Fatalf("tool list = %#v", responses[1])
 	}
 	tool := tools[0].(map[string]any)
@@ -737,4 +738,64 @@ printf '%s' '{"isError":false,"content":[{"type":"text","text":"` + name + `"}]}
 			t.Fatal(result)
 		}
 	}
+}
+
+func TestTeamMCPSessionTasks(t *testing.T) {
+	b, _, _ := teamMCPFixture(t)
+	if err := os.Mkdir(filepath.Join(b.workspace, "authority"), 0700); err != nil {
+		t.Fatal(err)
+	}
+	path := filepath.Join(b.workDir, "portal.yml")
+	body, err := os.ReadFile(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	body = bytes.Replace(body, []byte("codex:\n"), []byte("codex:\n  socket_path: "+filepath.Join(b.workspace, "app.sock")+"\n  client_version: 0.152.1\n"), 1)
+	if err := os.WriteFile(path, body, 0600); err != nil {
+		t.Fatal(err)
+	}
+	child := selectedMCPExecutable(t, b)
+	for _, program := range []string{os.Args[0], child} {
+		cmd := exec.CommandContext(t.Context(), program, "-test.run=^TestTeamMCPSessionTasksChild$")
+		cmd.Env = append(os.Environ(), "TASK_PROFILE="+b.hostProfile, "TASK_STATE="+b.stateRoot, "TASK_WORKSPACE="+b.workspace)
+		if program != child {
+			cmd.Env = append(cmd.Env, "TASK_STALE=1")
+		}
+		if output, err := cmd.CombinedOutput(); err != nil {
+			t.Fatalf("%v: %s", err, output)
+		}
+	}
+}
+
+func TestTeamMCPSessionTasksChild(t *testing.T) {
+	if os.Getenv("TASK_PROFILE") == "" {
+		return
+	}
+	b, err := parseTeamMCPBinding([]string{"--user-state-root", os.Getenv("TASK_STATE"), "--workspace", os.Getenv("TASK_WORKSPACE"), "--host-profile", os.Getenv("TASK_PROFILE")}, os.Stderr)
+	if err != nil {
+		t.Fatal(err)
+	}
+	call := func(thread, args string, failed bool) {
+		raw := fmt.Sprintf(`{"name":"session_tasks","_meta":{"threadId":%q},"arguments":%s}`, thread, args)
+		result := b.call(t.Context(), []byte(raw), os.Stderr, nil).(map[string]any)
+		if result["isError"] != failed {
+			t.Fatal(thread, args, result)
+		}
+	}
+	if os.Getenv("TASK_STALE") == "1" {
+		call("lead-thread", `{"action":"create","title":"Stale"}`, true)
+		return
+	}
+	call("unknown", `{"action":"list"}`, true)
+	call("lead-thread", `{"action":"create","title":"Review","owner":"reviewer0"}`, false)
+	release, err := b.store.LockOperation(t.Context(), "test-session")
+	if err != nil {
+		t.Fatal(err)
+	}
+	call("member-thread", `{"action":"update","id":1,"version":1,"status":"review"}`, true)
+	release()
+	call("member-thread", `{"action":"update","id":1,"version":1,"status":"review","note":"Checked"}`, false)
+	call("member-thread", `{"action":"update","id":1,"version":2,"status":"done"}`, true)
+	call("member-thread", `{"action":"update","id":1,"version":2,"actor":"lead","status":"done"}`, true)
+	call("lead-thread", `{"action":"update","id":1,"version":2,"status":"done"}`, false)
 }

@@ -20,6 +20,7 @@ import (
 	"github.com/aither64/codex-web/codex"
 	"github.com/aither64/dev-workspace/portal/internal/communication"
 	"github.com/aither64/dev-workspace/portal/internal/session"
+	"github.com/aither64/dev-workspace/portal/internal/tasks"
 	"github.com/aither64/dev-workspace/portal/internal/teamruntime"
 )
 
@@ -311,7 +312,7 @@ func (binding teamMCPBinding) serve(ctx context.Context, input io.Reader, output
 					"message":    map[string]any{"type": "string", "minLength": 1, "description": "Report text, at most 20,000 UTF-8 bytes."},
 					"message_id": map[string]any{"type": "string", "description": "Stable lowercase UUID or 32-character hex ID for this report."},
 				}, "required": []string{"message", "message_id"}, "additionalProperties": false},
-			}, communicationMCPTool(), monitorMCPTool(), goalMCPTool()}}
+			}, communicationMCPTool(), monitorMCPTool(), goalMCPTool(), map[string]any{"name": tasks.ToolName, "description": tasks.Description, "inputSchema": tasks.Schema()}}}
 		case "tools/call":
 			if deps.forwardCalls && binding.slug == "" {
 				response.Result = binding.forwardCall(ctx, request.Params, deps.run)
@@ -340,6 +341,32 @@ func (binding teamMCPBinding) call(ctx context.Context, raw json.RawMessage, dia
 	}
 	if err := teamMCPDecode(raw, &params); err != nil {
 		return teamMCPToolResult("Invalid tool call.", true)
+	}
+	if params.Name == tasks.ToolName {
+		thread, err := teamMCPNativeThread(params.Meta)
+		if binding.slug != "" || err != nil {
+			return teamMCPToolResult("A current session caller is required.", true)
+		}
+		request, err := tasks.Decode(params.Arguments)
+		if err != nil {
+			return teamMCPToolResult(err.Error(), true)
+		}
+		lockCtx, cancel := context.WithTimeout(ctx, 30*time.Second)
+		defer cancel()
+		transition, err := binding.lockSelectedPackage(lockCtx)
+		if err != nil {
+			return teamMCPToolResult("The current workspace package is unavailable.", true)
+		}
+		defer transition.Close()
+		caller := tasks.Caller{CodexThread: thread, HostProfile: binding.hostProfile, Root: binding.stateRoot, Workspace: binding.workspace, DevSession: binding.devSession}
+		if lead, err := communication.ResolveLead(binding.workspace, thread, binding.stateRoot); err == nil {
+			caller.Slug, caller.Actor, caller.Identity = lead.Slug, "lead", lead.Thread
+		} else if member, err := binding.store.ResolveReporter(thread); err == nil && member.Member.State == "ready" && member.Member.RemovedAt == nil && member.Member.RetireIntent == "" {
+			caller.Slug, caller.Actor, caller.Identity = member.Slug, member.Member.Address, member.RootThreadID
+		} else {
+			return teamMCPToolResult("A current lead or team member is required.", true)
+		}
+		return teamMCPToolResult(caller.Tool(ctx, request))
 	}
 	if params.Name == "session_communication" {
 		return binding.communicate(ctx, params.Arguments, params.Meta, run)

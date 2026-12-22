@@ -72,6 +72,7 @@ class WorkspaceHostTest < Minitest::Test
           'codexProviderBindingStateSchema' => reader, 'codexRuntimeAuthoritySchema' => reader)
         # This retained reporting-policy-3 package predates automatic goals.
         contract.delete('codexAutomaticGoals')
+        contract.delete('sessionTasks')
         File.write(File.join(package, 'share/workspace-portal/runtime-contract.json'), JSON.generate(contract))
       end
       host.send(:write_registration_marker, entry, native, host.send(:registration_plan_for, entry, package: retained_helper))
@@ -238,6 +239,7 @@ class WorkspaceHostTest < Minitest::Test
         tools << 'session_communication' if policy >= 2
         tools << 'monitor_operation' if [3, 4].include?(policy)
         tools << 'maintain_goal' if contract['codexAutomaticGoals'] == 1
+        tools << 'session_tasks' if contract['sessionTasks'] == 1
         values = [
           ['command', File.join(package, 'bin/workspace-portal')],
           ['args', ['team-mcp', '--user-state-root', @state, '--workspace', entry.fetch('root'), '--host-profile', @profile]],
@@ -246,6 +248,7 @@ class WorkspaceHostTest < Minitest::Test
         values << ['tools.session_communication.approval_mode', 'approve'] if policy >= 2
         values << ['tools.monitor_operation.approval_mode', 'approve'] if [3, 4].include?(policy)
         values << ['tools.maintain_goal.approval_mode', 'approve'] if tools.include?('maintain_goal')
+        values << ['tools.session_tasks.approval_mode', 'approve'] if tools.include?('session_tasks')
         argv = values.flat_map { |key, value| ['-c', "mcp_servers.team_reporting.#{key}=#{JSON.generate(value)}"] }
         DevWorkspaceHost::RegistrationPlan.new(package_root: package, argv:, digest: 'a' * 64,
           policy: 1, required_native_child_threads: 0, states: [])

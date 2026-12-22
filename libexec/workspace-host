@@ -2437,7 +2437,7 @@ module DevWorkspaceHost
       original = File.realpath(@profile)
       unless declaration['freshManagedNew'] && entry.fetch('name') == declaration.fetch('workspaceName') &&
              (companion || managed_start || paired_daybreak || viewer_command ||
-              %w[attach worktree team archive delete revive list].include?(command))
+              %w[attach worktree team tasks archive delete revive list].include?(command))
         return [original, original]
       end
       runtime = require_portal_serving_runtime!(declaration)
@@ -3064,6 +3064,8 @@ module DevWorkspaceHost
       tools << 'session_communication' if [2, 3, 4].include?(policy)
       tools << 'monitor_operation' if [3, 4].include?(policy)
       tools << 'maintain_goal' if goal_policy == 1
+      return false if contract.key?('sessionTasks') && (!contract['sessionTasks'].eql?(1) || !policy.eql?(4))
+      tools << 'session_tasks' if contract['sessionTasks'] == 1
       invocation = reporting_server_invocation(entry, package:)
       expected = [
         ['team_reporting.command', invocation.first], ['team_reporting.args', invocation.drop(1)],
@@ -3073,6 +3075,7 @@ module DevWorkspaceHost
       expected << ['team_reporting.tools.session_communication.approval_mode', 'approve'] if [2, 3, 4].include?(policy)
       expected << ['team_reporting.tools.monitor_operation.approval_mode', 'approve'] if [3, 4].include?(policy)
       expected << ['team_reporting.tools.maintain_goal.approval_mode', 'approve'] if goal_policy == 1
+      expected << ['team_reporting.tools.session_tasks.approval_mode', 'approve'] if tools.include?('session_tasks')
       return false unless argv.length == expected.length * 2
 
       argv.each_slice(2).zip(expected).all? do |(flag, value), (key, wanted)|
