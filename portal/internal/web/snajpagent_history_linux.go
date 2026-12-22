@@ -160,11 +160,11 @@ func newSnajpagentHistoryRuntime(services *SnajpagentHistoryServices) *snajpagen
 	runtime := &snajpagentHistoryRuntime{
 		services: *services, grants: make(map[SnajpagentReceiptScope]*snajpagentHistoryGrant),
 	}
+	if runtime.services.observeOwner == nil {
+		runtime.services.observeOwner = ownerlaunch.ObserveState
+	}
 	if services.protected == nil {
 		runtime.helpers = history.NewHelperPool()
-		if runtime.services.observeOwner == nil {
-			runtime.services.observeOwner = ownerlaunch.ObserveState
-		}
 	} else {
 		protected := *services.protected
 		if protected.host == nil {
