@@ -2073,6 +2073,137 @@ func startProtectedHistoryPipe(t *testing.T, handler http.Handler, beforeWrite f
 	return client, pipe
 }
 
+func TestSnajpagentDetailsIOBudgetDoesNotRefill(t *testing.T) {
+	ctx, cancel := context.WithTimeout(t.Context(), 20*time.Second)
+	defer cancel()
+	parent, _ := ctx.Deadline()
+	now := time.Now()
+	var armed []time.Time
+	d := &snajpagentHTTPDeadline{
+		ctx: ctx, at: now.Add(3 * time.Second),
+		set: func(at time.Time) error { armed = append(armed, at); return nil },
+	}
+	w := &snajpagentHistoryTransport{
+		deadline: d,
+		detailsBudget: &snajpagentDetailsWriteBudget{
+			parent: parent, firstIO: now.Add(-2 * time.Second), remaining: snajpagentHistoryWriteTimeout,
+		},
+	}
+	if err := w.writeIO(true, func() error { return nil }); err != nil {
+		t.Fatal(err)
+	}
+	remaining := w.detailsBudget.remaining
+	if remaining <= 0 || remaining > 3*time.Second || d.at != parent {
+		t.Fatalf("the brace did not charge the budget and park at the parent: %s, %v", remaining, d.at)
+	}
+	if err := w.writeIO(true, func() error {
+		if d.at.After(time.Now().Add(remaining)) || !d.at.Before(parent) {
+			t.Errorf("the private body acquired a fresh write allowance: %v", d.at)
+		}
+		return nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if len(armed) != 3 || armed[0] != parent || armed[2] != parent || w.detailsBudget.remaining > remaining {
+		t.Fatalf("body I/O did not preserve the cumulative allowance: %v", armed)
+	}
+	if err := w.writeIO(false, func() error {
+		if !d.at.Before(parent) {
+			t.Error("flush was not charged to the remaining write window")
+		}
+		d.at = time.Now().Add(-time.Nanosecond)
+		return nil
+	}); !errors.Is(err, context.DeadlineExceeded) || len(armed) != 4 {
+		t.Fatalf("expired I/O was revived: %v, deadlines %v", err, armed)
+	}
+}
+
+func TestSnajpagentDetailsIOBudgetKeepsEarlierParent(t *testing.T) {
+	ctx, cancel := context.WithTimeout(t.Context(), 2*time.Second)
+	defer cancel()
+	parent, _ := ctx.Deadline()
+	w := &snajpagentHistoryTransport{
+		deadline: &snajpagentHTTPDeadline{ctx: ctx, at: parent, set: func(at time.Time) error {
+			if at != parent {
+				t.Errorf("the next write exceeded its parent: %v, parent %v", at, parent)
+			}
+			return nil
+		}},
+		detailsBudget: &snajpagentDetailsWriteBudget{parent: parent, remaining: snajpagentHistoryWriteTimeout},
+	}
+	if err := w.writeIO(true, func() error { return nil }); err != nil {
+		t.Fatal(err)
+	}
+	cancel()
+	if err := w.writeIO(false, func() error {
+		t.Error("canceled scope reached the next write")
+		return nil
+	}); !errors.Is(err, context.Canceled) {
+		t.Fatalf("cancellation during the proof was lost: %v", err)
+	}
+}
+
+func TestSnajpagentDetailsHTTP1WriteCancellationAndReuse(t *testing.T) {
+	for _, mode := range []string{"keepalive", "cancel blocked body"} {
+		t.Run(mode, func(t *testing.T) {
+			scope, withdraw := context.WithCancel(t.Context())
+			defer withdraw()
+			result := []byte(`{"field":"` + strings.Repeat("x", 8192) + `"}` + "\n")
+			joined := make(chan struct{})
+			client, pipe := startProtectedHistoryPipe(t, http.HandlerFunc(func(response http.ResponseWriter, req *http.Request) {
+				if req.URL.Path == "/next" {
+					_, _ = io.WriteString(response, "next")
+					return
+				}
+				defer close(joined)
+				ctx, cancel := context.WithTimeout(scope, 30*time.Second)
+				defer cancel()
+				w := newSnajpagentHistoryTransport(response)
+				if w == nil {
+					t.Error("HTTP/1 did not expose a bounded transport")
+					return
+				}
+				defer w.abortUnfinished()
+				w.firstWriteCtx, w.single, w.stageBody, w.detailsTerminal = ctx, true, true, true
+				w.checkPublication = func(ctx context.Context) error { return ctx.Err() }
+				w.WriteHeader(http.StatusOK)
+				_, _ = w.Write(result)
+				w.finish()
+			}), nil)
+			if _, err := io.WriteString(client, "GET /details HTTP/1.1\r\nHost: fixture\r\n\r\n"); err != nil {
+				t.Fatal(err)
+			}
+			if mode == "cancel blocked body" {
+				awaitProtectedHistorySignal(t, pipe.writing)
+				withdraw()
+				awaitProtectedHistorySignal(t, joined)
+				awaitProtectedHistorySignal(t, pipe.closed)
+				return
+			}
+			reader := bufio.NewReader(client)
+			read := func(want string) {
+				t.Helper()
+				response, err := http.ReadResponse(reader, nil)
+				if err != nil {
+					t.Fatal(err)
+				}
+				body, err := io.ReadAll(response.Body)
+				_ = response.Body.Close()
+				if err != nil || response.StatusCode != http.StatusOK || string(body) != want {
+					t.Fatalf("unexpected HTTP/1 response: status=%d, size=%d, err=%v",
+						response.StatusCode, len(body), err)
+				}
+			}
+			read(string(result))
+			awaitProtectedHistorySignal(t, joined)
+			if _, err := io.WriteString(client, "GET /next HTTP/1.1\r\nHost: fixture\r\nConnection: close\r\n\r\n"); err != nil {
+				t.Fatal(err)
+			}
+			read("next")
+		})
+	}
+}
+
 func startProtectedHistoryHTTP(t *testing.T, f *protectedHistoryFixture, budget time.Duration, wrap func(http.ResponseWriter) http.ResponseWriter) (net.Conn, *protectedHistoryPipe) {
 	t.Helper()
 	grant := f.grant

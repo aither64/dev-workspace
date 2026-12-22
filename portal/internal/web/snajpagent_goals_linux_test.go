@@ -1083,6 +1083,7 @@ func testSnajpagentMountedGoals(t *testing.T, pairedApp string, retainedFull boo
 					w := &protectedHistoryResponse{ResponseRecorder: httptest.NewRecorder(),
 						before: func() { withdrawn = phase == "withdrawn" || withdrawn }}
 					var inspectDeadlines []time.Time
+					var proofCeiling time.Time
 					if phase == "direct" || phase == "direct alongside Activity" ||
 						phase == "canceled before write" || strings.HasPrefix(phase, "owner changed") {
 						defer func() { f.host.inspect = nil }()
@@ -1092,6 +1093,9 @@ func testSnajpagentMountedGoals(t *testing.T, pairedApp string, retainedFull boo
 							}
 							inspectDeadlines = append(inspectDeadlines, w.deadline)
 							round := len(inspectDeadlines)
+							if round == 3 {
+								proofCeiling, _ = ctx.Deadline()
+							}
 							if phase == "canceled before write" && round == 2 {
 								cancel()
 							}
@@ -1177,10 +1181,11 @@ func testSnajpagentMountedGoals(t *testing.T, pairedApp string, retainedFull boo
 						}
 					default:
 						if len(inspectDeadlines) != 4 || !inspectDeadlines[0].IsZero() ||
-							!inspectDeadlines[1].IsZero() || inspectDeadlines[2].IsZero() ||
-							inspectDeadlines[2] != inspectDeadlines[3] ||
+							!inspectDeadlines[1].IsZero() || proofCeiling.IsZero() ||
+							inspectDeadlines[2] != proofCeiling || inspectDeadlines[3] != proofCeiling ||
 							!w.deadline.IsZero() {
-							t.Fatalf("deadline must start after first publication proof and reset after flush: %v", inspectDeadlines)
+							t.Fatalf("the socket must use its parent ceiling during proof and reset after flush: %v, parent %v",
+								inspectDeadlines, proofCeiling)
 						}
 						var result struct {
 							Scope  string

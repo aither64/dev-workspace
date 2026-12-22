@@ -740,6 +740,7 @@ func (s *Server) resolveSnajpagentProtectedGoals(ctx context.Context, slug strin
 				// Keep the request context through presentation and the first
 				// publication check. Start the socket clock at the first write.
 				transport.firstWriteCtx = ctx
+				transport.detailsTerminal = deferHost
 				transport.single = true
 			} else if transport.boundJSON(ctx) != nil {
 				return sessionlaunch.ErrHeld
@@ -2122,10 +2123,41 @@ func (d *snajpagentHTTPDeadline) abort() {
 	_ = d.end(false)
 }
 
+func (d *snajpagentHTTPDeadline) checkIO() error {
+	if err := d.ctx.Err(); err != nil {
+		return err
+	}
+	if !time.Now().Before(d.at) {
+		return context.DeadlineExceeded
+	}
+	return nil
+}
+
+func (d *snajpagentHTTPDeadline) moveIO(at time.Time) error {
+	if err := d.checkIO(); err != nil {
+		return err
+	}
+	if err := d.set(at); err != nil {
+		return err
+	}
+	// Refuse a deadline change that raced expiry or request cancellation.
+	if err := d.checkIO(); err != nil {
+		return err
+	}
+	d.at = at
+	return d.checkIO()
+}
+
 type snajpagentHistoryTerminal interface {
 	FlushError() error
 	SetReadDeadline(time.Time) error
 	SetWriteDeadline(time.Time) error
+}
+
+type snajpagentDetailsWriteBudget struct {
+	parent    time.Time
+	firstIO   time.Time
+	remaining time.Duration
 }
 
 type snajpagentHistoryTransport struct {
@@ -2139,8 +2171,10 @@ type snajpagentHistoryTransport struct {
 	stepProgress     *history.ReadProgress
 	jsonEnd          [2]byte
 	stagedBody       []byte
+	detailsBudget    *snajpagentDetailsWriteBudget
 	stageBody        bool
 	checkBodyFirst   bool
+	detailsTerminal  bool
 	single           bool
 	status           int
 	wrote            bool
@@ -2277,20 +2311,79 @@ func (w *snajpagentHistoryTransport) Write(data []byte) (int, error) {
 		}
 		if ctx := w.firstWriteCtx; ctx != nil {
 			w.firstWriteCtx = nil
+			if parent, ok := ctx.Deadline(); ok && w.detailsTerminal && w.status == http.StatusOK {
+				w.detailsBudget = &snajpagentDetailsWriteBudget{
+					parent: parent, firstIO: time.Now(), remaining: snajpagentHistoryWriteTimeout,
+				}
+			}
 			if w.boundWrite(ctx) != nil || ctx.Err() != nil {
 				w.abort()
 			}
 		}
-		w.ResponseWriter.WriteHeader(w.status)
 	} else {
 		w.startPublication()
 	}
-	n, err := w.ResponseWriter.Write(data)
-	if err != nil || n != len(data) || w.deadline.ctx.Err() != nil {
+	if err := w.writeIO(true, func() error {
+		if w.single {
+			w.ResponseWriter.WriteHeader(w.status)
+		}
+		return w.writeBody(data)
+	}); err != nil {
 		w.abort()
 	}
-	w.wrote = w.wrote || n > 0
 	return size, nil
+}
+
+func (w *snajpagentHistoryTransport) writeBody(data []byte) error {
+	n, err := w.ResponseWriter.Write(data)
+	if err != nil {
+		return err
+	}
+	if n != len(data) {
+		return io.ErrShortWrite
+	}
+	w.wrote = w.wrote || n > 0
+	return w.deadline.ctx.Err()
+}
+
+func (w *snajpagentHistoryTransport) writeIO(more bool, write func() error) error {
+	budget := w.detailsBudget
+	if budget == nil {
+		return write()
+	}
+	d := w.deadline
+	start := budget.firstIO
+	if start.IsZero() {
+		start = time.Now()
+		at := start.Add(budget.remaining)
+		if budget.parent.Before(at) {
+			at = budget.parent
+		}
+		if err := d.moveIO(at); err != nil {
+			return err
+		}
+	}
+	if err := d.checkIO(); err != nil {
+		return err
+	}
+	if err := write(); err != nil {
+		return err
+	}
+	if err := d.checkIO(); err != nil {
+		return err
+	}
+	budget.remaining -= time.Since(start)
+	if budget.remaining <= 0 {
+		return context.DeadlineExceeded
+	}
+	budget.firstIO = time.Time{}
+	if more {
+		// During the next proof no socket operation is outstanding. Park
+		// the socket at the immutable parent deadline without replenishing
+		// the allowance or disabling cancellation.
+		return d.moveIO(budget.parent)
+	}
+	return nil
 }
 
 // Finish the admitted result through both HTTP/1 buffers before releasing
@@ -2303,8 +2396,7 @@ func (w *snajpagentHistoryTransport) finish() {
 	// authority check must run while only the opening brace is writable.
 	w.checkAdditionalPublication()
 	if w.stagedBody != nil {
-		n, err := w.ResponseWriter.Write(w.stagedBody)
-		if err != nil || n != len(w.stagedBody) || w.deadline.ctx.Err() != nil {
+		if err := w.writeIO(true, func() error { return w.writeBody(w.stagedBody) }); err != nil {
 			w.abort()
 		}
 		if !w.checkBodyFirst {
@@ -2317,7 +2409,7 @@ func (w *snajpagentHistoryTransport) finish() {
 			w.abort()
 		}
 	}
-	if w.terminal.FlushError() != nil {
+	if w.writeIO(false, w.terminal.FlushError) != nil {
 		w.abort()
 	}
 	if w.stepProgress != nil {
