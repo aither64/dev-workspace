@@ -545,9 +545,9 @@ func (s *Server) createPreparation(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 	}
-	// Codex retains its original validation order and error status. Pi replay
-	// identifies its saved input before consulting current Pi composition.
-	if input.Backend == "" {
+	// Legacy Codex retains its validation order. Blue and Pi replay identify
+	// their saved input before consulting current composition.
+	if input.Backend == "" && input.DaybreakPreset != teamruntime.DaybreakBluePreset {
 		if err := s.validateCreationProvider(input.Provider); err != nil {
 			s.writeError(w, r, http.StatusBadRequest, err.Error())
 			return
@@ -653,7 +653,10 @@ func (s *Server) createPreparation(w http.ResponseWriter, r *http.Request) {
 			err = discoveryErr
 			if err == nil {
 				lead := codex.ThreadSettings{Model: strings.TrimSpace(input.Model.Value), ReasoningEffort: strings.TrimSpace(input.Effort.Value)}
-				if codexDaybreak {
+				if input.DaybreakPreset == teamruntime.DaybreakBluePreset {
+					lead.Model, lead.ReasoningEffort = preset.LeadModel, preset.LeadEffort
+					err = teamruntime.ValidateDaybreakBlueWorkers(providerModels, lead, preset.Members)
+				} else if codexDaybreak {
 					err = validateDaybreakCreationModels(providerModels, lead, preset)
 				} else {
 					err = validateDirectCreationModels(providerModels, lead, preset)

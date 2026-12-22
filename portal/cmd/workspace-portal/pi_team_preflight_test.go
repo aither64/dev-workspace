@@ -888,6 +888,113 @@ func TestPiTeamPreflightCommandMissingStateIsReadOnlyAndArgumentsAreStrict(t *te
 	}
 }
 
+func TestPiTeamPreflightBindsCandidateViewerPolicy(t *testing.T) {
+	s, scope := piTeamScannerFixture(t)
+	runtime, viewer := t.TempDir(), t.TempDir()
+	const marker = "share/dev-workspace/daybreak-starting-preset.json"
+	writePolicy := func(root string, policy string) {
+		t.Helper()
+		path := filepath.Join(root, marker)
+		if err := os.MkdirAll(filepath.Dir(path), 0700); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(path, []byte(policy+"\n"), 0600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	writePolicy(runtime, `{"schema":1,"model":"gpt-6-sol"}`)
+	writePolicy(viewer, `{"schema":2,"model":"gpt-6-sol","codexPolicy":"blue-v2","offerCodex":false}`)
+	args := []string{
+		"--state-root", s.root, "--workspace", scope.Workspace,
+		"--source-package", runtime, "--target-package", runtime,
+		"--paired-workspace-name", "fixture", "--paired-workspace-root", scope.Workspace,
+	}
+
+	// Use the exact paired declaration decoder with synthetic store names.
+	// Only the external executable/immutable-filesystem boundary is supplied.
+	store := func(letter, role string) string { return "/nix/store/" + strings.Repeat(letter, 32) + "-" + role }
+	incumbent, primary, candidate := store("b", "incumbent"), store("c", "primary"), store("d", "viewer")
+	declaredRuntime := store("a", "runtime")
+	ordinary := portalServingDeclaration{Schema: 1, WorkspaceName: "fixture", WorkspaceRoot: scope.Workspace,
+		RuntimeRoot: declaredRuntime, Reader: incumbent + "/bin/snajpagent", FreshManagedNew: true}
+	current, proposed := ordinary, ordinary
+	current.PairedPackage, current.UseOwnWriter, current.Reader = incumbent, true, primary+"/bin/snajpagent"
+	proposed.PairedPackage, proposed.PrimaryPackage, proposed.Reader = incumbent, primary, store("e", "reader")+"/bin/snajpagent"
+	declarations := map[string]portalServingDeclaration{incumbent: ordinary, primary: current, candidate: proposed}
+	calls := 0
+	readPair := func(options serveOptions, allowServeOnly bool) (*portalServingSelection, error) {
+		calls++
+		if allowServeOnly || !options.pairedCommand || options.packageRoot != runtime {
+			t.Fatal("paired preflight did not bind the exact original runtime")
+		}
+		options.packageRoot = declaredRuntime
+		selection, err := readPortalServingPackage(options, candidate+"/bin/workspace-portal", allowServeOnly, func(root string) ([]byte, error) {
+			return json.Marshal(declarations[root])
+		})
+		if err == nil {
+			if selection.declaredPrimary != "" && selection.packageRoot != incumbent {
+				t.Fatal("fixture no longer crosses the incumbent/root seam")
+			}
+			selection.executable = filepath.Join(viewer, "bin", "workspace-portal")
+		}
+		return selection, err
+	}
+	invoke := func(args []string) (string, error) {
+		t.Helper()
+		read, write, err := os.Pipe()
+		if err != nil {
+			t.Fatal(err)
+		}
+		original := os.Stdout
+		os.Stdout = write
+		err = piTeamPreflightWithServingPair(args, readPair)
+		os.Stdout = original
+		write.Close()
+		defer read.Close()
+		data, readErr := io.ReadAll(read)
+		if readErr != nil {
+			t.Fatal(readErr)
+		}
+		return string(data), err
+	}
+	changed := func(index int, value string) []string {
+		result := append([]string(nil), args...)
+		result[index] = value
+		return result
+	}
+	refuse := func(args []string, message string) {
+		t.Helper()
+		if output, err := invoke(args); output != "" || err == nil || !strings.Contains(err.Error(), message) {
+			t.Fatalf("expected refusal %q with no output: %q, %v", message, output, err)
+		}
+	}
+	for _, spec := range [][]string{args[:10], changed(11, t.TempDir()), changed(7, t.TempDir()), changed(9, "")} {
+		refuse(spec, "scoped workspace and one original runtime package")
+	}
+	if calls != 0 {
+		t.Fatal("invalid inventory arguments reached candidate package verification")
+	}
+	refuse(changed(9, "crossed"), "declared candidate viewer")
+	foreign := t.TempDir()
+	refuse(append(changed(11, foreign), "--workspace", foreign), "declared candidate viewer")
+	mismatch := proposed
+	mismatch.RuntimeRoot = store("f", "other-runtime")
+	declarations[candidate] = mismatch
+	refuse(args, "declared candidate viewer")
+	declarations[candidate] = ordinary
+	refuse(args, "declared candidate viewer")
+	declarations[candidate] = proposed
+
+	if output, err := invoke(args); err != nil || output != "{\"schema\":1,\"required\":false,\"sessions\":[]}\n" {
+		t.Fatalf("verified candidate changed the ordinary output: %q, %v", output, err)
+	}
+	writePolicy(viewer, `{"schema":2,"model":"changed","codexPolicy":"blue-v2","offerCodex":false}`)
+	refuse(args, "original Daybreak starting model")
+	if err := piTeamPreflightCommand(args); err == nil || !strings.Contains(err.Error(), "declared candidate viewer") {
+		t.Fatalf("an unpackaged executing reader passed real pair verification: %v", err)
+	}
+}
+
 func TestPiTeamPreflightProcess(t *testing.T) {
 	if os.Getenv("P2_TEAM_PREFLIGHT_PROCESS") != "1" {
 		return

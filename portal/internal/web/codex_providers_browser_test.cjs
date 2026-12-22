@@ -346,6 +346,7 @@ function creationSelectionHelpers() {
     "  const fixedCreationProvider = ","  const creationProviderProjections = ","  const creationProviderOptions = ",
     "  const creationProviderProfile = ","  const piCreationDigest = ","  const creationProviderAllowed = ",
     "  const creationDaybreakSupported = ","  const creationDaybreakEnabled = ","  const creationUsesSubscription = ",
+    "  const daybreakBluePreset = ","  const installedCreationDaybreakPreset = ",
     "  const creationDaybreakPreset = ","  const creationLeadEdited = ","  const creationPresetLead = ",
     "  const applyCreationPresetDraft = ","  const startingModelRows = ","  const renderCreationStartingPreset = ",
     "  const fixedTeamOptions = ","  const defaultCreationTeam = ",
@@ -367,7 +368,7 @@ function creationSelectionHelpers() {
   const providerHelp=source.indexOf("  const updateCreationProviderHelp = ",providerValue);
   assert(providerValue>0 && providerHelp>providerValue);
   return vm.runInNewContext(block+source.slice(providerValue,providerHelp)+
-    '\n({isPiCreation,textOnlyCreation,fixedCreationProvider,fixedTeamOption,fixedCreationLead,creationProviderOptions,creationProviderProfile,creationProviderAllowed,creationPresetLead,applyCreationPresetDraft,updateAutomaticGoalsCreation,creationSelectionEpoch,invalidateCreationSelection})');
+    '\n({isPiCreation,textOnlyCreation,fixedCreationProvider,fixedTeamOption,fixedCreationLead,creationProviderOptions,creationProviderProfile,creationProviderAllowed,installedCreationDaybreakPreset,creationPresetLead,applyCreationPresetDraft,updateAutomaticGoalsCreation,creationSelectionEpoch,invalidateCreationSelection})');
 }
 
 test("20 one-second ticks coalesce catalog reads; pause retires old success/error/finally", async () => {
@@ -944,20 +945,23 @@ test("failed results are dismissible and canceled preparation retains feedback",
 
 
 // Exercise the creation initialization and event handlers from the shipped app.
-async function creationProviders({locked=false, fail=false}={}) {
+async function creationProviders({locked=false, fail=false, blue=false}={}) {
   const source=readFileSync(__dirname+"/static/app.js","utf8");
   const selection=creationSelectionHelpers();
   const listeners=new Map(),help={textContent:""};
   const select={value:"",dataset:{},disabled:true,options:[],
     addEventListener:(name,fn)=>listeners.set("select-"+name,fn),closest:()=>form,
     replaceChildren(...options){this.options=options;this.value=options.find(x=>x.defaultSelected)?.value||"";}};
-  const form={elements:{provider:select},dataset:{requestLocked:locked?"true":"false"},
+  const form={id:blue?"new-session-form":"",elements:{provider:select,model:{}},
+    dataset:{requestLocked:locked?"true":"false",codexDaybreakPolicy:blue?"blue-v2":""},
     querySelector:()=>help,addEventListener:(name,fn)=>listeners.set(name,fn)};
   let resolve,reject;const reads=new Promise((yes,no)=>{resolve=yes;reject=no;});
-  const reloads=[];
+  const reloads=[],cliRefreshes=[];
   let nextCatalog={...catalog,default:"openai"},readCount=0;
   const context={...selection,document:{addEventListener(){},querySelectorAll:()=>[form],createElement:()=>({})},request:()=>readCount++?Promise.resolve(nextCatalog):reads,
     queueMicrotask,loadModels:async f=>reloads.push(f),modelCatalogs:{clear(){}},
+    selectModelCatalogs:new WeakMap(),renderCreationBackend(){},updateManagedFormSubmitEligibility(){},
+    updateCreationCLI:()=>cliRefreshes.push(select.dataset.providerDefault),
     restoreDraftSelect:(target,value)=>{target.value=value;}};
   const start=source.indexOf("  const creationProviderValue = "),end=source.indexOf('  if (body.hasAttribute("data-index"))',start);
   const api=vm.runInNewContext(source.slice(start,end)+'\n({value:()=>creationProviderValue(form),refresh:()=>refreshCreationProvider(form)})',{...context,form});
@@ -965,7 +969,7 @@ async function creationProviders({locked=false, fail=false}={}) {
   vm.runInNewContext(source.slice(start,source.indexOf("  for (const form",start))+source.slice(changeStart,changeEnd),{...context,document:{addEventListener(){},querySelectorAll:()=>[select]}});
   if(fail)reject(new Error("offline"));else resolve({...catalog,default:"openai"});
   await tick();
-  return {select,form,help,reloads,value:api.value,changeDefault:async id=>{nextCatalog={...catalog,default:id,active:id};await api.refresh();},change:value=>{select.value=value;listeners.get("select-change")();},reset:async()=>{listeners.get("reset")();await tick();}};
+  return {select,form,help,reloads,cliRefreshes,value:api.value,changeDefault:async id=>{nextCatalog={...catalog,default:id,active:id};await api.refresh();},change:value=>{select.value=value;listeners.get("select-change")();},reset:async()=>{listeners.get("reset")();await tick();}};
 }
 
 test("creation separates workspace inheritance from every explicit provider",async()=>{
@@ -996,6 +1000,14 @@ test("creation refreshes the workspace-default label while preserving explicit d
   await inherited.changeDefault("openai");assert.equal(inherited.select.value,"openai");assert.equal(inherited.value(),"openai");
   const locked=await creationProviders({locked:true});locked.select.dataset.providerIntent="openai";
   await locked.changeDefault("pool");assert.equal(locked.select.disabled,true);assert.equal(locked.select.value,"openai");assert.equal(locked.value(),"openai");
+});
+
+test("Blue New refreshes its CLI preview when the inherited provider changes",async()=>{
+  const ui=await creationProviders({blue:true});
+  await ui.changeDefault("pool");
+  assert.equal(ui.value(),"");
+  assert.deepEqual(ui.cliRefreshes,["openai","pool"]);
+  assert.deepEqual(ui.reloads,[ui.form]);
 });
 
 test("structured waiting progress retains the concrete blocker",async()=>{

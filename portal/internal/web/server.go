@@ -113,6 +113,11 @@ type Config struct {
 	Codex                  codexController
 	VerifyThread           func(context.Context, string, string) error
 	ReadThread             func(context.Context, string) (codex.Transcript, error)
+	// CodexDaybreakPolicyRoot is the verified paired viewer's package, when
+	// applicable. PackageRoot continues to own the catalog and legacy policy.
+	CodexDaybreakPolicyRoot string
+	// The paired viewer supplies this public command while its selection is current.
+	CodexDaybreakViewerCLI func() string
 	// MonitorLaunchProof joins one isolated receipt lookup within the item budget.
 	MonitorLaunchProof monitoroperation.LaunchReceiptProof
 	// SessionNamer injects the isolated naming boundary in tests. Normal server
@@ -313,6 +318,9 @@ type pageData struct {
 	PiCreation                   *piCreationPage
 	NewCodexProviderDefault      string
 	DaybreakStartingModel        string
+	CodexDaybreakPolicy          string
+	CodexDaybreakCLI             string
+	CodexDaybreakCLIWorkspace    string
 	SnajpagentGateway            string
 	SnajpagentProviderOptions    string
 	ManagedNewAttachments        bool
@@ -498,6 +506,8 @@ type agentTeamRow struct {
 	PiLeadEffort          string
 	StartingMembers       string
 	PiStartingMembers     string
+	DaybreakBlueLeadModel string
+	DaybreakBlueMembers   string
 	SnajpagentTeam        bool
 	SnajpagentProviderIDs string
 }
@@ -1511,10 +1521,11 @@ func (s *Server) index(w http.ResponseWriter, r *http.Request) {
 	providerOptions := s.snajpagentNewProviderOptions(r.Context(), gateway)
 	directTeamNew := providerOptions != "" && s.snajpagentNewTeamAvailableFor(r.Context(), snajpagentCreationIdentity{NativeDirect: true})
 	automaticGoals := s.snajpagentAutomaticGoalsSupported(r.Context())
+	daybreak, _ := s.codexDaybreakStartingPolicy()
 	data := pageData{
 		BaseURL: s.config.BaseURL, CreationDate: now.Format(time.DateOnly),
 		IndexGeneratedAt: now.Format(time.RFC3339Nano), MaxMessageBytes: session.MaxMessageBytes,
-		AgentTeams: s.agentTeamsPageWithManagedNew(managedTeamNew, directTeamNew), PiCreation: s.piCreationPage(), SnajpagentGateway: gateway, CodexAutomaticGoalsSupported: s.codexAutomaticGoalsSupported(),
+		AgentTeams: s.agentTeamsPageWithManagedNew(managedTeamNew, directTeamNew, daybreak.OffersBlue()), PiCreation: s.piCreationPage(), SnajpagentGateway: gateway, CodexAutomaticGoalsSupported: s.codexAutomaticGoalsSupported(),
 		SnajpagentAutomaticGoalsSupported: automaticGoals,
 		SnajpagentProviderOptions:         providerOptions,
 		SnajpagentFullGoalsSupported:      (managedTeamNew || directTeamNew) && automaticGoals && s.config.SnajpagentNew.checkNativeTeamGoals(r.Context()) == nil,
@@ -1524,7 +1535,17 @@ func (s *Server) index(w http.ResponseWriter, r *http.Request) {
 			data.NewCodexProviderDefault = "codex-lb"
 		}
 	}
-	data.DaybreakStartingModel, _ = teamruntime.LoadDaybreakStartingPreset(s.config.PackageRoot)
+	data.DaybreakStartingModel = daybreak.Model
+	if s.config.CodexDaybreakPolicyRoot != "" {
+		data.DaybreakStartingModel, _ = teamruntime.LoadDaybreakStartingPreset(s.config.PackageRoot)
+	}
+	if daybreak.OffersBlue() && data.AgentTeams.Managed {
+		data.CodexDaybreakPolicy = teamruntime.DaybreakBluePreset
+		if s.config.CodexDaybreakViewerCLI != nil {
+			data.CodexDaybreakCLI = s.config.CodexDaybreakViewerCLI()
+			data.CodexDaybreakCLIWorkspace = s.config.WorkspaceName
+		}
+	}
 	if data.SnajpagentGateway != "" {
 		data.ManagedNewAttachments = s.checkFreshSnajpagentNewUpload(r.Context()) == nil
 	}
@@ -1963,10 +1984,10 @@ func (s *Server) sessionPage(w http.ResponseWriter, r *http.Request, slug string
 // installed immutable catalog. Creation still resolves every submitted value
 // against the catalog and the live App Server inventory before any effect.
 func (s *Server) agentTeamsPage() *agentTeamsPage {
-	return s.agentTeamsPageWithManagedNew(false, false)
+	return s.agentTeamsPageWithManagedNew(false, false, false)
 }
 
-func (s *Server) agentTeamsPageWithManagedNew(managedTeamNew bool, directTeamNew bool) *agentTeamsPage {
+func (s *Server) agentTeamsPageWithManagedNew(managedTeamNew, directTeamNew, daybreakBlue bool) *agentTeamsPage {
 	if s.installedTeams == nil || !s.installedTeams.Managed || s.installedTeams.Catalog == nil {
 		return &agentTeamsPage{}
 	}
@@ -1995,14 +2016,21 @@ func (s *Server) agentTeamsPageWithManagedNew(managedTeamNew bool, directTeamNew
 			encoded, _ := json.Marshal(providers)
 			providerIDs = string(encoded)
 		}
-		rows = append(rows, agentTeamRow{
+		row := agentTeamRow{
 			Name: preset.ID, Label: preset.Name, Description: preset.Description,
 			MemberCount: preset.MemberCount(), RoleSummary: preset.RoleSummary(),
 			LeadModel: preset.LeadModel, LeadEffort: preset.LeadEffort,
 			PiLeadModel: piPreset.LeadModel, PiLeadEffort: piPreset.LeadEffort,
 			StartingMembers: startingMemberSettings(preset), PiStartingMembers: startingMemberSettings(piPreset),
 			SnajpagentTeam: managed || direct, SnajpagentProviderIDs: providerIDs,
-		})
+		}
+		if daybreakBlue {
+			if blue, err := teamruntime.ProjectDaybreakPreset(preset, teamruntime.DaybreakBluePreset); err == nil {
+				row.DaybreakBlueLeadModel = blue.LeadModel
+				row.DaybreakBlueMembers = startingMemberSettings(blue)
+			}
+		}
+		rows = append(rows, row)
 	}
 	return &agentTeamsPage{Managed: true, CatalogDigest: s.installedTeams.Catalog.CatalogDigest,
 		DefaultTeam: s.installedTeams.Catalog.DefaultTeam, Teams: rows}

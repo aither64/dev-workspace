@@ -135,12 +135,18 @@ class DevSessionTest < Minitest::Test
   end
 
   def test_portal_direct_creation_preserves_provider_through_initialization_and_retry
-    [nil, 'openai', 'pool', :inherited_daybreak].each do |choice|
-      inherited_daybreak = choice == :inherited_daybreak
+    [nil, 'openai', 'pool', :inherited_daybreak, :inherited_blue].each do |choice|
+      inherited_daybreak = %i[inherited_daybreak inherited_blue].include?(choice)
       provider = inherited_daybreak ? nil : choice
       with_workspace do |workspace|
         slug = '2026-09-22-portal-provider'
         preset = recovery_direct_team_preset
+        if choice == :inherited_blue
+          preset['leadModel'] = 'gpt-6.1-sol'
+          preset.fetch('members').each do |member|
+            member['model'] = member['role'] == 'architect' ? 'gpt-6-astra' : 'gpt-6.1-sol'
+          end
+        end
         # Large saved instructions exercise retry against a full team snapshot.
         2.times do |i|
           member = preset.fetch('members').last.merge('address' => "implementer#{i + 1}")
@@ -199,7 +205,10 @@ class DevSessionTest < Minitest::Test
             'schema' => 1, 'inputVersion' => 1, 'workspace' => workspace, 'requestId' => preparation_id,
             'receiptId' => id, 'inputDigest' => 'a' * 64, 'state' => 'handed_off', 'slug' => slug,
             'epoch' => current.fetch('deletionHistorySha256'), 'handoff' => current.fetch('request'),
-            'snapshot' => {'input' => {'daybreak' => true, 'daybreakPreset' => 'model-lead'}, 'preset' => preset}
+            'snapshot' => {
+              'input' => {'daybreak' => true, 'daybreakPreset' => choice == :inherited_blue ? 'blue-v2' : 'model-lead'},
+              'preset' => preset
+            }
           }
           File.write(File.join(pending, "#{preparation_id}.json"), JSON.generate(preparation), perm: 0o600)
           runner.instance_variable_set(:@workspace_state_root, state_root)
@@ -901,22 +910,47 @@ class DevSessionTest < Minitest::Test
       scenario.catalog_preset = original
       scenario.queue_send(:response_lost_materialized_exact)
       create_runner = lambda do |command_runner|
-        DirectCreationRunner.new(
+        runner = DirectCreationRunner.new(
           workspace:, authority_dir: File.join(workspace, 'runtime-authority'),
           tmux: InertTmux.new, out: StringIO.new, err: StringIO.new,
           today: Date.new(2026, 9, 22),
-          env: { 'XDG_STATE_HOME' => File.join(workspace, '.xdg-state') },
+          env: { 'XDG_STATE_HOME' => File.join(workspace, '.xdg-state'), 'DEV_WORKSPACE_NAME' => 'demo' },
           cwd: workspace, portal_command: [portal], command_runner:, scenario:
         )
+        runner.define_singleton_method(:prepare_provider_selection!) do |_slug, journal, provider|
+          raise 'inherited provider changed' unless journal['provider'].nil? && provider.nil?
+        end
+        runner.define_singleton_method(:validate_retained_provider_selection!) do |_slug, _manifest, provider|
+          raise 'inherited provider changed on retry' unless provider.nil?
+        end
+        runner
       end
       first_commands = DirectCreationCommandRunner.new(scenario)
       first = create_runner.call(first_commands)
       start = lambda do |runner, model|
         runner.start(slug, as_is: true, new: false, attach: false, run_codex: true,
-          goal_file: goal, json: true, team: 'lead_designed', model:, effort: 'high')
+          goal_file: goal, json: true, team: 'lead_designed', model:, effort: 'high',
+          daybreak: true, paired_codex_daybreak: [File.join(workspace, 'viewer.sock'), workspace])
       end
+      denied_commands = DirectCreationCommandRunner.new(scenario)
+      denied_commands.define_singleton_method(:capture) do |argv, **_options|
+        commands << argv
+        raise DevSession::Error, 'Daybreak Blue requires the active viewer'
+      end
+      assert_raises(DevSession::Error) { start.call(create_runner.call(denied_commands), 'model-lead') }
+      assert_equal(['team-preset'], denied_commands.commands.map { |command| command.fetch(1) })
+      assert_empty(scenario.events)
+      refute(File.exist?(first.send(:creation_journal_file, slug)))
+
       assert_raises(DevSession::Error) { start.call(first, 'model-lead') }
-      assert(first_commands.commands.any? { |command| command[1] == 'team-preset' })
+      projected = first_commands.commands.select { |command| command[1] == 'team-preset' }
+      assert_equal(1, projected.length)
+      runner_directory = File.dirname(DevSession::Runner.instance_method(:start).source_location.first)
+      assert_equal(File.expand_path('../../bin/workspace-portal', runner_directory), projected.first.first)
+      assert_equal(package, projected.first.fetch(projected.first.index('--package-root') + 1))
+      assert_equal(File.join(workspace, 'viewer.sock'), projected.first.fetch(projected.first.index('--paired-daybreak-portal-socket') + 1))
+      assert_equal('demo', projected.first.fetch(projected.first.index('--workspace-name') + 1))
+      refute_includes(projected.first, '--provider')
 
       changed = JSON.parse(JSON.generate(original))
       changed['leadInstructions'] = 'New catalog instructions.'
@@ -932,6 +966,9 @@ class DevSessionTest < Minitest::Test
       start.call(retry_runner, 'model-lead')
 
       refute(retry_commands.commands.any? { |command| command[1] == 'team-preset' })
+      assert(first_commands.commands.drop(1).all? { |command| command.first == portal })
+      assert(retry_commands.commands.any? { |command| command[1, 2] == ['team', 'apply-preset'] })
+      assert(retry_commands.commands.all? { |command| command.first == portal })
       assert_equal([original, original], scenario.applied_presets)
       assert_equal(%w[architect0 implementer0 reviewer0], scenario.member_threads.keys.sort)
       assert_equal(1, scenario.turn_starts)

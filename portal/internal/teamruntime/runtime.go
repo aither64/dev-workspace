@@ -233,14 +233,35 @@ func (e *DaybreakWorkerError) Unwrap() error { return e.Err }
 
 // ValidateDaybreakWorkers checks the frozen team against a single provider catalog.
 func ValidateDaybreakWorkers(models []codex.Model, lead codex.ThreadSettings, members []MemberSpec) error {
-	lead.Daybreak = "on"
-	if _, err := workspacecodex.ResolveNewThreadSettings(models, lead); err != nil {
-		return &DaybreakWorkerError{Worker: "lead", Model: lead.Model, Err: err}
+	return validateDaybreakWorkers(models, lead, members, false)
+}
+
+func ValidateDaybreakBlueWorkers(models []codex.Model, lead codex.ThreadSettings, members []MemberSpec) error {
+	return validateDaybreakWorkers(models, lead, members, true)
+}
+
+func validateDaybreakWorkers(models []codex.Model, lead codex.ThreadSettings, members []MemberSpec, blue bool) error {
+	validate := func(address string, settings codex.ThreadSettings) error {
+		settings.Daybreak = "on"
+		if blue && settings.Model == DaybreakBluePreset {
+			return &DaybreakWorkerError{Worker: address, Model: settings.Model, Err: errors.New("select a Codex model")}
+		}
+		_, err := workspacecodex.ResolveNewThreadSettings(models, settings)
+		if err == nil && blue && !advertisesDaybreakBlue(models, settings.Model) {
+			err = fmt.Errorf("Daybreak Blue is unavailable for %q", settings.Model)
+		}
+		if err != nil {
+			return &DaybreakWorkerError{Worker: address, Model: settings.Model, Err: err}
+		}
+		return nil
+	}
+	if err := validate("lead", lead); err != nil {
+		return err
 	}
 	for _, member := range members {
-		settings := codex.ThreadSettings{Model: member.Model, ReasoningEffort: member.Effort, Daybreak: "on"}
-		if _, err := workspacecodex.ResolveNewThreadSettings(models, settings); err != nil {
-			return &DaybreakWorkerError{Worker: member.Address, Model: member.Model, Err: err}
+		settings := codex.ThreadSettings{Model: member.Model, ReasoningEffort: member.Effort}
+		if err := validate(member.Address, settings); err != nil {
+			return err
 		}
 	}
 	return nil

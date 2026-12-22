@@ -653,7 +653,11 @@ type piTeamWorkspaceFlags []string
 func (f *piTeamWorkspaceFlags) String() string         { return strings.Join(*f, ",") }
 func (f *piTeamWorkspaceFlags) Set(value string) error { *f = append(*f, value); return nil }
 
-func piTeamPreflightCommand(args []string) (resultErr error) {
+func piTeamPreflightCommand(args []string) error {
+	return piTeamPreflightWithServingPair(args, readPortalServingPair)
+}
+
+func piTeamPreflightWithServingPair(args []string, readPair func(serveOptions, bool) (*portalServingSelection, error)) (resultErr error) {
 	defer func() {
 		if resultErr != nil && len(resultErr.Error()) > 4000 {
 			message := resultErr.Error()[:4000]
@@ -677,6 +681,8 @@ func piTeamPreflightCommand(args []string) (resultErr error) {
 	root := flags.String("state-root", "", "explicit private state root")
 	source := flags.String("source-package", "", "selected package for unissued Pi preparations")
 	target := flags.String("target-package", "", "candidate package for retained Pi subscription")
+	pairedName := flags.String("paired-workspace-name", "", "registered workspace name for the candidate viewer")
+	pairedRoot := flags.String("paired-workspace-root", "", "registered workspace root for the candidate viewer")
 	var workspaces piTeamWorkspaceFlags
 	flags.Var(&workspaces, "workspace", "registered canonical workspace (repeatable)")
 	if err := flags.Parse(args); err != nil || flags.NArg() != 0 || !piTeamCanonical(*root) || len(workspaces) > 1024 {
@@ -695,6 +701,28 @@ func piTeamPreflightCommand(args []string) (resultErr error) {
 			return errors.New("invalid or duplicate preflight workspace")
 		}
 		seen[workspace] = true
+	}
+	paired := false
+	flags.Visit(func(flag *flag.Flag) {
+		paired = paired || flag.Name == "paired-workspace-name" || flag.Name == "paired-workspace-root"
+	})
+	if paired {
+		if packages == nil || *source != *target || !workspaceNamePattern.MatchString(*pairedName) || !seen[*pairedRoot] {
+			return errors.New("paired Daybreak inventory requires a scoped workspace and one original runtime package")
+		}
+		selection, err := readPair(serveOptions{
+			workspaceName: *pairedName, workspace: *pairedRoot, packageRoot: *source, pairedCommand: true,
+		}, false)
+		if err != nil || selection.declaredPrimary == "" {
+			return errors.New("paired Daybreak inventory requires the declared candidate viewer")
+		}
+		// In nested pairing selection.packageRoot is the incumbent. Only the
+		// candidate executable can identify the package carrying this policy.
+		policy, err := teamruntime.LoadDaybreakStartingPolicy(filepath.Dir(filepath.Dir(selection.executable)))
+		if err != nil {
+			return err
+		}
+		packages.PairedCodexPolicy = &web.PairedCodexPreparationPolicy{Workspace: *pairedRoot, Policy: policy}
 	}
 	ctx, cancel := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)
 	defer cancel()
