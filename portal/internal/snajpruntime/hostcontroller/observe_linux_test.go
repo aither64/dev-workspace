@@ -55,15 +55,20 @@ func observeSocket(t *testing.T, path string, mode os.FileMode) *net.UnixListene
 		t.Fatal(err)
 	}
 	t.Cleanup(func() { _ = dir.Close() })
-	address := fmt.Sprintf("/proc/self/fd/%d/control.sock", dir.Fd())
+	// Publish the requested mode as soon as the observer can see control.sock.
+	address := fmt.Sprintf("/proc/self/fd/%d/.control.sock", dir.Fd())
 	listener, err := net.ListenUnix("unix", &net.UnixAddr{Name: address, Net: "unix"})
 	if err != nil {
 		t.Fatal(err)
 	}
 	t.Cleanup(func() { _ = listener.Close() })
-	if err := os.Chmod(path, mode); err != nil {
+	if err := os.Chmod(address, mode); err != nil {
 		t.Fatal(err)
 	}
+	if err := os.Rename(address, path); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = os.Remove(path) })
 	if err := listener.SetDeadline(time.Now().Add(5 * time.Second)); err != nil {
 		t.Fatal(err)
 	}
