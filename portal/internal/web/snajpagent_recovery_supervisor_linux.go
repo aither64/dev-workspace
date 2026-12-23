@@ -21,6 +21,7 @@ type SnajpagentRecoverySupervisorProof struct {
 	Progress sessionlaunch.ManagedResumeProgress
 	Roster   teamruntime.SnajpagentRoster
 	Grant    *supervisor.IRCRoomGrant
+	Borrower SnajpagentRecoveryBorrower
 	Check    func(context.Context) error
 	Close    func()
 }
@@ -54,7 +55,9 @@ func openSnajpagentRecoverySupervisor(ctx context.Context, config SnajpagentTeam
 	}()
 	s, r, link := proof.Source, proof.Progress, proof.Link
 	request := r.Request
-	if close == nil || proof.Check == nil || request.Recovery == nil || *request.Recovery != link || !link.Valid() ||
+	members := len(s.Cut.Members)
+	if close == nil || proof.Check == nil || proof.Borrower.StoppedSHA256 != link.StoppedSHA256 ||
+		request.Recovery == nil || *request.Recovery != link || !link.Valid() ||
 		request.Archive != nil || request.Cold != nil || request.OperationID != link.OperationID ||
 		link.OperationID != sessionlaunch.RecoveryOperationID(s.Operation, s.TargetSHA256) || s.StoppedSHA256 != link.StoppedSHA256 ||
 		r.Supervisor != host || request.Spec.Descriptor != host.Descriptor || s.TargetApp != host.Descriptor.AppStorePath ||
@@ -64,11 +67,18 @@ func openSnajpagentRecoverySupervisor(ctx context.Context, config SnajpagentTeam
 		config.Scope.Workspace != host.Descriptor.Workspace || config.PackageRoot != s.TargetApp ||
 		proof.Roster.Scope().Workspace != host.Descriptor.Workspace || proof.Roster.Scope().Slug != host.Descriptor.Slug ||
 		proof.Roster.Scope().Incarnation != host.Descriptor.Incarnation || request.Cohort == nil ||
-		len(request.Cohort.Members) != 8 || len(s.Cut.Members) != 8 ||
+		!sessionlaunch.ValidRecoveryMemberCount(members) || len(request.Cohort.Members) != members || len(proof.Roster.Members) != members ||
 		r.Worker.Member != "lead" || r.Owner.SessionID != s.Cut.Lead.Journal.Owner.SessionID ||
 		r.Owner.InstanceID == s.Cut.Lead.Journal.Owner.InstanceID || r.Owner.BootID != host.BootID ||
 		(r.Phase != sessionlaunch.LeadProved && r.Phase != sessionlaunch.Ready) {
 		return zero, true, sessionlaunch.ErrHeld
+	}
+	for i, old := range s.Cut.Members {
+		member := request.Cohort.Members[i].Request
+		if member.Member != old.Worker.Worker.Member || member.Member != proof.Roster.Members[i].Selection.Address ||
+			member.ManagedResume.Predecessor != old.Worker || member.ManagedResume.Owner != old.Journal.Owner {
+			return zero, true, sessionlaunch.ErrHeld
+		}
 	}
 	conflict, err := session.PendingLifecycleProgress(config.Scope.Workspace, host.Descriptor.Slug)
 	if err != nil || conflict != nil {
@@ -91,7 +101,10 @@ func openSnajpagentRecoverySupervisor(ctx context.Context, config SnajpagentTeam
 		if err != nil || !reflect.DeepEqual(current, proof.Roster) {
 			return sessionlaunch.ErrHeld
 		}
-		return authoritative(ctx)
+		if err := authoritative(ctx); err != nil {
+			return err
+		}
+		return proof.Borrower.verify(ctx, host, s)
 	}
 	if err := proof.Check(ctx); err != nil {
 		return zero, true, err
@@ -140,9 +153,10 @@ func trySnajpagentRecoveryRoom(ctx context.Context, config SnajpagentTeamConfig,
 		return found, err
 	}
 	defer proof.Close()
+	members := len(proof.Source.Cut.Members)
 	if proof.Grant == nil || proof.Progress.Phase != sessionlaunch.Ready || wire.Host != host.WorkerHost() ||
-		issue == nil || proof.Roster.RoomIRC == nil || len(proof.Grant.Owners) != 9 ||
-		len(proof.Progress.Members) != 8 || len(proof.Progress.MemberReady) != 8 {
+		issue == nil || proof.Roster.RoomIRC == nil || len(proof.Grant.Owners) != members+1 ||
+		len(proof.Progress.Members) != members || len(proof.Progress.MemberReady) != members {
 		return true, sessionlaunch.ErrHeld
 	}
 	for i, owner := range proof.Grant.Owners {

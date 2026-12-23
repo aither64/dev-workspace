@@ -490,18 +490,25 @@ func (s WorkerScope) binding() (workerBinding, error) {
 }
 
 func (s WorkerScope) memberDirectory(member string) (string, error) {
-	instance := s.InstanceDirectory
-	if !memberName.MatchString(member) || !validPath(instance) || filepath.Base(instance) != s.Host.Descriptor.InstanceID ||
-		filepath.Base(filepath.Dir(instance)) != "instances" {
-		return "", ErrIdentity
+	directory, err := s.logicalMemberDirectory(member)
+	if err != nil {
+		return "", err
 	}
-	directory := filepath.Join(instance, "members", member)
-	for _, dir := range []string{instance, filepath.Dir(directory), directory} {
+	for _, dir := range []string{s.InstanceDirectory, filepath.Dir(directory), directory} {
 		if err := privateDirectory(dir); err != nil {
 			return "", err
 		}
 	}
 	return directory, nil
+}
+
+func (s WorkerScope) logicalMemberDirectory(member string) (string, error) {
+	instance := s.InstanceDirectory
+	if !memberName.MatchString(member) || !validPath(instance) || filepath.Base(instance) != s.Host.Descriptor.InstanceID ||
+		filepath.Base(filepath.Dir(instance)) != "instances" {
+		return "", ErrIdentity
+	}
+	return filepath.Join(instance, "members", member), nil
 }
 
 func privateDirectory(path string) error {

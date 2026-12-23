@@ -45,6 +45,8 @@ type SnajpagentInventoryScope struct {
 	RequireForeignSoloArchive bool
 	ReadArchivedNative        func(app string) (string, error)
 	ReleaseApp                string
+	ReleaseRecoveryApp        string
+	CheckReleasedRecovery     SnajpagentReleasedRecoveryCheck
 }
 
 // SnajpagentInventoryResult contains only closed, scope-wide host diagnostics.
@@ -61,6 +63,7 @@ var retainedInventoryUnsafe = errors.New("retained inventory is unverified")
 type retainedInventory struct {
 	ctx context.Context
 	SnajpagentInventoryScope
+	admit               func(context.Context) error
 	delivery            *inputdelivery.ManagedStore
 	seal                map[string]inventoryStamp
 	portalTransit       string
@@ -74,6 +77,7 @@ type retainedInventory struct {
 	cohorts             map[string]retainedTeamDrain
 	issuers             map[string]archiveTeamContinuity
 	verifiedForeignSolo bool
+	recoveryApps        map[string]bool
 }
 
 type retainedTeamDrain struct {
@@ -122,8 +126,12 @@ func ReadSnajpagentInventory(ctx context.Context, scope SnajpagentInventoryScope
 	if scope.Workspace == "/" || !(SnajpagentReceiptScope{WorkspaceName: scope.WorkspaceName, Workspace: scope.Workspace, UserStateRoot: scope.UserStateRoot, Slug: "inventory"}).valid() || ctx.Err() != nil || admit == nil || admit(ctx) != nil {
 		return unknown
 	}
-	inv := retainedInventory{ctx: ctx, SnajpagentInventoryScope: scope,
-		seal: map[string]inventoryStamp{}, facts: map[string]*retainedSession{}, phases: map[string]bool{}}
+	if scope.ReleaseRecoveryApp != "" && (scope.ReleaseApp == "" || scope.ReleaseRecoveryApp == scope.ReleaseApp ||
+		!snajpagentAppStorePath.MatchString(scope.ReleaseRecoveryApp) || scope.CheckReleasedRecovery == nil) {
+		return unknown
+	}
+	inv := retainedInventory{ctx: ctx, SnajpagentInventoryScope: scope, admit: admit,
+		seal: map[string]inventoryStamp{}, facts: map[string]*retainedSession{}, phases: map[string]bool{}, recoveryApps: map[string]bool{}}
 	if scope.RecoveryNative != "" {
 		if !snajpagentAppStorePath.MatchString(scope.RecoveryApp) {
 			return unknown
@@ -138,13 +146,20 @@ func ReadSnajpagentInventory(ctx context.Context, scope SnajpagentInventoryScope
 		return unknown
 	}
 	if scope.ReleaseApp != "" {
+		isReleased := func(app string) bool {
+			return app != "" && (app == scope.ReleaseApp || app == scope.ReleaseRecoveryApp)
+		}
+		retained := SnajpagentInventoryResult{Version: 1, Disposition: "retained", Phases: []string{"receipt-accepted"}, Reason: "retained"}
+		if inv.recoveryApps[scope.ReleaseApp] || inv.recoveryApps[scope.ReleaseRecoveryApp] {
+			return retained
+		}
 		for _, fact := range inv.facts {
-			if (fact.prepared != nil && fact.prepared.Managed.Package == scope.ReleaseApp) ||
+			if (fact.prepared != nil && isReleased(fact.prepared.Managed.Package)) ||
 				(fact.record != nil && fact.record.Request.WholeFork != nil &&
-					fact.record.Request.WholeFork.DestinationApp == scope.ReleaseApp) ||
-				(fact.lead != nil && fact.lead.Spec.Descriptor.AppStorePath == scope.ReleaseApp) ||
-				(fact.current != nil && fact.current.Spec.Descriptor.AppStorePath == scope.ReleaseApp) {
-				return SnajpagentInventoryResult{Version: 1, Disposition: "retained", Phases: []string{"receipt-accepted"}, Reason: "retained"}
+					isReleased(fact.record.Request.WholeFork.DestinationApp)) ||
+				(fact.lead != nil && isReleased(fact.lead.Spec.Descriptor.AppStorePath)) ||
+				(fact.current != nil && isReleased(fact.current.Spec.Descriptor.AppStorePath)) {
+				return retained
 			}
 		}
 		return SnajpagentInventoryResult{Version: 1, Disposition: "absent", Phases: []string{}}
@@ -1211,6 +1226,26 @@ func (inv *retainedInventory) matchesBlankTracking(slug string) bool {
 
 func (inv *retainedInventory) continuityController(scope SnajpagentReceiptScope) sessionlaunch.Controller {
 	controller := snajpagentContinuityReadController(scope)
+	if fact := inv.facts[scope.Slug]; inv.ReleaseApp != "" && fact != nil && fact.record != nil && inv.CheckReleasedRecovery != nil {
+		bindSnajpagentReleasedRecovery(&controller, scope, planDigest(string(fact.raw)), inv.admit,
+			func(ctx context.Context, selected SnajpagentReceiptScope, receipt string, source sessionlaunch.ManagedRecoveryResumeSource,
+				resume sessionlaunch.ManagedResumeRecord,
+			) error {
+				if err := inv.CheckReleasedRecovery(ctx, selected, receipt, source, resume); err != nil {
+					return err
+				}
+				inv.recoveryApps[source.SourceApp], inv.recoveryApps[source.TargetApp] = true, true
+				return ctx.Err()
+			})
+		read := controller.ResumeRecovery
+		controller.ResumeRecovery = func(ctx context.Context, link sessionlaunch.ManagedRecoveryResumeLink) (sessionlaunch.ManagedRecoveryResumeSource, error) {
+			if !link.Valid() || inv.required(filepath.Join(inv.namespace("snajpagent"), "recovery", link.OperationID+".json"),
+				true, session.MaxManagedCohortLifecycleBytes) != nil {
+				return sessionlaunch.ManagedRecoveryResumeSource{}, retainedInventoryUnsafe
+			}
+			return read(ctx, link)
+		}
+	}
 	coldReader := controller.ResumeCold
 	controller.ResumeCold = func(ctx context.Context, link sessionlaunch.ManagedColdResumeLink) (sessionlaunch.ManagedColdResumeSource, error) {
 		if !link.Valid() || inv.required(filepath.Join(inv.namespace("snajpagent"), "recovery", link.OperationID+".json"),

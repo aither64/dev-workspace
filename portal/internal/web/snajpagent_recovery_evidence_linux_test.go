@@ -171,8 +171,72 @@ func checkFixedRecoverySource(t *testing.T, directory *os.File, digest string,
 	if err != nil || !reflect.DeepEqual(loaded, source) || link.StoppedSHA256 != digest {
 		t.Fatalf("canonical recovery source: %v", err)
 	}
+	controller := snajpagentContinuityController(scope)
+	if controller.ResumeRecovery != nil || controller.VerifyRecovery != nil {
+		t.Fatal("ordinary continuity obtained a released recovery reader")
+	}
+	ordinary, finished := true, false
+	bindSnajpagentReleasedRecovery(&controller, scope, source.ReceiptSHA256, func(ctx context.Context) error {
+		if !ordinary {
+			return sessionlaunch.ErrHeld
+		}
+		return ctx.Err()
+	}, func(ctx context.Context, selected SnajpagentReceiptScope, receipt string, got sessionlaunch.ManagedRecoveryResumeSource,
+		resume sessionlaunch.ManagedResumeRecord) error {
+		if !finished || selected != scope || source.ReceiptSHA256 != receipt || !reflect.DeepEqual(got, source.Source) ||
+			resume.Request.Recovery == nil || *resume.Request.Recovery != link {
+			return sessionlaunch.ErrHeld
+		}
+		return ctx.Err()
+	})
+	proof, err := controller.ResumeRecovery(t.Context(), link)
+	if err != nil || !reflect.DeepEqual(proof, source.Source) {
+		t.Fatalf("released loader lost the exact source: %v", err)
+	}
+	completed := sessionlaunch.ManagedResumeRecord{Phase: sessionlaunch.Ready, Members: make([]sessionlaunch.ManagedResumeMemberProgress, 8),
+		Request: sessionlaunch.ManagedResumeSpec{Recovery: &link, Cohort: &sessionlaunch.ManagedResumeCohort{}}}
+	if err := controller.VerifyRecovery(t.Context(), proof, completed); err == nil {
+		t.Fatal("Ready and canonical bytes proved handback without the terminal verifier")
+	}
+	finished = true
+	if err := controller.VerifyRecovery(t.Context(), proof, completed); err != nil {
+		t.Fatalf("exact terminal verifier was not called: %v", err)
+	}
+	ordinary = false
+	if err := controller.VerifyRecovery(t.Context(), proof, completed); err == nil {
+		t.Fatal("terminal custody bypassed current ordinary read refusal")
+	}
 	allowed = false
 	if _, err := readSnajpagentRecoverySource(t.Context(), scope, directory, want, link, prove); err == nil {
 		t.Fatal("signed bytes bypassed withdrawn authority")
+	}
+}
+
+func TestSnajpagentRecoveryPackagesNeedsExactRetainedCustody(t *testing.T) {
+	fixture := newArchiveFixture(t)
+	scope := fixture.audience.receipt
+	admitting := true
+	admit := func(ctx context.Context, selected SnajpagentReceiptScope) (SnajpagentReceiptAdmission, error) {
+		if !admitting || selected != scope {
+			return SnajpagentReceiptAdmission{}, sessionlaunch.ErrHeld
+		}
+		return fixture.admitted, ctx.Err()
+	}
+	ordinary, err := ReadSnajpagentRecoveryPackages(t.Context(), scope, fixture.lead, nil, admit, nil)
+	if err != nil || ordinary.OriginalApp != fixture.lead.Spec.Descriptor.AppStorePath ||
+		ordinary.CurrentApp != ordinary.OriginalApp || len(ordinary.Recovery) != 0 {
+		t.Fatalf("ordinary package selection: %#v, %v", ordinary, err)
+	}
+	crossed := fixture.lead
+	crossed.Owner.InstanceID = strings.Repeat("9", 32)
+	if _, err := ReadSnajpagentRecoveryPackages(t.Context(), scope, crossed, nil, admit, nil); err == nil {
+		t.Fatal("foreign current owner selected a retained package")
+	}
+	if _, err := ReadSnajpagentRecoveryPackages(t.Context(), scope, fixture.lead, &SnajpagentArchiveRecord{}, admit, nil); err == nil {
+		t.Fatal("unproved archive selected a retained package")
+	}
+	admitting = false
+	if _, err := ReadSnajpagentRecoveryPackages(t.Context(), scope, fixture.lead, nil, admit, nil); err == nil {
+		t.Fatal("revoked ordinary admission selected a retained package")
 	}
 }

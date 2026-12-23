@@ -131,13 +131,13 @@ func openSnajpagentLeadCustodyForStartup(ctx context.Context, scope SnajpagentRe
 	admit SnajpagentReceiptAdmit, original bool, verifyTeam sessionlaunch.TeamBindingRead,
 	qualifies func(snajpagentCreationReceipt) bool, startup snajpagentForkPeerStartup,
 ) (sessionlaunch.LeadCustody, error) {
-	custody, _, err := openSnajpagentLeadCustodyWithResume(ctx, scope, expectedBinding, admit, original, verifyTeam, qualifies, startup)
+	custody, _, err := openSnajpagentLeadCustodyWithResume(ctx, scope, expectedBinding, admit, original, verifyTeam, qualifies, startup, nil)
 	return custody, err
 }
 
 func openSnajpagentLeadCustodyWithResume(ctx context.Context, scope SnajpagentReceiptScope, expectedBinding session.BackendBinding,
 	admit SnajpagentReceiptAdmit, original bool, verifyTeam sessionlaunch.TeamBindingRead,
-	qualifies func(snajpagentCreationReceipt) bool, startup snajpagentForkPeerStartup,
+	qualifies func(snajpagentCreationReceipt) bool, startup snajpagentForkPeerStartup, release SnajpagentReleasedRecoveryCheck,
 ) (sessionlaunch.LeadCustody, *sessionlaunch.ManagedResumeRecord, error) {
 	var zero sessionlaunch.LeadCustody
 	retained, err := openAdmittedSnajpagentReceipt(ctx, scope, admit)
@@ -171,6 +171,11 @@ func openSnajpagentLeadCustodyWithResume(ctx context.Context, scope SnajpagentRe
 	}
 
 	controller := snajpagentContinuityController(scope)
+	if release != nil && verifyTeam != nil && !original {
+		bindSnajpagentReleasedRecovery(&controller, scope, retained.facts.ReceiptSHA256, func(ctx context.Context) error {
+			return recheckSnajpagentReceiptAdmission(ctx, scope, admit, retained.admission)
+		}, release)
+	}
 	open := controller.OpenLead
 	inputBinding := expectedBinding
 	var completed *sessionlaunch.ManagedResumeRecord

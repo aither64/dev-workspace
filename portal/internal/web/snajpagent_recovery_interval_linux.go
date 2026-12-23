@@ -55,6 +55,7 @@ func pinSnajpagentRecoveryInterval(ctx context.Context, scope SnajpagentReceiptS
 	var zero snajpagentRecoveryInterval
 	source := proven.Source
 	request := resume.Request
+	members := len(source.Cut.Members)
 	conversation, err := lead.Binding.Resolve(address)
 	if err != nil || conversation.Session != proven.Session || !scope.valid() || !link.Valid() || !proven.matches(scope, link) ||
 		request.Recovery == nil || *request.Recovery != link || request.Archive != nil || request.Cold != nil ||
@@ -66,34 +67,32 @@ func pinSnajpagentRecoveryInterval(ctx context.Context, scope SnajpagentReceiptS
 		resume.Running == nil || *resume.Running != lead.Running ||
 		lead.Spec.Descriptor.AppStorePath != source.TargetApp || lead.Running.BootID != source.Predecessor.BootID ||
 		lead.Running.InvocationID == source.Predecessor.InvocationID ||
-		len(resume.Members) != 8 || len(lead.Members) != 8 || len(source.Cut.Members) != 8 || check == nil || check(ctx) != nil {
+		!sessionlaunch.ValidRecoveryMemberCount(members) || request.Cohort == nil ||
+		len(request.Cohort.Members) != members || len(resume.Members) != members || len(lead.Members) != members ||
+		len(lead.Binding.Conversations) != members+1 || check == nil || check(ctx) != nil {
 		return zero, sessionlaunch.ErrHeld
 	}
 	old := source.Cut.Lead.Journal
 	owner, config, role := lead.Owner, request.Spec.Worker.ConfigDigest, "lead"
 	initial := lead.Input
 	var startup *sessionview.StartupAnchor
-	if address != "lead" {
-		role, initial = "startup", sessionview.Receipt{}
-		for i, member := range lead.Members {
-			if member.Spec.Request.Member == address && source.Cut.Members[i].Worker.Worker.Member == address {
-				progress := resume.Members[i]
-				if progress.Ready == nil || *progress.Ready != member.Ready || progress.Worker != member.Worker {
-					return zero, sessionlaunch.ErrHeld
-				}
-				old, owner, config = source.Cut.Members[i].Journal, member.Ready.Owner, member.Spec.Request.ConfigDigest
-				startup = member.Spec.Startup
-				if startup == nil || startup.ContextSHA256 != member.Spec.Request.HostContextSHA256 {
-					return zero, sessionlaunch.ErrHeld
-				}
-				break
-			}
-		}
-		if startup == nil || !startup.Valid() {
+	for i, member := range lead.Members {
+		prior, staged, progress := source.Cut.Members[i], request.Cohort.Members[i], resume.Members[i]
+		seat := lead.Binding.Conversations[i+1]
+		if member.Spec.Request.Member != prior.Worker.Worker.Member || seat.Address != member.Spec.Request.Member ||
+			seat.NativeID != prior.Journal.Owner.SessionID || staged.Request != member.Spec.Request ||
+			progress.Ready == nil || *progress.Ready != member.Ready || progress.Worker != member.Worker ||
+			member.Ready.PreviousOwner != prior.Journal.Owner || member.Spec.Startup == nil ||
+			member.Spec.Startup.ContextSHA256 != member.Spec.Request.HostContextSHA256 {
 			return zero, sessionlaunch.ErrHeld
 		}
+		if member.Spec.Request.Member == address {
+			role, initial = "startup", sessionview.Receipt{}
+			old, owner, config = prior.Journal, member.Ready.Owner, member.Spec.Request.ConfigDigest
+			startup = member.Spec.Startup
+		}
 	}
-	if conversation.NativeID != owner.SessionID {
+	if conversation.NativeID != owner.SessionID || address != "lead" && startup == nil {
 		return zero, sessionlaunch.ErrHeld
 	}
 	cut := sessionview.DirectWatermark{Sequence: old.Sequence, End: old.End, SHA256: old.SHA256}

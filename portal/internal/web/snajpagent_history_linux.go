@@ -2552,6 +2552,7 @@ type snajpagentHistoryLead struct {
 	release         func()
 	authorityLost   bool
 	checkWriter     func(context.Context, string) error
+	checkRecovery   SnajpagentReleasedRecoveryCheck
 }
 
 func (lead *snajpagentHistoryLead) reopen(ctx context.Context, scope SnajpagentReceiptScope) (sessionlaunch.LeadCustody, error) {
@@ -2562,7 +2563,8 @@ func (lead *snajpagentHistoryLead) reopenAdmitted(ctx context.Context, scope Sna
 	var custody sessionlaunch.LeadCustody
 	var err error
 	if lead.team != nil {
-		custody, err = OpenSnajpagentTeamLead(ctx, scope, lead.binding, admit, lead.team)
+		custody, _, err = openSnajpagentLeadCustodyWithResume(ctx, scope, lead.binding, admit, false, lead.team, nil,
+			snajpagentForkPeerStartup{}, lead.checkRecovery)
 	} else {
 		custody, err = OpenSnajpagentReadyLead(ctx, scope, lead.binding, admit)
 	}
@@ -2729,6 +2731,9 @@ func (s *Server) openProtectedHistoryLeadFD(ctx context.Context, scope Snajpagen
 		return nil, sessionlaunch.ErrHeld
 	}
 	lead := &snajpagentHistoryLead{binding: binding, release: closeRuntime, runtimeLock: lockFile, checkWriter: s.requireSnajpagentWriter}
+	if installed := s.config.SnajpagentNew; installed != nil {
+		lead.checkRecovery = installed.CheckReleasedRecovery
+	}
 	var verifyTeam sessionlaunch.TeamBindingRead
 	if s.snajpagentTeamPackageAvailable() || check != nil && s.snajpagentHistoryIssuer() != nil {
 		unlockTeam, verifyTeam, lead.roomRoster, err = s.admitSnajpagentLeadTeam(ctx, scope, binding, check != nil, loadRoom)

@@ -99,7 +99,7 @@ func (r ManagedResumeSpec) validateShape(original Spec) error {
 		r.Cold != nil && (r.Archive != nil || !r.Cold.Valid() || r.Cold.OperationID != r.OperationID) ||
 		recovering && (r.Archive != nil || r.Cold != nil || !r.Recovery.Valid() ||
 			r.Recovery.OperationID != r.OperationID || !hex32.MatchString(projection.RecoveryOperation) ||
-			r.memberCount() != 8 || !old.Worker.FixedPrimarySelection || !absolute(d.AppStorePath)) ||
+			!ValidRecoveryMemberCount(r.memberCount()) || !old.Worker.FixedPrimarySelection || !absolute(d.AppStorePath)) ||
 		!recovering && projection.RecoveryOperation != "" ||
 		recovering != (d.AppStorePath != projection.Predecessor.Host.Descriptor.AppStorePath) ||
 		!uuid.MatchString(d.RequestID) || d.RequestID == d.ReplacesRequestID ||
@@ -126,6 +126,11 @@ func (r ManagedResumeSpec) validateShape(original Spec) error {
 				return ErrConflict
 			}
 		}
+	}
+	// A later linked lifecycle arm stays on its actual predecessor's
+	// effective package. The ordered source resolver still has to prove
+	// that predecessor, including the earlier recovery transfer.
+	if recovering || r.Archive != nil || r.Cold != nil {
 		next.Descriptor.AppStorePath = old.Descriptor.AppStorePath
 	}
 	if original.isWholeTeamFork() {
@@ -293,20 +298,25 @@ func (c *Controller) inspectManagedResume(ctx context.Context, predecessor LeadC
 		checkResumeRequest(request, record.Spec, predecessor, source) != nil {
 		return zero, false, ErrConflict
 	}
-	progress := ManagedResumeProgress{Request: request, Phase: record.Resume.Phase}
-	if record.Resume.Worker != nil {
-		progress.Supervisor, progress.Worker = *record.Resume.Supervisor, *record.Resume.Worker
+	return record.Resume.Progress(), true, nil
+}
+
+// Progress projects the persisted arm without granting any native authority.
+func (r ManagedResumeRecord) Progress() ManagedResumeProgress {
+	progress := ManagedResumeProgress{Request: r.Request, Phase: r.Phase}
+	if r.Worker != nil && r.Supervisor != nil {
+		progress.Supervisor, progress.Worker = *r.Supervisor, *r.Worker
 	}
-	if record.Resume.Owner != nil {
-		progress.Owner = *record.Resume.Owner
+	if r.Owner != nil {
+		progress.Owner = *r.Owner
 	}
-	for _, issued := range record.Resume.Members {
+	for _, issued := range r.Members {
 		progress.Members = append(progress.Members, issued.Worker)
 		if issued.Ready != nil {
 			progress.MemberReady = append(progress.MemberReady, *issued.Ready)
 		}
 	}
-	return progress, true, nil
+	return progress
 }
 
 // ResumeManaged stages or passively reconciles one exact archived successor.
@@ -401,6 +411,11 @@ func (c *Controller) resumeManaged(ctx context.Context, predecessor LeadCustody,
 		if err := c.admission(ctx, original); err != nil {
 			return LeadCustody{}, err
 		}
+		if request.Recovery != nil {
+			if record.Resume.Supervisor == nil || c.BindRecoveryObservation(ctx, *record.Resume.Supervisor) != nil {
+				return LeadCustody{}, ErrHeld
+			}
+		}
 		return c.currentCustody(ctx, record, binding)
 	}
 	if c.RequireInstalledStartAdmission || request.Recovery != nil {
@@ -414,6 +429,11 @@ func (c *Controller) resumeManaged(ctx context.Context, predecessor LeadCustody,
 	running, ready, err := c.continueManagedResumeHost(ctx, record, predecessor, source)
 	if err != nil {
 		return LeadCustody{}, err
+	}
+	if request.Recovery != nil {
+		if err := c.BindRecoveryObservation(ctx, ready); err != nil {
+			return LeadCustody{}, err
+		}
 	}
 	owner, err := c.continueManagedResumeWorker(ctx, record, predecessor, running, ready, releaseStopped)
 	if err != nil {

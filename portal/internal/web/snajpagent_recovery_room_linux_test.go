@@ -77,14 +77,25 @@ func TestSnajpagentRecoveryRoomRevokesExactStoppedGrantAndKeepsSeats(t *testing.
 	crossed := next
 	crossed.Owners = slices.Clone(next.Owners)
 	crossed.Owners[8].Session = revoked.Owners[7].Session
-	if _, err := publishSnajpagentRecoveryRoom(ctx, store, roster, revoked, crossed, check); !errors.Is(err, sessionlaunch.ErrHeld) {
+	writes := 0
+	writeInitial := func(ctx context.Context, authority teamruntime.SnajpagentRoster, grant teamruntime.SnajpagentIRCRoom,
+		admit func(context.Context) error,
+	) (teamruntime.SnajpagentRoster, error) {
+		writes++
+		if err := admit(ctx); err != nil {
+			return teamruntime.SnajpagentRoster{}, err
+		}
+		authority.RoomIRC = &grant
+		return authority, nil
+	}
+	if _, err := publishSnajpagentRecoveryRoom(ctx, roster, revoked, crossed, check, writeInitial); !errors.Is(err, sessionlaunch.ErrHeld) || writes != 0 {
 		t.Fatalf("crossed ninth seat passed: %v", err)
 	}
-	roster, err = publishSnajpagentRecoveryRoom(ctx, store, roster, revoked, next, check)
-	if err != nil || roster.RoomIRC.Generation != next.Generation {
+	roster, err = publishSnajpagentRecoveryRoom(ctx, roster, revoked, next, check, writeInitial)
+	if err != nil || roster.RoomIRC.Generation != next.Generation || writes != 1 {
 		t.Fatalf("fresh held grant: %v", err)
 	}
-	if _, err := publishSnajpagentRecoveryRoom(ctx, store, roster, revoked, next, check); err != nil {
-		t.Fatalf("passive readback of the same successor: %v", err)
+	if _, err := publishSnajpagentRecoveryRoom(ctx, roster, revoked, next, check, writeInitial); !errors.Is(err, sessionlaunch.ErrHeld) || writes != 1 {
+		t.Fatalf("published the same successor twice: %v", err)
 	}
 }

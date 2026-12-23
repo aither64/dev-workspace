@@ -85,6 +85,7 @@ type SnajpagentTeamConfig struct {
 	Catalog                 *agentteams.Catalog
 	Check                   func(context.Context, *os.File, bool) error
 	CheckWriterPackage      func(context.Context, string) error
+	CheckReleasedRecovery   SnajpagentReleasedRecoveryCheck
 	CheckGoalPolicy         func(context.Context) error
 	CheckDirectProviderMenu func(context.Context) error
 	// Select only a separately qualified Room recovery launcher and readers.
@@ -299,7 +300,8 @@ func openSnajpagentTeamScopeLocked(ctx context.Context, config SnajpagentTeamCon
 		}
 	}
 	startup := snajpagentForkPeerStartup{roster: operation.Roster, address: startupAddress, addID: addID}
-	operation.Custody, err = openSnajpagentLeadCustodyForStartup(ctx, scope, binding, operation.admit, false, verifyTeam, qualifyReceipt, startup)
+	operation.Custody, _, err = openSnajpagentLeadCustodyWithResume(ctx, scope, binding, operation.admit, false,
+		verifyTeam, qualifyReceipt, startup, config.CheckReleasedRecovery)
 	if err != nil {
 		return nil, err
 	}
