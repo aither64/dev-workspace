@@ -690,6 +690,14 @@ pair in place while any reservation, session, archive or journal needs them.
 A changed profile or pair, missing package root or inconsistent custody holds
 the operation before it can act.
 
+A selected viewer can declare a distinct `recoveryPackage` for the
+supervisor of a linked managed recovery. The explicit viewer CLI uses its
+own managed Attach helper with the original profile and transition lock.
+The primary remains the package for fresh New. Keep the original launch
+package and the recovery package rooted through active, stopped and
+interrupted recoveries. A released recovery needs both package identities
+and its verified handback under the existing retained authority.
+
 On a paired portal, new files are available for immediate Send by an active,
 fixed-provider managed lead on the qualified paired writer. Closing fresh
 intake preserves that file action for retained leads. Fresh managed New

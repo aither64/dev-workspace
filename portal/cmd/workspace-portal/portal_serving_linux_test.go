@@ -1521,3 +1521,61 @@ func TestPortalServingRebasedProofs(t *testing.T) {
 		}
 	}
 }
+
+func TestPortalServingRecoveredCommandsKeepPrimary(t *testing.T) {
+	store := func(c, suffix string) string { return "/nix/store/" + strings.Repeat(c, 32) + "-" + suffix }
+	runtime, paired, primary := store("a", "runtime"), store("b", "paired"), store("c", "primary")
+	recovered, viewer := store("d", "recovered-own"), store("e", "viewer")
+	reader, primaryReader := filepath.Join(store("f", "reader"), "bin", "snajpagent"), filepath.Join(store("1", "reader"), "bin", "snajpagent")
+	options := serveOptions{workspaceName: "fixture", workspace: "/workspace/fixture", packageRoot: runtime}
+	incumbent := portalServingDeclaration{Schema: 1, WorkspaceName: options.workspaceName, WorkspaceRoot: options.workspace,
+		RuntimeRoot: runtime, Reader: reader, FreshManagedNew: true}
+	originalWriter := incumbent
+	originalWriter.Reader, originalWriter.PairedPackage, originalWriter.UseOwnWriter = primaryReader, paired, true
+
+	for _, mode := range []string{"qualified", "ordinary", "crossed primary", "crossed viewer", "conflated own"} {
+		t.Run(mode, func(t *testing.T) {
+			decl := incumbent
+			decl.PairedPackage, decl.PrimaryPackage, decl.RecoveryPackage = paired, primary, recovered
+			switch mode {
+			case "ordinary":
+				decl.RecoveryPackage = ""
+			case "crossed primary":
+				decl.RecoveryPackage = primary
+			case "crossed viewer":
+				decl.RecoveryPackage = viewer
+			case "conflated own":
+				decl.UseOwnWriter = true
+			}
+			read := func(root string) ([]byte, error) {
+				switch root {
+				case viewer:
+					return json.Marshal(decl)
+				case paired:
+					return json.Marshal(incumbent)
+				case primary:
+					return json.Marshal(originalWriter)
+				default:
+					t.Fatalf("unexpected package read: %s", root)
+					return nil, nil
+				}
+			}
+			selected, err := readPortalServingPackage(options, filepath.Join(viewer, "bin", "workspace-portal"), false, read)
+			switch mode {
+			case "qualified", "ordinary":
+				if err != nil || selected.primaryPackage() != primary ||
+					!slices.Equal(selected.intakePackages(primary), []string{primary, paired}) ||
+					selected.includesPairedPackage(recovered) || len(selected.intakePackages(recovered)) != 0 {
+					t.Fatalf("recovered selection displaced ordinary intake: %v", err)
+				}
+				if selected.recoveryPackage != decl.RecoveryPackage {
+					t.Fatal("recovered package role did not survive the pair check")
+				}
+			default:
+				if err == nil {
+					t.Fatal("crossed recovery package was accepted")
+				}
+			}
+		})
+	}
+}

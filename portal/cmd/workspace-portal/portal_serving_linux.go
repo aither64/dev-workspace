@@ -41,6 +41,7 @@ type portalServingDeclaration struct {
 	UseOwnWriter           bool   `json:"useOwnWriter,omitempty"`
 	PrimaryPackage         string `json:"primaryPackage,omitempty"`
 	PreviousPrimaryPackage string `json:"previousPrimaryPackage,omitempty"`
+	RecoveryPackage        string `json:"recoveryPackage,omitempty"`
 }
 
 func openPortalServingSelection(options serveOptions, allowServeOnly bool) (*portalServingSelection, error) {
@@ -142,6 +143,7 @@ func readPortalServingPair(options serveOptions, allowServeOnly bool) (*portalSe
 		{selection.savedN, &selection.savedNWriter},
 		{selection.savedPrimary, &selection.savedPrimaryWriter},
 		{selection.previousPrimary, &selection.previousPrimaryWriter},
+		{selection.recoveryPackage, &selection.recoveryWriter},
 	} {
 		if app.root == "" {
 			continue
@@ -152,6 +154,12 @@ func readPortalServingPair(options serveOptions, allowServeOnly bool) (*portalSe
 		}
 		*app.path = native
 		writers = append(writers, native)
+	}
+	if selection.recoveryPackage != "" {
+		ok, err := supervisor.ReadRoomRecoveryMarker(selection.recoveryPackage)
+		if err != nil || !ok {
+			return nil, errPortalServingSelection
+		}
 	}
 	if err := selection.checkRetainedHistoryReader(snajpagentDirectWriterDigest); err != nil {
 		return nil, err
@@ -267,12 +275,12 @@ func readPortalServingPackage(options serveOptions, executable string, allowServ
 		return nil, errPortalServingSelection
 	}
 	decl, err := decodePortalServingDeclaration(raw, options, allowServeOnly)
-	if err != nil || root == decl.RuntimeRoot || root == decl.PrimaryPackage || root == decl.PreviousPrimaryPackage {
+	if err != nil || root == decl.RuntimeRoot || root == decl.PrimaryPackage || root == decl.PreviousPrimaryPackage || root == decl.RecoveryPackage {
 		return nil, errPortalServingSelection
 	}
 	selection := &portalServingSelection{executable: executable, packageRoot: root, reader: decl.Reader,
 		freshManagedNew: decl.FreshManagedNew, useOwnWriter: decl.UseOwnWriter, declaredPrimary: decl.PrimaryPackage,
-		previousPrimary: decl.PreviousPrimaryPackage}
+		previousPrimary: decl.PreviousPrimaryPackage, recoveryPackage: decl.RecoveryPackage}
 	paired := decl.PairedPackage
 	if paired == "" {
 		return selection, nil
@@ -392,6 +400,11 @@ func readPortalServingPackage(options serveOptions, executable string, allowServ
 			}
 		}
 	}
+	if recovery := selection.recoveryPackage; recovery != "" &&
+		(recovery == selection.savedN || recovery == selection.savedPrimary || recovery == selection.previousPrimary) {
+		return nil, errPortalServingSelection
+	}
+	decl.RecoveryPackage = ""
 	decl.PairedPackage = ""
 	decl.PrimaryPackage = ""
 	decl.PreviousPrimaryPackage = ""
@@ -421,6 +434,7 @@ func checkPortalServingPrimary(decl portalServingDeclaration, app string, allowP
 		return portalServingDeclaration{}, errPortalServingSelection
 	}
 	decl.PrimaryPackage = ""
+	decl.RecoveryPackage = ""
 	decl.PreviousPrimaryPackage = previous
 	decl.UseOwnWriter = true
 	decl.Reader = primary.Reader
@@ -481,6 +495,12 @@ func decodePortalServingDeclaration(raw []byte, options serveOptions, allowServe
 		decl.PreviousPrimaryPackage != decl.RuntimeRoot && decl.PreviousPrimaryPackage != decl.PairedPackage &&
 		snajpagentNewStorePath.MatchString(decl.PreviousPrimaryPackage) {
 		fields = append(fields, "previousPrimaryPackage")
+	}
+	if decl.RecoveryPackage != "" && !decl.UseOwnWriter && decl.PrimaryPackage != "" &&
+		snajpagentNewStorePath.MatchString(decl.RecoveryPackage) &&
+		decl.RecoveryPackage != decl.RuntimeRoot && decl.RecoveryPackage != decl.PairedPackage &&
+		decl.RecoveryPackage != decl.PrimaryPackage {
+		fields = append(fields, "recoveryPackage")
 	}
 	if requireSnajpagentInstalledFields(raw, fields) != nil {
 		return portalServingDeclaration{}, errPortalServingSelection
