@@ -1163,13 +1163,19 @@ func serve(args []string) error {
 			snajpagentNew.SupportsHistoryTimerDue = selection.supportsHistoryTimerDue
 			snajpagentNew.SupportsHistoryEarlier = selection.supportsHistoryEarlier
 			snajpagentNew.SupportsHistoryEarlierFrontier = selection.supportsHistoryEarlierFrontier
-			if selection.supportsHistoryGoalField(selection.pairedReader) || selection.supportsPrimaryHistoryReader(selection.primaryReader) {
+			if selection.supportsHistoryGoalField(selection.pairedReader) ||
+				selection.supportsHistoryGoalField(selection.primaryReader) ||
+				selection.supportsHistoryGoalField(selection.savedNReader) {
 				snajpagentNew.SupportsHistoryGoalField = selection.supportsHistoryGoalField
 			}
-			if selection.supportsHistoryReadSteps(selection.pairedReader) || selection.supportsHistoryReadSteps(selection.primaryReader) {
+			if selection.supportsHistoryReadSteps(selection.pairedReader) ||
+				selection.supportsHistoryReadSteps(selection.primaryReader) ||
+				selection.supportsHistoryReadSteps(selection.savedNReader) {
 				snajpagentNew.SupportsHistoryReadSteps = selection.supportsHistoryReadSteps
 			}
-			if selection.supportsHistorySessionTiming(selection.pairedReader) || selection.supportsHistorySessionTiming(selection.primaryReader) {
+			if selection.supportsHistorySessionTiming(selection.pairedReader) ||
+				selection.supportsHistorySessionTiming(selection.primaryReader) ||
+				selection.supportsHistorySessionTiming(selection.savedNReader) {
 				snajpagentNew.SupportsHistorySessionTiming = selection.supportsHistorySessionTiming
 			}
 			if selection.declaredPrimary != "" || selection.previousPrimary != "" {
@@ -1178,7 +1184,7 @@ func serve(args []string) error {
 			}
 		}
 		if selection.freshManagedNew {
-			paired, retained, previous, saved, err := loadServePairedSnajpagentWriters(stopContext, *options, selection)
+			paired, retained, previous, saved, savedN, err := loadServePairedSnajpagentWriters(stopContext, *options, selection)
 			if err != nil {
 				return err
 			}
@@ -1186,6 +1192,7 @@ func serve(args []string) error {
 			snajpagentNew.RetainedPairedWriter = retained
 			snajpagentNew.PreviousPrimaryWriter = previous
 			snajpagentNew.SavedPrimaryWriter = saved
+			snajpagentNew.SavedNWriter = savedN
 			snajpagentNew.FailedDirectReaderMode = selection.failedDirectReaderMode
 			attachPackage := filepath.Dir(filepath.Dir(selection.executable))
 			if selection.declaredPrimary != "" {
