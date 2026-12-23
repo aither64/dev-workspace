@@ -1335,6 +1335,14 @@ func (s *Server) piConversationHandler(legacy http.Handler) (http.Handler, error
 			s.writeError(w, r, http.StatusConflict, "Conversation backend is unavailable.")
 			return
 		}
+		if operation == codexMessageDiscoveryOperation {
+			if kind != agentbackend.Codex {
+				http.NotFound(w, r)
+				return
+			}
+			s.codexMessageDiscovery(w, r, slug, member)
+			return
+		}
 		if len(conditions) != 0 {
 			if len(conditions) != 1 || conditions[0] == "" || len(conditions[0]) > 512 || kind != agentbackend.Codex {
 				s.writeError(w, r, http.StatusPreconditionFailed, "The selected worker changed. Reload the session.")

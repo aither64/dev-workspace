@@ -634,9 +634,14 @@
     return {savedOrder, entries};
   };
 
-  const createMessageDispatch = ({storage, key, send, accepted, pending, changed, failed, canDispatch, recoveryCondition, reconcile = entry => entry, backend = "codex", limit = 20, promote, validateWaiting, selectWaitingIndex, keepWaitingPosition = false, bindWaiting = entry => entry}) => {
+  const createMessageDispatch = ({storage, key, send, accepted, pending, changed, failed, canDispatch, recoveryCondition, discoveryFor, reconcile = entry => entry, backend = "codex", limit = 20, promote, validateWaiting, selectWaitingIndex, keepWaitingPosition = false, bindWaiting = entry => entry}) => {
     let entries = [], active = false, activeID = null, recovering = false, paused = false, storageError = null;
-    let activeLookup = null;
+    let activeLookup = null, discovery = null, discoveryStopped = null;
+    const pauseDiscovery = (stop = false) => {
+      if (!discovery) return;
+      if (stop) discoveryStopped = discovery.head.id;
+      discovery.abort.abort();
+    };
     const confirmed = new Map();
     const fresh = new Set();
     // Pinned Send/Queue handlers return these exact validation errors before
@@ -658,14 +663,17 @@
       const owners = promote ? next.filter(entry => entry[protectedWaitingOwner]).map(entry => [entry.id, entry[protectedWaitingOwner]]) : [];
       const value = JSON.stringify({schema: 1, entries: next, ...(owners.length ? {waitingOwners: Object.fromEntries(owners)} : {})});
       try {
-        if ((promote || recovering) && storage.getItem(key) !== savedOrder) throw new Error("Saved message order changed");
+        if ((promote || recovering || discoveryFor) && storage.getItem(key) !== savedOrder) throw new Error("Saved message order changed");
         storage.setItem(key, value);
         if (storage.getItem(key) !== value) throw new Error("Message order could not be verified");
         savedOrder = value;
       } catch (error) { throw new Error("Browser storage is unavailable; message order could not be saved.", {cause: error}); }
       entries = next;
     };
-    const publish = () => changed?.(entries.map(entry => ({...entry, ...(active && !recovering && entry.id === activeID ? {state: "sending"} : {})})), active);
+    const publish = () => {
+      if (storageError || discovery && entries[0] !== discovery.head) pauseDiscovery();
+      changed?.(entries.map(entry => ({...entry, ...(active && !recovering && entry.id === activeID ? {state: "sending"} : {})})), active);
+    };
     const checkCapacity = () => {
       if (storageError) throw new Error("Saved message order could not be loaded. Browser storage must be available before sending.");
       if (entries.length >= limit) throw new Error(`Up to ${limit} messages can wait in this tab. Resolve the first message before sending more.`);
@@ -692,8 +700,13 @@
       }
     };
     const drain = async (explicit = false, retrying = false, recoveryID = null) => {
+      if (discovery) {
+        if (!discovery.current()) pauseDiscovery();
+        discovery.rerun ||= discovery.abort.signal.aborted;
+        return;
+      }
       if (active || storageError || !entries.length) return;
-      if (recoveryID) {
+      if (recoveryID || discoveryFor) {
         try {
           if (storage.getItem(key) !== savedOrder) throw new Error("Saved message order changed");
         } catch (error) {
@@ -732,6 +745,37 @@
           active = false; activeID = null; publish();
         }
         return;
+      }
+      // The exact FIFO head still proves waiting during discovery. Neither
+      // the dispatch lock nor the uncertainty writes belong to this read.
+      const resume = explicit && retrying;
+      if (!recoveryID && !resume && discoveryStopped === original.id) return;
+      const advance = !recoveryID && discoveryFor?.(original, resume);
+      if (advance) {
+        discoveryStopped = null;
+        const read = {head: original, abort: new AbortController()};
+        const {signal} = read.abort;
+        read.current = () => {
+          if (entries[0] !== original || confirmed.has(original.id) || storageError) return false;
+          if (!matchesSavedOrder() || !advance.matches()) {
+            discoveryStopped = original.id;
+            return false;
+          }
+          return !signal.aborted && canDispatch(original, false);
+        };
+        discovery = read;
+        try {
+          if (!read.current() || !await advance.read(signal, read.current) || !read.current()) return;
+        } catch (error) {
+          if (read.current()) {
+            discoveryStopped = original.id;
+            failed?.(error, original);
+          }
+          return;
+        } finally {
+          discovery = null;
+          if (read.rerun || entries[0] !== original) queueMicrotask(() => { void drain(); });
+        }
       }
       const firstDispatch = fresh.delete(original.id);
       let attempted = false;
@@ -817,16 +861,18 @@
       return !active && head?.id === id && head.state !== "failed" &&
         !(backend === "codex" && isTerminalCodexSend(head) && !confirmed.has(id)) && canDispatch(head, explicit);
     };
+    const matchesSavedOrder = () => {
+      try { return !storageError && storage.getItem(key) === savedOrder; }
+      catch (_) { return false; }
+    };
     return {
       get entries() { return entries.map(entry => ({...entry})); },
       get active() { return active; },
       get head() { return entries[0] && {...entries[0]}; },
       canRetry(id, retained) { return !storageError && canRetry(id, false, retained); },
       get available() { return !storageError; },
-      matchesSavedOrder() {
-        try { return !storageError && storage.getItem(key) === savedOrder; }
-        catch (_) { return false; }
-      },
+      matchesSavedOrder,
+      pauseDiscovery,
       isConfirmed(id) { return confirmed.has(id); },
       checkCapacity,
       reconcile: reconcileEntries,
@@ -847,6 +893,10 @@
       },
       retry(id, {explicit = true} = {}) {
         if (!canRetry(id, explicit)) return;
+        if (discoveryFor && entries[0]?.state === "waiting" && !entries[0].retry) {
+          paused = false;
+          return drain(explicit, true);
+        }
         persist(entries.map((entry, index) => index ? entry : {...entry, state: "waiting", retryable: false,
           retry: ["unknown", "unsent"].includes(entry.state) || entry.retry === true}));
         paused = false; publish(); return drain(explicit, true);
@@ -13065,6 +13115,7 @@
     codexMemberReady = ready;
     if (!ready) {
       dispatchReadReady = false;
+      messageDispatcher?.pauseDiscovery();
       pauseCodexGoal();
       document.getElementById("message-send")?.toggleAttribute("disabled", true);
     }
@@ -15253,6 +15304,7 @@
   queueRetry?.addEventListener("click", () => { void refreshQueue(true, true); });
 
   pauseConversationReads = () => {
+    messageDispatcher?.pauseDiscovery();
     pauseCodexRecovery();
     clearTimeout(pendingRetryTimer); pendingRetryTimer = null;
     clearTimeout(pendingDueTimer); pendingDueTimer = null;
@@ -15567,17 +15619,20 @@
     pendingCodexRecovery = recoveryHead;
     const recoveryReady = () => dispatchCurrent() && dispatchReadReady && codexMemberReady && interactive && !executionHeld &&
       !document.hidden && navigator.onLine !== false && !pageReads.paused && !liveSettingsSaving && !planImplementationInFlight;
-    matchesCodexRecoveryReceipt = head => {
+    const codexSavedReceipt = head => {
       // The FIFO and receipt independently retain the originating owner.
-      if (!dispatchCurrent() || !codexOwner || head.codexObservation !== codexOwner) return false;
+      if (!dispatchCurrent() || !codexOwner || head.codexObservation !== codexOwner) return;
       const receipts = loadSendAttempts(sendAttemptStorage, slug, dispatchThreadID);
       const saved = receipts?.find(entry => entry.id === head.id);
-      const matchingState = head.state === "unsent" ? isCodexLookupOnly(saved) :
-        !saved?.state || saved.state === "unknown";
-      return Boolean(saved && matchingState && saved.codexObservation === codexOwner &&
+      if (saved && saved.codexObservation === codexOwner &&
         saved.action === "send" && !saved.context && !saved.delivery && !saved.dropped && !saved.replacementId &&
         !receipts.some(entry => entry.replacementId === head.id) &&
-        saved.message === head.message && sameAttemptAttachments(saved.attachmentIds, head.attachmentIds));
+        saved.message === head.message && sameAttemptAttachments(saved.attachmentIds, head.attachmentIds)) return saved;
+    };
+    matchesCodexRecoveryReceipt = head => {
+      const saved = codexSavedReceipt(head);
+      return Boolean(saved && (head.state === "unsent" ? isCodexLookupOnly(saved) :
+        !saved.state || saved.state === "unknown"));
     };
     const recoveryCondition = head => recoveryReady() && recoveryHead()?.id === head.id && matchesCodexRecoveryReceipt(head) ?
       `${codexOwner}/${dispatchThreadID}` : "";
@@ -15656,11 +15711,73 @@
       }, 2 * refreshPolicy.retryInitialMs);
       return true;
     };
+    const pairedDiscovery = codexBackend && body.dataset.codexMessageDiscovery === "true";
+    const discoveryTurn = () => JSON.stringify([latestThreadPayload?.latestTurnId, latestThreadPayload?.status]);
+    let discoverySelection;
+    const discoveryFor = (head, resume) => {
+      if (!isOwnerBoundCodexSend(head) || head.action !== "send" || head.retry || head.replacementId || head.dropped) return null;
+      if (discoverySelection?.id !== head.id) {
+        // A first explicit cold activation has its own existing submission
+        // rules. Once this head starts discovery it cannot switch paths.
+        if (executionHeld) return null;
+        const receipts = loadSendAttempts(sendAttemptStorage, slug, dispatchThreadID);
+        if (receipts?.some(entry => entry.replacementId === head.id)) return null;
+      }
+      if (discoverySelection?.id !== head.id || resume) discoverySelection = {id: head.id, turn: discoveryTurn()};
+      const {turn} = discoverySelection;
+      return {
+        matches() {
+          const saved = codexSavedReceipt(head);
+          return saved && !saved.state && !saved.dismissed && !saved.confirmedMode &&
+            !["accepted", "observed"].includes(pendingMessages.get(head.id)?.state) &&
+            codexRequestedMode(saved) === codexRequestedMode(head) && discoveryTurn() === turn;
+        },
+        async read(signal, current) {
+          let delay = refreshPolicy.retryInitialMs;
+          while (current()) {
+            let response;
+            try {
+              response = await fetch(`/codex/conversations/${encodeURIComponent(conversationID)}/message/discovery`, {
+                cache: "no-store", redirect: "error", signal: AbortSignal.any([signal, AbortSignal.timeout(refreshPolicy.transcriptDeadlineMs)]),
+                headers: {"X-Workspace-Worker-Condition": `${codexOwner}/${dispatchThreadID}`},
+              });
+            } catch (_) { /* A lost read may be repeated while still waiting. */ }
+            if (!current()) return false;
+            if (response?.status === 200) {
+              const progress = await response.json().catch(error => {
+                // A broken body is a lost read. A readable invalid response stops.
+                if (error instanceof SyntaxError) throw new Error("Conversation backend is unavailable.");
+                return undefined;
+              });
+              if (!current()) return false;
+              if (progress !== undefined) {
+                if (typeof progress?.complete !== "boolean" || Object.keys(progress).length !== 1) {
+                  throw new Error("Conversation backend is unavailable.");
+                }
+                if (progress.complete) return true;
+                delay = refreshPolicy.retryInitialMs;
+                continue;
+              }
+            } else if (response && ![500, 502, 503, 504].includes(response.status)) {
+              throw new Error(response.status === 412 ? "The selected worker changed. Reload the session." : "Conversation backend is unavailable.");
+            }
+            await new Promise(resolve => {
+              const done = () => { clearTimeout(timer); signal.removeEventListener("abort", done); resolve(); };
+              const timer = setTimeout(done, delay);
+              signal.addEventListener("abort", done, {once: true});
+            });
+            delay = Math.min(refreshPolicy.retryMaxMs, delay * 2);
+          }
+          return false;
+        },
+      };
+    };
     messageDispatcher = createMessageDispatch({
       storage: sendAttemptStorage,
       backend: piBackend ? "pi" : "codex",
       reconcile: reconcileDispatchAttempt,
       recoveryCondition,
+      discoveryFor: pairedDiscovery ? discoveryFor : undefined,
       key: messageDispatchStorageKey(slug, dispatchStorageID),
       canDispatch: (attempt, explicit) => dispatchInitialized && codexMemberReady && !document.hidden && navigator.onLine !== false && !pageReads.paused &&
         (!attempt.codexObservation || attempt.codexObservation === codexOwner) &&
@@ -15744,6 +15861,10 @@
         if (dispatchCurrent() && !recovering) { scheduleRefresh(0); void refreshSessionDetails(); }
       },
     });
+    if (pairedDiscovery) {
+      listen(window, "offline", () => messageDispatcher.pauseDiscovery());
+      listen(window, "online", () => { void messageDispatcher.drain(); });
+    }
     messageDispatcher.threadID = dispatchThreadID;
     messageDispatcher.operations = dispatchOperations;
     const pendingCheckedAt = new Map();
@@ -17004,6 +17125,7 @@
   };
   const restartConversationSync = () => {
   sync?.destroy();
+  messageDispatcher?.pauseDiscovery();
   pauseCodexGoal();
   sync = conversationAssets.createConversationSync({
     live: interactive && !executionHeld, eventsPath: interactive && !executionHeld ? (piBackend ? piPageScope.eventsPath(client.eventsPath()) : client.eventsPath()) : null,
@@ -17108,6 +17230,7 @@
           codexReadingProjection = "";
           codexReadingPosition?.cancel();
         }
+        messageDispatcher?.pauseDiscovery([401, 403, 404].includes(state.httpStatus));
         resetCodexRecovery(state.httpStatus);
       }
       if (piBackend && (state.error || state.httpStatus)) { piIdleRevision = piDeliveryRevision = null; updateMessageActions(); }
@@ -17166,6 +17289,7 @@
     if (latestThreadPayload) void renderPlanActions({...latestThreadPayload, entries: transcriptEntries});
     liveSettingsController?.render();
     if (wasInteractive !== interactive || wasHeld !== executionHeld) {
+      if (!interactive || executionHeld) messageDispatcher?.pauseDiscovery(true);
       restartConversationSync();
     }
     if (recoveryState === "idle" && previousRecoveryState !== "idle") void refreshActivity(true);

@@ -310,6 +310,7 @@ type hostProfileIdentity struct {
 }
 
 type pageData struct {
+	CodexMessageDiscovery        bool
 	TeamView                     *teamManagementView
 	ForkAvailable                bool
 	ForkInheritsSettings         bool
@@ -1875,7 +1876,8 @@ func (s *Server) sessionPage(w http.ResponseWriter, r *http.Request, slug string
 	data := pageData{
 		BaseURL: s.config.BaseURL, Session: summary,
 		CreationDate: time.Now().Format(time.DateOnly), MaxMessageBytes: session.MaxMessageBytes,
-		LifecycleTargetID: lifecycleTargetID, CodexAutomaticGoalsSupported: s.codexAutomaticGoalsSupported(),
+		CodexMessageDiscovery: pageBackend == agentbackend.Codex && !summary.Archived && s.codexMessageDiscoveryClient() != nil,
+		LifecycleTargetID:     lifecycleTargetID, CodexAutomaticGoalsSupported: s.codexAutomaticGoalsSupported(),
 		AgentTeams:  s.agentTeamsPage(),
 		TeamPresets: s.directTeamPresets(),
 	}

@@ -123,20 +123,25 @@ func TestOrdinaryBoundSendReconcilesCurrentLineage(t *testing.T) {
 		status, inputs  int
 	}{
 		{"fresh", "", 202, 1},
+		{"warm fresh", "", 202, 1},
 		{"current-prepared", "", 202, 1},
 		{"current-queue", "", 202, 0},
 		{"queue-without-proof", "no managed admission proof", 503, 0},
 		{"compacted-ancestor", "", 202, 0},
 		{"prepared-ancestor", "ancestor reservation", 409, 0},
 		{"ancestor-append", "no original options owner", 409, 0},
+		{"warm ancestor-append", "no original options owner", 409, 0},
 		{"late-ledger", "changed before dispatch", 409, 0},
+		{"warm late-ledger", "changed before dispatch", 409, 0},
 		{"changed-lineage", "lineage changed before admission", 503, 0},
+		{"warm changed-lineage", "lineage changed before admission", 503, 0},
 		{"lost-lineage", "lineage changed before admission", 503, 0},
 		{"crossed-lineage", "lineage target or key changed", 503, 0},
 		{"changed-options", "reused for another action", 503, 0},
 		{"conflicting-owners", "multiple original owners", 503, 0},
 	} {
 		t.Run(scenario.name, func(t *testing.T) {
+			name, warm := strings.CutPrefix(scenario.name, "warm ")
 			ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
 			defer cancel()
 			r := &boundSendWire{history: make(map[string][]any)}
@@ -155,7 +160,7 @@ func TestOrdinaryBoundSendReconcilesCurrentLineage(t *testing.T) {
 			})
 			var ancestorReceipt codex.SendReceipt
 			ancestorOptions := codex.TurnOptions{Model: "retained-model"}
-			if scenario.name == "compacted-ancestor" {
+			if name == "compacted-ancestor" {
 				// SDK option compaction requires a nonempty action prefix.
 				var err error
 				ancestorReceipt, err = w.client.Client.SendWithOptions(ctx, boundAncestor, boundSendText, boundSendID, "fixture:compact", ancestorOptions)
@@ -175,7 +180,7 @@ func TestOrdinaryBoundSendReconcilesCurrentLineage(t *testing.T) {
 			}
 			options := codex.TurnOptions{}
 			var queued codex.QueueEntry
-			switch scenario.name {
+			switch name {
 			case "current-prepared":
 				prepare(boundCurrent, options)
 			case "prepared-ancestor":
@@ -195,14 +200,33 @@ func TestOrdinaryBoundSendReconcilesCurrentLineage(t *testing.T) {
 			r.pages, r.metadata, r.inputs, r.inputAt = 0, 0, 0, time.Time{}
 			queueBefore := len(w.queue)
 			w.mu.Unlock()
+			if warm {
+				if !w.client.SupportsMessageDiscovery() {
+					t.Skip("requires the paired SDK")
+				}
+				if err := w.client.VerifyThread(ctx, boundCurrent, w.cwd); err != nil {
+					t.Fatal(err)
+				}
+				read := w.client.ReadyReadContext()(ctx)
+				if done, err := w.client.AdvanceConversationMessageIndex(read, boundCurrent); err != nil || !done {
+					t.Fatalf("bound read: complete=%v err=%v", done, err)
+				}
+				w.mu.Lock()
+				pages, inputs := r.pages, r.inputs
+				r.pages, r.metadata = 0, 0
+				w.mu.Unlock()
+				if pages != 18 || inputs != 0 {
+					t.Fatalf("one backfill and one stable head per target: pages=%d inputs=%d", pages, inputs)
+				}
+			}
 			onStage = func(stage string) {
-				if stage == "managed:policy-refresh" && scenario.name == "late-ledger" {
+				if stage == "managed:policy-refresh" && name == "late-ledger" {
 					prepare(boundAncestor, options)
 				}
 				if stage != "managed:admission" {
 					return
 				}
-				switch scenario.name {
+				switch name {
 				case "ancestor-append":
 					w.mu.Lock()
 					defer w.mu.Unlock()
@@ -236,7 +260,7 @@ func TestOrdinaryBoundSendReconcilesCurrentLineage(t *testing.T) {
 					prepare(boundAncestor, options)
 				}
 			}
-			if scenario.name == "compacted-ancestor" {
+			if name == "compacted-ancestor" {
 				got, err := w.client.SendWithOptions(ctx, boundCurrent, boundSendText, boundSendID, "fixture:compact", ancestorOptions)
 				if err != nil || got != ancestorReceipt {
 					t.Fatalf("compacted ancestor receipt changed: %+v %v", got, err)
@@ -279,10 +303,14 @@ func TestOrdinaryBoundSendReconcilesCurrentLineage(t *testing.T) {
 					t.Fatalf("unexpected exact receipt: %+v %v", receipt, err)
 				}
 			}
-			if scenario.name == "fresh" {
+			if name == "fresh" {
 				t.Logf("pages=%d metadata=%d native=%d first input=%v HTTP 202=%v", r.pages, r.metadata, r.inputs, r.inputAt.Sub(started).Round(time.Microsecond), elapsed.Round(time.Microsecond))
-				if r.pages != 20 || r.metadata != 8 {
-					t.Errorf("native identity reads: got %d item pages, %d metadata; want 20, 8", r.pages, r.metadata)
+				pages := 20
+				if warm {
+					pages = 4
+				}
+				if r.pages != pages || r.metadata != 8 {
+					t.Errorf("native identity reads: got %d item pages, %d metadata; want %d, 8", r.pages, r.metadata, pages)
 				}
 			}
 		})

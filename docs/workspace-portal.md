@@ -778,6 +778,12 @@ delivery; accepted queued work appears under **Queued messages**. Native FIFO
 and **Start next** still apply to that queue. The local dispatch order does not
 promise a combined execution order across steers, queued turns and other clients.
 
+On portals that support this Codex history check, the first message stays
+**Waiting to send** while the portal reads the history it needs. You can still
+choose **Drop message**. The read pauses if you go offline or switch away from
+the tab. If the read fails because the connection drops, the portal can retry
+it while the message is waiting.
+
 When the portal knows which action you chose, it shows that action separately
 from the delivery status. If the confirmed action differs, **Requested** shows
 your choice and **Confirmed** shows how the message reached the session.
