@@ -115,6 +115,21 @@ func TestSnajpagentIRCRoomRecoveryCAS(t *testing.T) {
 	if err := os.WriteFile(store.snajpagentRoomBindingPath(roster), private, 0600); err != nil {
 		t.Fatal(err)
 	}
+	combined := *firstRoster.RoomIRC
+	combined.State = "closing"
+	withdraw := *combined.Recovery
+	withdraw.Desired = SnajpagentRoomWithdrawn
+	combined.Recovery = &withdraw
+	checksBeforeRefusal := 0
+	if _, err := store.WriteSnajpagentIRCRoomRecovery(ctx, firstRoster, combined, func(context.Context) error {
+		checksBeforeRefusal++
+		return nil
+	}); err == nil || checksBeforeRefusal != 0 {
+		t.Fatalf("combined phase/withdrawal reached the CAS: checks=%d err=%v", checksBeforeRefusal, err)
+	}
+	if current, err := store.LoadSnajpagentRoomRecovery(roster.Slug); err != nil || !reflect.DeepEqual(current, firstRoster) {
+		t.Fatalf("refused combined write changed current epoch: %v", err)
+	}
 	for epoch := uint64(1); epoch <= 2; epoch++ {
 		active := *firstRoster.RoomIRC
 		closing := active

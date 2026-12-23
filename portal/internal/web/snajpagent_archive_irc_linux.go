@@ -154,7 +154,7 @@ func revokeSnajpagentArchiveIRC(ctx context.Context, options SnajpagentArchivePr
 	var zero teamruntime.SnajpagentRoster
 	config, installed := options.Config, options.Config.SnajpagentNew
 	c := record.Cohort
-	if record.Phase != "quiescing" || c == nil || c.ReleaseGeneration() == "" || c.Final != nil ||
+	if record.Phase != "quiescing" || c == nil || c.Final != nil || c.RoomIRC == nil && c.ReleaseGeneration() == "" ||
 		installed == nil || installed.CheckTeam == nil || options.Check == nil || checkSnajpagentArchiveOperation(options) != nil {
 		return zero, sessionlaunch.ErrHeld
 	}
@@ -170,7 +170,8 @@ func revokeSnajpagentArchiveIRC(ctx context.Context, options SnajpagentArchivePr
 	}
 	load := func() (teamruntime.SnajpagentRoster, error) {
 		roster, err := teams.LoadSnajpagentRoomRecovery(options.Slug)
-		if err != nil || check(ctx) != nil || !c.matchesRosterTransition(roster) {
+		if err != nil || check(ctx) != nil || !c.matchesRosterTransition(roster) ||
+			c.RoomIRC != nil && c.RoomIRC.State == "revoked" && roster.RoomIRC.State != "revoked" {
 			return zero, sessionlaunch.ErrHeld
 		}
 		return roster, nil
@@ -204,11 +205,20 @@ func revokeSnajpagentArchiveIRC(ctx context.Context, options SnajpagentArchivePr
 	} else {
 		state, member, operation = roster.IRC.State, roster.IRC.Member, "irc-release"
 	}
+	if state == "revoked" {
+		defer lock()
+		if roster.RoomIRC == nil {
+			return roster, nil
+		}
+		// Durable retirement already proves the exact owner's scoped Release.
+		// The lifecycle guard and the frozen grant still bind this withdrawal.
+		return withdrawSnajpagentLifecycleRoom(ctx, teams, roster, check)
+	}
 	if state == "enabled" {
 		roster, err = write(roster, "closing")
 	}
 	lock()
-	if err != nil || state == "revoked" {
+	if err != nil {
 		return roster, err
 	}
 	host, err := hostcontroller.New(installed.HostStateRoot, installed.HostHelper)
@@ -247,6 +257,27 @@ func revokeSnajpagentArchiveIRC(ctx context.Context, options SnajpagentArchivePr
 		}
 	}
 	return write(current, "revoked")
+}
+
+// The caller holds Team EX and has matched the frozen lifecycle grant.
+// A legacy Room has no retained desire to withdraw.
+func withdrawSnajpagentLifecycleRoom(ctx context.Context, store *teamruntime.Store, roster teamruntime.SnajpagentRoster,
+	check func(context.Context) error,
+) (teamruntime.SnajpagentRoster, error) {
+	if err := check(ctx); err != nil {
+		return teamruntime.SnajpagentRoster{}, err
+	}
+	room := roster.RoomIRC
+	if room == nil || room.State != "closing" && room.State != "revoked" {
+		return teamruntime.SnajpagentRoster{}, sessionlaunch.ErrHeld
+	}
+	if room.Recovery == nil || room.Recovery.Desired == teamruntime.SnajpagentRoomWithdrawn {
+		return roster, nil
+	}
+	next, recovery := *room, *room.Recovery
+	recovery.Desired = teamruntime.SnajpagentRoomWithdrawn
+	next.Recovery = &recovery
+	return store.WriteSnajpagentIRCRoomRecovery(ctx, roster, next, check)
 }
 
 func matchingArchiveCohortOperation(options SnajpagentArchivePreflightOptions, record SnajpagentArchiveRecord) error {

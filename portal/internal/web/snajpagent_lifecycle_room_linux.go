@@ -106,14 +106,8 @@ func admitSnajpagentLifecycleIRCRoomRelease(ctx context.Context, config Snajpage
 			if config.checkRoomRecovery == nil || !bindSnajpagentRoomEpoch(roster, host, &grant) {
 				return sessionlaunch.ErrHeld
 			}
-			if roster.RoomIRC.Recovery.Desired != teamruntime.SnajpagentRoomWithdrawn {
-				next := *roster.RoomIRC
-				recovery := *next.Recovery
-				recovery.Desired = teamruntime.SnajpagentRoomWithdrawn
-				next.Recovery = &recovery
-				if _, err := store.WriteSnajpagentIRCRoomRecovery(ctx, roster, next, check); err != nil {
-					return err
-				}
+			if _, err := withdrawSnajpagentLifecycleRoom(ctx, store, roster, check); err != nil {
+				return err
 			}
 		}
 		return issue(grant)

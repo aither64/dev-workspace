@@ -342,7 +342,13 @@ func TestSnajpagentRoomLandingMounted(t *testing.T) {
 	}); err == nil {
 		t.Fatal("enabled and withdrawn roster was persisted")
 	}
-	next.State = "closing"
+	closing := *roster.RoomIRC
+	closing.State = "closing"
+	phase = "closing"
+	writeRoom(closing)
+	checkLanding()
+
+	next.State = closing.State
 	phase = "withdrawn"
 	writeRoom(next)
 	checkLanding()

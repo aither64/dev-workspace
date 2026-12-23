@@ -3,6 +3,7 @@
 package web
 
 import (
+	"context"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -10,6 +11,7 @@ import (
 	"path/filepath"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/aither64/dev-workspace/portal/internal/inputdelivery"
 	"github.com/aither64/dev-workspace/portal/internal/session"
@@ -18,6 +20,7 @@ import (
 	"github.com/aither64/dev-workspace/portal/internal/snajpruntime/sessionview"
 	"github.com/aither64/dev-workspace/portal/internal/snajpruntime/supervisor"
 	"github.com/aither64/dev-workspace/portal/internal/teamruntime"
+	"github.com/aither64/dev-workspace/portal/internal/userstate"
 )
 
 func TestArchiveRoomBindsEveryOrderedWriter(t *testing.T) {
@@ -416,4 +419,136 @@ func writeDrainedMixedRoomFixture(t *testing.T, f *archiveFixture) (SnajpagentAr
 		Members: []SnajpagentArchiveMemberSeal{{Worker: memberWorker, Sampled: peer, ReadySHA256: strings.Repeat("2", 64),
 			Startup: anchor, Request: memberRequest, Receipt: &memberReceipt}}}
 	return record, path, data
+}
+
+func TestArchiveAdoptsAutomaticallyRetiredRoom(t *testing.T) {
+	for _, samplePhase := range []string{"revoked", "closing"} {
+		t.Run(samplePhase, func(t *testing.T) {
+			ctx := t.Context()
+			f := newArchiveFixture(t)
+			record, _, _ := writeDrainedMixedRoomFixture(t, f)
+			record.Phase, record.Receipt, record.Drained = "quiescing", nil, nil
+			record.Request.Generation = 0
+			record.Cohort.Members[0].Receipt, record.Cohort.Members[0].Request.Generation = nil, 0
+			target := record.Sample.Target
+			config := f.server.config
+			config.SnajpagentNew = &SnajpagentNewServices{CheckTeam: context.Context.Err}
+			options := SnajpagentArchivePreflightOptions{
+				Config: config, Slug: target.Session.Slug, OperationID: record.OperationID,
+				Operation: "archive", Check: context.Context.Err,
+			}
+			store, err := teamruntime.NewStore(config.UserStateRoot, config.Workspace)
+			if err != nil {
+				t.Fatal(err)
+			}
+			grant := *record.Cohort.RoomIRC
+			grant.State = "enabled"
+			receiptID := record.Sample.ReceiptID
+			member := record.Cohort.Members[0]
+			roster := teamruntime.SnajpagentRoster{
+				Schema: 6, Backend: "snajpagent", BackendContract: 1, Workspace: config.Workspace, Slug: options.Slug,
+				RootCreationID: receiptID, SessionIncarnation: target.Session.Incarnation, LeadIncarnation: record.Sample.LeadIncarnation,
+				Revision: 2, Members: []teamruntime.SnajpagentRosterMember{{
+					Selection: teamruntime.MemberSpec{Address: "implementer0", Role: "implementer", Model: "model",
+						Effort: "high", Behavior: "implementer", Access: "workspace_write"},
+					AddID: member.Worker.Worker.AddID, Incarnation: member.Worker.Worker.MemberIncarnation,
+					AddedAt: time.Unix(1, 0).UTC(), PriorBindingRevision: 3, GrantDigest: planDigest("grant"),
+					CatalogDigest: planDigest("catalog"), PackageRoot: "/nix/store/fixture", ExecutionAccess: "full_access",
+					HostContextSHA256: member.Startup.ContextSHA256, ConfigDigest: planDigest("config"),
+					Ready: &teamruntime.SnajpagentRosterReady{RosterRevision: 2, BindingRevision: 5,
+						SessionID: member.Sampled.Owner.SessionID, InstanceID: member.Sampled.Owner.InstanceID, Startup: &member.Startup},
+				}},
+			}
+			dir := userstate.WorkspaceDirectory(config.UserStateRoot, "codex-teams", config.Workspace)
+			if err := os.MkdirAll(dir, 0700); err != nil {
+				t.Fatal(err)
+			}
+			save := func(path string, value any) {
+				t.Helper()
+				body, err := json.Marshal(value)
+				if err != nil {
+					t.Fatal(err)
+				}
+				if err := os.WriteFile(path, body, 0600); err != nil {
+					t.Fatal(err)
+				}
+			}
+			save(filepath.Join(dir, roster.Slug+".json"), roster)
+			unlock, err := store.LockOperation(ctx, roster.Slug)
+			if err != nil {
+				t.Fatal(err)
+			}
+			current, err := store.WriteInitialSnajpagentIRCRoomRecovery(ctx, roster, grant, options.Check)
+			if err != nil {
+				unlock()
+				t.Fatal(err)
+			}
+			for _, phase := range []string{"closing", "revoked"} {
+				next := *current.RoomIRC
+				next.State = phase
+				current, err = store.WriteSnajpagentIRCRoomRecovery(ctx, current, next, options.Check)
+				if err != nil {
+					unlock()
+					t.Fatal(err)
+				}
+			}
+			unlock()
+			sampled, room := current, *current.RoomIRC
+			room.State, room.Recovery = samplePhase, nil
+			sampled.RoomIRC = &room
+			record.Cohort.RoomIRC = &room
+			record.Cohort.RosterSHA256 = inputdelivery.Digest(sampled)
+			if !record.Valid(record.OperationID, config.Workspace, roster.Slug) {
+				t.Fatal("invalid lifecycle fixture")
+			}
+			path := filepath.Join(config.Workspace, "worktrees", ".locks", roster.Slug+".archive.json")
+			if err := os.MkdirAll(filepath.Dir(path), 0700); err != nil {
+				t.Fatal(err)
+			}
+			saveRecord := func(saved SnajpagentArchiveRecord) {
+				t.Helper()
+				save(path, map[string]any{"schema": 6, "workspace": config.Workspace, "slug": roster.Slug,
+					"operation_id": record.OperationID, "mode": "archived", "phase": "prepared", "snajpagent": saved})
+			}
+			crossed, crossedCohort, crossedRoom := record, *record.Cohort, room
+			crossedRoom.Generation = teamruntime.SnajpagentIRCRoomEpochGeneration(receiptID, room.SupervisorSHA256, 2)
+			sampled.RoomIRC, crossedCohort.RoomIRC = &crossedRoom, &crossedRoom
+			crossedCohort.RosterSHA256 = inputdelivery.Digest(sampled)
+			crossed.Cohort = &crossedCohort
+			if !crossed.Valid(record.OperationID, config.Workspace, roster.Slug) {
+				t.Fatal("invalid crossed generation fixture")
+			}
+			saveRecord(crossed)
+			if _, err := revokeSnajpagentArchiveIRC(ctx, options, crossed); !errors.Is(err, sessionlaunch.ErrHeld) {
+				t.Fatalf("crossed sampled epoch authorized withdrawal: %v", err)
+			}
+			saveRecord(record)
+			denied := options
+			denied.Config.SnajpagentNew = &SnajpagentNewServices{CheckTeam: func(context.Context) error { return sessionlaunch.ErrHeld }}
+			if _, err := revokeSnajpagentArchiveIRC(ctx, denied, record); !errors.Is(err, sessionlaunch.ErrHeld) {
+				t.Fatalf("missing Team authority authorized withdrawal: %v", err)
+			}
+			before, err := store.LoadSnajpagentRoomRecovery(roster.Slug)
+			if err != nil || before.RoomIRC.Recovery.Desired != teamruntime.SnajpagentRoomDesired {
+				t.Fatalf("refused lifecycle operation changed current desire: %v", err)
+			}
+
+			// The incomplete preflight options stop the caller after withdrawal.
+			// No host helper is configured, so a second FD5 request cannot pass.
+			if _, err := RecheckSnajpagentArchiveCohort(ctx, options, record); !errors.Is(err, sessionlaunch.ErrHeld) {
+				t.Fatalf("expected the later preflight to hold: %v", err)
+			}
+			withdrawn, err := store.LoadSnajpagentRoomRecovery(roster.Slug)
+			if err != nil || withdrawn.RoomIRC.Recovery.Desired != teamruntime.SnajpagentRoomWithdrawn ||
+				inputdelivery.Digest(withdrawn) != inputdelivery.Digest(current) {
+				t.Fatalf("lifecycle left the retired epoch rearmable: %v", err)
+			}
+			if _, err := teamruntime.NextSnajpagentIRCRoomEpoch(withdrawn, grant); err == nil {
+				t.Fatal("automatic Next revived a withdrawn epoch")
+			}
+			if _, err := revokeSnajpagentArchiveIRC(ctx, options, record); err != nil {
+				t.Fatalf("exact replay required host exchange: %v", err)
+			}
+		})
+	}
 }

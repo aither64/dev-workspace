@@ -116,9 +116,14 @@ func validSnajpagentRoomRecoveryChange(roster SnajpagentRoster, next SnajpagentI
 		return false
 	}
 	withdraw := previous.Recovery.Desired == SnajpagentRoomDesired && next.Recovery.Desired == SnajpagentRoomWithdrawn
-	if !(previous.State == "enabled" && next.State == "closing" ||
-		previous.State == "closing" && next.State == "revoked" ||
-		withdraw && next.State == previous.State) {
+	if withdraw {
+		// Desire is visible as soon as the private slots are synced.
+		// First commit closing, then withdraw that same closed epoch.
+		if previous.State == "enabled" || next.State != previous.State {
+			return false
+		}
+	} else if !(previous.State == "enabled" && next.State == "closing" ||
+		previous.State == "closing" && next.State == "revoked") {
 		return false
 	}
 	want, recovery := *previous, *previous.Recovery

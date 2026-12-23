@@ -219,8 +219,10 @@ epoch RELEASE, lead last, then closes the controller's old streams before
 recording revocation. A fresh Full admission
 gates each successor and native effect. Busy work can wait with bounded
 backoff. Withdrawal, changed custody or an unresolved effect holds the
-attempt. The exact lifecycle Release can durably withdraw the original
-epoch and retire it under its own lifecycle authority. Peer-only repair
+attempt. Lifecycle withdrawal first commits closing, then withdraws
+that same epoch under the existing lifecycle and Team authority. If
+automatic recovery already retired the exact sampled epoch, lifecycle
+records withdrawal without another native exchange. Peer-only repair
 leaves the epoch and latch in place.
 
 Each successor uses a new latch and fresh streams. Joined agent and operator
