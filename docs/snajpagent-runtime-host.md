@@ -379,6 +379,13 @@ commit or possible write keeps the original attempt linked for recovery.
 The saved zero-effect proof uses the existing Direct record format, which
 Archive and retained readers can still read after the queue drains.
 
+After saving Pending for a fresh plain lead Direct, the worker can retain
+an exact committed receipt already available on its issuing connection.
+It tries one read without waiting. If the receipt is incomplete,
+unavailable or cannot be verified and saved, the existing passive
+receipt lookup handles the saved attempt. Neither path resubmits the
+message. A waiting follower still needs its own admission.
+
 An earlier-only History response requires the mounted client's
 `X-Workspace-History-Accept: earlier-v1` header and a qualified retained
 reader for an original fixed mixed lead. A definite change to the named

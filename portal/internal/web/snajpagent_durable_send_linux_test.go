@@ -6,9 +6,12 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"io"
 	"os"
 	"path/filepath"
+	"strings"
 	"sync/atomic"
+	"syscall"
 	"testing"
 	"time"
 
@@ -56,26 +59,7 @@ func TestSnajpagentDurableSendWorker(t *testing.T) {
 				}
 				return nil
 			})
-			// This route-independent peer never reads a browser grant.
-			f.native.pin = func(ctx context.Context, dotdir, executable string, owner ownerlaunch.Owner, group string) (snajpagentDirectPin, error) {
-				pinned, err := f.config.SnajpagentHistory.protected.open(ctx, nil, snajpagentProtectedSourceRequest{
-					dotdir: dotdir, executable: executable, cgroup: group, owner: owner, ref: f.audience.handle.Conversation,
-					initialID: f.initialID, initialSequence: f.initialSeq, paging: true,
-				})
-				if err != nil {
-					return snajpagentDirectPin{}, err
-				}
-				state, err := pinned.observe(ctx)
-				pins := f.pins.Add(1)
-				if outcome == "active goal hold" && pins == 1 {
-					state.ActiveGoals.ActiveGoalCount = 1
-				}
-				if err != nil {
-					pinned.close()
-					return snajpagentDirectPin{}, err
-				}
-				return snajpagentDirectPin{snapshot: pinned.snapshot, initial: state, observe: pinned.observe, close: pinned.close}, nil
-			}
+			configureDurableWorkerPin(f, outcome == "active goal hold")
 			lead, err := f.server.openProtectedHistoryLead(ctx, f.audience.receipt)
 			if err != nil {
 				t.Fatal(err)
@@ -391,6 +375,233 @@ func TestSnajpagentDurableSendWorker(t *testing.T) {
 			if submitFrames.Load() != wantFrames || nativeEffects.Load() != wantEffects {
 				t.Fatalf("native frames=%d effects=%d, want frames=%d effects=%d", submitFrames.Load(), nativeEffects.Load(), wantFrames, wantEffects)
 			}
+		})
+	}
+}
+
+func configureDurableWorkerPin(f *protectedDirectHTTPFixture, activeGoalHold bool) {
+	// This route-independent peer never reads a browser grant.
+	f.native.pin = func(ctx context.Context, dotdir, executable string, owner ownerlaunch.Owner, group string) (snajpagentDirectPin, error) {
+		pinned, err := f.config.SnajpagentHistory.protected.open(ctx, nil, snajpagentProtectedSourceRequest{
+			dotdir: dotdir, executable: executable, cgroup: group, owner: owner, ref: f.audience.handle.Conversation,
+			initialID: f.initialID, initialSequence: f.initialSeq, paging: true,
+		})
+		if err != nil {
+			return snajpagentDirectPin{}, err
+		}
+		state, err := pinned.observe(ctx)
+		pins := f.pins.Add(1)
+		if activeGoalHold && pins == 1 {
+			state.ActiveGoals.ActiveGoalCount = 1
+		}
+		if err != nil {
+			pinned.close()
+			return snajpagentDirectPin{}, err
+		}
+		return snajpagentDirectPin{snapshot: pinned.snapshot, initial: state, observe: pinned.observe, close: pinned.close}, nil
+	}
+}
+
+func TestSnajpagentDurableSendWorkerPushedSettlement(t *testing.T) {
+	for _, outcome := range []string{"commit", "silence", "withdrawal", "CAS loss", "Stop during frame", "Stop after frame"} {
+		t.Run(outcome, func(t *testing.T) {
+			f := newProtectedDirectHTTPFixture(t, true)
+			f.reopenPaired(t, GatewayTurnsWrite)
+			ctx := t.Context()
+			installed := f.server.config.SnajpagentNew
+			installed.DurableSend = true
+			installed.PairedWriter = &SnajpagentPairedWriter{PackageRoot: f.config.PackageRoot, AllowsDirectReadmission: true}
+			f.server.installedTeams = &agentteams.Installed{}
+			configureDurableWorkerPin(f, false)
+			lead, err := f.server.openProtectedHistoryLead(ctx, f.audience.receipt)
+			if err != nil {
+				t.Fatal(err)
+			}
+			ref := lead.audience.handle.Conversation
+			handle := lead.audience.handle
+			key := inputdelivery.ManagedIntakeKey{Session: ref.Session, Member: ref.Member, Conversation: ref.Incarnation, ID: directHTTPBrowserID}
+			follower := key
+			follower.ID = "c2467666-efd9-4c62-9d99-a76e2124dffe"
+			var frameCount atomic.Int32
+			var releaseStop func()
+			wire := f.directFixture(directHTTPText)
+			allowPush := make(chan struct{})
+			pushed := make(chan struct{})
+			f.peer = func(w *initialInputWirePeer) error {
+				proved, err := acceptDurableWorkerDirect(w, wire)
+				if err != nil {
+					return err
+				}
+				frameCount.Add(1)
+				if outcome == "Stop during frame" {
+					releaseStop = f.server.snajpagentPlainSendPriority.awaitStop(handle)
+				}
+				if err := w.reply(proved.reply(sessionview.Pending, 0, "")); err != nil {
+					return err
+				}
+				select {
+				case <-allowPush:
+				case <-ctx.Done():
+					return ctx.Err()
+				}
+				if outcome != "silence" {
+					if err := w.reply(proved.reply(sessionview.Committed, wire.intent.Frontier.Sequence+1, "input_received")); err != nil {
+						return err
+					}
+				}
+				close(pushed)
+				// Closing with a queued unread result can reset the peer.
+				var next [1]byte
+				n, err := w.conn.Read(next[:])
+				if n != 0 || !errors.Is(err, io.EOF) && !errors.Is(err, syscall.ECONNRESET) {
+					return fmt.Errorf("issuing socket sent another request: %d bytes, %v", n, err)
+				}
+				return nil
+			}
+
+			f.withStore(t, func(store *inputdelivery.ManagedStore) error {
+				if err := store.InitializeIntake(ctx); err != nil {
+					lead.release()
+					return err
+				}
+				settings, policy, _, err := f.server.snajpagentDurableLeadFingerprints(ctx, lead, store)
+				destination := inputdelivery.ManagedIntakeDestination{
+					Handle: handle, ReceiptID: lead.receipt.ReceiptID, ReceiptSHA256: lead.audience.receiptSHA256,
+					BindingRevision: lead.originalBinding.Revision, DeletionEpoch: lead.audience.deletionEpoch,
+					OwnerInstance: lead.custody.Owner.InstanceID, SettingsSHA256: settings, PolicySHA256: policy,
+				}
+				lead.release()
+				if err != nil {
+					return err
+				}
+				request := inputdelivery.ManagedIntakeRequest{
+					Mode: inputdelivery.ManagedIntakeSend, Message: directHTTPText,
+					SelectionSHA256: planDigest("synthetic local selection"),
+				}
+				first, err := store.AdmitIntake(ctx, key, destination, request, context.Context.Err)
+				if err != nil {
+					return err
+				}
+				if _, err := store.AdmitIntake(ctx, follower, destination, request, context.Context.Err); err != nil {
+					return err
+				}
+
+				pendingChecks := 0
+				connect := f.native.connect
+				f.native.connect = func(ctx context.Context, dotdir, executable string, owner ownerlaunch.Owner, group string) (*sessionview.Client, func(context.Context) error, error) {
+					client, recheck, err := connect(ctx, dotdir, executable, owner, group)
+					if err != nil {
+						return nil, nil, err
+					}
+					return client, func(ctx context.Context) error {
+						if frameCount.Load() != 1 {
+							return recheck(ctx)
+						}
+						row, err := store.LoadIntake(ctx, key)
+						if err != nil {
+							return err
+						}
+						attempt, err := store.LoadIntakeAttempt(ctx, row)
+						if err != nil {
+							return err
+						}
+						if attempt.InputProof.State != inputdelivery.ManagedProofPending {
+							return recheck(ctx)
+						}
+						pendingChecks++
+						switch pendingChecks {
+						case 1:
+							next, err := store.LoadIntake(ctx, follower)
+							if err != nil || next.Head || next.Attempt != 0 {
+								return fmt.Errorf("follower crossed pending head: %+v, %v", next, err)
+							}
+							if outcome == "Stop after frame" {
+								releaseStop = f.server.snajpagentPlainSendPriority.awaitStop(handle)
+							}
+							close(allowPush)
+							select {
+							case <-pushed:
+							case <-ctx.Done():
+								return ctx.Err()
+							}
+						case 2:
+							switch outcome {
+							case "withdrawal":
+								f.send.Store(false)
+							case "CAS loss":
+								native, err := sessionview.NewDirectRequest(client.Identity(), attempt.Claim.RequestID,
+									attempt.Intent.ControllerGeneration, sessionview.DirectWatermark(attempt.Intent.Frontier), attempt.Intent.Wire)
+								if err != nil {
+									return err
+								}
+								accepted := attempt
+								accepted.InputProof, err = snajpagentDirectProof(sessionview.DirectReceipt{
+									Request: native, Scoped: true, Status: sessionview.Committed,
+									Sequence: native.Watermark.Sequence + 1, Event: "input_received",
+								}, native)
+								if err != nil {
+									return err
+								}
+								won, err := store.CAS(ctx, &attempt, accepted, func(ctx context.Context, _ inputdelivery.ManagedAttempt) error { return ctx.Err() })
+								if err != nil || !won {
+									return fmt.Errorf("concurrent proof CAS: won=%t, %v", won, err)
+								}
+							}
+						}
+						return recheck(ctx)
+					}, nil
+				}
+				f.server.processSnajpagentDurableSend(ctx, store, first)
+				if pendingChecks == 0 || frameCount.Load() != 1 || f.connects.Load() != 1 {
+					return fmt.Errorf("issuing pass: pending checks=%d frames=%d connections=%d", pendingChecks, frameCount.Load(), f.connects.Load())
+				}
+				if f.done != nil {
+					awaitInitialInputPeer(t, f.done)
+				}
+				if releaseStop != nil {
+					defer releaseStop()
+					if !strings.HasPrefix(outcome, "Stop ") || pendingChecks < 2 {
+						return fmt.Errorf("Stop did not preserve the crossed frame")
+					}
+					_, pass := newSnajpagentPlainSendPass(ctx)
+					defer pass.finish()
+					release, err := f.server.snajpagentPlainSendPriority.register(handle, pass)
+					if err == nil {
+						release()
+						return errors.New("waiting Stop did not exclude a new worker")
+					}
+					unlock, err := f.server.lockSnajpagentDeliveryConversation(ctx, ref, false)
+					if err != nil {
+						return err
+					}
+					unlock()
+				}
+				row, err := store.LoadIntake(ctx, key)
+				if err != nil {
+					return err
+				}
+				attempt, err := store.LoadIntakeAttempt(ctx, row)
+				if err != nil {
+					return err
+				}
+				if outcome == "silence" || outcome == "withdrawal" {
+					if row.State != inputdelivery.ManagedIntakeDispatching || row.Attempt != 1 ||
+						attempt.InputProof.State != inputdelivery.ManagedProofPending {
+						return fmt.Errorf("miss/withdrawal changed the pending issue: %+v, %+v", row, attempt.InputProof)
+					}
+					return nil
+				}
+				if row.State != inputdelivery.ManagedIntakeSent || row.Attempt != 1 || row.NextAttemptMS != 0 ||
+					attempt.InputProof.State != inputdelivery.ManagedProofAccepted ||
+					attempt.InputProof.Sequence != wire.intent.Frontier.Sequence+1 {
+					return fmt.Errorf("issuing pass did not finish exact receipt: %+v, %+v", row, attempt.InputProof)
+				}
+				next, err := store.LoadIntake(ctx, follower)
+				if err != nil || !next.Head || next.State != inputdelivery.ManagedIntakeQueued || next.Attempt != 0 {
+					return fmt.Errorf("sent head did not release its waiting follower: %+v, %v", next, err)
+				}
+				return nil
+			})
 		})
 	}
 }
