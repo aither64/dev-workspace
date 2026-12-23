@@ -21,7 +21,7 @@ type snajpagentTeamPaths struct {
 	AuthorityDir  string `json:"authority_dir"`
 }
 
-func installedSnajpagentSupervisorTeam(ctx context.Context, instance, auth string) *supervisor.TeamAuthority {
+func installedSnajpagentSupervisorTeam(ctx context.Context, instance, auth string, descriptor supervisor.Descriptor) *supervisor.TeamAuthority {
 	authority, err := loadInstalledSnajpagentNewAuthority()
 	if err != nil || authority.Schema != snajpagentGatewayTurnsSchema || authority.OwnerUID != os.Geteuid() ||
 		auth != snajpagentNewAuthDirectory(authority) || filepath.Dir(instance) != filepath.Join(authority.StateRoot, "instances") {
@@ -43,10 +43,25 @@ func installedSnajpagentSupervisorTeam(ctx context.Context, instance, auth strin
 	if err != nil {
 		return nil
 	}
+	options := serveOptions{
+		workspace: authority.WorkspaceRoot, workspaceName: authority.WorkspaceName,
+		userStateRoot: paths.UserStateRoot, registrationMarker: paths.Registry, packageRoot: original,
+		hostProfile: paths.HostProfile, authorityDir: paths.AuthorityDir, pairedCommand: true,
+		transitionLock: filepath.Join(paths.UserStateRoot, "transition.lock"),
+	}
 	var checkCurrent func(context.Context) error
-	if app != original {
-		options := serveOptions{packageRoot: original, workspace: authority.WorkspaceRoot,
-			workspaceName: authority.WorkspaceName, hostProfile: paths.HostProfile}
+	selected, openRecovery, finish, recovered, err := installedSnajpagentRecoverySupervisor(ctx, authority, paths, options, descriptor, app)
+	if recovered {
+		if err != nil || selected == nil || selected.recoveryPackage != app {
+			return nil
+		}
+		checkCurrent = func(ctx context.Context) error {
+			if err := selected.check(); err != nil {
+				return err
+			}
+			return ctx.Err()
+		}
+	} else if app != original {
 		selection, err := openFreshPortalServingSelection(options)
 		if err != nil {
 			return nil
@@ -57,6 +72,7 @@ func installedSnajpagentSupervisorTeam(ctx context.Context, instance, auth strin
 		}
 		checkCurrent = pair.Check
 	}
+
 	catalog, err := loadSnajpagentTeamCatalog(app)
 	if err != nil {
 		return nil
@@ -65,7 +81,6 @@ func installedSnajpagentSupervisorTeam(ctx context.Context, instance, auth strin
 	if err != nil {
 		return nil
 	}
-	options := serveOptions{transitionLock: filepath.Join(paths.UserStateRoot, "transition.lock")}
 	if checkCurrent == nil {
 		checkCurrent = func(ctx context.Context) error { return paths.checkCurrent(ctx, app, authority, native) }
 	}
@@ -109,6 +124,7 @@ func installedSnajpagentSupervisorTeam(ctx context.Context, instance, auth strin
 			}
 			return checkCurrent(ctx)
 		}}
+	config.OpenRecovery, config.CheckReleasedRecovery = openRecovery, finish
 	config.RoomRecoveryAuthDirectory = auth
 	config.CheckRoomRecoveryPackage = func(ctx context.Context, candidate string) (bool, error) {
 		if candidate != app {

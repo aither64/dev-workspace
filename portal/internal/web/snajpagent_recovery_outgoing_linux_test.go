@@ -23,7 +23,7 @@ func TestSnajpagentOutgoingRecovery(t *testing.T) {
 		"issue crossed", "no drain", "final cut", "native cut", "ready crossed", "anchor crossed", "lead input crossed",
 		"journal role", "original lock", "missing lock size", "preservation", "delivery",
 		"backup manifest", "backup delivery", "backup inventory", "backup archive", "lost custody",
-		"stock", "stock crossed plan", "stock missing adapter", "stock unapproved",
+		"stock", "stock crossed plan", "stock missing adapter", "stock unapproved", "stock alias plan", "stock double adapter",
 	} {
 		t.Run(mode, func(t *testing.T) {
 			testSnajpagentOutgoingRecovery(t, mode)
@@ -240,6 +240,11 @@ func testSnajpagentOutgoingRecovery(t *testing.T, mode string) {
 			delete(intent, "adapterSHA256")
 		case "stock unapproved":
 			want.StockPlanSHA256, want.StockAdapterSHA256 = "", ""
+		case "stock alias plan":
+			delete(intent, "planSHA256")
+			intent["PlanSHA256"] = want.StockPlanSHA256
+		case "stock double adapter":
+			intent["AdapterSHA256"] = want.StockAdapterSHA256
 		}
 	}
 	intentSHA := write("intent.json", intent)

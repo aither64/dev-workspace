@@ -1480,7 +1480,7 @@ func (s *Server) snajpagentHistoryLanding(w http.ResponseWriter, req *http.Reque
 	if room := runtime.services.roomLanding; room != nil && room.read != nil && s.checkSnajpagentTeamOperator(ctx, req) == nil {
 		loadRoom = room.load
 	}
-	lead, err := s.openProtectedHistoryLeadWithRoom(ctx, scope, loadRoom)
+	lead, err := s.openProtectedHistoryLeadWithRoom(ctx, scope, loadRoom, true)
 	if err != nil {
 		if errors.Is(err, errSnajpagentHistoryAuthority) && observed != 0 {
 			runtime.clearHistoryGrants(observed, false)
@@ -1564,6 +1564,16 @@ func (s *Server) snajpagentHistoryLanding(w http.ResponseWriter, req *http.Reque
 	if installed != nil {
 		data.ProtectedAttachCLI = installed.AttachCLI
 		data.ProtectedAttachWorkspace = s.config.WorkspaceName
+	}
+	if lead.recovered {
+		lead.recoveredLanding, err = s.openSnajpagentRecoveredRoomLanding(ctx, lead)
+		if err != nil {
+			hold()
+			return true
+		}
+		data.ProtectedAttachCLI = installed.RecoveredAttachCLI
+		data.ProtectedRecoveryInterval = true
+		data.ProtectedReadSteps = true
 	}
 	room, err := s.setSnajpagentTeamPage(ctx, req, &data, lead)
 	if err != nil {
@@ -2534,25 +2544,28 @@ var (
 )
 
 type snajpagentHistoryLead struct {
-	audience        snajpagentHistoryAudience
-	binding         session.BackendBinding
-	originalBinding session.BackendBinding
-	custody         sessionlaunch.LeadCustody
-	receipt         snajpagentCreationReceipt
-	selection       snajpagentFrontierSelection
-	selectionLaunch *primaryselection.SelectionLaunch
-	fork            *history.ForkPageOrigin
-	automaticGoal   bool
-	runtimeLock     *os.File
-	transition      *os.File
-	admit           SnajpagentReceiptAdmit
-	team            sessionlaunch.TeamBindingRead
-	teamHeld        bool
-	roomRoster      *teamruntime.SnajpagentRoster
-	release         func()
-	authorityLost   bool
-	checkWriter     func(context.Context, string) error
-	checkRecovery   SnajpagentReleasedRecoveryCheck
+	audience             snajpagentHistoryAudience
+	binding              session.BackendBinding
+	originalBinding      session.BackendBinding
+	custody              sessionlaunch.LeadCustody
+	receipt              snajpagentCreationReceipt
+	selection            snajpagentFrontierSelection
+	selectionLaunch      *primaryselection.SelectionLaunch
+	fork                 *history.ForkPageOrigin
+	automaticGoal        bool
+	runtimeLock          *os.File
+	transition           *os.File
+	admit                SnajpagentReceiptAdmit
+	team                 sessionlaunch.TeamBindingRead
+	teamHeld             bool
+	roomRoster           *teamruntime.SnajpagentRoster
+	release              func()
+	authorityLost        bool
+	checkWriter          func(context.Context, string) error
+	checkRecovery        SnajpagentReleasedRecoveryCheck
+	checkRecoveryPackage func(context.Context, string) error
+	recovered            bool
+	recoveredLanding     *snajpagentRoomLandingServices
 }
 
 func (lead *snajpagentHistoryLead) reopen(ctx context.Context, scope SnajpagentReceiptScope) (sessionlaunch.LeadCustody, error) {
@@ -2569,7 +2582,16 @@ func (lead *snajpagentHistoryLead) reopenAdmitted(ctx context.Context, scope Sna
 		custody, err = OpenSnajpagentReadyLead(ctx, scope, lead.binding, admit)
 	}
 	if err == nil && lead.checkWriter != nil {
-		err = lead.checkWriter(ctx, custody.Spec.Descriptor.AppStorePath)
+		var packages SnajpagentRecoveryPackages
+		packages, err = checkSnajpagentRetainedPackage(ctx, scope, custody, admit, lead.checkRecovery, lead.checkWriter, lead.checkRecoveryPackage)
+		if err == nil {
+			recovered := len(packages.Recovery) != 0
+			if lead.custody.Spec.Descriptor.AppStorePath == "" {
+				lead.recovered = recovered
+			} else if lead.recovered != recovered {
+				return sessionlaunch.LeadCustody{}, sessionlaunch.ErrHeld
+			}
+		}
 	}
 	return custody, err
 }
@@ -2623,11 +2645,11 @@ func (s *Server) checkSnajpagentHistoryAuthority(ctx context.Context, transition
 // Open the same historical receipt and ready lead for landing and for the
 // protected page. No probe, native helper or grant creation occurs here.
 func (s *Server) openProtectedHistoryLead(ctx context.Context, scope SnajpagentReceiptScope) (*snajpagentHistoryLead, error) {
-	return s.openProtectedHistoryLeadWithRoom(ctx, scope, nil)
+	return s.openProtectedHistoryLeadWithRoom(ctx, scope, nil, false)
 }
 
 func (s *Server) openProtectedHistoryLeadWithRoom(ctx context.Context, scope SnajpagentReceiptScope,
-	loadRoom snajpagentRoomLandingLoad,
+	loadRoom snajpagentRoomLandingLoad, readRecovery bool,
 ) (*snajpagentHistoryLead, error) {
 	if !scope.valid() || s.config.TransitionLock == "" {
 		return nil, sessionlaunch.ErrHeld
@@ -2668,7 +2690,7 @@ func (s *Server) openProtectedHistoryLeadWithRoom(ctx context.Context, scope Sna
 		}
 		return nil, sessionlaunch.ErrHeld
 	}
-	lead, err := s.openProtectedHistoryLeadLockedWithRoom(ctx, scope, lock, check, loadRoom)
+	lead, err := s.openProtectedHistoryLeadLockedWithRoom(ctx, scope, lock, check, loadRoom, readRecovery)
 	if err != nil {
 		return nil, err
 	}
@@ -2685,18 +2707,18 @@ func (s *Server) openProtectedHistoryLeadWithRoom(ctx context.Context, scope Sna
 // The caller owns transition SH. A nil check is used only when Work owns
 // common admission for the whole batch. This function takes the runtime lock.
 func (s *Server) openProtectedHistoryLeadLocked(ctx context.Context, scope SnajpagentReceiptScope, lock *session.RuntimeLock, check func(context.Context) error) (*snajpagentHistoryLead, error) {
-	return s.openProtectedHistoryLeadLockedWithRoom(ctx, scope, lock, check, nil)
+	return s.openProtectedHistoryLeadLockedWithRoom(ctx, scope, lock, check, nil, false)
 }
 
 func (s *Server) openProtectedHistoryLeadLockedWithRoom(ctx context.Context, scope SnajpagentReceiptScope,
-	lock *session.RuntimeLock, check func(context.Context) error, loadRoom snajpagentRoomLandingLoad,
+	lock *session.RuntimeLock, check func(context.Context) error, loadRoom snajpagentRoomLandingLoad, readRecovery bool,
 ) (*snajpagentHistoryLead, error) {
 	file, err := lock.DuplicateForChild()
 	if err != nil {
 		_ = lock.Close()
 		return nil, sessionlaunch.ErrHeld
 	}
-	return s.openProtectedHistoryLeadFD(ctx, scope, file, check, loadRoom, func() {
+	return s.openProtectedHistoryLeadFD(ctx, scope, file, check, loadRoom, readRecovery, func() {
 		_ = file.Close()
 		_ = lock.Close()
 	})
@@ -2704,7 +2726,7 @@ func (s *Server) openProtectedHistoryLeadLockedWithRoom(ctx context.Context, sco
 
 // The command path borrows the runtime descriptor from its Ruby parent.
 func (s *Server) openProtectedHistoryLeadFD(ctx context.Context, scope SnajpagentReceiptScope,
-	lockFile *os.File, check func(context.Context) error, loadRoom snajpagentRoomLandingLoad, release func(),
+	lockFile *os.File, check func(context.Context) error, loadRoom snajpagentRoomLandingLoad, readRecovery bool, release func(),
 ) (result *snajpagentHistoryLead, err error) {
 	var unlockTeam func()
 	closeRuntime := func() {
@@ -2731,8 +2753,9 @@ func (s *Server) openProtectedHistoryLeadFD(ctx context.Context, scope Snajpagen
 		return nil, sessionlaunch.ErrHeld
 	}
 	lead := &snajpagentHistoryLead{binding: binding, release: closeRuntime, runtimeLock: lockFile, checkWriter: s.requireSnajpagentWriter}
-	if installed := s.config.SnajpagentNew; installed != nil {
+	if installed := s.config.SnajpagentNew; readRecovery && installed != nil && installed.CheckRecoveryCommandPackage != nil {
 		lead.checkRecovery = installed.CheckReleasedRecovery
+		lead.checkRecoveryPackage = installed.CheckRecoveryCommandPackage
 	}
 	var verifyTeam sessionlaunch.TeamBindingRead
 	if s.snajpagentTeamPackageAvailable() || check != nil && s.snajpagentHistoryIssuer() != nil {
@@ -2872,7 +2895,7 @@ func (s *Server) openProtectedHistoryLeadFD(ctx context.Context, scope Snajpagen
 	lead.audience = snajpagentHistoryAudience{
 		receipt: scope, sensitive: retained.facts.Sensitive, receiptSHA256: retained.facts.ReceiptSHA256,
 		deletionEpoch: retained.facts.DeletionHistorySHA256, policyRevision: policyRevision,
-		lookupSend: s.snajpagentProtectedDirect() && custody.Spec.Worker.ManagedNewV1 != "",
+		lookupSend: !lead.recovered && s.snajpagentProtectedDirect() && custody.Spec.Worker.ManagedNewV1 != "",
 		handle: agentbackend.ExecutionHandle{
 			Conversation: agentbackend.ConversationRef{
 				Session: retained.facts.Creation.Session, Backend: binding.Backend, Member: "lead",
@@ -2963,7 +2986,7 @@ func (s *Server) resolveSnajpagentProtectedHistory(ctx context.Context, slug, re
 		}
 	}()
 
-	lead, err = s.openProtectedHistoryLead(ctx, scope)
+	lead, err = s.openProtectedHistoryLeadWithRoom(ctx, scope, nil, true)
 	if err != nil {
 		retire = ctx.Err() == nil && !errors.Is(err, errSnajpagentHistoryBusy)
 		if errors.Is(err, errSnajpagentHistoryAuthority) {
@@ -2988,7 +3011,14 @@ func (s *Server) resolveSnajpagentProtectedHistory(ctx context.Context, slug, re
 		return target, sessionlaunch.ErrHeld
 	}
 	acceptInterval, _ := ctx.Value(snajpagentRecoveryHistoryAcceptKey{}).(bool)
-	seat := SnajpagentRecoveryHistorySeat{Scope: scope, Lead: custody, Conversation: ref}
+	seat := SnajpagentRecoveryHistorySeat{Scope: scope, Lead: custody, Conversation: ref,
+		recovered: lead.recovered, check: func(ctx context.Context) error {
+			current, err := lead.reopen(ctx, scope)
+			if err != nil || !reflect.DeepEqual(current, custody) {
+				return sessionlaunch.ErrHeld
+			}
+			return ctx.Err()
+		}}
 	projection, err := s.openSnajpagentRecoveryHistory(ctx, seat, acceptInterval)
 	if err != nil {
 		return target, err
@@ -2996,14 +3026,7 @@ func (s *Server) resolveSnajpagentProtectedHistory(ctx context.Context, slug, re
 	if projection != nil {
 		id := backend.Identity{BackendID: string(ref.Backend), ScopeKey: grant.scope, ConversationID: ref.NativeID,
 			Directory: custody.Spec.Worker.WorkingDirectory, Generation: audience.handle.Generation}
-		page, err := s.bindSnajpagentRecoveryHistory(ctx, seat, grant, projection, id, transport, readStep, selector,
-			func(ctx context.Context) error {
-				current, err := lead.reopen(ctx, scope)
-				if err != nil || !reflect.DeepEqual(current, custody) {
-					return sessionlaunch.ErrHeld
-				}
-				return ctx.Err()
-			})
+		page, err := s.bindSnajpagentRecoveryHistory(ctx, seat, grant, projection, id, transport, readStep, selector, seat.check)
 		if err != nil {
 			if projection.Close != nil {
 				projection.Close()

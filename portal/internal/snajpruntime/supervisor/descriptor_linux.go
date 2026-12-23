@@ -83,6 +83,15 @@ func (l Launch) validate() error {
 	return nil
 }
 
+// ReadDescriptor opens the exact verified host credential snapshot. This
+// gives the installed Team installer the same descriptor as Run.
+func (l Launch) ReadDescriptor() (Descriptor, error) {
+	if err := l.validate(); err != nil {
+		return Descriptor{}, err
+	}
+	return l.readDescriptor()
+}
+
 func (l Launch) readDescriptor() (Descriptor, error) {
 	file, err := os.OpenFile(l.LaunchRequest, os.O_RDONLY|syscall.O_NOFOLLOW|syscall.O_NONBLOCK, 0)
 	if err != nil {

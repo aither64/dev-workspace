@@ -6,6 +6,7 @@ import (
 	"context"
 	"errors"
 	"path/filepath"
+	"reflect"
 
 	"github.com/aither64/dev-workspace/portal/internal/inputdelivery"
 	"github.com/aither64/dev-workspace/portal/internal/session"
@@ -50,11 +51,22 @@ func matchesSnajpagentRoomLanding(lead *snajpagentHistoryLead, roster teamruntim
 		leadOwner.Instance != owner.Owner.InstanceID || leadOwner.WorkerSHA256 != inputdelivery.Digest(owner.Worker) {
 		return false
 	}
+	if lead.recovered && len(owner.Members) != len(roster.Members) {
+		return false
+	}
 	for i, member := range roster.Members {
 		peer := room.Owners[i+1]
-		if peer.Address != member.Selection.Address ||
-			peer.Session != member.Ready.SessionID || peer.Instance != member.Ready.InstanceID ||
-			!messageDigestPattern.MatchString(peer.WorkerSHA256) {
+		if peer.Address != member.Selection.Address || peer.Session != member.Ready.SessionID {
+			return false
+		}
+		if lead.recovered {
+			current := owner.Members[i]
+			if current.Worker.Member != peer.Address || current.Worker.AddID != member.AddID ||
+				current.Worker.MemberIncarnation != member.Incarnation || current.Ready.Owner.SessionID != peer.Session ||
+				current.Ready.Owner.InstanceID != peer.Instance || inputdelivery.Digest(current.Worker) != peer.WorkerSHA256 {
+				return false
+			}
+		} else if peer.Instance != member.Ready.InstanceID || !messageDigestPattern.MatchString(peer.WorkerSHA256) {
 			return false
 		}
 	}
@@ -145,6 +157,42 @@ func newSnajpagentRoomLandingServices(
 			}, nil
 		},
 	}
+}
+
+// The lead already holds ordinary transition, runtime and Team reads. Select
+// the private epoch only after completed retained custody passed the verifier.
+func (s *Server) openSnajpagentRecoveredRoomLanding(ctx context.Context, lead *snajpagentHistoryLead) (*snajpagentRoomLandingServices, error) {
+	installed := s.config.SnajpagentNew
+	if !lead.recovered || !lead.teamHeld || lead.team == nil || installed == nil || installed.OpenRecoveryHistory == nil ||
+		installed.OpenRecoveryIntervalReader == nil || installed.RecoveryWriterBoundaries == nil || installed.RecoveredAttachCLI == "" {
+		return nil, teamruntime.ErrSnajpagentTeamHeld
+	}
+	scope := lead.audience.receipt
+	load := newSnajpagentRoomLandingServices(func(ctx context.Context, binding session.BackendBinding) (bool, error) {
+		if !reflect.DeepEqual(lead.binding, binding) {
+			return false, teamruntime.ErrSnajpagentTeamHeld
+		}
+		return CheckSnajpagentRoomRecoveryPackage(ctx, lead.custody.Spec.Descriptor.AppStorePath, func(ctx context.Context) error {
+			current, err := lead.reopen(ctx, scope)
+			if err != nil || !reflect.DeepEqual(current, lead.custody) {
+				return teamruntime.ErrSnajpagentTeamHeld
+			}
+			app := current.Spec.Descriptor.AppStorePath
+			if reader, err := installed.OpenRecoveryIntervalReader(ctx, app, filepath.Join(app, "bin", "snajpagent")); err != nil || reader == "" {
+				return teamruntime.ErrSnajpagentTeamHeld
+			}
+			return ctx.Err()
+		})
+	}, s.proveSnajpagentRoomLanding)
+	store, err := teamruntime.NewStore(scope.UserStateRoot, scope.Workspace)
+	if err != nil {
+		return nil, err
+	}
+	lead.roomRoster, err = load.load(ctx, store, lead.binding)
+	if err != nil || lead.roomRoster == nil {
+		return nil, errors.Join(err, teamruntime.ErrSnajpagentTeamHeld)
+	}
+	return load, nil
 }
 
 // Use the existing full status exchange and exact passive Room read. The

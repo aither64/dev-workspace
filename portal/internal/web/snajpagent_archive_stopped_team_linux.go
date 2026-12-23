@@ -120,7 +120,7 @@ func proveSnajpagentCohortDrain(ctx context.Context, options SnajpagentArchivePr
 			return sessionlaunch.ErrHeld
 		}
 	}
-	controller := sessionlaunch.Controller{Bindings: bindings}
+	controller := snajpagentCommandContinuity(scope, facts.ReceiptSHA256, check, installed.CheckReleasedRecovery)
 	lead, err := controller.OpenOriginalTeamLead(ctx, facts.Creation, binding,
 		func(ctx context.Context, _ sessionlaunch.CreationRef) error { _, err := admit(ctx, scope); return err },
 		func(ctx context.Context, original, current session.BackendBinding) error {
@@ -128,7 +128,7 @@ func proveSnajpagentCohortDrain(ctx context.Context, options SnajpagentArchivePr
 			return team.verify(ctx, original, current)
 		})
 	if err == nil {
-		lead, err = openSnajpagentArchivedPredecessor(ctx, scope, lead, record)
+		lead, err = controller.ArchivedLead(ctx, lead, record.resumeArchive())
 	}
 	sequence, operation, originErr := lead.Origin()
 	phase := sessionlaunch.InputProved
@@ -162,7 +162,7 @@ func proveSnajpagentCohortDrain(ctx context.Context, options SnajpagentArchivePr
 	if options.Operation == "revive" {
 		files = &snajpagentArchiveFiles{storeVersion: installed.deliveryStoreVersion()}
 	}
-	if err := checkSnajpagentArchiveCohortAttempts(ctx, scope, lead, team, record, check, files); err != nil {
+	if err := checkSnajpagentArchiveCohortAttempts(ctx, scope, lead, team, record, check, files, installed.CheckReleasedRecovery, installed.RecoveryWriterBoundaries); err != nil {
 		return err
 	}
 	host, err := hostcontroller.New(installed.HostStateRoot, installed.HostHelper)
@@ -189,7 +189,9 @@ func proveSnajpagentCohortDrain(ctx context.Context, options SnajpagentArchivePr
 		return err
 	}
 
-	continuity, err := loadSnajpagentLeadWriterContinuity(ctx, scope, lead, &record)
+	archive := record.resumeArchive()
+	boundaries := snajpagentCommandBoundaries(installed.RecoveryWriterBoundaries, scope, sample.ReceiptSHA256, check)
+	continuity, err := readSnajpagentCommandWriterIssuers(ctx, &controller, lead, &archive, boundaries)
 	if err != nil {
 		return err
 	}
@@ -209,7 +211,11 @@ func proveSnajpagentCohortDrain(ctx context.Context, options SnajpagentArchivePr
 		readErr := func() error {
 			for i, m := range record.Cohort.Members {
 				address := m.Worker.Worker.Member
-				writers, err := readSnajpagentMemberContinuity(ctx, scope, lead, roster, store, address, &record, receipt.Request.WholeFork)
+				member := roster.Members[i]
+				if member.Selection.Address != address || member.Incarnation != m.Worker.Worker.MemberIncarnation {
+					return sessionlaunch.ErrHeld
+				}
+				_, _, writers, err := readSnajpagentCommandMember(ctx, &controller, store, roster, lead, member, &archive, receipt.Request.WholeFork, boundaries)
 				if err != nil {
 					return err
 				}
@@ -398,11 +404,13 @@ func verifySnajpagentCohortDirectories(instance string, members []string) error 
 
 func checkSnajpagentArchiveCohortAttempts(ctx context.Context, scope SnajpagentReceiptScope, lead sessionlaunch.LeadCustody,
 	team *snajpagentArchiveTeamRead, record SnajpagentArchiveRecord, check func(context.Context) error, files *snajpagentArchiveFiles,
+	recovery SnajpagentReleasedRecoveryCheck, provider SnajpagentRecoveryWriterBoundaries,
 ) (result error) {
 	sample := record.LeadCut()
-	controller := snajpagentContinuityReadController(scope)
+	controller := snajpagentCommandContinuity(scope, sample.ReceiptSHA256, check, recovery)
 	archive := record.resumeArchive()
-	continuity, err := controller.ReadWriterContinuity(ctx, lead, &archive)
+	boundaries := snajpagentCommandBoundaries(provider, scope, sample.ReceiptSHA256, check)
+	continuity, err := readSnajpagentCommandWriterIssuers(ctx, &controller, lead, &archive, boundaries)
 	if err != nil {
 		return err
 	}
@@ -435,10 +443,11 @@ func checkSnajpagentArchiveCohortAttempts(ctx context.Context, scope SnajpagentR
 		return err
 	}
 	return checkArchiveTeamAttemptCut(ctx, store, team.roster, caller, record, &archiveTeamContinuity{
-		controller: &controller, lead: lead, proof: continuity, fork: fork})
+		controller: &controller, lead: lead, proof: continuity, fork: fork, boundaries: boundaries})
 }
 
 type archiveTeamContinuity struct {
+	boundaries sessionlaunch.ReadRecoveryWriterBoundaries
 	controller *sessionlaunch.Controller
 	lead       sessionlaunch.LeadCustody
 	proof      sessionlaunch.WriterContinuity
@@ -473,12 +482,7 @@ func checkArchiveTeamAttemptCut(ctx context.Context, store *inputdelivery.Manage
 		ready := original
 		var proof sessionlaunch.WriterContinuity
 		if source != nil {
-			ready, err = teamruntime.CurrentSnajpagentReadyMember(ctx, store, roster.Scope(), m, source.lead)
-			if err != nil {
-				return err
-			}
-			proof, err = resolveSnajpagentRetainedMemberContinuity(ctx, source.controller, store, source.lead,
-				m, original, ready, &from, source.fork)
+			_, ready, proof, err = readSnajpagentCommandMember(ctx, source.controller, store, roster, source.lead, m, &from, source.fork, source.boundaries)
 			if err != nil {
 				return err
 			}

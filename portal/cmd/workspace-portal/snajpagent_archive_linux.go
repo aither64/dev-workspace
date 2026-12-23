@@ -305,7 +305,11 @@ func openSnajpagentArchiveCommand(options snajpagentArchiveOptions) (*snajpagent
 		cancel()
 		return fail()
 	}
-	app, err := resolveSnajpagentLifecyclePackage(ctx, selection, serve, authority, options.slug, check)
+	archivedFrom := options.archivedFrom
+	if options.kind == "revive" {
+		archivedFrom = options.operation
+	}
+	app, err := resolveSnajpagentLifecyclePackage(ctx, selection, serve, authority, options.slug, archivedFrom, check, services)
 	if err != nil {
 		cancel()
 		return fail()

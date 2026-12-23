@@ -212,10 +212,10 @@ func preflightSnajpagentArchiveCommand(ctx context.Context, options SnajpagentAr
 			return zero, err
 		}
 		defer release()
-		lead, err = OpenSnajpagentTeamLead(ctx, scope, binding, admit, func(ctx context.Context, original, current session.BackendBinding) error {
+		lead, err = openSnajpagentCommandTeamLead(ctx, scope, binding, admit, func(ctx context.Context, original, current session.BackendBinding) error {
 			teamRead.original = original
 			return teamRead.verify(ctx, original, current)
-		})
+		}, installed.CheckReleasedRecovery)
 	}
 	if err != nil {
 		return zero, sessionlaunch.ErrHeld
@@ -228,7 +228,7 @@ func preflightSnajpagentArchiveCommand(ctx context.Context, options SnajpagentAr
 		return zero, sessionlaunch.ErrHeld
 	}
 	if team != nil || options.CompletedResume != nil || options.ExpectedRecord != nil {
-		controller := snajpagentContinuityController(scope)
+		controller := snajpagentCommandContinuity(scope, facts.ReceiptSHA256, check, installed.CheckReleasedRecovery)
 		completed, err := controller.CompletedResume(ctx, lead)
 		if err != nil {
 			return zero, err
@@ -284,6 +284,7 @@ func preflightSnajpagentArchiveCommand(ctx context.Context, options SnajpagentAr
 		archiveLifetime: ctx, readLifetime: ctx, communicationExpected: options.CommunicationExpected,
 		requireCommunicationExpired: options.DrainSample != nil, team: teamRead}
 	services := snajpagentArchiveServices{host: host, hostRoot: installed.HostStateRoot, gateway: options.GatewayProvider,
+		recovery: installed.CheckReleasedRecovery, boundaries: installed.RecoveryWriterBoundaries,
 		authDirectory: installed.AuthDirectory, storeVersion: installed.deliveryStoreVersion(), turns: installed.ManagedSessionV1}
 	var teamCheck func(context.Context) error
 	if team != nil {
@@ -661,6 +662,9 @@ func proveSnajpagentStoppedProtectedPage(ctx context.Context, ref agentbackend.C
 	writers sessionlaunch.WriterContinuity, sequence uint64, operation string, fork *history.ForkPageOrigin, check func(context.Context) error,
 	memberInputs ...*history.MemberDirectInputs,
 ) error {
+	if snajpagentHasRecoveryIssuerBoundary(writers) {
+		return sessionlaunch.ErrHeld
+	}
 	var continuity *history.ProtectedContinuity
 	var err error
 	policy := "protected-pairs-v1"

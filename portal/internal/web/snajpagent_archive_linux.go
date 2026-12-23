@@ -80,6 +80,8 @@ type snajpagentArchiveHost interface {
 }
 
 type snajpagentArchiveServices struct {
+	boundaries        SnajpagentRecoveryWriterBoundaries
+	recovery          SnajpagentReleasedRecoveryCheck
 	host              snajpagentArchiveHost
 	running           *hostcontroller.HostObservation // Only within one passive Full sample.
 	hostRoot, gateway string
@@ -248,7 +250,12 @@ func (s *Server) preflightSnajpagentArchive(ctx context.Context, request session
 	if access.team != nil {
 		issued.Binding = access.team.original
 	}
-	continuity, err := loadSnajpagentLeadWriterContinuity(ctx, scope, lead, nil)
+	recheck := func(ctx context.Context) error {
+		return recheckSnajpagentReceiptAdmission(ctx, scope, admit, proof)
+	}
+	controller := snajpagentCommandContinuity(scope, retained.facts.ReceiptSHA256, recheck, services.recovery)
+	boundaries := snajpagentCommandBoundaries(services.boundaries, scope, retained.facts.ReceiptSHA256, recheck)
+	continuity, err := readSnajpagentCommandWriterIssuers(ctx, &controller, lead, nil, boundaries)
 	if err != nil {
 		return sample, err
 	}
@@ -267,9 +274,6 @@ func (s *Server) preflightSnajpagentArchive(ctx context.Context, request session
 	}
 	if err != nil {
 		return sample, sessionlaunch.ErrHeld
-	}
-	recheck := func(ctx context.Context) error {
-		return recheckSnajpagentReceiptAdmission(ctx, scope, admit, proof)
 	}
 	model := providerconfig.Model{ID: retained.receipt.Request.Model, Effort: retained.receipt.Request.Effort}
 	files := snajpagentArchiveFiles{epoch: proof.DeletionHistorySHA256}
@@ -416,15 +420,23 @@ func (s *Server) openSnajpagentArchiveLead(ctx context.Context, scope Snajpagent
 	if access.team == nil {
 		lead, err = OpenSnajpagentReadyLead(ctx, scope, binding, frozen)
 	} else {
-		lead, err = OpenSnajpagentTeamLead(ctx, scope, binding, frozen, access.team.verify)
+		lead, err = openSnajpagentCommandTeamLead(ctx, scope, binding, frozen, access.team.verify, services.recovery)
 	}
 	if err != nil || lead.Spec.Worker.ManagedNewV1 == "" ||
 		!matchesWholeForkBinding(input.WholeFork, lead.Binding, true) ||
-		s.requireSnajpagentWriter(ctx, lead.Spec.Descriptor.AppStorePath) != nil || lead.Spec.WorkspaceUID == 0 ||
+		lead.Spec.WorkspaceUID == 0 ||
 		lead.Spec.WorkspaceUID != uint32(os.Geteuid()) ||
 		lead.Spec.InstanceDirectory != filepath.Join(services.hostRoot, "instances", lead.Spec.Descriptor.InstanceID) ||
 		lead.Spec.Worker.WorkingDirectory != filepath.Join(scope.Workspace, "work", scope.Slug) {
 		return zero, noReceipt, sessionlaunch.ErrHeld
+	}
+	app := lead.Spec.Descriptor.AppStorePath
+	if err := s.requireSnajpagentWriter(ctx, app); err != nil {
+		packages, err := ReadSnajpagentRecoveryPackages(ctx, scope, lead, nil, frozen, services.recovery)
+		if err != nil || len(packages.Recovery) == 0 || packages.CurrentApp != app ||
+			s.requireSnajpagentRecoveryCommandWriter(ctx, app) != nil {
+			return zero, noReceipt, sessionlaunch.ErrHeld
+		}
 	}
 	target, err := (sessionlifecycle.Retained{Binding: lead.Binding, Descriptor: lead.Spec.Descriptor,
 		Invocation: lead.Running.InvocationRef}).Target()
@@ -769,6 +781,11 @@ func verifySnajpagentArchiveWriterIdle(ctx context.Context, services snajpagentA
 		services.open = openSnajpagentProtectedSource
 	}
 	if services.detached(ctx, dotdir, executable, writer.owner) != nil || check(ctx) != nil {
+		return zero, sessionlaunch.ErrHeld
+	}
+	// This reader still requires full protected coverage. The command issuer
+	// interval cannot establish it across a context recovery boundary.
+	if snajpagentHasRecoveryIssuerBoundary(writer.continuity) {
 		return zero, sessionlaunch.ErrHeld
 	}
 	var continuity *history.ProtectedContinuity

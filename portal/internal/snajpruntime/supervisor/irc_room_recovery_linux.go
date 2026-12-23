@@ -179,12 +179,28 @@ func retryIRCRoomRecovery(ctx context.Context, wake <-chan struct{}, step func()
 	}
 }
 
-func (s *workerServer) activateInitialIRCRoomEpoch(ctx context.Context, request IRCWireRequest, grant IRCRoomGrant, authority IRCRoomAuthority) (*ircRoom, error) {
+func (s *workerServer) activateInitialIRCRoomEpoch(ctx context.Context, request IRCWireRequest, grant IRCRoomGrant,
+	authority IRCRoomAuthority, heldInitial func(context.Context, func(IRCRoomGrant) error) error,
+) (*ircRoom, error) {
 	room := s.newIRCRoom(request, grant)
 	s.ircRoom = room
 	if !s.watchIRCRoom(ctx, room, request, authority) {
 		go s.recoverCutIRCRoom(room, request, authority)
 		return room, ErrIdentity
+	}
+	if heldInitial != nil {
+		// The held callback has the current request peer and cannot be
+		// used by the watch, a later epoch, or the ordinary retry task.
+		guard := s.guardIRCRoomRecovery(room, false, heldInitial)
+		admit := func(ctx context.Context, issue func() error) error {
+			return guard(ctx, func() error {
+				if err := checkRecoveryRequestConnection(ctx); err != nil {
+					return err
+				}
+				return issue()
+			})
+		}
+		return room, s.restoreIRCRoomEpochAdmitted(ctx, room, authority, admit, false)
 	}
 	// A replacement can still borrow the synchronous caller's authority.
 	// Do not introduce cooperative yields in that first activation.
@@ -238,8 +254,16 @@ func (r *ircRoom) recoveryEpoch() IRCRoomRecoveryEpoch {
 }
 
 func (s *workerServer) admitIRCRoomRecovery(room *ircRoom, authority IRCRoomAuthority, closing bool) admitIRCEffect {
+	return s.guardIRCRoomRecovery(room, closing, func(ctx context.Context, issue func(IRCRoomGrant) error) error {
+		return authority.Recovery.Admit(ctx, s.scope.Host, room.recoveryEpoch(), closing, issue)
+	})
+}
+
+func (s *workerServer) guardIRCRoomRecovery(room *ircRoom, closing bool,
+	admit func(context.Context, func(IRCRoomGrant) error) error,
+) admitIRCEffect {
 	return func(ctx context.Context, issue func() error) error {
-		return authority.Recovery.Admit(ctx, s.scope.Host, room.recoveryEpoch(), closing, func(current IRCRoomGrant) error {
+		return admit(ctx, func(current IRCRoomGrant) error {
 			if s.ircRoom != room || !room.matches(current) || current.RecoveryEpoch != room.grant.RecoveryEpoch ||
 				!s.roomRecoveryWritersLive(current) || closing && room.live() {
 				return ErrIdentity
@@ -265,7 +289,12 @@ func (s *workerServer) roomRecoveryWritersLive(grant IRCRoomGrant) bool {
 }
 
 func (s *workerServer) restoreIRCRoomEpoch(ctx context.Context, room *ircRoom, authority IRCRoomAuthority, yieldBetweenUnits bool) error {
-	admit := s.admitIRCRoomRecovery(room, authority, false)
+	return s.restoreIRCRoomEpochAdmitted(ctx, room, authority, s.admitIRCRoomRecovery(room, authority, false), yieldBetweenUnits)
+}
+
+func (s *workerServer) restoreIRCRoomEpochAdmitted(ctx context.Context, room *ircRoom, authority IRCRoomAuthority,
+	admit admitIRCEffect, yieldBetweenUnits bool,
+) error {
 	err := authority.recoveryNative.rejoin(ctx, room, admit, yieldBetweenUnits)
 	if err == nil {
 		err = issueIRCEffect(ctx, admit, func() error {

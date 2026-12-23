@@ -148,11 +148,37 @@ func admitSnajpagentRecoveryWorker(ctx context.Context, config SnajpagentTeamCon
 func trySnajpagentRecoveryRoom(ctx context.Context, config SnajpagentTeamConfig, host supervisor.Observation,
 	wire supervisor.IRCWireRequest, issue func(supervisor.IRCRoomGrant) error,
 ) (bool, error) {
-	proof, found, err := openSnajpagentRecoverySupervisor(ctx, config, host, false)
+	return admitSnajpagentRecoveryRoom(ctx, config, host, wire, nil, issue)
+}
+
+type snajpagentHeldRoomBorrower struct {
+	link     sessionlaunch.ManagedRecoveryResumeLink
+	borrower SnajpagentRecoveryBorrower
+	driver   supervisor.RecoveryDriver
+}
+
+func admitSnajpagentRecoveryRoom(ctx context.Context, config SnajpagentTeamConfig, host supervisor.Observation,
+	wire supervisor.IRCWireRequest, initial *snajpagentHeldRoomBorrower, issue func(supervisor.IRCRoomGrant) error,
+) (bool, error) {
+	proof, found, err := openSnajpagentRecoverySupervisor(ctx, config, host, initial != nil)
 	if err != nil || !found {
 		return found, err
 	}
 	defer proof.Close()
+	if wire.Version != 2 || wire.Operation != supervisor.IRCRoomAttach && wire.Operation != supervisor.IRCRoomRun &&
+		wire.Operation != supervisor.IRCRoomStatus {
+		return true, sessionlaunch.ErrHeld
+	}
+	if initial != nil {
+		driver, err := supervisor.RecoveryRequestDriver(ctx)
+		if err != nil || *initial != (snajpagentHeldRoomBorrower{proof.Link, proof.Borrower, driver}) ||
+			wire.Operation != supervisor.IRCRoomAttach || config.CheckRoomRecoveryPackage == nil {
+			return true, sessionlaunch.ErrHeld
+		}
+		if selected, err := config.CheckRoomRecoveryPackage(ctx, config.PackageRoot); err != nil || !selected {
+			return true, errors.Join(err, sessionlaunch.ErrHeld)
+		}
+	}
 	members := len(proof.Source.Cut.Members)
 	if proof.Grant == nil || proof.Progress.Phase != sessionlaunch.Ready || wire.Host != host.WorkerHost() ||
 		issue == nil || proof.Roster.RoomIRC == nil || len(proof.Grant.Owners) != members+1 ||
@@ -178,16 +204,45 @@ func trySnajpagentRecoveryRoom(ctx context.Context, config SnajpagentTeamConfig,
 			return true, sessionlaunch.ErrHeld
 		}
 	}
-	room, err := newSnajpagentIRCRoom(proof.Roster, host, *proof.Grant)
-	if err != nil || !reflect.DeepEqual(room, *proof.Roster.RoomIRC) || !matchesSnajpagentColdRoomWire(room, wire) {
+	store, err := teamruntime.NewStore(config.Scope.UserStateRoot, config.Scope.Workspace)
+	if err != nil {
+		return true, err
+	}
+	grant := *proof.Grant
+	aware, err := store.LoadSnajpagentRoomRecovery(proof.Roster.Slug)
+	if err != nil || aware.RoomIRC == nil || aware.RoomIRC.Recovery == nil ||
+		!matchesSnajpagentColdRoomWire(*aware.RoomIRC, wire) || !bindSnajpagentRoomEpoch(aware, host, &grant) {
 		return true, sessionlaunch.ErrHeld
 	}
-	if wire.Operation == supervisor.IRCRoomRun && proof.Progress.Request.Spec.Worker.NativeDirect &&
+	if initial != nil && grant.RecoveryEpoch != 1 {
+		return true, sessionlaunch.ErrHeld
+	}
+	// Epoch-one Attach issues the native RUNs and releases the latch. Apply
+	// the RUN policy to each effect of that request under the fresh guard.
+	if (wire.Operation == supervisor.IRCRoomRun || initial != nil) && proof.Progress.Request.Spec.Worker.NativeDirect &&
 		(config.CheckDirectProviderMenu == nil || config.CheckDirectProviderMenu(ctx) != nil) {
 		return true, sessionlaunch.ErrHeld
+	}
+	if wire.Operation == supervisor.IRCRoomAttach || wire.Operation == supervisor.IRCRoomRun {
+		if err := checkSnajpagentRecoveryGoalBeforeRoom(ctx, config, proof); err != nil {
+			return true, err
+		}
 	}
 	if err := proof.Check(ctx); err != nil {
 		return true, err
 	}
-	return true, issue(*proof.Grant)
+	if initial == nil && wire.Operation == supervisor.IRCRoomAttach && grant.RecoveryEpoch == 1 {
+		driver, err := supervisor.RecoveryRequestDriver(ctx)
+		if err != nil {
+			return true, err
+		}
+		bound := snajpagentHeldRoomBorrower{proof.Link, proof.Borrower, driver}
+		grant.HeldInitialAdmit = func(ctx context.Context, issue func(supervisor.IRCRoomGrant) error) error {
+			// The outer Team guard has closed. Keep only the original
+			// identity and require a new checked guard through this issue.
+			_, err := admitSnajpagentRecoveryRoom(ctx, config, host, wire, &bound, issue)
+			return err
+		}
+	}
+	return true, issue(grant)
 }

@@ -18,6 +18,8 @@ import (
 // snajpagentColdAdmission reopens the exact active creation receipt.
 // A partial successor cannot replace the original custody used to locate it.
 type snajpagentColdAdmission struct {
+	boundaries     sessionlaunch.ReadRecoveryWriterBoundaries
+	recovery       SnajpagentReleasedRecoveryCheck
 	scope          SnajpagentReceiptScope
 	receipt        snajpagentCreationReceipt
 	proof          SnajpagentReceiptAdmission
@@ -40,11 +42,26 @@ func snajpagentColdReceiptSupported(receipt snajpagentCreationReceipt) bool {
 }
 
 func (a *snajpagentColdAdmission) openLead(ctx context.Context, binding session.BackendBinding, original bool) (sessionlaunch.LeadCustody, error) {
-	return openSnajpagentLeadCustody(ctx, a.scope, binding, a.admit, original, a.verifyTeam, snajpagentColdReceiptSupported)
+	lead, _, err := openSnajpagentLeadCustodyWithResume(ctx, a.scope, binding, a.admit, original, a.verifyTeam,
+		snajpagentColdReceiptSupported, snajpagentForkPeerStartup{}, a.recovery)
+	return lead, err
 }
 
 func openSnajpagentColdAdmission(ctx context.Context, scope SnajpagentReceiptScope,
 	check func(context.Context) error,
+) (*snajpagentColdAdmission, error) {
+	return openSnajpagentColdCommandAdmission(ctx, scope, check, nil)
+}
+
+func openSnajpagentColdCommandAdmission(ctx context.Context, scope SnajpagentReceiptScope,
+	check func(context.Context) error, recovery SnajpagentReleasedRecoveryCheck,
+) (*snajpagentColdAdmission, error) {
+	return openSnajpagentRetainedFullAdmission(ctx, scope, check, nil, recovery)
+}
+
+func openSnajpagentRetainedFullAdmission(ctx context.Context, scope SnajpagentReceiptScope,
+	check func(context.Context) error, admitRoom func(saved, current *teamruntime.SnajpagentIRCRoom) bool,
+	recovery SnajpagentReleasedRecoveryCheck,
 ) (*snajpagentColdAdmission, error) {
 	if check == nil || check(ctx) != nil {
 		return nil, sessionlaunch.ErrHeld
@@ -53,7 +70,7 @@ func openSnajpagentColdAdmission(ctx context.Context, scope SnajpagentReceiptSco
 	if err != nil || !snajpagentColdReceiptSupported(receipt) {
 		return nil, sessionlaunch.ErrHeld
 	}
-	a := &snajpagentColdAdmission{scope: scope, receipt: receipt, controller: snajpagentContinuityController(scope),
+	a := &snajpagentColdAdmission{scope: scope, receipt: receipt, recovery: recovery, controller: snajpagentContinuityController(scope),
 		proof: SnajpagentReceiptAdmission{DeletionHistorySHA256: receipt.DeletionHistorySHA256,
 			ExpectedReceiptID: receipt.ReceiptID, ExpectedReceiptSHA256: planDigest(string(raw))}}
 	operations, err := newLifecycleOperationStore(scope.Workspace, scope.UserStateRoot)
@@ -127,7 +144,16 @@ func openSnajpagentColdAdmission(ctx context.Context, scope SnajpagentReceiptSco
 		}
 		currentRoster, err := a.teams.LoadSnajpagent(scope.Slug)
 		if a.roster != nil {
-			if err != nil || !reflect.DeepEqual(*a.roster, currentRoster) {
+			if err != nil {
+				return sessionlaunch.ErrHeld
+			}
+			if admitRoom != nil {
+				if !admitRoom(a.roster.RoomIRC, currentRoster.RoomIRC) {
+					return sessionlaunch.ErrHeld
+				}
+				currentRoster.RoomIRC = a.roster.RoomIRC
+			}
+			if !reflect.DeepEqual(*a.roster, currentRoster) {
 				return sessionlaunch.ErrHeld
 			}
 		} else if !errors.Is(err, os.ErrNotExist) {
@@ -135,6 +161,7 @@ func openSnajpagentColdAdmission(ctx context.Context, scope SnajpagentReceiptSco
 		}
 		return ctx.Err()
 	}
+	bindSnajpagentReleasedRecovery(&a.controller, scope, a.proof.ExpectedReceiptSHA256, a.check, recovery)
 	a.admit = func(ctx context.Context, selected SnajpagentReceiptScope) (SnajpagentReceiptAdmission, error) {
 		if selected != scope || a.check(ctx) != nil {
 			return SnajpagentReceiptAdmission{}, sessionlaunch.ErrHeld

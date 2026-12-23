@@ -9,6 +9,7 @@ import (
 	"io"
 	"os"
 	"slices"
+	"strings"
 
 	"github.com/aither64/dev-workspace/portal/internal/snajpruntime/hostcontroller"
 	"github.com/aither64/dev-workspace/portal/internal/snajpruntime/sessionlaunch"
@@ -221,6 +222,18 @@ func (want snajpagentOutgoingRecoveryEvidence) matchesIssue(record snajpagentSto
 		intent.TargetSHA256 != record.TargetSHA256 || intent.BackupSHA256 != record.PreservationSHA256 ||
 		!slices.Equal(intent.Seats, addresses) {
 		return false
+	}
+	// The stock producer uses these two literal keys. The struct decoder
+	// otherwise accepts case aliases, even beside an exact spelling.
+	var fields map[string]json.RawMessage
+	if json.Unmarshal(raw, &fields) != nil {
+		return false
+	}
+	for key := range fields {
+		if key != "planSHA256" && strings.EqualFold(key, "planSHA256") ||
+			key != "adapterSHA256" && strings.EqualFold(key, "adapterSHA256") {
+			return false
+		}
 	}
 	if want.StockPlanSHA256 == "" && want.StockAdapterSHA256 == "" {
 		if intent.PlanSHA256 != nil || intent.AdapterSHA256 != nil {

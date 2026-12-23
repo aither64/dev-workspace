@@ -40,6 +40,8 @@ type SnajpagentRecoveryHistorySeat struct {
 	Lead         sessionlaunch.LeadCustody
 	Conversation agentbackend.ConversationRef
 	Ready        *teamruntime.SnajpagentReadyMember
+	recovered    bool
+	check        func(context.Context) error
 }
 
 // SnajpagentRecoveryHistoryProjection is returned only after completed cohort
@@ -63,6 +65,9 @@ func (s *Server) openSnajpagentRecoveryHistory(ctx context.Context, seat Snajpag
 	installed := s.config.SnajpagentNew
 	var projection *SnajpagentRecoveryHistoryProjection
 	var err error
+	if seat.recovered && (!accept || installed == nil || installed.OpenRecoveryHistory == nil || installed.OpenRecoveryIntervalReader == nil) {
+		return nil, sessionlaunch.ErrHeld
+	}
 	if installed != nil && installed.OpenRecoveryHistory != nil {
 		projection, err = installed.OpenRecoveryHistory(ctx, seat)
 	}

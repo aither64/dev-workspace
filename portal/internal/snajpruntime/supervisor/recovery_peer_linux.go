@@ -26,6 +26,31 @@ type RecoveryDriver struct {
 	Boot  string `json:"boot"`
 }
 
+// checkRecoveryRequestConnection samples the reply channel of the accepted
+// request. The caller normally closes its write half after its request frame.
+func checkRecoveryRequestConnection(ctx context.Context) error {
+	bound, ok := ctx.Value(recoveryRequestPeerKey{}).(recoveryRequestPeer)
+	if !ok || ctx.Err() != nil {
+		return ErrIdentity
+	}
+	raw, err := bound.conn.SyscallConn()
+	if err != nil {
+		return ErrIdentity
+	}
+	var open bool
+	err = raw.Control(func(fd uintptr) {
+		// Linux reports HUP, ERR and NVAL even without requested events.
+		// Ignore read readiness and RDHUP, which are normal after EOF.
+		fds := []unix.PollFd{{Fd: int32(fd)}}
+		_, err := pollWriterFDs(fds, unix.Poll)
+		open = err == nil && fds[0].Revents == 0
+	})
+	if err != nil || !open {
+		return ErrIdentity
+	}
+	return ctx.Err()
+}
+
 // RecoveryRequestDriver projects the kernel peer from the current supervisor
 // request. The independent holder verifies this birth against its live pidfd.
 func RecoveryRequestDriver(ctx context.Context) (RecoveryDriver, error) {

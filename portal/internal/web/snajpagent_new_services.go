@@ -8,6 +8,7 @@ import (
 	"github.com/aither64/dev-workspace/portal/internal/session"
 	"github.com/aither64/dev-workspace/portal/internal/snajpruntime/history"
 	"github.com/aither64/dev-workspace/portal/internal/snajpruntime/providerconfig"
+	"github.com/aither64/dev-workspace/portal/internal/snajpruntime/sessionlaunch"
 	"github.com/aither64/dev-workspace/portal/internal/snajpruntime/sessionview"
 	"github.com/aither64/dev-workspace/portal/internal/userstate"
 )
@@ -42,10 +43,18 @@ const (
 )
 
 // SnajpagentNewServices is supplied only by trusted installed portal startup.
+// SnajpagentRecoveryWriterBoundaries binds the terminal issuer proof to an
+// already admitted receipt. It grants no transcript coverage.
+type SnajpagentRecoveryWriterBoundaries func(SnajpagentReceiptScope, string) sessionlaunch.ReadRecoveryWriterBoundaries
+
 // CheckAuthority reopens the root-managed declaration and checks the selected
 // package. The creation owner independently checks registration and generation
 // with its transition and destination locks held.
 type SnajpagentNewServices struct {
+	RecoveryWriterBoundaries SnajpagentRecoveryWriterBoundaries
+	// CheckRecoveryCommandPackage is for retained commands after exact
+	// custody and terminal handback have been established.
+	CheckRecoveryCommandPackage func(context.Context, string) error
 	// Qualified selected viewer for managed Full lead reports.
 	CheckReportServing func() error
 	// DurableSend requires a serving package and lifecycle paths that
@@ -110,6 +119,9 @@ type SnajpagentNewServices struct {
 	SavedNWriter *SnajpagentPairedWriter
 	// A display successor can supply an attach client for its admitted B pair.
 	AttachCLI string
+	// RecoveredAttachCLI is the checked viewer's public command for a
+	// retained, released recovery target.
+	RecoveredAttachCLI string
 	// PairedLifecycleCLI runs managed lifecycle commands with the selected
 	// serving helper while A's profile and B's writer remain selected.
 	PairedLifecycleCLI string

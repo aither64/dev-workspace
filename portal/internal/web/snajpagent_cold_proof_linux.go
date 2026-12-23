@@ -144,7 +144,7 @@ func (s *Server) proveSnajpagentColdPlan(ctx context.Context, a *snajpagentColdA
 	if err != nil {
 		return nil, err
 	}
-	writers, err := a.controller.ReadWriterContinuity(ctx, prior, nil)
+	writers, err := readSnajpagentCommandWriterIssuers(ctx, &a.controller, prior, nil, a.boundaries)
 	if err != nil {
 		return nil, err
 	}
@@ -216,9 +216,8 @@ func (s *Server) proveSnajpagentColdMembers(ctx context.Context, a *snajpagentCo
 	}
 	for _, member := range roster.Members {
 		trace.stage = "peer_ready"
-		first, err := teamruntime.ReadSnajpagentReadyMember(ctx, store, roster.Scope(), member)
-		ready, readyErr := teamruntime.CurrentSnajpagentReadyMember(ctx, store, roster.Scope(), member, prior)
-		if err != nil || readyErr != nil || ready.Startup == nil || !ready.Startup.Valid() || check(ctx) != nil {
+		first, ready, writers, err := readSnajpagentCommandMember(ctx, &a.controller, store, roster, prior, member, nil, a.receipt.Request.WholeFork, a.boundaries)
+		if err != nil || ready.Startup == nil || !ready.Startup.Valid() || check(ctx) != nil {
 			return sessionlaunch.ErrHeld
 		}
 		trace.stage = "peer_launch"
@@ -228,11 +227,6 @@ func (s *Server) proveSnajpagentColdMembers(ctx context.Context, a *snajpagentCo
 			launch.Request.NativeTeamFallback != prior.Spec.Worker.NativeTeamFallback || launch.Request.NativeDirect != prior.Spec.Worker.NativeDirect ||
 			s.checkSnajpagentResumeMemberLaunch(ctx, a.scope, catalog, prior.Spec.Descriptor.AppStorePath, member, launch, a.receipt) != nil {
 			return sessionlaunch.ErrHeld
-		}
-		trace.stage = "peer_continuity"
-		writers, err := resolveSnajpagentRetainedMemberContinuity(ctx, &a.controller, store, prior, member, first, ready, nil, a.receipt.Request.WholeFork)
-		if err != nil {
-			return err
 		}
 		fork, err := retainedForkPageOrigin(a.receipt, member.Selection.Address)
 		if err != nil {
@@ -445,19 +439,11 @@ func readSnajpagentColdDirectMembers(ctx context.Context, a *snajpagentColdAdmis
 	}
 	grant := supervisor.IRCRoomGrant{Endpoint: snajpagentTeamIRCEndpoint(roster),
 		Owners: []supervisor.IRCRoomOwner{{Ref: lead.Worker, Owner: lead.Owner}}}
-	controller := snajpagentContinuityReadController(a.scope)
+	controller := a.controller
 	members := make(map[string]snajpagentColdDirectMember, len(roster.Members))
 	for i, member := range roster.Members {
-		first, err := teamruntime.ReadSnajpagentReadyMember(ctx, store, roster.Scope(), member)
-		if err != nil {
-			return nil, err
-		}
-		current, err := teamruntime.CurrentSnajpagentReadyMember(ctx, store, roster.Scope(), member, lead)
-		if err != nil {
-			return nil, err
-		}
-		writers, err := resolveSnajpagentRetainedMemberContinuity(ctx, &controller, store, lead, member, first, current,
-			from, a.receipt.Request.WholeFork)
+		_, current, writers, err := readSnajpagentCommandMember(ctx, &controller, store, roster, lead, member,
+			from, a.receipt.Request.WholeFork, a.boundaries)
 		if err != nil {
 			return nil, err
 		}
