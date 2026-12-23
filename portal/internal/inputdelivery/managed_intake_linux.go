@@ -309,6 +309,24 @@ func (s *ManagedStore) HasIntakeWork(ctx context.Context, session agentbackend.S
 	return pending, err
 }
 
+// HasRecipientIntakeWork passively checks one retained seat for outstanding
+// intake, including an unissued FIFO head. Older stores have no intake work.
+func (s *ManagedStore) HasRecipientIntakeWork(ctx context.Context, key ManagedIntakeKey) (bool, error) {
+	if !key.valid(s.workspace, false) {
+		return false, ErrInvalid
+	}
+	var pending bool
+	err := s.access(ctx, func(ctx context.Context) error {
+		available, err := s.intakeAvailable(ctx)
+		if err != nil || !available {
+			return err
+		}
+		pending, err = s.intakeHasHead(ctx, key)
+		return err
+	})
+	return pending, err
+}
+
 func validateManagedIntakeSchema(ctx context.Context, conn *sql.Conn) (bool, error) {
 	rows, err := conn.QueryContext(ctx, `SELECT name,type,tbl_name,sql FROM sqlite_master
 WHERE (tbl_name='managed_intake_v1' AND sql IS NOT NULL)
