@@ -368,6 +368,12 @@ func (c *Controller) resumeManaged(ctx context.Context, predecessor LeadCustody,
 	if err != nil {
 		return LeadCustody{}, err
 	}
+	// An existing issued recovery has a separate, observation-only entry.
+	// Opening an assistance socket does not authenticate a passive resume.
+	if request.Recovery != nil && issuedHost == nil && record.Resume != nil &&
+		record.Resume.Request.Recovery != nil && record.Resume.Phase == HostIssued {
+		return LeadCustody{}, ErrHeld
+	}
 	original := record.Spec
 	if err := c.admission(ctx, original); err != nil {
 		return LeadCustody{}, err

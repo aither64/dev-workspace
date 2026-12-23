@@ -9,6 +9,7 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/aither64/dev-workspace/portal/internal/agentbackend"
 	"github.com/aither64/dev-workspace/portal/internal/session"
 	"github.com/aither64/dev-workspace/portal/internal/snajpruntime/hostcontroller"
 	"github.com/aither64/dev-workspace/portal/internal/snajpruntime/ownerlaunch"
@@ -268,6 +269,18 @@ func checkRecoveryIssuedHost(t *testing.T, c *Controller, peer *peers, prior Lea
 	if err != nil || checkIssuedManagedRecovery(record, request, ref) != nil {
 		t.Fatalf("inspection did not read the exact durable HostIssued: %v", err)
 	}
+	assisted := *c
+	assisted.Admit = func(context.Context, agentbackend.SessionRef, string) error {
+		t.Fatal("default assisted dispatch admitted an already issued arm")
+		return nil
+	}
+	if _, err := assisted.resumeManaged(ctx, prior, request, func() error {
+		t.Fatal("default assisted dispatch released the stopped journal")
+		return nil
+	}, nil); !errors.Is(err, ErrHeld) {
+		t.Fatalf("default assisted dispatch did not hold the saved HostIssued arm: %v", err)
+	}
+	checkCalls(t, peer)
 	other := ref
 	other.Digest = strings.Repeat("b", 64)
 	changed := request
