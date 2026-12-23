@@ -241,6 +241,16 @@ func (r SnajpagentRoster) binding(original session.BackendBinding) (session.Back
 }
 
 func (s *Store) LoadSnajpagent(slug string) (SnajpagentRoster, error) {
+	return s.loadSnajpagent(slug, false)
+}
+
+// LoadSnajpagentRoomRecovery is for a qualified recovery authority. Ordinary
+// roster, lifecycle and initialization callers must keep the legacy reader.
+func (s *Store) LoadSnajpagentRoomRecovery(slug string) (SnajpagentRoster, error) {
+	return s.loadSnajpagent(slug, true)
+}
+
+func (s *Store) loadSnajpagent(slug string, allowRoomRecovery bool) (SnajpagentRoster, error) {
 	var r SnajpagentRoster
 	if !session.ValidSlug(slug) {
 		return r, errSnajpagentRosterConflict
@@ -251,7 +261,8 @@ func (s *Store) LoadSnajpagent(slug string) (SnajpagentRoster, error) {
 	if err := r.Validate(); err != nil {
 		return SnajpagentRoster{}, err
 	}
-	if r.Workspace != s.workspace || r.Slug != slug {
+	if r.Workspace != s.workspace || r.Slug != slug ||
+		(!allowRoomRecovery && r.RoomIRC != nil && r.RoomIRC.Recovery != nil) {
 		return SnajpagentRoster{}, errSnajpagentRosterConflict
 	}
 	return r, nil

@@ -14,12 +14,13 @@ import (
 // Live membership, descriptors and release acknowledgments belong to the exact
 // supervisor. A saved room alone supplies no live admission.
 type SnajpagentIRCRoom struct {
-	Generation       string                   `json:"generation"`
-	State            string                   `json:"state"`
-	Endpoint         string                   `json:"endpoint"`
-	RosterRevision   uint64                   `json:"rosterRevision"`
-	SupervisorSHA256 string                   `json:"supervisorSha256"`
-	Owners           []SnajpagentIRCRoomOwner `json:"owners"`
+	Generation       string                     `json:"generation"`
+	State            string                     `json:"state"`
+	Endpoint         string                     `json:"endpoint"`
+	RosterRevision   uint64                     `json:"rosterRevision"`
+	SupervisorSHA256 string                     `json:"supervisorSha256"`
+	Owners           []SnajpagentIRCRoomOwner   `json:"owners"`
+	Recovery         *SnajpagentIRCRoomRecovery `json:"recovery,omitempty"`
 }
 
 type SnajpagentIRCRoomOwner struct {
@@ -49,9 +50,12 @@ func (g SnajpagentIRCRoom) valid(r SnajpagentRoster) bool {
 			if member.Ready == nil || owner.Address != member.Selection.Address || owner.Session != member.Ready.SessionID {
 				return false
 			}
+			if g.Recovery != nil && member.Ready.Startup == nil {
+				return false
+			}
 		}
 	}
-	return true
+	return g.Recovery == nil || g.validRecovery(r.RootCreationID)
 }
 
 // WriteSnajpagentIRCRoom changes authority under the same CAS as legacy Team
@@ -59,10 +63,14 @@ func (g SnajpagentIRCRoom) valid(r SnajpagentRoster) bool {
 // actual owners. A revoked room can be succeeded by a new supervisor only.
 func (s *Store) WriteSnajpagentIRCRoom(ctx context.Context, roster SnajpagentRoster, next SnajpagentIRCRoom, check func(context.Context) error) (SnajpagentRoster, error) {
 	var zero SnajpagentRoster
-	if check == nil || roster.Workspace != s.workspace || roster.Validate() != nil || roster.IRC != nil || !next.valid(roster) {
+	if check == nil || roster.Workspace != s.workspace || roster.Validate() != nil || roster.IRC != nil ||
+		next.Recovery != nil || !next.valid(roster) {
 		return zero, errSnajpagentRosterConflict
 	}
 	previous := roster.RoomIRC
+	if previous != nil && previous.Recovery != nil {
+		return zero, errSnajpagentRosterConflict
+	}
 	if previous == nil || previous.State == "revoked" {
 		if next.State != "enabled" || previous != nil && (next.Generation == previous.Generation ||
 			next.SupervisorSHA256 == previous.SupervisorSHA256 || next.Endpoint != previous.Endpoint) {
@@ -78,6 +86,11 @@ func (s *Store) WriteSnajpagentIRCRoom(ctx context.Context, roster SnajpagentRos
 			return zero, errSnajpagentRosterConflict
 		}
 	}
+	return s.compareSnajpagentIRCRoom(ctx, roster, next, check)
+}
+
+func (s *Store) compareSnajpagentIRCRoom(ctx context.Context, roster SnajpagentRoster, next SnajpagentIRCRoom, check func(context.Context) error) (SnajpagentRoster, error) {
+	var zero SnajpagentRoster
 	if err := check(ctx); err != nil {
 		return zero, err
 	}
@@ -86,7 +99,7 @@ func (s *Store) WriteSnajpagentIRCRoom(ctx context.Context, roster SnajpagentRos
 		return zero, err
 	}
 	defer release()
-	current, err := s.LoadSnajpagent(roster.Slug)
+	current, err := s.loadSnajpagent(roster.Slug, next.Recovery != nil)
 	if err != nil || !reflect.DeepEqual(current, roster) {
 		return zero, errors.Join(err, errSnajpagentRosterConflict)
 	}

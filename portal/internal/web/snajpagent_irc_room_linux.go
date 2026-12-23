@@ -101,11 +101,30 @@ func (s *Server) openSnajpagentIRCRoom(ctx context.Context, config SnajpagentTea
 	if err != nil {
 		return err
 	}
-	if !reflect.DeepEqual(op.Roster.RoomIRC, &room) {
+	if saved := op.Roster.RoomIRC; saved != nil && saved.Recovery != nil {
+		if config.checkRoomRecovery == nil || !bindSnajpagentRoomEpoch(*op.Roster, lead.Supervisor, &grant) {
+			return teamruntime.ErrSnajpagentTeamHeld
+		}
+		room = *saved
+	} else if !reflect.DeepEqual(op.Roster.RoomIRC, &room) {
 		if statusOnly || op.Roster.RoomIRC != nil || lead.Spec.Worker.Action != supervisor.WorkerStart {
 			return teamruntime.ErrSnajpagentTeamHeld
 		}
-		if _, err := op.teams.WriteSnajpagentIRCRoom(ctx, *op.Roster, room, check); err != nil {
+		if config.checkRoomRecovery != nil {
+			recheck, err := config.checkRoomRecovery(ctx, op, grant, false)
+			if err != nil || recheck == nil {
+				return errors.Join(err, teamruntime.ErrSnajpagentTeamHeld)
+			}
+			room, err = teamruntime.NextSnajpagentIRCRoomEpoch(*op.Roster, room)
+			if err != nil {
+				return err
+			}
+			if _, err := op.teams.WriteSnajpagentIRCRoomRecovery(ctx, *op.Roster, room, func(ctx context.Context) error {
+				return errors.Join(check(ctx), recheck(ctx))
+			}); err != nil {
+				return err
+			}
+		} else if _, err := op.teams.WriteSnajpagentIRCRoom(ctx, *op.Roster, room, check); err != nil {
 			return err
 		}
 	}
@@ -267,6 +286,13 @@ func snajpagentRoomAuthority(config SnajpagentTeamConfig, helper string) supervi
 			if err != nil {
 				return err
 			}
+			if op.Roster.RoomIRC.Recovery != nil {
+				if scoped.checkRoomRecovery == nil || op.Roster.RoomIRC.State != "enabled" ||
+					request.Operation == supervisor.IRCRoomRelease || !bindSnajpagentRoomEpoch(*op.Roster, host, &grant) {
+					return teamruntime.ErrSnajpagentTeamHeld
+				}
+				return issue(grant)
+			}
 			room, err := newSnajpagentIRCRoom(*op.Roster, host, grant)
 			if request.Operation == supervisor.IRCRoomRelease {
 				room.State = "closing"
@@ -318,6 +344,7 @@ func snajpagentRoomAuthority(config SnajpagentTeamConfig, helper string) supervi
 			_, err = teams.WriteSnajpagentIRCRoom(ctx, roster, room, func(ctx context.Context) error { return ctx.Err() })
 			return err
 		},
+		Recovery: snajpagentRoomRecoveryAuthority(config),
 	}
 }
 
@@ -366,7 +393,11 @@ func watchSnajpagentIRCRoom(ctx context.Context, config SnajpagentTeamConfig, ho
 		if !alive() {
 			return false, ircWatchLoss(supervisor.IRCRoomWatchWriterControl, 0, 0)
 		}
-		roster, err := teams.LoadSnajpagent(slug)
+		loadRoster := teams.LoadSnajpagent
+		if config.checkRoomRecovery != nil {
+			loadRoster = teams.LoadSnajpagentRoomRecovery
+		}
+		roster, err := loadRoster(slug)
 		if err != nil || !matchesSnajpagentRoomAuthority(roster, host, request) || roster.RoomIRC.State != "enabled" {
 			return false, ircWatchLoss(supervisor.IRCRoomWatchRoster, supervisor.IRCRoomComponentRoster, 0)
 		}

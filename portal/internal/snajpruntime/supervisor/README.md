@@ -198,6 +198,32 @@ consent. Direct and mixed writers use the same shared auth-directory
 proof through JOIN and peers-first RUN, and retain the same credential
 suffix in covered Resume cuts.
 
+### Automatic recovery of a whole Room
+
+The recovery-only protocol requires a qualified launching pair. The Team
+roster retains the ordered cohort, creator and endpoint. Its Room record
+adds the desired membership, a strictly increasing epoch and the immediate
+predecessor generation. The ordinary roster and replacement paths refuse
+this shape. The paired selector and every retained-state consumer must
+qualify before a launcher writes it.
+
+Whole watch loss shuts down the epoch's shared native latch before cutting
+the streams. The supervisor owns this transition even without a portal tab.
+It persists closing and drains already-issued control replies, including
+ordinary pair RELEASE, before HOLD. After HOLD it uses only the scoped
+epoch RELEASE, lead last, then closes the controller's old streams before
+recording revocation. A fresh Full admission
+gates each successor and native effect. Busy work can wait with bounded
+backoff. Withdrawal, changed custody or an unresolved effect holds the
+attempt. Peer-only repair leaves the epoch and latch in place.
+
+Each successor uses a new latch and fresh streams. Joined agent and operator
+roles and current RUN on every seat must precede latch activation. The
+landing's authorized Status and signed route checks distinguish ready
+from an enabled grant still joining. Old Room reads and cursors have no
+authority on the new epoch. Recovery leaves the existing context, input
+receipts, drafts, history, settings and goals on their original scopes.
+
 ## Approved native contacts
 
 A contact connects two current registered lead lineages under their saved

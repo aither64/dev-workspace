@@ -70,8 +70,10 @@ type SnajpagentTeamConfig struct {
 	CheckWriterPackage      func(context.Context, string) error
 	CheckGoalPolicy         func(context.Context) error
 	CheckDirectProviderMenu func(context.Context) error
-	IRCWatchPaths           []IRCAuthorityPath
-	requireSavedFullRoster  bool
+	// Set only for a separately qualified Room recovery launcher and readers.
+	checkRoomRecovery      snajpagentRoomRecoveryProof
+	IRCWatchPaths          []IRCAuthorityPath
+	requireSavedFullRoster bool
 	// CheckIRCRoomWatch can only withdraw an armed Full Room. It does not
 	// establish the transition lock ownership required by Check.
 	CheckIRCRoomWatch func(context.Context, *os.File) error
@@ -226,7 +228,11 @@ func openSnajpagentTeamScopeLocked(ctx context.Context, config SnajpagentTeamCon
 		}
 		return frozen, nil
 	}
-	roster, err := operation.teams.LoadSnajpagent(scope.Slug)
+	loadRoster := operation.teams.LoadSnajpagent
+	if config.checkRoomRecovery != nil {
+		loadRoster = operation.teams.LoadSnajpagentRoomRecovery
+	}
+	roster, err := loadRoster(scope.Slug)
 	if err == nil {
 		operation.Roster = &roster
 	} else if !errors.Is(err, os.ErrNotExist) {

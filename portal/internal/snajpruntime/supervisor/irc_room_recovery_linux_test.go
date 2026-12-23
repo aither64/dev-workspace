@@ -1,0 +1,247 @@
+//go:build linux
+
+package supervisor
+
+import (
+	"context"
+	"errors"
+	"fmt"
+	"reflect"
+	"testing"
+	"time"
+)
+
+type fakeRoomRecoveryControl struct {
+	h, r, j func(context.Context, *ircRoom, admitIRCEffect) error
+}
+
+func (c fakeRoomRecoveryControl) hold(ctx context.Context, room *ircRoom, admit admitIRCEffect) error {
+	return c.h(ctx, room, admit)
+}
+
+func (c fakeRoomRecoveryControl) release(ctx context.Context, room *ircRoom, admit admitIRCEffect) error {
+	return c.r(ctx, room, admit)
+}
+
+func (c fakeRoomRecoveryControl) rejoin(ctx context.Context, room *ircRoom, admit admitIRCEffect) error {
+	return c.j(ctx, room, admit)
+}
+
+func TestIRCRoomRecoveryFromWatch(t *testing.T) {
+	for _, mode := range []string{"two cuts", "cut during rejoin", "withdrawn", "control lost", "unknown release", "uncertain join", "stale epoch"} {
+		t.Run(mode, func(t *testing.T) {
+			ctx, end := context.WithTimeout(t.Context(), 5*time.Second)
+			defer end()
+			lead, _ := rejoinTestWriter(t, 11, "a")
+			member, peer := rejoinTestWriter(t, 12, "b")
+			server := &workerServer{teamContext: ctx, ircWriters: map[string]*ircWriter{"lead": lead, "implementer0": member}}
+			grant := IRCRoomGrant{Endpoint: "team/aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa", RecoveryEpoch: 1,
+				Owners: []IRCRoomOwner{{Ref: WorkerRequestRef{Member: "lead"}, Owner: lead.owner},
+					{Ref: WorkerRequestRef{Member: "implementer0"}, Owner: member.owner}}}
+			server.managedReady.Store(&workerOutcomeWitness{ref: grant.Owners[0].Ref, receipt: WorkerReceipt{State: WorkerReady, Owner: lead.owner}})
+			server.memberOutcomes.Store("implementer0", workerOutcomeWitness{ref: grant.Owners[1].Ref, receipt: WorkerReceipt{State: WorkerReady, Owner: member.owner}})
+			type watchEvent struct {
+				generation string
+				cut        chan struct{}
+			}
+			watches, events := make(chan watchEvent, 4), make(chan string, 24)
+			readEvent := func() string {
+				t.Helper()
+				select {
+				case event := <-events:
+					return event
+				case <-ctx.Done():
+					t.Fatal("no recovery progress", ctx.Err())
+					return ""
+				}
+			}
+			want := func(names ...string) {
+				t.Helper()
+				got := make([]string, len(names))
+				for i := range got {
+					got[i] = readEvent()
+				}
+				if !reflect.DeepEqual(got, names) {
+					t.Fatalf("recovery order = %v, want %v", got, names)
+				}
+			}
+			watchFor := func(generation string) watchEvent {
+				t.Helper()
+				select {
+				case event := <-watches:
+					if event.generation != generation {
+						t.Fatalf("armed generation %s, want %s", event.generation, generation)
+					}
+					return event
+				case <-ctx.Done():
+					t.Fatal("successor watch not armed")
+					return watchEvent{}
+				}
+			}
+			generation := func(n uint64) string { return fmt.Sprintf("%032x", n) }
+			key := IRCRoomRecoveryEpoch{Generation: generation(1), Epoch: 1}
+			state := "enabled"
+			issued := make(map[uint64]bool)
+			nextChecks := make(map[uint64]int)
+			effect := func(name string, ctx context.Context, admit admitIRCEffect) error {
+				return issueIRCEffect(ctx, admit, func() error { events <- name; return nil })
+			}
+			authority := IRCRoomAuthority{
+				Watch: func(ctx context.Context, _ Observation, request IRCWireRequest, _ func() bool, arm func(func() error), _ func(error)) error {
+					cut := make(chan struct{})
+					arm(func() error { return nil })
+					watches <- watchEvent{request.Generation, cut}
+					select {
+					case <-cut:
+						return &IRCRoomLoss{Kind: IRCRoomWatchComponentChanged}
+					case <-ctx.Done():
+						return ctx.Err()
+					}
+				},
+				Recovery: &IRCRoomRecoveryAuthority{
+					Fence: func(_ context.Context, _ Observation, got IRCRoomRecoveryEpoch) error {
+						if got != key || state != "enabled" || server.ircRoom.live() {
+							t.Error("did not cut the exact Room before closing")
+							return ErrIdentity
+						}
+						state = "closing"
+						events <- "closing"
+						if mode == "withdrawn" {
+							return ErrIdentity
+						}
+						return nil
+					},
+					Admit: func(_ context.Context, _ Observation, got IRCRoomRecoveryEpoch, closing bool, issue func(IRCRoomGrant) error) error {
+						if got != key || closing && state != "closing" || !closing && state != "enabled" {
+							return ErrIdentity
+						}
+						current := grant
+						current.RecoveryEpoch = key.Epoch
+						return issue(current)
+					},
+					Revoke: func(_ context.Context, _ Observation, got IRCRoomRecoveryEpoch) error {
+						if got != key || state != "closing" || !issued[key.Epoch] {
+							return ErrIdentity
+						}
+						state = "revoked"
+						events <- "revoked"
+						return nil
+					},
+					Next: func(_ context.Context, _ Observation, got IRCRoomRecoveryEpoch) (IRCRoomRecoveryEpoch, IRCRoomGrant, error) {
+						if got != key || state != "revoked" {
+							return IRCRoomRecoveryEpoch{}, IRCRoomGrant{}, ErrIdentity
+						}
+						nextChecks[key.Epoch]++
+						if nextChecks[key.Epoch] == 1 {
+							events <- "busy"
+							return IRCRoomRecoveryEpoch{}, IRCRoomGrant{}, ErrIRCRoomRecoveryWait
+						}
+						result := grant
+						if mode == "stale epoch" {
+							events <- "stale"
+							return key, result, nil
+						}
+						key = IRCRoomRecoveryEpoch{Generation: generation(key.Epoch + 1), Epoch: key.Epoch + 1}
+						result.RecoveryEpoch = key.Epoch
+						state = "enabled"
+						events <- "persisted"
+						return key, result, nil
+					},
+				},
+				recoveryNative: fakeRoomRecoveryControl{
+					h: func(ctx context.Context, _ *ircRoom, admit admitIRCEffect) error { return effect("hold", ctx, admit) },
+					r: func(ctx context.Context, room *ircRoom, admit admitIRCEffect) error {
+						epoch := room.grant.RecoveryEpoch
+						if !issued[epoch] {
+							if err := effect("release issued", ctx, admit); err != nil {
+								return err
+							}
+							issued[epoch] = true
+							if mode == "unknown release" {
+								return errors.Join(ErrIRCRoomRecoveryWait, ErrIdentity)
+							}
+							return errors.Join(ErrIRCRoomRecoveryWait)
+						}
+						events <- "exact released reply"
+						return nil
+					},
+					j: func(ctx context.Context, room *ircRoom, admit admitIRCEffect) error {
+						switch {
+						case mode == "cut during rejoin" && room.grant.RecoveryEpoch == 2:
+							return ErrIRCRoomRecoveryWait
+						case mode == "uncertain join":
+							events <- "uncertain"
+							return ErrIdentity
+						}
+						return effect("joined and current RUN", ctx, admit)
+					},
+				},
+			}
+			request := IRCWireRequest{Version: 2, Generation: generation(1)}
+			room := server.startIRCRoom(ctx, request, grant, authority)
+			if room == nil {
+				t.Fatal("initial watch failed")
+			}
+			server.ircRoom = room
+			room.streamMu.Lock()
+			room.running = true
+			room.streamMu.Unlock()
+			if mode == "control lost" {
+				_ = peer.Close()
+			}
+			if mode == "two cuts" {
+				server.mutation.Add(1)
+			}
+			close(watchFor(generation(1)).cut)
+			if mode == "two cuts" {
+				select {
+				case <-room.watch.Done():
+				case <-ctx.Done():
+					t.Fatal("watch cut waited on mutation")
+				}
+				room.streamMu.Lock()
+				cut := room.latch.control < 0 && room.cut
+				room.streamMu.Unlock()
+				if !cut {
+					t.Fatal("latch survived the cut while mutation was held")
+				}
+				server.mutation.Add(1)
+			}
+			want("closing")
+			switch mode {
+			case "withdrawn", "control lost":
+			case "unknown release":
+				want("hold", "release issued")
+			default:
+				want("hold", "release issued", "exact released reply", "revoked", "busy")
+				if mode == "stale epoch" {
+					want("stale")
+					break
+				}
+				want("persisted")
+				watch := watchFor(generation(2))
+				switch mode {
+				case "cut during rejoin":
+					close(watch.cut)
+				case "uncertain join":
+					want("uncertain", "closing")
+				default:
+					want("joined and current RUN")
+					close(watch.cut)
+				}
+				if mode != "uncertain join" {
+					want("closing", "hold", "release issued", "exact released reply", "revoked", "busy", "persisted")
+					watchFor(generation(3))
+					want("joined and current RUN")
+				}
+			}
+			if mode != "two cuts" && mode != "cut during rejoin" {
+				select {
+				case extra := <-events:
+					t.Fatalf("advanced after terminal refusal: %s", extra)
+				case <-time.After(250 * time.Millisecond):
+				}
+			}
+		})
+	}
+}
