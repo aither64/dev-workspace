@@ -221,6 +221,7 @@ async function checkProtectedDurableComposer(browser, baseURL, slug, scenario) {
   const passiveRetry = scenario.endsWith("-passive-retry");
   const historyDenial = scenario.endsWith("-history-denial");
   const earlierHistory = scenario === "durable-composer-earlier-history";
+  const unresolvedID = "81000000-0000-4000-8000-000000000001";
   const url = `${baseURL}/${slug}/`;
   const scope = "e".repeat(64), inboxScope = "2".repeat(64), selection = "1".repeat(64);
   const threadId = "a".repeat(32), turnId = "b".repeat(32);
@@ -332,7 +333,7 @@ async function checkProtectedDurableComposer(browser, baseURL, slug, scenario) {
         ...(passiveActivity ? {stateSinceMs: Date.now() - 100, messages: 0, toolCalls: 0} : {}),
       }});
     });
-    await context.route("**/queue", route => route.fulfill({json: passiveActivity && working ?
+    await context.route("**/queue", route => route.fulfill({json: earlierHistory || passiveActivity && working ?
       [{id: "9".repeat(64), text: "Native queue fixture", editable: false}] : []}));
     if (earlierHistory) await context.route("**/goal?*", route => {
       const request = route.request(), params = new URL(request.url()).searchParams;
@@ -444,6 +445,10 @@ async function checkProtectedDurableComposer(browser, baseURL, slug, scenario) {
       const request = route.request(), body = request.postDataJSON();
       assert.equal(request.headers()["x-workspace-conversation-scope"], scope);
       if (foreground) legacy.push({body, ordinary: request.headers()["x-workspace-ordinary-send"]});
+      if (earlierHistory && body.clientUserMessageId === unresolvedID) {
+        assert.equal(body.retry, true);
+        return route.fulfill({status: 409, json: {code: "message_delivery_unknown", notSent: false}});
+      }
       if (body.attachmentIds?.length) {
         assert.deepEqual(body.attachmentIds, [file.id]);
         assert.equal(request.headers()["x-workspace-send-renewal"], undefined);
@@ -547,6 +552,51 @@ async function checkProtectedDurableComposer(browser, baseURL, slug, scenario) {
       assert.equal(posts.length, 1);
       assert.deepEqual(drops, []);
       assert.deepEqual(legacy, []);
+
+      // Reverse the receipt/History order on a real reload. A legacy Direct
+      // already issued by this tab is independent of the V2 receipt and Queue.
+      const unresolved = {id: unresolvedID, message: "Earlier unresolved Direct",
+        selection, owner: "b".repeat(64)};
+      const savedKey = await page.evaluate(original => {
+        const key = `workspace-portal.protected-direct.${document.body.dataset.protectedDirectKey}.unresolved.${original.id}`;
+        sessionStorage.setItem(key, JSON.stringify(original));
+        return key;
+      }, unresolved);
+      history = Promise.withResolvers();
+      const listOnReload = page.waitForResponse(response => response.url().endsWith("/deliveries") &&
+        response.request().method() === "GET" && response.ok());
+      await page.reload();
+      assert.equal(await page.evaluate(() => performance.getEntriesByType("navigation")[0].type), "reload");
+      const received = await (await listOnReload).json();
+      assert.equal(received.entries.find(row => row.clientUserMessageId === id)?.state, "sent");
+      // The reload can still start a lookup before Earlier arrives. Give the
+      // old grant a definite unresolved response before releasing History.
+      await expect.poll(() => legacy.length).toBe(1);
+      history.resolve();
+      await expect(users).toHaveText(["Earlier prompt [masked]"]);
+      const unresolvedRow = page.locator(pendingRow).filter({hasText: unresolved.message});
+      await expect(unresolvedRow).toHaveAttribute("data-receipt-state", "unknown");
+      await expect(unresolvedRow).toContainText("Message delivery could not be confirmed.");
+      await expect(unresolvedRow.getByRole("button", {name: "Drop message"})).toBeDisabled();
+      await expect(page.getByText("Native queue fixture", {exact: true})).toBeVisible();
+      await expect(delivery).toHaveCount(0, {timeout: 5000});
+      await expect(draft).toHaveValue("Keep the next draft");
+      await page.getByRole("button", {name: "Load older"}).click();
+      await expect(users).toHaveText(["Past prompt [masked]", "Earlier prompt [masked]"]);
+      await expect(unresolvedRow).toHaveAttribute("data-receipt-state", "unknown");
+      assert.deepEqual(JSON.parse(await page.evaluate(key => sessionStorage.getItem(key), savedKey)), unresolved);
+      assert.equal(legacy.length, 1, "Earlier must not dispatch another lookup");
+
+      // The authorized recovery can make the original lookup, never a new issue.
+      await page.route("**/message", async route => {
+        const request = route.request(), body = request.postDataJSON();
+        assert.equal(request.headers()["x-workspace-conversation-scope"], scope);
+        assert.equal(body.clientUserMessageId, unresolved.id);
+        assert.equal(body.retry, true);
+        legacy.push({body});
+        return route.fulfill({status: 202, headers: {"X-Workspace-Input-Event": "event/61/input_received"},
+          json: {clientUserMessageId: unresolved.id, turnId: "", steered: false}});
+      });
       await page.locator('[data-session-tab="settings"]').click();
       history = Promise.withResolvers();
       await page.locator('[data-session-tab="codex"]').click();
@@ -563,8 +613,9 @@ async function checkProtectedDurableComposer(browser, baseURL, slug, scenario) {
       assert.equal(posts[1].message, "Keep the next draft");
       assert.notEqual(posts[1].clientUserMessageId, id);
       assert.deepEqual(drops, []);
-      assert.deepEqual(legacy, []);
-      console.log("Mounted earlier-only History preserves independent delivery and draft, with one new Send after recovery");
+      await expect.poll(() => legacy.length).toBe(2);
+      assert.deepEqual(legacy.map(request => request.body.clientUserMessageId), [unresolved.id, unresolved.id]);
+      console.log("Mounted Earlier preserves independent Queue, receipts and draft, with exact Direct lookup after recovery");
     } finally { await target.context.close(); }
     return;
   }
@@ -6777,7 +6828,8 @@ async function checkProtectedTabRetention(page, baseURL, slug, scenario) {
       }
       await route.fulfill({response, body: leadLanding === "crossed" ?
         source.replace(binding, binding.replace(owner, "9".repeat(64))) :
-        leadLanding === "roster" ? source.replace(/data-protected-roster="[^"]+"/, 'data-protected-roster="changed"') : source});
+        leadLanding === "roster" ? source.replace(/data-protected-roster="[^"]+"/, 'data-protected-roster="changed"') :
+        leadLanding === "closing" ? source.replace('<section id="team"', '<section id="team" data-team-irc-closing') : source});
     });
     await page.route("**/team-thread?member=implementer0**", async route => {
       assert.equal(route.request().headers()["x-workspace-conversation-scope"], memberScope);
@@ -7228,6 +7280,8 @@ async function checkProtectedTabRetention(page, baseURL, slug, scenario) {
     const prefix = rows.filter({hasText: "Earlier masked message"});
     const handoff = page.getByRole("button", {name: "Open Handoff"});
     const closing = page.locator("#protected-room-closing");
+    const failure = "Couldn’t load the latest messages. Messages you don’t see here may already have been delivered.";
+    const closingText = "The team room is closing.";
     const sends = [];
     await page.evaluate(() => {
       window.copies = 0;
@@ -7306,10 +7360,12 @@ async function checkProtectedTabRetention(page, baseURL, slug, scenario) {
     await filter("Messages").click();
     await expect(rows).toHaveCount(0);
     await expect(handoff).toBeVisible();
-    await expect(page.locator("#protected-history-handoff [role=status]")).toHaveText("Couldn’t load the latest messages.");
+    await expect(sourceNotice).toHaveText(failure);
+    await expect(page.locator("#protected-history-handoff [role=status]")).toBeHidden();
     historyHeld = false;
     await refreshRoom();
     await expect(rows).toHaveCount(entries.length);
+    await expect(sourceNotice).toBeHidden();
     await expect(send).toBeEnabled();
     await expect(handoff).toBeHidden();
     await expect(draft).toHaveValue("Keep the draft after losing the earlier proof");
@@ -7328,8 +7384,11 @@ async function checkProtectedTabRetention(page, baseURL, slug, scenario) {
     await closing.getByRole("button", {name: "Show Messages"}).click();
     await expect(filter("Messages")).toBeFocused();
     await expect(closing).toBeHidden();
+    await expect(sourceNotice).toContainText("Only earlier messages are shown.");
+    await expect(sourceNotice).toContainText(closingText);
     assert.deepEqual({reads, rooms: irc.length}, beforeMessages);
     await picker.selectOption("implementer0");
+    await expect(sourceNotice).toBeHidden();
     await expect(rows).toHaveText(["Synthetic message 0"]);
     await filter("All").click();
     await expect(closing).toBeVisible();
@@ -7350,7 +7409,19 @@ async function checkProtectedTabRetention(page, baseURL, slug, scenario) {
     historyHeld = true;
     await page.goto(`${baseURL}/${slug}/?no-attach=1#codex`);
     await expect(page.locator("#conversation-connection")).toContainText("Couldn’t load the conversation.");
+    await expect(sourceNotice).toHaveText(failure);
     await expect(handoff).toBeHidden();
+    await page.goto(`${baseURL}/${slug}/?no-attach=1&room=closing#codex`);
+    await expect(rows).toHaveCount(0);
+    await expect(sourceNotice).toHaveText(`${failure} ${closingText}`);
+    await expect(closing).toBeHidden();
+    await expect(handoff).toBeHidden();
+    const deniedHistory = page.waitForResponse(response => response.url().endsWith("/thread/page") && response.status() === 403);
+    deny = true;
+    await refreshRoom();
+    await deniedHistory;
+    await expect(sourceNotice).not.toContainText(closingText);
+    deny = false;
 
     // Navigation has its own admission. A denied navigation read withdraws the
     // affordance even when the Earlier History read still verifies.
@@ -7376,6 +7447,7 @@ async function checkProtectedTabRetention(page, baseURL, slug, scenario) {
     await page.clock.setSystemTime(await page.evaluate(() => Date.now() + 16_000));
     const held = {ready: Promise.withResolvers(), release: Promise.withResolvers()};
     heldLeadLanding = held;
+    leadLanding = "closing";
     navigationDenied = true;
     try {
       await picker.selectOption("lead");
@@ -7387,6 +7459,7 @@ async function checkProtectedTabRetention(page, baseURL, slug, scenario) {
     }
     await expect(prefix).toBeVisible();
     await expect(handoff).toBeHidden();
+    await expect(sourceNotice).not.toContainText(closingText);
 
     // A landing started after the refusal may offer Handoff again.
     navigationDenied = false;
@@ -7395,12 +7468,14 @@ async function checkProtectedTabRetention(page, baseURL, slug, scenario) {
     await picker.selectOption("lead");
     await expect(prefix).toBeVisible();
     await expect(handoff).toBeVisible();
+    await expect(sourceNotice).toContainText(closingText);
     deny = "retired";
     leadLanding = "denied";
     await refreshRoom();
     await expect(page.locator("#handoff [data-protected-lead-attach]")).toHaveCount(0);
     await expect(handoff).toBeHidden();
     await expect(prefix).toHaveCount(0);
+    await expect(sourceNotice).toBeHidden();
     assert.equal(sends.length, 0);
     assert.deepEqual(errors, []);
     return;
