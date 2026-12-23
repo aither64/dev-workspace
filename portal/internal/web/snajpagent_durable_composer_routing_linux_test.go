@@ -214,6 +214,10 @@ func TestSnajpagentDurableComposerRouting(t *testing.T) {
 					if err := w.expect(frame); err != nil {
 						return err
 					}
+					// Stop may now wait for the real destination fence, but cannot
+					// cancel a Composer frame that has passed the write callback.
+					releaseStop := f.server.snajpagentPlainSendPriority.awaitStop(f.audience.handle)
+					defer releaseStop()
 					current := load()
 					if current.Native == nil || current.Native.RequestID != nativeID ||
 						current.State != inputdelivery.ManagedIntakeDispatching || current.AttemptKey().ExternalID == id {

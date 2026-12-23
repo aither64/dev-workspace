@@ -12,6 +12,7 @@ import (
 	"time"
 
 	"github.com/aither64/dev-workspace/portal/internal/inputdelivery"
+	"github.com/aither64/dev-workspace/portal/internal/snajpruntime/hostcontroller"
 	"github.com/aither64/dev-workspace/portal/internal/snajpruntime/providerconfig"
 	"github.com/aither64/dev-workspace/portal/internal/snajpruntime/sessionlaunch"
 	"github.com/aither64/dev-workspace/portal/internal/snajpruntime/sessionview"
@@ -20,7 +21,7 @@ import (
 )
 
 func TestSnajpagentDurableComposerNonissueAdvancesOnReopen(t *testing.T) {
-	for _, reason := range []string{"settings superseded", "policy superseded", "action veto", "enrollment veto", "action veto then Drop", "action veto then ended Steer", "action veto then Stop"} {
+	for _, reason := range []string{"settings superseded", "policy superseded", "action veto", "enrollment veto", "action veto then Drop", "action veto then ended Steer", "action veto then Stop", "action veto from same-lead Stop"} {
 		t.Run(reason, func(t *testing.T) {
 			ctx := t.Context()
 			f := newProtectedDirectHTTPFixture(t, true)
@@ -84,6 +85,11 @@ func TestSnajpagentDurableComposerNonissueAdvancesOnReopen(t *testing.T) {
 						selection snajpagentFrontierSelection) error {
 						if isIssued(ctx) {
 							vetoCalls++
+							if reason == "action veto from same-lead Stop" {
+								release := f.server.snajpagentPlainSendPriority.awaitStop(f.audience.handle)
+								defer release()
+								return ctx.Err()
+							}
 							return sessionlaunch.ErrHeld
 						}
 						return admit(ctx, scope, lead, selection)
@@ -252,6 +258,139 @@ func TestSnajpagentDurableComposerNonissueAdvancesOnReopen(t *testing.T) {
 			})
 		})
 	}
+}
+
+func TestSnajpagentDurableComposerExpiredSteerReleasesQueue(t *testing.T) {
+	ctx := t.Context()
+	f := newProtectedDirectHTTPFixture(t, true)
+	f.reopenPaired(t, GatewayTurnsWrite)
+	configureDurableComposerRoute(f)
+	installed := f.server.config.SnajpagentNew
+	installed.SelectionMenu = &providerconfig.LaunchMenu{Fallback: &providerconfig.SubscriptionFallback{}}
+	installed.AuthDirectory = t.TempDir()
+	if err := os.Chmod(installed.AuthDirectory, 0700); err != nil {
+		t.Fatal(err)
+	}
+	var auth unix.Stat_t
+	if err := unix.Stat(installed.AuthDirectory, &auth); err != nil {
+		t.Fatal(err)
+	}
+	enrich := func(state initialInputFrame) {
+		state["managed_auth_directory_v1"] = initialInputFrame{"dev": fmt.Sprint(auth.Dev), "ino": fmt.Sprint(auth.Ino)}
+	}
+	enrollmentChecks := 0
+	var enrollmentErr error
+	installed.CheckSubscriptionEnrollment = func(ctx context.Context) (EnrollmentState, error) {
+		enrollmentChecks++
+		if enrollmentChecks == 1 {
+			// With Inspect, the existing owner delays total 5.4s. The old
+			// snapshot pass expires during this enrollment callback.
+			for range 2 {
+				if err := waitDurableFixtureInspect(ctx); err != nil {
+					enrollmentErr = err
+					return "", err
+				}
+			}
+		}
+		return EnrollmentValid, ctx.Err()
+	}
+	f.host.inspect = func(ctx context.Context, _ int32, fresh hostcontroller.HostObservation) (hostcontroller.HostObservation, error) {
+		return fresh, waitDurableFixtureInspect(ctx)
+	}
+	services := f.server.snajpagentHistory.services.protected
+	admit := services.admitSend
+	var actionChecks int
+	services.admitSend = func(ctx context.Context, scope SnajpagentReceiptScope, lead sessionlaunch.LeadCustody,
+		selection snajpagentFrontierSelection) error {
+		actionChecks++
+		return admit(ctx, scope, lead, selection)
+	}
+
+	ref := f.audience.handle.Conversation
+	steerKey := inputdelivery.ManagedIntakeKey{Session: ref.Session, Member: ref.Member, Conversation: ref.Incarnation, ID: directHTTPBrowserID}
+	queueKey := steerKey
+	queueKey.ID = "35353535-3535-4535-8535-353535353535"
+	steer := inputdelivery.ManagedIntakeRequest{Mode: inputdelivery.ManagedIntakeSteer,
+		TurnID: strings.Repeat("a", 32), Message: directHTTPText, SelectionSHA256: planDigest("steer offer")}
+	queue := inputdelivery.ManagedIntakeRequest{Mode: inputdelivery.ManagedIntakeQueue,
+		Message: "the original queued follower", SelectionSHA256: planDigest("queue offer")}
+	currentTurn := strings.Repeat("b", 32)
+	features := []string{"observe", "control", "receipts", "steer", "queue", "queue_read"}
+	f.withStore(t, func(store *inputdelivery.ManagedStore) error {
+		if err := store.InitializeIntake(ctx); err != nil {
+			return err
+		}
+		lead, err := f.server.openProtectedHistoryLead(ctx, f.audience.receipt)
+		if err != nil {
+			return err
+		}
+		dest := durableComposerFixtureDestination(lead)
+		dest.SettingsSHA256, dest.PolicySHA256, _, err = f.server.snajpagentDurableLeadFingerprints(ctx, lead, store)
+		lead.release()
+		if err != nil {
+			return err
+		}
+		first, err := store.AdmitIntake(ctx, steerKey, dest, steer, context.Context.Err)
+		if err != nil {
+			return err
+		}
+		follower, err := store.AdmitIntake(ctx, queueKey, dest, queue, context.Context.Err)
+		if err != nil {
+			return err
+		}
+		installDurableComposerPeer(t, f, currentTurn, true, features, (*initialInputWirePeer).closed, enrich)
+		f.server.processSnajpagentDurableSend(ctx, store, first)
+		awaitInitialInputPeer(t, f.done)
+		expired, err := store.LoadIntake(ctx, steerKey)
+		if err != nil || expired.State != inputdelivery.ManagedIntakeNotSent || expired.Attempt != 0 || expired.Native != nil || expired.Head {
+			return fmt.Errorf("different-turn Steer did not retire before issue: state=%s due=%d enrollment=%v store=%v",
+				expired.State, expired.NextAttemptMS, enrollmentErr, err)
+		}
+		if enrollmentChecks != 1 || actionChecks != 4 {
+			return fmt.Errorf("Steer expiry checks: enrollment=%d action=%d", enrollmentChecks, actionChecks)
+		}
+		promoted, err := store.LoadIntake(ctx, queueKey)
+		if err != nil || !promoted.Head || promoted.Attempt != 0 || promoted.Sequence != follower.Sequence {
+			return fmt.Errorf("original Queue did not advance: %v", err)
+		}
+		f.host.inspect = nil
+		installDurableComposerPeer(t, f, currentTurn, true, features, func(w *initialInputWirePeer) error {
+			return commitDurableComposerFixture(w, f.directFixture(queue.Message), queue, "", 121)
+		}, enrich)
+		f.server.processSnajpagentDurableSend(ctx, store, promoted)
+		awaitInitialInputPeer(t, f.done)
+		final, err := store.LoadIntake(ctx, queueKey)
+		if err != nil || final.State != inputdelivery.ManagedIntakeSent || final.Attempt != 1 || final.Sequence != follower.Sequence {
+			return fmt.Errorf("Queue follower did not settle once: %v", err)
+		}
+		proof, err := store.LoadIntakeAttempt(ctx, final)
+		if err != nil || proof.InputProof.Event != "future_turn_queued" || proof.InputProof.Sequence != 121 {
+			return fmt.Errorf("Queue did not retain the exact creation proof: %v", err)
+		}
+		if enrollmentChecks != 4 || actionChecks != 12 {
+			return fmt.Errorf("paired Queue checks: enrollment=%d action=%d", enrollmentChecks-1, actionChecks-4)
+		}
+
+		laterKey := queueKey
+		laterKey.ID = "46464646-4646-4646-8464-464646464646"
+		later, err := store.AdmitIntake(ctx, laterKey, dest, queue, context.Context.Err)
+		if err != nil {
+			return err
+		}
+		before := f.connects.Load()
+		f.host.inspect = func(ctx context.Context, _ int32, fresh hostcontroller.HostObservation) (hostcontroller.HostObservation, error) {
+			release := f.server.snajpagentPlainSendPriority.awaitStop(f.audience.handle)
+			defer release()
+			return fresh, ctx.Err()
+		}
+		f.server.processSnajpagentDurableSend(ctx, store, later)
+		held, err := store.LoadIntake(ctx, laterKey)
+		if err != nil || held.State != inputdelivery.ManagedIntakeQueued || held.Attempt != 0 || !held.Head ||
+			held.NextAttemptMS == 0 || f.connects.Load() != before {
+			return fmt.Errorf("Stop during Inspect did not hold before native contact: %v", err)
+		}
+		return nil
+	})
 }
 
 func acceptDurableComposerProbe(w *initialInputWirePeer, fixture snajpagentDirectFixture, mode inputdelivery.ManagedIntakeMode) (string, error) {
