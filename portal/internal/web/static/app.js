@@ -3912,7 +3912,9 @@
             if (!original.action && !original.plan) item(original, "sending", driven ? "Sending…" : "", [], false, modes);
           } else if (!manualAttempt(state, original)) {
             const visible = readable && canLookup(state, original) ? original : {...original, message: "", attachmentIds: []};
-            item(visible, driven ? "sending" : "unknown", driven ? "Sending…" : unknown, [{
+            const progress = historyDisplayOnly() ? (sending ? "Checking delivery…" : "") :
+              driven ? "Sending…" : "";
+            item(visible, progress ? "sending" : "unknown", progress || unknown, [{
               name: "Drop message", disabled: blocked || !current,
               title: "Stop sending from this tab. The message may still arrive if it was already submitted.",
               run: () => dropUnconfirmed(state, original),
@@ -7281,9 +7283,11 @@
     const messagesFilter = filters.find(button => button.dataset.transcriptFilter === "messages");
     const closingButton = closingNotice?.querySelector("button");
     let roomClosing = Boolean(teamPanel?.hasAttribute("data-team-irc-closing"));
-    const showClosingRoom = () => protectedLandingCurrent() && showRoom() && teamScope &&
+    let closingNavigationEpoch = navigationEpoch;
+    const closingRoomCurrent = () => protectedLandingCurrent() && teamScope &&
       teamScope === teamPanel.dataset.protectedTeam && roomClosing && roomLandingCurrent() &&
       (!member || Boolean(member.scope) && memberScopes.get(member.address) === member.scope);
+    const showClosingRoom = () => showRoom() && closingRoomCurrent();
     const roomReads = createReadScope();
     const communicationPanel = page.getElementById("communication");
     const communicationScope = communicationPanel?.dataset.communicationScope;
@@ -7339,6 +7343,7 @@
       const wasClosing = roomClosing;
       roomClosing = binding?.scope === scope && binding.teamScope === teamScope &&
         binding.teamRoster === teamPanel?.dataset.protectedRoster && binding.roomClosing === true;
+      if (roomClosing) closingNavigationEpoch = binding.navigationAtDispatch;
       applyRoomLanding(binding);
       if (roomClosing && !wasClosing) {
         invalidateRoomBinding();
@@ -7361,11 +7366,14 @@
         closingNotice.hidden = !closing;
         closingButton.disabled = historyStale || !messagesFilter;
       }
+      const messages = filter === "messages" && leadConversation();
+      const coldFailure = messages && latestFailed && !history.rows.length;
       const showHandoff = canOpenHandoff() && (filter === "messages" || filter === "all") &&
         Boolean(earlierHistory?.bound || latestFailed);
       if (handoffNotice) {
         handoffNotice.hidden = !showHandoff;
-        handoffFailure.hidden = !showHandoff || !latestFailed || Boolean(earlierHistory?.bound);
+        handoffFailure.hidden = !showHandoff || !latestFailed || Boolean(earlierHistory?.bound) ||
+          Boolean(coldFailure && sourceNotice);
       }
       if (goalHandoffHint) {
         goalHandoffHint.hidden = !canOpenHandoff() || page.getElementById("goal-strip")?.dataset.goalField !== "true";
@@ -7375,10 +7383,14 @@
         sessionRead === "loaded" && !sessionRows.length ? "No session messages." : "";
       const loadingRoom = showRoom() && roomBound() && !roomPage && (roomRead || roomAwaitingBoundary) && !roomStatus;
       const earlier = earlierHistory?.bound && filter !== "team" && filter !== "sessions";
-      const text = earlier ? "Only earlier messages are shown. The portal couldn’t verify the newer messages." :
+      let text = earlier ? "Only earlier messages are shown. The portal couldn’t verify the newer messages." :
+        coldFailure ? "Couldn’t load the latest messages. Messages you don’t see here may already have been delivered." :
         filter === "sessions" && showSessions() ? sessionNotice :
         !closing && showRoom() && (roomGeneration || filter === "team") ?
           roomStatus || (!roomBound() ? roomUnavailable : loadingRoom ? "Loading room messages…" : "") : "";
+      if (messages && (earlier || coldFailure) && closingNavigationEpoch === navigationEpoch && closingRoomCurrent()) {
+        text += " The team room is closing.";
+      }
       if (sourceNotice.textContent !== text) sourceNotice.textContent = text;
       sourceNotice.classList.toggle("warning", earlier || !loadingRoom);
       sourceNotice.hidden = !text;
