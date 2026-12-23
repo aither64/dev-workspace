@@ -1,0 +1,38 @@
+{{define "session-live-settings-trigger"}}
+<div class="composer-settings">
+  <span id="codex-settings-summary" class="settings-summary">{{if .ProtectedSettingsModel}}{{.ProtectedSettingsModel}} · {{.ProtectedSettingsEffort}}{{else}}Settings unavailable{{end}}</span>
+  <button id="codex-settings-open" type="button" class="quiet icon-button" title="Edit {{if .ProtectedLead}}Snajpagent{{else if eq .SessionBackend "pi"}}Pi{{else}}Codex{{end}} settings" aria-label="Edit {{if .ProtectedLead}}Snajpagent{{else if eq .SessionBackend "pi"}}Pi{{else}}Codex{{end}} settings" aria-haspopup="dialog" aria-controls="codex-settings-dialog" disabled>{{template "settings-edit-icon"}}</button>
+</div>
+{{end}}
+
+{{define "session-goal-strip"}}
+{{if .GoalReadSupported}}<button id="goal-strip" type="button" class="quiet" data-goal-write="{{.GoalWriteSupported}}"{{if .ProtectedLead}} data-goal-field="{{.ProtectedGoalField}}" data-goal-accounting="{{.ProtectedGoalAccounting}}" data-goal-objective-auto="{{.ProtectedGoalObjectiveAuto}}"{{end}} aria-haspopup="dialog" aria-controls="goal-dialog" hidden>{{if .ProtectedLead}}Goals{{else}}Goal: <span id="goal-summary"></span><span id="goal-warning" class="muted" hidden>· unavailable</span>{{end}}</button>{{end}}
+{{end}}
+
+{{define "session-goal-set"}}
+{{if and .GoalReadSupported .GoalWriteSupported}}<button id="goal-set" type="button" class="quiet" aria-haspopup="dialog" aria-controls="goal-dialog" hidden disabled>Set goal</button>{{end}}
+{{end}}
+
+{{define "session-settings-general"}}
+<section id="settings-general" class="settings-panel" role="tabpanel" aria-labelledby="settings-tab-general">
+  <section class="panel">
+    <h3>Session</h3>
+    <dl><dt>Sensitive</dt><dd data-session-sensitivity>{{if .Session.Sensitive}}Yes{{else}}No{{end}}</dd></dl>
+    <p class="muted">Sensitivity is set when the session is created.</p>
+  </section>
+</section>
+{{end}}
+
+{{define "protected-session-settings"}}
+<section id="settings" class="tab-panel" role="tabpanel" aria-labelledby="session-tab-settings">
+  <div class="section-heading"><h2>Settings</h2></div>
+  <div class="settings-tabs cluster-service-tabs" role="tablist" aria-label="Settings categories">
+    <button id="settings-tab-general" type="button" class="quiet active" role="tab" aria-controls="settings-general" aria-selected="true" tabindex="0" data-settings-tab="general">General</button>
+    {{if .GoalPolicySupported}}<button id="settings-tab-automation" type="button" class="quiet" role="tab" aria-controls="settings-automation" aria-selected="false" tabindex="-1" data-settings-tab="automation">Automation</button>{{end}}
+    {{if .CommunicationScope}}<button id="settings-tab-communication" type="button" class="quiet" role="tab" aria-controls="communication" aria-selected="false" tabindex="-1" data-settings-tab="communication">Communication</button>{{end}}
+  </div>
+  {{template "session-settings-general" .}}
+  {{if .GoalPolicySupported}}<section id="settings-automation" class="settings-panel" role="tabpanel" aria-labelledby="settings-tab-automation" hidden>{{template "session-goal-policy" .}}</section>{{end}}
+  {{if .CommunicationScope}}{{template "session-communication-panel" .}}{{end}}
+</section>
+{{end}}

@@ -10,6 +10,10 @@ const selected = member ? "?member=implementer0" : "";
 const other = member ? "" : "?member=implementer0";
 const conversationPath = member ? "/codex/conversations/example~implementer0" : "/api/sessions/example";
 const policyPath = "/api/sessions/example/retry-policy";
+const absentProviderCatalog = {
+  method: "GET", path: "/api/codex-providers", status: 503,
+  reason: "newTestServer deliberately selects an absent provider catalog", source: "server_test.go; codex_providers.go",
+};
 const ancillaryExpectations = [
   {method: "GET", path: "/api/sessions/example/attention", query: "", status: 503,
     reason: "Minimal fixture does not initialize notifications", source: "notifications.go:477"},
@@ -17,17 +21,17 @@ const ancillaryExpectations = [
     reason: "Fresh fixture context has no registration or notifications service", source: "notifications.go:316; static/browser-notifications.js:308"},
   {method: "GET", path: "/api/sessions/example/coordination", query: "", status: 503,
     reason: "Disposable DevSession has no coordination status reader", source: "coordination.go:15"},
-  {method: "GET", path: "/api/codex-providers", query: "", status: 503,
-    reason: "newTestServer deliberately selects an absent provider catalog", source: "server_test.go:4276; codex_providers.go:113"},
-  {method: "GET", path: "/api/codex-providers", query: "?session=example", status: 503,
-    reason: "newTestServer deliberately selects an absent provider catalog", source: "server_test.go:4276; codex_providers.go:113"},
+  {...absentProviderCatalog, query: ""},
+  {...absentProviderCatalog, query: "?session=example"},
   {method: "GET", path: "/api/codex-limits", query: "?session=example", status: 503,
     reason: "Session limits first resolves the absent provider catalog", source: "codex_limits.go:35"},
   {method: "GET", path: "/api/sessions/example/auto-archive", query: "", status: 409,
     reason: "Disposable DevSession has no auto-archive status fixture", source: "auto_archive.go:53"},
 ];
+const providerMemberExpectations = new Map();
 const ancillaryExpectation = failure => failure.kind === "http" && [base, manualBase].includes(failure.origin) &&
-  ancillaryExpectations.find(expected => ["method", "path", "query", "status"].every(key => failure[key] === expected[key]));
+  [...ancillaryExpectations, providerMemberExpectations.get(failure.origin)].find(expected =>
+    expected && ["method", "path", "query", "status"].every(key => failure[key] === expected[key]));
 const cases = [], requests = [], failures = [], errors = [], timeline = [], payloads = [];
 const requestDiagnostics = [], requestRecords = new WeakMap();
 let requestSequence = 0, watchedPageSequence = 0;
@@ -146,6 +150,10 @@ const load = async (host = base, suffix = "#codex", target = page, selection = s
   const response = await target.goto(host + "/example/" + selection + suffix);
   assert.equal(response.status(), 200);
   assert(response.headers()["content-security-policy"]?.includes("script-src"), "actual template CSP is present");
+  const memberIdentity = await target.locator("body").getAttribute("data-session-observation");
+  assert.match(memberIdentity, /^[0-9a-f]{64}$/);
+  const query = new URLSearchParams({session: "example", memberSession: "example", memberIdentity});
+  providerMemberExpectations.set(host, {...absentProviderCatalog, query: "?" + query});
   await expect(target.locator("#message-form textarea[name=message]")).toBeVisible();
   await expect(target.locator("#transcript-entries .message")).toHaveCount(20);
   await expect(target.locator(".codex-upload-toggle")).toBeEnabled();

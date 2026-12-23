@@ -35,6 +35,7 @@ function mount(assets) {
     "message-receipts", "message-submission-status"].map(id => [id, new Element()]));
   for (const id of ["queue-panel", "queue-status", "queue-retry", "message-receipts", "message-submission-status"]) ids.get(id).hidden = true;
   ids.get("queue-status").append(new Element("span"));
+  ids.get("message-submission-status").classList = {toggle() {}};
   const page = {
     hidden: false, getElementById: id => ids.get(id), createElement: tag => new Element(tag),
     addEventListener(name, callback) {
@@ -81,9 +82,13 @@ function mount(assets) {
     return source.slice(first, last);
   };
   const api = vm.runInNewContext(
+    section("  const isTerminalCodexSend =", "  const sendRetryMetadata =") +
+    section("  const renderComposerStatus =", "  const shouldFollowTranscript =") +
     section("  let piDispatchRevision =", "  let bindMessageComposer =") +
     section("  const createReadScope =", "  const createTimingClock =") +
     "\nconst pageReads = createReadScope();\n" +
+    section("  const messageReceiptRow =", "  const messageReceiptDescription =") +
+    section("  let codexReceiptCheck =", "  let deliveryRetries =") +
     section("  const renderMessageReceipts =", "  loadMessageReceipts();") +
     section("  const queuePanel =", "  function scheduleRefresh(") +
     section("  const submissionStatus =", "  const form = document.getElementById(\"message-form\")") +
@@ -176,9 +181,16 @@ module.exports = async assets => {
     h.renderMessageReceipts();
     const receipts = h.ids.get("message-receipts");
     assert(!receipts.hidden); assert.match(receipts.textContent, /Sending/); assert.match(receipts.textContent, /Outcome unknown/);
-    await list.children[0].children[1].click();
+    const queued = list.children[0], remove = queued.querySelector("button");
+    const removals = [];
+    h.context.client.deleteQueued = async id => { removals.push(id); throw Error("Queue removal failed"); };
+    assert.equal(queued.querySelector("small").textContent, "Queue next");
+    assert.equal(remove.textContent, "Remove");
+    await remove.click();
+    assert.deepEqual(removals, [rows[0].id]);
     assert.deepEqual(h.alerts, ["Queue removal failed"]);
-    assert(!list.children[0].children[1].disabled);
+    assert(!remove.disabled);
+    assert.equal(list.children[0], queued, "failed removal keeps the confirmed row");
     h.showSubmissionFailure(Error("Delivery rejected"), h.submissionIdentity("thread-1", "send-failed"));
     await h.begin(); await h.settle(rows);
     assert(!h.ids.get("message-submission-status").hidden);
@@ -188,6 +200,18 @@ module.exports = async assets => {
     await h.settle(rows); await starting;
     assert(!receipts.hidden); assert.match(receipts.textContent, /Outcome unknown/);
     assert(!h.ids.get("message-submission-status").hidden, "successful observation cannot clear a mutation failure");
+    h.context.client.deleteQueued = async id => { removals.push(id); };
+    const currentRemove = list.children[0].querySelector("button");
+    const readsBeforeRemove = h.reads.length;
+    await currentRemove.click();
+    assert(currentRemove.disabled);
+    assert.deepEqual(removals, [rows[0].id, rows[0].id]);
+    assert.equal(h.reads.length, readsBeforeRemove + 1);
+    assert.equal(list.childElementCount, 1, "await authoritative queue before hiding the row");
+    await h.settle([]);
+    assert(panel.hidden);
+    assert.equal(list.childElementCount, 0);
+    assert.deepEqual(h.alerts, ["Queue removal failed"]);
   } finally { h.destroy(); }
 
   const first = mount(assets), initialStatus = first.ids.get("queue-status");

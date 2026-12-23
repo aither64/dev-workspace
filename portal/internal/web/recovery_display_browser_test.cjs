@@ -1,5 +1,6 @@
 "use strict";
 const assert = require("node:assert/strict");
+const {createHash} = require("node:crypto");
 const {chromium, firefox, expect} = require("@playwright/test");
 const baseURL = process.argv[2];
 
@@ -8,9 +9,10 @@ const baseURL = process.argv[2];
     const browser = await engine.launch({headless: true, ...(engine === chromium ? {channel: "chromium"} : {})});
     try {
       const page = await browser.newPage({ignoreHTTPSErrors: true});
-      const errors = [], sends = [];
+      const errors = [], sends = [], conditions = [];
       let reads = 0, threadId = "thread-1", metadataPending = true;
-      let failSend = true, holdRetry = false, releaseRetry;
+      let failSend = true, observedEntry = null;
+      let finishLookup;
       let entry = {turnId: "turn-1", itemId: "message-1", kind: "agentMessage", text: "Timestamp fixture",
         timestamp: "2026-10-18T11:00:00Z", timestampApproximate: true};
       page.on("pageerror", error => { errors.push(error.message); console.error("Page error:", error.message); });
@@ -34,20 +36,22 @@ const baseURL = process.argv[2];
           close() {}
         };
       });
-      await page.route("**/api/sessions/example/**", async route => {
+      const serve = async route => {
         const operation = new URL(route.request().url()).pathname.split("/").at(-1);
         if (operation === "thread" || operation === "page") {
           reads++;
           return route.fulfill({json: {threadId, metadataPending, status: "idle", latestTurnId: "turn-1",
-            collaborationMode: "default", model: "model-1", reasoningEffort: "medium", entries: [entry], hasOlder: false}});
+            collaborationMode: "default", model: "model-1", reasoningEffort: "medium", entries: observedEntry ? [entry, observedEntry] : [entry], hasOlder: false}});
         }
         if (operation === "message") {
           const body = route.request().postDataJSON();
+          const condition = route.request().headers()["x-workspace-worker-condition"];
           sends.push(body);
+          conditions.push(condition);
           if (failSend) { failSend = false; return route.abort("failed"); }
-          if (holdRetry && body.retry) {
-            holdRetry = false;
-            await new Promise(resolve => { releaseRetry = resolve; });
+          if (condition) {
+            await new Promise(resolve => { finishLookup = resolve; });
+            return route.fulfill({status: 409, json: {code: "message_delivery_unknown"}});
           }
           return route.fulfill({status: 202, json: {clientUserMessageId: body.clientUserMessageId, turnId: "turn-2"}});
         }
@@ -56,7 +60,9 @@ const baseURL = process.argv[2];
         if (operation === "activity") return route.fulfill({json: {currentState: "idle", workingMs: 0, waitingMs: 0, coverageComplete: true}});
         if (operation === "details") return route.fulfill({json: {repositoriesHTML: "", artifactsHTML: ""}});
         return route.continue();
-      });
+      };
+      await page.route("**/api/sessions/example/**", serve);
+      await page.route("**/codex/conversations/example/message", serve);
       const time = new Date("2026-10-18T12:00:00Z");
       await page.clock.install({time});
       await page.clock.pauseAt(new Date(time.getTime() + 1000));
@@ -172,31 +178,51 @@ const baseURL = process.argv[2];
       metadataPending = true;
       entry = {...entry, timestamp: "2026-10-18T11:00:00Z", timestampApproximate: true};
 
+      const owner = await page.locator("body").getAttribute("data-session-observation");
+      assert.match(owner, /^[0-9a-f]{64}$/);
       await message.fill("Original request");
       await page.locator("#message-send").click();
-      await expect(receipt("Original request")).toContainText("Outcome unknown.");
-      await expect(message).toBeEmpty(); // Original intent lives in its recoverable receipt.
+      const original = receipt("Original request");
+      await expect(original).toContainText("Checking delivery…");
+      await expect(original).toHaveAttribute("data-receipt-state", "unknown");
+      await expect(original.getByRole("button", {name: "Retry original", exact: true})).toHaveCount(0);
+      await expect(message).toBeEmpty();
       await message.fill("Revised request");
       await page.locator("#message-send").click();
       await expect(message).toBeEmpty();
-      await expect(receipt("Original request")).toContainText("Outcome unknown.");
+      await expect(receipt("Revised request")).toContainText("Waiting to send");
       await message.fill("Keep this revised draft");
-      holdRetry = true;
-      const retry = receipt("Original request").getByRole("button", {name: "Retry original", exact: true});
-      await expect(retry).toBeEnabled();
-      await retry.evaluate(button => { button.click(); button.click(); });
-      // The uncertain head must settle before the captured revised tail sends.
-      await expect.poll(() => sends.length).toBe(2);
-      assert.equal(sends[1].clientUserMessageId, sends[0].clientUserMessageId);
-      assert.equal(sends[1].message, "Original request");
-      assert.equal(sends[1].retry, true);
-      releaseRetry();
+      assert.equal(sends.length, 1);
+      const first = sends[0];
+      assert.equal(first.retry, false);
+      assert.equal(conditions[0], undefined);
+      await refresh();
+      await expect.poll(async () => { await page.clock.runFor(0); return sends.length; }).toBe(2);
+      assert.equal(sends.length, 2);
+      assert.deepEqual(sends[1], {...first, retry: true});
+      assert.equal(conditions[1], owner + "/thread-1");
+      await expect(original).toContainText("Checking delivery…");
+      await expect(original.getByRole("button", {name: "Retry original", exact: true})).toHaveCount(0);
+      finishLookup();
+      await expect(original).toContainText("Checking delivery…");
+      await expect(original.getByRole("button", {name: "Retry original", exact: true})).toHaveCount(0);
+      await expect(receipt("Revised request")).toContainText("Waiting to send");
+
+      observedEntry = {
+        turnId: "turn-2", itemId: "observed-original", kind: "userMessage", text: first.message,
+        clientUserMessageId: first.clientUserMessageId,
+        clientUserMessageDigest: createHash("sha256").update(first.message).digest("hex"),
+      };
+      await refresh();
+      await expect(page.locator("#transcript")).toContainText("Original request");
       await expect.poll(() => sends.length).toBe(3);
       assert.equal(sends[2].message, "Revised request");
-      assert.notEqual(sends[2].clientUserMessageId, sends[0].clientUserMessageId);
+      assert.notEqual(sends[2].clientUserMessageId, first.clientUserMessageId);
       assert.equal(sends[2].retry, false);
-      await expect(receipt("Original request")).toContainText("Sent to Codex");
+      assert.equal(conditions[2], undefined);
+      await expect(receipt("Revised request")).toContainText("Sent to Codex");
       await expect(message).toHaveValue("Keep this revised draft");
+      observedEntry = null;
 
       const savedID = "00000000-0000-4000-8000-000000000099";
       const attachmentID = "00000000-0000-4000-8000-000000000098";

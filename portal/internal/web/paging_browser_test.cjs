@@ -15,7 +15,7 @@ const historyRead = source.slice(source.indexOf("const runHistoryRead = async"),
   source.indexOf("const scheduleHistoryRepair =", source.indexOf("const runHistoryRead = async")));
 assert.match(historyRead, /const readVersion = transcriptHistory\.repairVersion/);
 assert.equal((historyRead.match(/readVersion !== transcriptHistory\.repairVersion/g) || []).length, 2);
-assert.match(source, /else refreshLegacyTranscriptView\(transcript, view, follow,/);
+assert.match(source, /else\s*\{\s*refreshLegacyTranscriptView\(transcript, view, follow,/);
 assert.match(source, /const nativeTranscriptKey = conversationAssets\.transcriptEntryKey \|\| legacyTranscriptEntryKey/);
 assert.match(source, /changed: legacyTranscriptChanges\(transcriptEntries, projected\.entries, transcriptDisplayKey\)/);
 assert.match(source, /updateTranscriptUnread\(\{views: transcriptViews/);
@@ -83,3 +83,92 @@ assert.equal(rows.length,6,"projection leaves native rows untouched");
 assert.match(source, /if \(piBackend && kind === "newest"\) piLiveEntries = projected.live/);
 assert.match(source, /piLiveEntries = \[\]; clearPiLiveDisplay\(\)/);
 console.log("Pi item identity and exact live projection contracts passed");
+
+const {createHash} = require("node:crypto");
+const {setImmediate: yieldTurn} = require("node:timers/promises");
+const {createEntryReadingPosition, decodeReadingPosition, matchReadingAnchor} = require("./static/app.js");
+
+async function checkEntryReadingPosition() {
+  const material = JSON.stringify(["https://example.test", "ordinary", "member-fixture", "turn-a"]);
+  const binding = createHash("sha256").update(material).digest("hex");
+  const anchor = {row: ["agentMessage", "turn-a", "item-a"], offset: -9};
+  const record = {version: 1, binding, projection: "codex-page", filter: "messages", position: anchor};
+  for (const bad of [
+    {...record, binding: "raw-scope"},
+    {...record, position: {...anchor, offset: Infinity}},
+    {...record, position: {...anchor, row: ["agentMessage", "", "duplicate-occurrence"]}},
+    {...record, position: {...anchor, row: ["teamMessage", "turn-a", "room-item"]}},
+    {...record, position: {...anchor, tail: true}},
+    {...record, position: {...anchor, text: "unused field"}},
+    {...record, filter: "sessions"},
+    {...record, draft: "unused field"},
+  ]) assert.equal(decodeReadingPosition(bad), null);
+
+  let writes = 0;
+  const browser = {
+    location: {href: "https://example.test/example/#codex"},
+    navigation: {currentEntry: {key: "original"}, addEventListener() {}},
+    history: {state: {protectedDeliveryTab: "existing", unrelated: true}, replaceState(state, title, ...args) {
+      writes++;
+      assert.equal(title, "");
+      assert.deepEqual(args, [], "checkpoint does not change the URL");
+      this.state = state;
+    }},
+  };
+  const make = async () => {
+    const position = createEntryReadingPosition(browser);
+    position.bind(material);
+    // Drain the browser digest independently of the read result.
+    await globalThis.crypto.subtle.digest("SHA-256", new Uint8Array());
+    await yieldTurn();
+    return position;
+  };
+  const original = await make();
+  original.note("messages", "codex-page", {row: anchor.row, offset: -8});
+  original.note("messages", "codex-page", anchor);
+  assert.equal(writes, 0);
+  original.flush();
+  assert.equal(writes, 1, "settled position uses one write");
+  assert.deepEqual(browser.history.state, {protectedDeliveryTab: "existing", unrelated: true,
+    conversationReadingPosition: record});
+
+  const reentered = await make();
+  assert.deepEqual(reentered.take("messages", "codex-page"), anchor);
+  assert.equal(reentered.take("messages", "codex-page"), null, "never apply a later page");
+  assert.deepEqual(browser.history.state, {protectedDeliveryTab: "existing", unrelated: true});
+
+  for (const cause of ["filter", "projection", "binding", "move", "different entry", "opener", "pending digest"]) {
+    browser.navigation.currentEntry = {key: "original"};
+    browser.history.state = cause === "opener" ? {} : {conversationReadingPosition: record};
+    const position = cause === "pending digest" ? createEntryReadingPosition(browser) : await make();
+    if (cause === "binding" || cause === "pending digest") position.bind(cause === "binding" ? "changed target" : material);
+    if (cause === "move") position.abortRestore();
+    if (cause === "different entry") browser.navigation.currentEntry = {key: "another same-URL entry"};
+    assert.equal(position.take(cause === "filter" ? "all" : "messages",
+      cause === "projection" ? "codex-legacy" : "codex-page"), null, cause);
+  }
+
+  browser.history = {get state() { throw new Error("blocked"); }, replaceState() { throw new Error("blocked"); }};
+  const blocked = await make();
+  assert.equal(blocked.take("messages", "codex-page"), null);
+  blocked.note("messages", "codex-page", {tail: true});
+  assert.doesNotThrow(() => blocked.flush());
+
+  const entry = {kind: "agentMessage", turnId: "turn-a", itemId: "item-a"};
+  const rendered = [{key: "rendered-a", entry}];
+  const visible = () => true;
+  assert.deepEqual(matchReadingAnchor(anchor, "codex-page", [entry], rendered, visible), {key: "rendered-a", offset: -9});
+  assert.equal(matchReadingAnchor(anchor, "codex-page", [], rendered, visible), null, "Older-only anchor");
+  assert.equal(matchReadingAnchor(anchor, "codex-page", [entry, entry], rendered, visible), null);
+  assert.equal(matchReadingAnchor(anchor, "codex-page", [entry], rendered, () => false), null);
+  const publicRow = {...entry, turnId: undefined, itemId: "event/5/input_received", kind: "userMessage"};
+  const publicAnchor = {row: ["userMessage", "", publicRow.itemId], offset: -9};
+  assert.deepEqual(matchReadingAnchor(publicAnchor, "public-v1", [publicRow],
+    [{key: "public-a", entry: publicRow}], visible), {key: "public-a", offset: -9});
+  console.log("portal same-entry reading position, scope and one-shot contracts passed");
+}
+
+checkEntryReadingPosition().catch(error => {
+  console.error(error);
+  process.exitCode = 1;
+});

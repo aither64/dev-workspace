@@ -6,7 +6,7 @@
   <meta name="viewport" content="width=device-width, initial-scale=1">
   <title>{{if .Preparation}}New session{{else}}{{.Session.Slug}}{{end}} · Workspace</title>
   <link rel="stylesheet" href="/static/style.css?v=6">
-  <link rel="stylesheet" href="/codex/assets/conversation.css?v=5">
+  <link rel="stylesheet" href="/codex/assets/conversation.css?v=16">
 </head>
 <body{{if .Preparation}} data-preparation="{{.Preparation.RequestID}}" data-preparation-backend="{{.Preparation.Backend}}" data-receipt-id="{{.Preparation.ReceiptID}}" data-accepted-at="{{.Preparation.StartedAt}}"{{else}} data-creation="{{.Session.Slug}}"{{end}}>
   <main class="page">
@@ -19,7 +19,7 @@
       <p id="creation-error" class="notice error" hidden></p>
       <span id="creation-error-copy" hidden></span>
       <button id="creation-retry" type="button" hidden>{{if .Preparation}}Retry creation{{else}}Retry initialization{{end}}</button>
-      {{if .Preparation}}
+      {{if and .Preparation (ne .Preparation.Backend "snajpagent")}}
       <form id="creation-name-form" hidden>
         <p><label for="creation-name">Custom session name</label></p>
         <input id="creation-name" name="name" type="text" required maxlength="48" pattern="[A-Za-z0-9][A-Za-z0-9_\-]{0,47}" placeholder="workspace-notifications" autocomplete="off">
@@ -35,8 +35,8 @@
       <pre class="creation-request" id="creation-request">{{.InitialRequest}}</pre>
     </section>
   </main>
-  <script src="/static/preparation.js?v=9" defer></script>
-  <script src="/static/creation.js?v=6" defer></script>
+  <script src="/static/preparation.js?v=16" defer></script>
+  <script src="/static/creation.js?v=12" defer></script>
 </body>
 </html>
 {{end}}

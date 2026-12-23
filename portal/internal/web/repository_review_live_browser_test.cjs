@@ -6,6 +6,14 @@ const baseURL = process.argv[2];
 const pair = review => ({base: "a".repeat(40), head: (review === "review-a" ? "b" : review === "review-slow" ? "c" : "d").repeat(40), baseLabel: "master"});
 const file = index => ({id: `file-${index}`, path: `file-${String(index).padStart(2, "0")}.txt`,
   status: "M", oldMode: "100644", newMode: "100644", additions: 2001, deletions: 0});
+const worktreeSnapshot = number => number.toString(16).padStart(32, "0");
+const worktreeComparison = snapshot => {
+  const files = [worktreeSnapshot(2), worktreeSnapshot(4)].includes(snapshot) ? [] : snapshot === worktreeSnapshot(3) ? null : [file(0)];
+  return {snapshot, review: "", kind: "unstaged", ephemeral: true,
+    capturedAt: "2026-09-30T12:00:00Z", sourceHead: "a".repeat(40), pair: pair("review-a"),
+    stats: {files: files?.length || 0, additions: files?.length || 0, deletions: 0}, files,
+    unverifiedSubmodules: [{path: "nested/module", mode: "160000", object: "f".repeat(40)}]};
+};
 const content = (index, snapshot) => ({before: {kind: "file", text: `before ${index}\n`, bytes: 9},
   after: {kind: "file", text: `${snapshot} file ${index}\n`, bytes: 24},
   diff: {changes: [{oldStart: 0, oldLines: 1, newStart: 0, newLines: 1}]}});
@@ -88,16 +96,12 @@ const content = (index, snapshot) => ({before: {kind: "file", text: `before ${in
           assert.equal(kind, "unstaged");
           if (failCapture) return route.fulfill({status: 503, json: {error: "Fixture capture failed"}});
           worktreeCaptures++;
-          return route.fulfill({json: {snapshot: `ephemeral-${worktreeCaptures}`, kind, ephemeral: true}});
+          return route.fulfill({json: worktreeComparison(worktreeSnapshot(worktreeCaptures))});
         }
         const ephemeral = url.searchParams.get("snapshot");
         if (ephemeral) {
           if (expireWorktree) return route.fulfill({status: 409, json: {error: "This snapshot has expired. Capture the changes again."}});
-          const changedFiles = ["ephemeral-2", "ephemeral-4"].includes(ephemeral) ? [] : ephemeral === "ephemeral-3" ? null : [file(0)];
-          return route.fulfill({json: {snapshot: ephemeral, review: "", kind: "unstaged", ephemeral: true,
-            capturedAt: "2026-09-30T12:00:00Z", sourceHead: "a".repeat(40), pair: pair("review-a"),
-            stats: {files: changedFiles?.length || 0, additions: changedFiles?.length || 0, deletions: changedFiles?.length || 0, binaryFiles: 0}, files: changedFiles,
-            unverifiedSubmodules: [{path: "nested/module", mode: "160000", object: "f".repeat(40)}]}});
+          return route.fulfill({json: worktreeComparison(ephemeral)});
         }
         const review = url.searchParams.get("review") || "review-a";
         if (review === "review-error") return route.fulfill({status: 503, json: {error: "Fixture comparison failed"}});
@@ -276,10 +280,10 @@ const content = (index, snapshot) => ({before: {kind: "file", text: `before ${in
     const submoduleNotice = fixture.locator(".repository-comparison > .notice.warning:has(> details):visible");
     await expect(submoduleNotice).toContainText("did not inspect the working state of 1 submodule");
     await expect(fixture.locator(".repository-comparison-stats")).toContainText("1 changed file");
-    assert.equal(new URL(page.url()).searchParams.get("snapshot"), "ephemeral-1");
+    assert.equal(new URL(page.url()).searchParams.get("snapshot"), worktreeSnapshot(1));
     assert.equal(new URL(page.url()).searchParams.has("review"), false);
     await fixture.getByRole("button", {name: "Recapture unstaged changes"}).click();
-    await expect.poll(() => new URL(page.url()).searchParams.get("snapshot")).toBe("ephemeral-2");
+    await expect.poll(() => new URL(page.url()).searchParams.get("snapshot")).toBe(worktreeSnapshot(2));
     assert.equal(worktreeCaptures, 2);
     await expect(fixture.locator(".repository-file-section")).toHaveCount(0);
     await expect(fixture.locator(".repository-file-scroll > .empty")).toHaveText("No changes in this snapshot.");
@@ -315,13 +319,13 @@ const content = (index, snapshot) => ({before: {kind: "file", text: `before ${in
     await expect(fixture.locator(".repository-history [data-worktree-capture-error]")).toHaveCount(0);
     failCapture = false; expireWorktree = false;
     await fixture.locator('[data-review-worktree="unstaged"]').click();
-    await expect.poll(() => new URL(page.url()).searchParams.get("snapshot")).toBe("ephemeral-3");
+    await expect.poll(() => new URL(page.url()).searchParams.get("snapshot")).toBe(worktreeSnapshot(3));
     await expect(fixture.locator("[data-worktree-capture-error]")).toHaveCount(0);
     await expect(fixture.locator(".repository-file-section")).toHaveCount(0);
     await expect(fixture.locator(".repository-file-scroll > .empty")).toHaveText("No changes in this snapshot.");
     await expect(fixture.locator(".repository-review-heading button").filter({hasText: "Load all diffs"})).toBeHidden();
     await fixture.getByRole("button", {name: "Recapture unstaged changes"}).click();
-    await expect.poll(() => new URL(page.url()).searchParams.get("snapshot")).toBe("ephemeral-4");
+    await expect.poll(() => new URL(page.url()).searchParams.get("snapshot")).toBe(worktreeSnapshot(4));
     await expect(fixture.locator(".repository-file-scroll > .empty")).toHaveText("No changes in this snapshot.");
     assert.equal(batches.length, beforeEmptyBatches, "empty working reviews requested no file previews");
     const addHistoryCard = id => page.evaluate(value => {

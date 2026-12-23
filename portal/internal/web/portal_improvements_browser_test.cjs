@@ -64,6 +64,12 @@ const fs = require("node:fs/promises");
       if (operation === "team-stats") return route.fulfill({json:{members:[]}});
       return route.continue();
     });
+    // This test covers the legacy unbound receipt and its explicit controls.
+    await page.route(url => url.pathname === "/example/", async route => {
+      const response = await route.fetch();
+      const html = await response.text();
+      return route.fulfill({response, body: html.replace(/data-session-observation="[a-f0-9]{64}"/, 'data-session-observation=""')});
+    });
     await page.goto(baseURL + "/example/");
     await expect(page.locator("#transcript h1")).toHaveText("User heading");
     await expect(page.locator("#transcript")).toContainText("fixture.txt");

@@ -117,6 +117,58 @@ contract.
 output into a complete runtime package. `lib.mkPackage` uses it for the bundled
 Codex; other consumers can use the same helper for their system command.
 
+`lib.mkPackageWithSnajpagent nativePackage { inherit pkgs; }` assembles a managed
+portal. It takes the selected native derivation as its first argument and the
+ordinary portal options as its second. To replace the former
+generic `snajpagent-candidate` export, define a package output in the consumer's
+flake using this factory.
+
+Pin a tested native revision in the consumer lock and assert that
+`nativePackage.sourceRevision` matches it before calling the factory. The
+package smoke checks the bundled executable link, supervisor marker,
+rejection of a missing launch request, and local `--auth-dir` login status.
+Verify every managed interface the consumer needs on the pinned package.
+
+For managed terminal attach, build with the native derivation from this
+flake's locked input and pass its full revision as
+`snajpagentTerminalAttachRevision` in the second argument set. The build
+tests the terminal frontend over an inherited descriptor in a PTY, using the
+installed native link. It writes
+`share/dev-workspace/snajpagent-terminal-attach.json` only after that test
+passes. The default `null` keeps the standard smoke checks and omits the
+attach marker. Verify workspace admission and private history separately.
+
+To check local Codex enrollment, pass the full revision of this flake's
+locked native package as `snajpagentCodexEnrollmentRevision` in the
+second argument set. The build tests the installed executable with a
+temporary credential store and writes
+`share/dev-workspace/snajpagent-codex-enrollment.json` only if the
+offline checks pass. The marker confirms that the package supports the
+check. It says nothing about a workspace's current login or model access.
+The option defaults to `null` and works independently of terminal attach.
+If you enable both checks, use the same revision for both.
+
+For lead-managed goals in a fixed Full Team, pass
+`snajpagentNativeTeamGoalsRevision` with the same full locked revision as
+`snajpagentManagedSessionRevision` and `snajpagentNativeTeamRevision`.
+The package runs the Full Team goal policy check against the installed
+native executable and writes
+`share/dev-workspace/snajpagent-native-team-goals.json` after it passes.
+The option defaults to `null`. Workspaces grant goal access separately
+and operators choose whether to enable automatic goals in New.
+
+For managed direct subscription, set `snajpagentNativeDirectRevision` to
+the same full locked revision as `snajpagentManagedSessionRevision`. The
+package verifies the exact executable against the direct controls'
+qualified digest before writing `share/dev-workspace/snajpagent-native-direct.json`.
+The option defaults to `null`. Full Team also requires its Team proof.
+
+If `portal` names the dev-workspace input, setting
+`portal.inputs.snajpagent.follows = "native"` also selects the standalone
+`portal.packages.${system}.snajpagent` in that consumer graph. The stock
+`.#snajpagent` still uses the upstream pin. Use `lib.mkPackage` to assemble the
+ordinary portal without a bundled snajpagent.
+
 A workspace declares its portal identity and optional providers in
 `.dev-workspace.json`:
 

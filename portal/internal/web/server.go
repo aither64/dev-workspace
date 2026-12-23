@@ -420,6 +420,7 @@ type pageData struct {
 	ProtectedProviderWrite            bool
 	TeamIRCGeneration                 string
 	TeamIRCAutomatic                  bool
+	TeamIRCClosing                    bool
 	TeamIRCLookupGeneration           string
 	TeamIRCLookupMember               string
 	TeamOperatorScope                 string

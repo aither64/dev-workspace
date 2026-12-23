@@ -9,13 +9,13 @@
   <link rel="stylesheet" href="/static/style.css?v=22">
   <link rel="stylesheet" href="/static/repository-review.css?v=3">
   <link rel="stylesheet" href="/static/source-file.css?v=2">
-  <script type="module" src="/static/source-file.js?v=3"></script>
+  <script type="module" src="/static/source-file.js?v=4"></script>
 </head>
 <body>
   <main class="source-file-page">
     <nav><a href="/">{{.DisplayLabel}}</a>{{if .Session}} · <a href="/{{.Session.Slug}}/">Back to session</a>{{end}}</nav>
     {{if .Error}}<p class="notice warning" role="alert">{{.Error}}</p>{{else}}
-    <section id="source-file"{{if .Session}} data-slug="{{.Session.Slug}}"{{end}}{{if .SourceFileAPI}} data-file-api="{{.SourceFileAPI}}"{{end}} aria-labelledby="source-file-title">
+    <section id="source-file"{{if .ConversationScope}} data-conversation-scope="{{.ConversationScope}}"{{end}}{{if .Session}} data-slug="{{.Session.Slug}}"{{end}}{{if .SourceFileAPI}} data-file-api="{{.SourceFileAPI}}"{{end}} aria-labelledby="source-file-title">
       <header class="source-file-heading">
         <div><h1 id="source-file-title">File</h1><p id="source-file-version" class="muted"></p></div>
         <div class="source-file-actions">

@@ -401,3 +401,142 @@ export function createWorkerProviderSettings({onChange, randomUUID = () => crypt
   };
   return controller;
 }
+
+const providerAttemptID = /^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/;
+const providerFields = ["operationId", "expectedRevision", "providerId", "model", "reasoningEffort"];
+const validProviderIntent = (id, value) => Boolean(value && providerAttemptID.test(id) && value.operationId === id &&
+  ["expectedRevision", "providerId"].every(key => Object.hasOwn(value, key)) &&
+  Object.keys(value).every(key => providerFields.includes(key) && typeof value[key] === "string" &&
+    value[key] !== "" && value[key].length <= 256 && value[key].trim() === value[key]));
+const sameProviderIntent = (expected, actual) => validProviderIntent(expected.operationId, actual) &&
+  Object.keys(expected).length === Object.keys(actual).length &&
+  providerFields.every(key => expected[key] === actual[key]);
+const terminalProviderOperation = new Set(["completed", "failed", "cancelled"]);
+const uncertainProviderChange = "Could not confirm the settings change. Check its status before saving again.";
+
+// Explicit-only owners use the same provider methods and the shared durable
+// attempt store. A saved intent can only be observed, never submitted again.
+export function createExplicitWorkerProviderSettings({client, currentScope, createAttemptStore, onChange,
+  randomUUID = () => crypto.randomUUID()}) {
+  const store = createAttemptStore({
+    encode: value => value,
+    decode: (id, value) => value?.id === id && validProviderIntent(id, value.intent) ? value : null,
+  });
+  let ticket = null, attempt = null, current = null, receipt = null;
+  let busy = false, usable = false, message = "";
+  const active = selected => ticket === selected && !selected.signal.aborted && currentScope();
+  const changed = () => onChange({current, receipt, pending: Boolean(attempt), busy, usable, message});
+
+  async function readCurrent(selected) {
+    try {
+      const state = await client.workerProvider({signal: selected.signal});
+      if (!active(selected)) return;
+      if (!state || state.defaultProviderId !== "" || state.inherited !== false || !state.revision ||
+          !state.providerId || !state.model || !state.reasoningEffort || !Array.isArray(state.choices)) {
+        throw new Error("invalid worker state");
+      }
+      current = state;
+    } catch (_) {
+      if (active(selected)) {
+        current = null;
+        if (!message) message = "The next-turn selection is unavailable.";
+      }
+    }
+  }
+
+  async function accept(selected, value, original) {
+    if (!active(selected) || attempt !== original) return;
+    if (value?.operationId !== original.id || !sameProviderIntent(original.intent, value.requested) ||
+        !["pending", "waiting", "running", "recovery_required", ...terminalProviderOperation].includes(value.state)) {
+      throw new Error("unproved operation");
+    }
+    if (value.state === "completed" &&
+        (!value.applied || value.applied.providerId !== original.intent.providerId ||
+         ["model", "reasoningEffort"].some(key => original.intent[key] !== undefined && value.applied[key] !== original.intent[key]))) {
+      throw new Error("unproved result");
+    }
+    receipt = value;
+    if (!terminalProviderOperation.has(value.state) || !store.remove(original.id)) {
+      message = uncertainProviderChange;
+      return;
+    }
+    attempt = null;
+    message = value.state === "completed" ? "Settings change confirmed." :
+      value.state === "failed" ? "Settings change failed." : "Settings change canceled.";
+    await readCurrent(selected);
+  }
+
+  async function recover(selected) {
+    const original = attempt;
+    try {
+      await accept(selected, await client.workerProviderOperation(original.id, {signal: selected.signal}), original);
+    } catch (_) {
+      if (active(selected)) message = uncertainProviderChange;
+    }
+  }
+
+  return {
+    async open() {
+      ticket?.abort();
+      const selected = ticket = new AbortController();
+      current = receipt = null;
+      busy = true;
+      message = "";
+      const attempts = store.load();
+      usable = attempts !== null && attempts.length <= 1;
+      if (usable) attempt = attempts[0] || null;
+      else message = "Settings changes are unavailable while this tab cannot read its saved change.";
+      changed();
+      try {
+        if (usable && attempt) await recover(selected);
+        else await readCurrent(selected);
+      } finally {
+        if (active(selected)) {busy = false; changed();}
+      }
+    },
+    async models(providerId) {
+      const selected = ticket;
+      if (!selected || !active(selected) || attempt) return null;
+      const models = await client.workerProviderModels(providerId, {signal: selected.signal});
+      return active(selected) ? models : null;
+    },
+    async change(providerId, changes) {
+      const selected = ticket;
+      if (!selected || !active(selected) || busy || !usable || attempt || !current) return;
+      const id = randomUUID();
+      const intent = {operationId: id, expectedRevision: current.revision, providerId, ...changes};
+      const original = {id, intent};
+      if (!validProviderIntent(id, intent) || !store.store(original)) {
+        usable = false;
+        message = "Settings changes are unavailable while this tab cannot save the change.";
+        changed();
+        return;
+      }
+      attempt = original;
+      busy = true;
+      receipt = null;
+      message = "Saving settings…";
+      changed();
+      try {
+        await accept(selected, await client.changeWorkerProvider(intent, {signal: selected.signal}), original);
+      } catch (error) {
+        if (!active(selected)) return;
+        if (["stale_revision", "invalid_target"].includes(error.code) && store.remove(id)) {
+          attempt = null;
+          message = error.message;
+          await readCurrent(selected);
+        } else message = uncertainProviderChange;
+      } finally {
+        if (active(selected)) {busy = false; changed();}
+      }
+    },
+    async refresh() {
+      const selected = ticket;
+      if (!selected || !active(selected) || busy || !attempt || !usable) return;
+      busy = true; changed();
+      try { await recover(selected); }
+      finally { if (active(selected)) { busy = false; changed(); } }
+    },
+    close() {ticket?.abort(); ticket = null;},
+  };
+}
