@@ -60,8 +60,9 @@ type LeadCustody struct {
 	Input      sessionview.Receipt
 	Members    []ManagedResumeMemberCustody `json:",omitempty"`
 
-	forkOrigin  ForkWriterOrigin
-	originalApp string
+	forkOrigin    ForkWriterOrigin
+	originalApp   string
+	adoptedUpdate UpdateLaunchPackages
 }
 
 // OriginalApp is the app that produced the immutable launch receipt and seed.
@@ -70,6 +71,24 @@ func (lead LeadCustody) OriginalApp() string {
 		return lead.originalApp
 	}
 	return lead.Spec.Descriptor.AppStorePath
+}
+
+// UpdateLaunchPackages identifies the source and destination of the single
+// completed ordinary Update on the verified custody chain.
+type UpdateLaunchPackages struct {
+	Link                 ManagedUpdateResumeLink
+	SourceApp, TargetApp string
+}
+
+// AdoptedUpdate returns the checked package transition even after a later
+// same-app Cold or Revive. A worker's immediate resume marker is not a proof.
+func (lead LeadCustody) AdoptedUpdate() (UpdateLaunchPackages, bool) {
+	update := lead.adoptedUpdate
+	if update.Link.Valid() && update.SourceApp == lead.OriginalApp() &&
+		update.TargetApp == lead.Spec.Descriptor.AppStorePath && update.TargetApp == lead.Supervisor.Descriptor.AppStorePath {
+		return update, true
+	}
+	return UpdateLaunchPackages{}, false
 }
 
 // ForkWriterOrigin identifies the original seed without carrying its payload.

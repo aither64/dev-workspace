@@ -201,7 +201,13 @@ func testManagedResumeChain(t *testing.T, scenario managedResumeChain) {
 		return source, nil
 	}
 	prior := original
-	for transfer := 1; transfer <= 3; transfer++ {
+	archiveTransfer, lastTransfer := 2, 3
+	if update && !fork && scenario.repair == "" {
+		// Archive must route the adopted app after a same-app Cold.
+		archiveTransfer, lastTransfer = 3, 4
+	}
+	var adoptedLink ManagedUpdateResumeLink
+	for transfer := 1; transfer <= lastTransfer; transfer++ {
 		arm, err := c.CompletedResume(ctx, prior)
 		if err != nil {
 			t.Fatal(err)
@@ -210,7 +216,7 @@ func testManagedResumeChain(t *testing.T, scenario managedResumeChain) {
 			strings.Repeat("a", 64), originSequence, originOperation)
 		boot := prior.Running.BootID
 		updating := update && transfer == 1
-		if transfer != 2 && !updating {
+		if transfer != archiveTransfer && !updating {
 			boot = fmt.Sprintf("11111111-2222-4333-8444-%012d", transfer)
 		}
 		request := ManagedResumeSpec{OperationID: fmt.Sprintf("%064x", transfer), Spec: prior.Spec}
@@ -258,6 +264,7 @@ func testManagedResumeChain(t *testing.T, scenario managedResumeChain) {
 			source := ManagedUpdateResumeSource{Predecessor: prior.Running.InvocationRef, Cut: proof,
 				SourceApp: prior.Spec.Descriptor.AppStorePath, TargetApp: d.AppStorePath}
 			updates[link] = source
+			adoptedLink = link
 			start = c.ResumeManagedUpdate
 			c.Host = updateResumePeer{peer, source.Predecessor, func() {
 				got, phase, found, err := c.CurrentUpdateLink(ctx, original)
@@ -295,16 +302,24 @@ func testManagedResumeChain(t *testing.T, scenario managedResumeChain) {
 				t.Fatalf("ordinary Resume admitted an update: %v", err)
 			}
 			checkCalls(t, peer)
-		} else if transfer == 2 {
+		} else if transfer == archiveTransfer {
 			link := ManagedResumeLink{ArchiveOperation: strings.Repeat("b", 64), ArchiveSHA256: strings.Repeat("c", 64)}
 			request.Archive, archives[link] = &link, ManagedResumeArchive(proof)
+			if update && lastTransfer == 4 {
+				archived, err := c.ArchivedLead(ctx, original, archives[link])
+				adopted, ok := archived.AdoptedUpdate()
+				if err != nil || !ok || adopted.Link != adoptedLink || archived.Spec.Worker.ManagedResume.UpdateOperationID != "" ||
+					!reflect.DeepEqual(archived, prior) {
+					t.Fatalf("Archive after Cold lost the adopted writer: %v", err)
+				}
+			}
 			c.Host = peer
 			peer.expectedPredecessor = &prior.Running.InvocationRef
 		} else {
 			link := ManagedColdResumeLink{OperationID: request.OperationID, SourceSHA256: fmt.Sprintf("%064x", 10+transfer)}
 			request.Cold = &link
 			observed := hostcontroller.ColdObservation{Predecessor: prior.Running.InvocationRef, CurrentBootID: boot,
-				InvocationRecorded: transfer == 3}
+				InvocationRecorded: transfer == lastTransfer}
 			source := ManagedColdResumeSource{Host: observed, Cut: proof}
 			sources[link] = source
 			start = c.ResumeManagedCold
@@ -322,7 +337,7 @@ func testManagedResumeChain(t *testing.T, scenario managedResumeChain) {
 					!interval.Contains(sealed.Sequence, sealed.Sequence+1) || interval.Contains(sealed.Sequence+1, sealed.Sequence+1) {
 					t.Fatalf("pending successor lost its sealed predecessor claim proof: %v", err)
 				}
-				if transfer == 3 && (len(continuity.Intervals) != 3 || continuity.Intervals[0].Owner != original.Owner) {
+				if transfer == lastTransfer && (len(continuity.Intervals) != lastTransfer || continuity.Intervals[0].Owner != original.Owner) {
 					t.Fatal("cold claim proof lost prior mixed writer intervals")
 				}
 			}}
@@ -468,7 +483,7 @@ func testManagedResumeChain(t *testing.T, scenario managedResumeChain) {
 			}
 			peer.workerResumeErr = nil
 		}
-		if transfer == 3 {
+		if transfer == lastTransfer {
 			starting := startingReply(peer, false)
 			peer.hostStart = &starting
 			published := startingReply(peer, true)
@@ -485,13 +500,15 @@ func testManagedResumeChain(t *testing.T, scenario managedResumeChain) {
 		if err != nil || current.Owner != peer.owner || current.Input != original.Input || releases != 1 {
 			t.Fatalf("transfer %d: owner=%v releases=%d err=%v", transfer, current.Owner, releases, err)
 		}
-		switch transfer {
-		case 1:
+		switch {
+		case transfer == 1:
 			checkCalls(t, peer, "host-inspect", "observe", "worker-inspect")
-		case 2:
+		case transfer == archiveTransfer:
 			checkCalls(t, peer, "host-prepare", "host-start", "observe", "worker-stage", "worker-resume")
-		case 3:
+		case transfer == lastTransfer:
 			checkCalls(t, peer, "host-prepare", "host-start-cold", "host-inspect", "host-inspect", "observe-initial", "worker-stage", "worker-resume")
+		default:
+			checkCalls(t, peer, "host-prepare", "host-start-cold", "observe-initial", "worker-stage", "worker-resume")
 		}
 		if updating {
 			latest, err := c.CurrentRetainedLead(ctx, original)
@@ -522,10 +539,15 @@ func testManagedResumeChain(t *testing.T, scenario managedResumeChain) {
 			}
 			checkCalls(t, peer)
 		}
+		adopted, ok := current.AdoptedUpdate()
+		if ok != update || update && (adopted.Link != adoptedLink || adopted.SourceApp != originalSpec.Descriptor.AppStorePath ||
+			adopted.TargetApp != current.Spec.Descriptor.AppStorePath || !updating && current.Spec.Worker.ManagedResume.UpdateOperationID != "") {
+			t.Fatalf("transfer %d has the wrong adopted Update projection: %+v", transfer, adopted)
+		}
 		prior = current
 	}
 	writer, err := c.ReadWriterContinuity(ctx, prior, nil)
-	if err != nil || len(writer.Intervals) != 4 || writer.Intervals[0].Owner != original.Owner ||
+	if err != nil || len(writer.Intervals) != lastTransfer+1 || writer.Intervals[0].Owner != original.Owner ||
 		writer.Intervals[0].Outgoing.Sequence != 41 || writer.Intervals[1].Incoming.Sequence != 41 ||
 		writer.Intervals[2].Outgoing.Sequence != 43 || writer.Owner != prior.Owner || writer.FirstInput != original.Input ||
 		writer.ForkOrigin.Role != originalSpec.Worker.ForkRole {
@@ -542,7 +564,7 @@ func testManagedResumeChain(t *testing.T, scenario managedResumeChain) {
 	}
 	checkCalls(t, peer)
 	last, phase, found, err := c.CurrentColdLink(ctx, original)
-	if err != nil || !found || phase != LeadProved || last.OperationID != fmt.Sprintf("%064x", 3) {
+	if err != nil || !found || phase != LeadProved || last.OperationID != fmt.Sprintf("%064x", lastTransfer) {
 		t.Fatalf("completed cold link missing: %v %s %t %v", last, phase, found, err)
 	}
 	finalArm, err := c.CompletedResume(ctx, prior)

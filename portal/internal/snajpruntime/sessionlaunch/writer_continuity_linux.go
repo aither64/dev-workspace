@@ -240,7 +240,7 @@ func (r ManagedResumeRecord) memberCount() int {
 func (r ManagedResumeRecord) custody(previous LeadCustody, binding session.BackendBinding) LeadCustody {
 	proof := LeadCustody{Spec: r.Request.Spec, Phase: previous.Phase, Binding: binding,
 		Host: *r.Host, Running: *r.Running, Supervisor: *r.Supervisor, Worker: *r.Worker, Owner: *r.Owner,
-		Input: previous.Input, forkOrigin: previous.forkOrigin, originalApp: previous.originalApp}
+		Input: previous.Input, forkOrigin: previous.forkOrigin, originalApp: previous.originalApp, adoptedUpdate: previous.adoptedUpdate}
 	if proof.originalApp == "" && previous.Spec.Descriptor.AppStorePath != r.Request.Spec.Descriptor.AppStorePath {
 		proof.originalApp = previous.Spec.Descriptor.AppStorePath
 	}
@@ -357,6 +357,9 @@ func (c *Controller) resolveResumeChain(ctx context.Context, original continuati
 		}
 		current.Binding, current.Outgoing = prefix, &cut
 		lead = r.custody(lead, prefix)
+		if update := step.Source.update; update != nil {
+			lead.adoptedUpdate = UpdateLaunchPackages{Link: *r.Request.Update, SourceApp: update.SourceApp, TargetApp: update.TargetApp}
+		}
 		owners[lead.Owner.InstanceID] = true
 		incoming, err := step.incoming(cut)
 		if err != nil {

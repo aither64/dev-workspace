@@ -202,7 +202,7 @@ func (s *Server) proveSnajpagentStoppedPlan(ctx context.Context, a *snajpagentCo
 		return nil, err
 	}
 	var writers sessionlaunch.WriterContinuity
-	if app != a.original.Spec.Descriptor.AppStorePath && prior.Spec.Worker.ManagedResume.UpdateOperationID == "" {
+	if _, adopted := prior.AdoptedUpdate(); app != a.original.Spec.Descriptor.AppStorePath && !adopted {
 		p.released, err = s.openSnajpagentColdReleasedEvidence(ctx, a, prior, check)
 		if err != nil {
 			return nil, err
@@ -298,15 +298,17 @@ func (s *Server) proveSnajpagentColdMembers(ctx context.Context, a *snajpagentCo
 		launch, err := supervisor.ReadWorkerLaunch(prior.Spec.InstanceDirectory, prior.Supervisor, ready.WorkerRef, ready.Worker.Owner,
 			p.lead.launch.Native.Executable, installed.AuthDirectory)
 		currentMember := member
+		memberApp := prior.OriginalApp()
 		if p.released != nil {
 			if member.PackageRoot != p.released.selected.Source.SourceApp || !snajpagentHasRecoveryIssuerBoundary(writers) {
 				return sessionlaunch.ErrHeld
 			}
 			currentMember.PackageRoot = p.released.selected.Source.TargetApp
+			memberApp = currentMember.PackageRoot
 		}
 		if err != nil || launch.Owner != ready.Worker.Owner || launch.Predecessor.Worker != ready.WorkerRef ||
 			launch.Request.NativeTeamFallback != prior.Spec.Worker.NativeTeamFallback || launch.Request.NativeDirect != prior.Spec.Worker.NativeDirect ||
-			s.checkSnajpagentResumeMemberLaunch(ctx, a.scope, catalog, prior.Spec.Descriptor.AppStorePath, currentMember, launch, a.receipt) != nil {
+			s.checkSnajpagentResumeMemberLaunch(ctx, a.scope, catalog, memberApp, currentMember, launch, a.receipt) != nil {
 			return sessionlaunch.ErrHeld
 		}
 		fork, err := retainedForkPageOrigin(a.receipt, member.Selection.Address)

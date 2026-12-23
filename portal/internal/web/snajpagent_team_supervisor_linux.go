@@ -104,8 +104,11 @@ func (op *SnajpagentTeamScope) currentReadyMemberWithRelease(ctx context.Context
 	selected *snajpagentReleasedHistoryWriter,
 ) (teamruntime.SnajpagentReadyMember, error) {
 	member, exists := op.member(address)
-	if !exists || (len(op.recovery.Recovery) == 0 && member.PackageRoot != op.config.PackageRoot &&
-		(op.Custody.Spec.Worker.ManagedResume.UpdateOperationID == "" || member.PackageRoot != op.Custody.OriginalApp())) {
+	memberApp := op.config.PackageRoot
+	if update, adopted := op.Custody.AdoptedUpdate(); adopted {
+		memberApp = update.SourceApp
+	}
+	if !exists || len(op.recovery.Recovery) == 0 && member.PackageRoot != memberApp {
 		return teamruntime.SnajpagentReadyMember{}, teamruntime.ErrSnajpagentTeamHeld
 	}
 	store, err := op.Delivery(ctx)

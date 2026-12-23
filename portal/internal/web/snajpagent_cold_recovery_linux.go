@@ -231,14 +231,16 @@ func (s *Server) continueSnajpagentCold(ctx context.Context, transition *os.File
 			return nil
 		}
 		app := prior.Spec.Descriptor.AppStorePath
-		if app != a.original.Spec.Descriptor.AppStorePath && prior.Spec.Worker.ManagedResume.UpdateOperationID == "" {
+		_, adopted := prior.AdoptedUpdate()
+		released := app != a.original.Spec.Descriptor.AppStorePath && !adopted
+		if released {
 			packages, err := ReadSnajpagentRecoveryPackages(ctx, a.scope, prior, nil, a.admit, installed.CheckReleasedRecovery)
 			if err != nil || len(packages.Recovery) == 0 || packages.OriginalApp != a.original.Spec.Descriptor.AppStorePath ||
 				packages.CurrentApp != app || s.requireSnajpagentRecoveryCommandWriter(ctx, app) != nil {
 				return sessionlaunch.ErrHeld
 			}
 		}
-		if (app == a.original.Spec.Descriptor.AppStorePath || prior.Spec.Worker.ManagedResume.UpdateOperationID != "") && s.requireSnajpagentWriter(ctx, app) != nil ||
+		if !released && s.requireSnajpagentWriter(ctx, app) != nil ||
 			host.ValidateRequest(prior.Spec.Descriptor, prior.Host) != nil || prior.Owner.BootID != prior.Running.BootID ||
 			prior.Supervisor.BootID != prior.Running.BootID || prior.Supervisor.ControlGroup != prior.Running.ControlGroup {
 			return sessionlaunch.ErrHeld
@@ -322,7 +324,7 @@ func (s *Server) finishSnajpagentTransfer(ctx context.Context, transition *os.Fi
 		current, err := readSnajpagentTransferSource(ctx, a.scope, operation, digest, source.Update != nil)
 		app := prior.Spec.Descriptor.AppStorePath
 		checkWriter := s.requireSnajpagentWriter
-		if app != a.original.Spec.Descriptor.AppStorePath && prior.Spec.Worker.ManagedResume.UpdateOperationID == "" {
+		if _, adopted := prior.AdoptedUpdate(); app != a.original.Spec.Descriptor.AppStorePath && !adopted {
 			// openLead or ColdLead proved the linked predecessor and all
 			// historical recovery arms before selecting this Cold source.
 			checkWriter = s.requireSnajpagentRecoveryCommandWriter

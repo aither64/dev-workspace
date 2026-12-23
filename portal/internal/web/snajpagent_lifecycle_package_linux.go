@@ -28,12 +28,22 @@ type SnajpagentLifecyclePackageRecovery struct {
 	Check  func(context.Context, SnajpagentRecoveryPackages) error
 }
 
-// ResolveSnajpagentLifecyclePackage proves the original launch package while
+// ResolveSnajpagentLifecyclePackage proves the retained writer package while
 // the caller owns the transition and runtime locks. It only routes the
 // operation. The ordinary lifecycle reader must still prove its current cut.
 func ResolveSnajpagentLifecyclePackage(ctx context.Context, scope SnajpagentReceiptScope, hostRoot, hostHelper, nixStore string,
 	check func(context.Context) error, admitPackage func(context.Context, string) error, route SnajpagentLifecyclePackageRoute,
 	recovery *SnajpagentLifecyclePackageRecovery,
+) (string, error) {
+	verifyRoot := func(ctx context.Context, root, app string) error {
+		return newSnajpagentRootVerifier(nixStore, hostRoot, root, app)(ctx, root, app, false)
+	}
+	return resolveSnajpagentLifecycleWriter(ctx, scope, hostRoot, hostHelper, check, admitPackage, verifyRoot, route, recovery)
+}
+
+func resolveSnajpagentLifecycleWriter(ctx context.Context, scope SnajpagentReceiptScope, hostRoot, hostHelper string,
+	check func(context.Context) error, admitPackage func(context.Context, string) error, verifyRoot func(context.Context, string, string) error,
+	route SnajpagentLifecyclePackageRoute, recovery *SnajpagentLifecyclePackageRecovery,
 ) (string, error) {
 	if check == nil || admitPackage == nil ||
 		(route.ReviveContinuation != "" || route.RevivePreparation != "") && route.ArchivedFrom == "" ||
@@ -136,14 +146,11 @@ func ResolveSnajpagentLifecyclePackage(ctx context.Context, scope SnajpagentRece
 	}
 	host, err := hostcontroller.New(hostRoot, hostHelper)
 	if err != nil || host.ValidateRequest(spec.Descriptor, lead.Host) != nil ||
-		newSnajpagentRootVerifier(nixStore, hostRoot, spec.PackageRoot, app)(ctx, spec.PackageRoot, app, false) != nil ||
+		verifyRoot(ctx, spec.PackageRoot, app) != nil ||
 		frozen(ctx) != nil {
 		return "", sessionlaunch.ErrHeld
 	}
 	ordinaryOnly := route.RequireOrdinaryWriter || route.RevivePreparation != ""
-	if recovery == nil && !ordinaryOnly {
-		return app, nil
-	}
 	controller := snajpagentContinuityController(scope)
 	var verifyRecovery SnajpagentReleasedRecoveryCheck
 	// The existing Archive/Revive phases lack a sealed joined Room and
@@ -158,9 +165,8 @@ func ResolveSnajpagentLifecyclePackage(ctx context.Context, scope SnajpagentRece
 	var current sessionlaunch.LeadCustody
 	if archive != nil {
 		current, err = controller.ArchivedLead(ctx, lead, archive.resumeArchive())
-		if err != nil {
-			return "", err
-		}
+	} else if recovery == nil && !ordinaryOnly {
+		current, err = controller.CurrentRetainedLead(ctx, lead)
 	} else {
 		var verify sessionlaunch.TeamBindingRead
 		if lead.Binding.Revision > 3 {
@@ -168,9 +174,9 @@ func ResolveSnajpagentLifecyclePackage(ctx context.Context, scope SnajpagentRece
 		}
 		current, _, err = openSnajpagentLeadCustodyWithResume(ctx, scope, lead.Binding, admit, false, verify,
 			nil, snajpagentForkPeerStartup{}, verifyRecovery)
-		if err != nil {
-			return "", err
-		}
+	}
+	if err != nil {
+		return "", err
 	}
 	if route.RevivePreparation != "" {
 		controller.Admit = func(ctx context.Context, selected agentbackend.SessionRef, id string) error {
@@ -199,24 +205,37 @@ func ResolveSnajpagentLifecyclePackage(ctx context.Context, scope SnajpagentRece
 			return "", sessionlaunch.ErrHeld
 		}
 	}
-	packages, err := ReadSnajpagentRecoveryPackages(ctx, scope, current, archive, admit, verifyRecovery)
-	if err != nil || packages.OriginalApp != app || recovery != nil && recovery.Check(ctx, packages) != nil || frozen(ctx) != nil {
-		return "", errors.Join(err, sessionlaunch.ErrHeld)
+	currentApp := current.Spec.Descriptor.AppStorePath
+	if current.OriginalApp() != app || frozen(ctx) != nil {
+		return "", sessionlaunch.ErrHeld
 	}
-	if len(packages.Recovery) == 0 {
-		if ordinaryOnly && packages.CurrentApp != app {
+	if recovery == nil {
+		if currentApp == app {
+			return app, nil
+		}
+		if _, adopted := current.AdoptedUpdate(); !adopted || admitPackage(ctx, currentApp) != nil {
 			return "", sessionlaunch.ErrHeld
 		}
-		return app, nil
+	} else {
+		packages, err := ReadSnajpagentRecoveryPackages(ctx, scope, current, archive, admit, verifyRecovery)
+		if err != nil || packages.OriginalApp != app || recovery.Check(ctx, packages) != nil || frozen(ctx) != nil {
+			return "", errors.Join(err, sessionlaunch.ErrHeld)
+		}
+		if len(packages.Recovery) == 0 {
+			if currentApp != app {
+				return "", sessionlaunch.ErrHeld
+			}
+			return app, nil
+		}
 	}
 	spec = current.Spec
 	if spec.WorkspaceUID != lead.Spec.WorkspaceUID || spec.InstanceDirectory != filepath.Join(hostRoot, "instances", spec.Descriptor.InstanceID) ||
 		host.ValidateRequest(spec.Descriptor, current.Host) != nil ||
-		newSnajpagentRootVerifier(nixStore, hostRoot, spec.PackageRoot, packages.CurrentApp)(ctx, spec.PackageRoot, packages.CurrentApp, false) != nil ||
+		verifyRoot(ctx, spec.PackageRoot, currentApp) != nil ||
 		frozen(ctx) != nil {
 		return "", sessionlaunch.ErrHeld
 	}
-	return packages.CurrentApp, nil
+	return currentApp, nil
 }
 
 func checkSnajpagentDrainedArchiveTracking(scope SnajpagentReceiptScope, receipt snajpagentCreationReceipt,

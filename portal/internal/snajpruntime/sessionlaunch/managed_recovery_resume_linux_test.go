@@ -171,6 +171,15 @@ func checkManagedRecoveryRequestStoppedExecutables(t *testing.T, count int) {
 	if err := checkResumeRequest(request, original, predecessor, source); err != nil {
 		t.Fatalf("rejected the exact predecessor executable in the stopped nine-seat proof: %v", err)
 	}
+	t.Run("ordinary Update predecessor held", func(t *testing.T) {
+		mixed := predecessor
+		mixed.adoptedUpdate = UpdateLaunchPackages{Link: ManagedUpdateResumeLink{
+			OperationID: strings.Repeat("3", 64), SourceSHA256: strings.Repeat("4", 64)},
+			SourceApp: "/nix/store/" + strings.Repeat("5", 32) + "-source", TargetApp: predecessor.Spec.Descriptor.AppStorePath}
+		if err := request.validate(original, mixed); !errors.Is(err, ErrConflict) {
+			t.Fatalf("assisted capacity accepted an ordinary Update predecessor: %v", err)
+		}
+	})
 	for i := 0; i <= len(seal.Members); i++ {
 		writer := &seal.Lead
 		if i > 0 {

@@ -213,3 +213,11 @@ can select a different writer. Keep the original source and both qualified
 reader intervals for later Cold, Archive and inventory reads. The continuation
 limit is 128 KiB for a supported linked Full team with a fixed primary and
 64 KiB otherwise.
+
+The verified chain retains the completed ordinary Update link and its exact
+source and target apps after a same-app Cold or Revive. A later arm has its own
+operation and omits the immediate Update marker. Lifecycle routing checks the
+current writer's installed app, host request and request root. Team verification
+keeps the original roster package and verifies the current Ready owner against
+the adopted writer. A chain that mixes ordinary Update and assisted recovery
+is held.

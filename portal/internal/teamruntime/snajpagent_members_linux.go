@@ -128,6 +128,10 @@ func currentSnajpagentReadyMember(ctx context.Context, member SnajpagentRosterMe
 ) (SnajpagentReadyMember, error) {
 	var zero SnajpagentReadyMember
 	readySHA256 := inputdelivery.Digest(original)
+	memberApp := lead.Spec.Descriptor.AppStorePath
+	if update, adopted := lead.AdoptedUpdate(); adopted {
+		memberApp = update.SourceApp
+	}
 	for _, current := range lead.Members {
 		worker := current.Spec.Request
 		if worker.Member != member.Selection.Address {
@@ -146,8 +150,7 @@ func currentSnajpagentReadyMember(ctx context.Context, member SnajpagentRosterMe
 		originalTransfer := prior.Predecessor.Worker == original.WorkerRef
 		if refErr != nil || !policyOK || ref != current.Worker || member.AddID != worker.AddID ||
 			member.Incarnation != worker.MemberIncarnation || member.ConfigDigest != worker.ConfigDigest ||
-			(checkRecoveredStartup == nil && member.PackageRoot != lead.Spec.Descriptor.AppStorePath &&
-				(lead.Spec.Worker.ManagedResume.UpdateOperationID == "" || member.PackageRoot != lead.OriginalApp())) ||
+			checkRecoveredStartup == nil && member.PackageRoot != memberApp ||
 			member.ExecutionAccess != "full_access" ||
 			originalTransfer && (prior.ReadySHA256 != readySHA256 || prior.Owner != original.Worker.Owner ||
 				prior.Predecessor.Host.Descriptor.AppStorePath != member.PackageRoot) ||

@@ -7,6 +7,7 @@ import (
 	"errors"
 	"fmt"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"reflect"
 	"runtime"
@@ -1374,6 +1375,7 @@ func TestSnajpagentInventoryReadyAndArchiveDrain(t *testing.T) {
 	}
 	assertInventory(t, scope, "retained", "receipt-accepted", "tracking-creating")
 	candidate.AppStorePath = app
+	candidate.installedWeb = true
 	spec := newSnajpagentLaunchSpec(receipt, candidate)
 	if err := os.Remove(spec.PackageRoot); err != nil {
 		t.Fatal(err)
@@ -1545,5 +1547,167 @@ func TestSnajpagentInventoryReadyAndArchiveDrain(t *testing.T) {
 	assertInventory(t, scope, "unknown")
 	if peer.started != 1 || peer.workersStarted != 1 {
 		t.Fatal("inventory advanced the original host or worker")
+	}
+	if err := os.Remove(journal); err != nil {
+		t.Fatal(err)
+	}
+	t.Run("Archive and Attach after Update and Cold", func(t *testing.T) {
+		testLifecycleWriterAfterUpdateAndCold(t, SnajpagentReceiptScope{
+			WorkspaceName: scope.WorkspaceName, Workspace: scope.Workspace, UserStateRoot: scope.UserStateRoot, Slug: receipt.Request.Slug,
+		}, scope.HostStateRoot, scope.HostHelper, controller)
+	})
+}
+
+func testLifecycleWriterAfterUpdateAndCold(t *testing.T, scope SnajpagentReceiptScope, hostRoot, hostHelper string, host *hostcontroller.Controller) {
+	t.Helper()
+	ctx := t.Context()
+	ruby, err := exec.LookPath("ruby")
+	if err != nil {
+		t.Fatal(err)
+	}
+	ruby, err = filepath.EvalSymlinks(ruby)
+	if err != nil {
+		t.Fatal(err)
+	}
+	targetApp := filepath.Dir(filepath.Dir(ruby))
+	if !snajpagentUpdatePackageRoot(targetApp) {
+		t.Skip("the staged descriptor fixture uses a second pinned Nix closure")
+	}
+	controller := snajpagentContinuityController(scope)
+	original, err := sessionlaunch.InspectRetained(ctx, controller.Bindings, scope.Slug, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if targetApp == original.Spec.Descriptor.AppStorePath {
+		t.Fatal("fixture Update did not change app")
+	}
+	receipt, rawReceipt, err := readSnajpagentLifecycleReceipt(scope)
+	if err != nil {
+		t.Fatal(err)
+	}
+	namespace := userstate.WorkspaceDirectory(scope.UserStateRoot, "snajpagent", scope.Workspace)
+	path := filepath.Join(namespace, "creation", scope.Slug+".json")
+	launch, err := os.ReadFile(path)
+	originalPrefix := bytes.TrimSuffix(launch, []byte("}\n"))
+	if err != nil || len(originalPrefix) == len(launch) {
+		t.Fatalf("read fixture creation continuation: %v", err)
+	}
+	prior := original
+	var completed *sessionlaunch.ManagedResumeRecord
+	var updatePath string
+	for step := 1; step <= 2; step++ {
+		// Freeze each prior cut with its actual writer app and stable journal.
+		sequence, operation, err := prior.Origin()
+		if err != nil {
+			t.Fatal(err)
+		}
+		journal := ownerlaunch.StoppedJournalSnapshot{JournalSnapshot: ownerlaunch.JournalSnapshot{
+			Dotdir: filepath.Join(prior.Spec.InstanceDirectory, "members", "lead", "dotdir"), Owner: prior.Owner,
+			Executable: filepath.Join(prior.Spec.Descriptor.AppStorePath, "bin", "snajpagent"),
+			Directory:  ownerlaunch.JournalFileID{Device: 1, Inode: 2}, Journal: ownerlaunch.JournalFileID{Device: 1, Inode: 3},
+			Sequence: sequence + uint64(step), End: uint64(4096 + step), SHA256: planDigest("fixture cut"),
+		}, Lock: ownerlaunch.JournalFileID{Device: 1, Inode: 4}}
+		cut, err := encodeSnajpagentResumeCut(journal, sequence, operation, sessionview.StartupAnchor{}, "")
+		if err != nil {
+			t.Fatal(err)
+		}
+		writer := snajpagentColdWriter{cut: cut, seal: sessionlaunch.SealedResumeWriter{
+			Worker:  supervisor.ManagedResumePredecessor{Host: prior.Supervisor, Worker: prior.Worker, EnvironmentDigest: planDigest("fixture environment")},
+			Journal: journal, ReadySHA256: inputdelivery.Digest(prior),
+		}}
+		proof := sessionlaunch.ManagedResumeCutProof{BindingRevision: prior.Binding.Revision, BindingSHA256: inputdelivery.Digest(prior.Binding),
+			OriginSequence: sequence, OriginOperation: operation, Lead: writer.seal, Completed: completed}
+		boot := "55555555-4444-4333-8222-111111111111"
+		source := snajpagentColdSource{Schema: 1, Session: retainedSnajpagentCreationRef(receipt).Session,
+			ReceiptID: receipt.ReceiptID, ReceiptSHA256: planDigest(string(rawReceipt)), DeliveriesSHA256: planDigest("fixture delivery"),
+			Source: sessionlaunch.ManagedColdResumeSource{Cut: proof, Host: hostcontroller.ColdObservation{Predecessor: prior.Running.InvocationRef, CurrentBootID: boot}}}
+		schema := `"schema":5`
+		if step == 1 {
+			boot, schema = prior.Running.BootID, `"schema":6`
+			source.Schema, source.Source = 2, sessionlaunch.ManagedColdResumeSource{}
+			source.UpdateOperationID, source.UpdateTargetID = planDigest("fixture Update"), planDigest("fixture target")
+			source.Update = &sessionlaunch.ManagedUpdateResumeSource{Predecessor: prior.Running.InvocationRef, Cut: proof,
+				SourceApp: prior.Spec.Descriptor.AppStorePath, TargetApp: targetApp}
+			updatePath = filepath.Join(namespace, "recovery", source.UpdateOperationID+".json")
+		}
+		link, err := publishSnajpagentColdSource(ctx, scope, source)
+		if err != nil {
+			t.Fatal(err)
+		}
+		plan := snajpagentColdPlan{source: source, lead: writer}
+		request := plan.request(prior, link)
+		spec := request.Spec
+		if err := os.MkdirAll(filepath.Dir(spec.PackageRoot), 0700); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.Symlink(targetApp, spec.PackageRoot); err != nil {
+			t.Fatal(err)
+		}
+		ref, err := host.Prepare(spec.Descriptor, spec.PackageRoot)
+		if err != nil {
+			t.Fatal(err)
+		}
+		running, observed, owner := prior.Running, prior.Supervisor, prior.Owner
+		running.RequestRef, running.BootID, running.InvocationID = ref, boot, fmt.Sprintf("%032x", step)
+		observed.Descriptor, observed.Digest, observed.BootID, observed.InvocationID = spec.Descriptor, ref.Digest, boot, running.InvocationID
+		owner.BootID, owner.InstanceID = boot, fmt.Sprintf("%032x", 10+step)
+		worker, err := supervisor.LeadStageRef(observed, spec.Worker)
+		if err != nil {
+			t.Fatalf("stage transfer %d: %v", step, err)
+		}
+		completed = &sessionlaunch.ManagedResumeRecord{Phase: sessionlaunch.LeadProved, Request: request, Host: &ref,
+			Running: &running, Supervisor: &observed, Worker: &worker, Owner: &owner}
+		record, err := json.Marshal(completed)
+		if err != nil {
+			t.Fatal(err)
+		}
+		data := bytes.Replace(originalPrefix, []byte(`"schema":1`), []byte(schema), 1)
+		data = append(append(data, []byte(`,"resume":`)...), record...)
+		if err := os.WriteFile(path, append(data, '}', '\n'), 0600); err != nil {
+			t.Fatal(err)
+		}
+		prior, err = controller.CurrentRetainedLead(ctx, original)
+		if err != nil {
+			t.Fatalf("reopen transfer %d: %v", step, err)
+		}
+	}
+	if prior.Spec.Worker.ManagedResume.UpdateOperationID != "" || prior.Spec.Descriptor.AppStorePath != targetApp {
+		t.Fatal("fixture did not publish an ordinary Cold on the adopted app")
+	}
+	originalApp := original.Spec.Descriptor.AppStorePath
+	run := func(route SnajpagentLifecyclePackageRoute, refusePackage, refuseRoot bool) (string, error) {
+		return resolveSnajpagentLifecycleWriter(ctx, scope, hostRoot, hostHelper, allowInventory, func(_ context.Context, app string) error {
+			if app != originalApp && (app != targetApp || refusePackage) {
+				return sessionlaunch.ErrHeld
+			}
+			return nil
+		}, func(_ context.Context, root, app string) error {
+			if app == originalApp && root == original.Spec.PackageRoot || app == targetApp && root == prior.Spec.PackageRoot && !refuseRoot {
+				return nil
+			}
+			return sessionlaunch.ErrHeld
+		}, route, nil)
+	}
+	for _, tc := range []struct {
+		name  string
+		route SnajpagentLifecyclePackageRoute
+	}{{"Attach", SnajpagentLifecyclePackageRoute{}}, {"Archive", SnajpagentLifecyclePackageRoute{RequireOrdinaryWriter: true}}} {
+		t.Run(tc.name, func(t *testing.T) {
+			if got, err := run(tc.route, false, false); err != nil || got != targetApp {
+				t.Fatalf("verified route selected %q: %v", got, err)
+			}
+			if got, err := run(tc.route, true, false); got != "" || !errors.Is(err, sessionlaunch.ErrHeld) {
+				t.Fatalf("route admitted an unavailable target app: %q, %v", got, err)
+			}
+			if got, err := run(tc.route, false, true); got != "" || !errors.Is(err, sessionlaunch.ErrHeld) {
+				t.Fatalf("route omitted the adopted package root check: %q, %v", got, err)
+			}
+		})
+	}
+	if err := os.Remove(updatePath); err != nil {
+		t.Fatal(err)
+	}
+	if got, err := run(SnajpagentLifecyclePackageRoute{RequireOrdinaryWriter: true}, false, false); got != "" || !errors.Is(err, sessionlaunch.ErrHeld) {
+		t.Fatalf("route admitted an unproved adopted writer: %q, %v", got, err)
 	}
 }
