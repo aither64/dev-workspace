@@ -79,11 +79,22 @@ func TestRecoveryWriterIssuerUsesVerifiedBoundaryAndKeepsOriginalSeal(t *testing
 			if err := boundaries.bind(&proof); err != nil {
 				t.Fatal(err)
 			}
-			atB, current := proof.Intervals[1], proof.Intervals[2]
+			released, err := proof.ReleasedIntervals()
+			if err != nil || len(released) != 2 || released[0].Owner != owner || released[1].Owner != next {
+				t.Fatalf("released interval includes the pre-B issuer or lost the current one: %v", err)
+			}
+			atB, current := released[0], released[1]
 			if atB.RecoveryBoundary == nil || *atB.RecoveryBoundary != b || current.RecoveryBoundary != nil ||
 				!atB.Contains(recut.Sequence, 99) || current.Contains(recut.Sequence, 99) || !current.Contains(recut.Sequence+1, 99) {
 				t.Fatal("recut reassigned the historical B or widened an issuer interval")
 			}
+			crossed := recut
+			crossed.Lock.Inode++
+			proof.Intervals[1].Outgoing = &crossed
+			if _, err := proof.ReleasedIntervals(); err == nil {
+				t.Fatal("broken cut identity admitted")
+			}
+			proof.Intervals[1].Outgoing = &recut
 			if _, _, err := c.recoveryIssuerController(nil); err == nil {
 				t.Fatal("missing terminal boundary verifier admitted")
 			}
