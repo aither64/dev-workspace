@@ -9,7 +9,7 @@ qualified_reader=$6
 original_reader_sha256=$7
 shift 7
 
-expected=$("$jq" -ce 'del(.primaryPackage, .previousPrimaryPackage) | .useOwnWriter = true' "$declaration")
+expected=$("$jq" -ce 'del(.primaryPackage, .previousPrimaryPackage, .recoveryPackage, .updateHost) | .useOwnWriter = true' "$declaration")
 read_previous() {
   "$jq" -er --argjson expected "$expected" '
     .reader as $reader |

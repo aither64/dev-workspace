@@ -551,6 +551,36 @@ class WorkspaceHostTest < Minitest::Test
       end
       assert_equal([runtime, rebased], host.send(:dispatch_serving_packages, entry, 'attach'))
       assert_equal([runtime, web], host.send(:dispatch_serving_packages, entry, 'worktree'))
+
+      recovery = make_package(File.dirname(paired), 'recovered-own')
+      before_recovery = host.method(:portal_serving_store_path?)
+      host.define_singleton_method(:portal_serving_store_path?) do |path|
+        path == recovery || before_recovery.call(path)
+      end
+      File.write(web_marker, JSON.generate(rebased_viewer.merge('recoveryPackage' => recovery)))
+      assert_equal([runtime, web], host.send(:dispatch_serving_packages, entry, 'attach'))
+      assert_equal([runtime, web], host.send(:dispatch_serving_packages, entry, 'start', managed_start: true))
+      assert_equal([runtime, web], host.send(:dispatch_serving_packages, entry, 'archive', managed_lifecycle: true))
+      assert_equal([runtime, runtime], host.send(:dispatch_serving_packages, entry.merge('name' => 'other'), 'attach'))
+      attach = []
+      host.define_singleton_method(:exec_with_workspace) do |_entry, command, *args, environment:|
+        attach.replace([command, args, environment])
+      end
+      attach_argv = %w[attach session --as-is --member implementer0]
+      assert_equal(0, host.run('dev-session', ['--workspace', 'fixture', *attach_argv]))
+      command, args, = attach
+      assert_equal(File.join(web, 'libexec/workspace-portal/dev-session'), command)
+      assert_equal(attach_argv, args.drop(args.index('--') + 1))
+      assert_equal(runtime, args.fetch(args.index('--expected-host-generation') + 1))
+      assert_equal(paths.fetch(:profile), args.fetch(args.index('--host-profile') + 1))
+      assert_equal(host.send(:profile_link_token), args.fetch(args.index('--expected-host-profile-token') + 1))
+      assert_equal(File.join(paths.fetch(:state), 'transition.lock'), args.fetch(args.index('--transition-lock') + 1))
+      host.send(:run_selected_portal, ['fixture'])
+      assert_equal(expected, execution)
+      execution.clear
+      File.write(web_marker, JSON.generate(rebased_viewer.merge('recoveryPackage' => newest)))
+      assert_raises(DevWorkspaceHost::Error) { host.send(:dispatch_serving_packages, entry, 'attach') }
+      File.write(web_marker, JSON.generate(rebased_viewer))
       assert_snajpagent_start_dispatch(host, paths, runtime, web)
       assert_viewer_service_and_lifecycle_dispatch(host, paths, runtime, web, entry)
       assert_marked_viewer_lifecycle_dispatch(host, paths, runtime, web, entry)

@@ -31,6 +31,7 @@ type portalServingSelection struct {
 	pairedWriter, primaryWriter, pairedReader         string
 	declaredPrimary, previousPrimary, savedPrimary    string
 	savedN, savedNWriter                              string
+	recoveryPackage, recoveryWriter                   string
 	previousPrimaryWriter, savedPrimaryWriter         string
 	savedNReader, originalSavedNReader                string
 	primaryReader, originalPrimaryReader              string
