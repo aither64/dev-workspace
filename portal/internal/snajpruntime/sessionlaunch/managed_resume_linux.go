@@ -60,6 +60,7 @@ type ManagedResumeRecord struct {
 type ManagedResumeProgress struct {
 	Request     ManagedResumeSpec
 	Phase       Phase
+	Host        hostcontroller.RequestRef
 	Supervisor  supervisor.Observation
 	Worker      supervisor.WorkerRequestRef
 	Owner       ownerlaunch.Owner
@@ -304,6 +305,9 @@ func (c *Controller) inspectManagedResume(ctx context.Context, predecessor LeadC
 // Progress projects the persisted arm without granting any native authority.
 func (r ManagedResumeRecord) Progress() ManagedResumeProgress {
 	progress := ManagedResumeProgress{Request: r.Request, Phase: r.Phase}
+	if r.Host != nil {
+		progress.Host = *r.Host
+	}
 	if r.Worker != nil && r.Supervisor != nil {
 		progress.Supervisor, progress.Worker = *r.Supervisor, *r.Worker
 	}
@@ -328,11 +332,11 @@ func (c *Controller) ResumeManaged(ctx context.Context, predecessor LeadCustody,
 	if request.Cold != nil || request.Recovery != nil {
 		return LeadCustody{}, ErrConflict
 	}
-	return c.beginManagedResume(ctx, predecessor, request, releaseStopped)
+	return c.beginManagedResume(ctx, predecessor, request, releaseStopped, nil)
 }
 
 func (c *Controller) beginManagedResume(ctx context.Context, predecessor LeadCustody, request ManagedResumeSpec,
-	releaseStopped func() error,
+	releaseStopped func() error, issuedHost *hostcontroller.RequestRef,
 ) (LeadCustody, error) {
 	if c.Host == nil || c.Worker == nil || releaseStopped == nil ||
 		request.Cohort != nil && !c.teamResumeConfigured() {
@@ -352,17 +356,23 @@ func (c *Controller) beginManagedResume(ctx context.Context, predecessor LeadCus
 			}
 			return c.ResumeTeam.Check(ctx, request)
 		}
-		return attempt.resumeManaged(ctx, predecessor, request, releaseStopped)
+		return attempt.resumeManaged(ctx, predecessor, request, releaseStopped, issuedHost)
 	}
-	return c.resumeManaged(ctx, predecessor, request, releaseStopped)
+	return c.resumeManaged(ctx, predecessor, request, releaseStopped, issuedHost)
 }
 
 func (c *Controller) resumeManaged(ctx context.Context, predecessor LeadCustody, request ManagedResumeSpec,
-	releaseStopped func() error,
+	releaseStopped func() error, issuedHost *hostcontroller.RequestRef,
 ) (LeadCustody, error) {
 	record, err := c.loadOriginalForCustody(predecessor)
 	if err != nil {
 		return LeadCustody{}, err
+	}
+	// An existing issued recovery has a separate, observation-only entry.
+	// Opening an assistance socket does not authenticate a passive resume.
+	if request.Recovery != nil && issuedHost == nil && record.Resume != nil &&
+		record.Resume.Request.Recovery != nil && record.Resume.Phase == HostIssued {
+		return LeadCustody{}, ErrHeld
 	}
 	original := record.Spec
 	if err := c.admission(ctx, original); err != nil {
@@ -379,7 +389,11 @@ func (c *Controller) resumeManaged(ctx context.Context, predecessor LeadCustody,
 	if err := checkResumeRequest(request, original, predecessor, source); err != nil {
 		return LeadCustody{}, err
 	}
-	if reflect.DeepEqual(record.Resume, source.completed()) {
+	if issuedHost != nil {
+		if err := checkIssuedManagedRecovery(record, request, *issuedHost); err != nil {
+			return LeadCustody{}, err
+		}
+	} else if reflect.DeepEqual(record.Resume, source.completed()) {
 		if record.Resume != nil && record.Resume.Request.OperationID == request.OperationID {
 			return LeadCustody{}, ErrConflict
 		}
@@ -424,6 +438,13 @@ func (c *Controller) resumeManaged(ctx context.Context, predecessor LeadCustody,
 			return LeadCustody{}, err
 		}
 		c = bound
+	}
+	if issuedHost != nil {
+		initial, ok := c.Host.(initialSupervisorObserver)
+		if !ok {
+			return LeadCustody{}, ErrHeld
+		}
+		c.Host = issuedRecoveryHost{Host: c.Host, initialSupervisorObserver: initial}
 	}
 	resume := record.Resume
 	running, ready, err := c.continueManagedResumeHost(ctx, record, predecessor, source)

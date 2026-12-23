@@ -24,6 +24,26 @@ func (c *Controller) WithRecoveryHelper(path string) (*Controller, error) {
 	return &bound, nil
 }
 
+// WithAssistedRecoveryHelper binds only the additive helper on this controller.
+func (c *Controller) WithAssistedRecoveryHelper(path string, assistance *RecoveryAssistance) (*Controller, error) {
+	if assistance == nil {
+		return nil, ErrIdentity
+	}
+	bound, err := c.WithRecoveryHelper(path)
+	if err != nil {
+		return nil, err
+	}
+	bound.recoveryRun = assistance.run
+	return bound, nil
+}
+
+func (c *Controller) runRecoveryHelper(ctx context.Context, args []string) ([]byte, int, error) {
+	if c.recoveryRun != nil {
+		return c.recoveryRun(ctx, c.recoveryHelper, args)
+	}
+	return c.run(ctx, c.recoveryHelper, args)
+}
+
 // CheckRecoveryHelper passively checks the additive helper's installed pair.
 // The caller must independently verify that pair against the authorized source
 // and target and complete its pre-Stop admission.
@@ -36,7 +56,7 @@ func (c *Controller) CheckRecoveryHelper(ctx context.Context) error {
 	if err := ctx.Err(); err != nil {
 		return err
 	}
-	output, code, err := c.run(ctx, c.recoveryHelper, []string{"start-update"})
+	output, code, err := c.runRecoveryHelper(ctx, []string{"start-update"})
 	var schema int
 	var outcome string
 	if ctx.Err() != nil || err != nil || code != 0 || len(output) > replyLimit || !utf8.Valid(output) ||

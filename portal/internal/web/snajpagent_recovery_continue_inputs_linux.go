@@ -30,6 +30,7 @@ type SnajpagentRecoveryContinueInputs struct {
 	BorrowGeneration                               uint64
 	SourceApp, TargetApp                           string
 	HeldIntervalReader                             string
+	InspectIssued                                  bool
 	Predecessor                                    hostcontroller.InvocationRef
 	Check                                          func(context.Context) error
 	BindObservation                                func(context.Context, supervisor.Observation) error
@@ -67,9 +68,12 @@ func OpenSnajpagentRecoveryContinue(ctx context.Context, inputs SnajpagentRecove
 		}
 		return ctx.Err()
 	}
-	link, _, saved, err := a.controller.CurrentRecoveryLink(ctx, prior)
+	link, phase, saved, err := a.controller.CurrentRecoveryLink(ctx, prior)
 	if err != nil {
 		return zero, err
+	}
+	if inputs.InspectIssued != (saved && phase == sessionlaunch.HostIssued) {
+		return zero, sessionlaunch.ErrHeld
 	}
 	plan, err := ReadSnajpagentRecoveryInstalledPlan(inputs.Attempt, scope, inputs.StoppedSHA256)
 	if err != nil {
@@ -102,7 +106,8 @@ func OpenSnajpagentRecoveryContinue(ctx context.Context, inputs SnajpagentRecove
 		}
 		var found bool
 		progress, found, err = a.controller.InspectManagedRecoveryResume(ctx, prior, link)
-		if err != nil || !found {
+		if err != nil || !found || inputs.InspectIssued != (progress.Phase == sessionlaunch.HostIssued) ||
+			inputs.InspectIssued && progress.Host == (hostcontroller.RequestRef{}) {
 			return zero, sessionlaunch.ErrHeld
 		}
 	} else if err := stopped(ctx); err != nil {
@@ -222,6 +227,9 @@ func OpenSnajpagentRecoveryContinue(ctx context.Context, inputs SnajpagentRecove
 		Request: request, OriginalSeats: recoveryOriginalSeats(seats), Check: a.check, BindObservation: inputs.BindObservation,
 		Finish: recoveryfinish.Binding{Link: link, ReceiptSHA256: source.ReceiptSHA256, ReservationSHA256: inputs.ReservationSHA256,
 			HolderSHA256: inputs.HolderSHA256, BorrowGeneration: inputs.BorrowGeneration}}
+	if inputs.InspectIssued {
+		run.inspectIssuedHost = &progress.Host
+	}
 	bindSnajpagentRecoveryTeam(ctx, &run, a, source, seats)
 	predecessor := *a.roster
 	predecessor.RoomIRC = &revoked
