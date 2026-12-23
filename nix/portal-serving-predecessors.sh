@@ -128,6 +128,26 @@ if [[ $# -ne 0 ]]; then
   for original in "${writers[@]}"; do
     test ! "$original/bin/snajpagent" -ef "$runtime/bin/snajpagent"
   done
+
+  recovery=$("$jq" -er '.recoveryPackage // ""' "$declaration")
+  if [[ $# -eq 13 && -n "$recovery" ]]; then
+    test -n "$primary"
+    recovery_reader=$("$jq" -er --arg h "$h" --arg d "$d" '
+      select(keys == ["reader","schema","sources"] and .schema == 2 and .sources == [$h,$d]) |
+      .reader | select(type == "string" and test("^/nix/store/[a-z0-9]{32}-[^/]+/bin/snajpagent$"))
+    ' "$recovery/share/dev-workspace/snajpagent-recovery-pair.json")
+    test ! "$recovery_reader" -ef "$recovery/bin/snajpagent"
+    for selected_reader in "${seen_readers[@]}"; do
+      test "$selected_reader" != "$recovery_reader"
+      test ! "$selected_reader" -ef "$recovery_reader"
+      test ! "$selected_reader" -ef "$recovery/bin/snajpagent"
+    done
+    for original in "$application" "$runtime" "${writers[@]}"; do
+      test "$recovery" != "$original"
+      test ! "$recovery/bin/snajpagent" -ef "$original/bin/snajpagent"
+      test ! "$recovery_reader" -ef "$original/bin/snajpagent"
+    done
+  fi
   exit
 fi
 

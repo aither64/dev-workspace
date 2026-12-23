@@ -1731,6 +1731,10 @@ buildGoModule ({
       ''}
       ${lib.optionalString (recoverySelection != null) ''
         test -f '${recoveryPackage}/share/dev-workspace/snajpagent-room-recovery.json'
+        ${lib.optionalString combinedRecoveryViewer ''
+          ${jq}/bin/jq -e --arg reader '${recoverySelection.passiveReader.package}/bin/snajpagent' \
+            '.reader == $reader' '${recoveryPackage}/share/dev-workspace/snajpagent-recovery-pair.json' >/dev/null
+        ''}
         test '${recoverySelection.writer}/bin/snajpagent' -ef '${recoveryPackage}/bin/snajpagent'
         printf '%s  %s\n' \
           '${recoverySelection.writerSHA256}' '${recoveryPackage}/bin/snajpagent' \
