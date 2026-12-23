@@ -994,10 +994,18 @@ const originalHWriterSHA256 = "0c25f0d216b43dc8204d86b852371c8b0340cdf9e22b5985b
 const originalDWriterSHA256 = "576f4bf307bae53acd06040f8fd381dfc4bd025eeacac94f56d4d09a8932dbc3" // 80ab8c29
 const composerSWriterSHA256 = "a15896244fa4c84503c70c81712e5a0551a6e86509d408218cc34ae23f3fe28b" // 2b541f31
 
+const composerSuccessorWriterSHA256 = "4d93dcef9fab035bade8a962845b70d5ee52bc5892064b7ed13f019036ee2ede" // 4007e392
+
 func (s *portalServingSelection) pairedWriterAllowsFreshDurableComposer(app, digest string) bool {
-	return app != "" && digest == composerSWriterSHA256 &&
-		(s.ordinaryPredecessor(app) != nil ||
-			s.hasSeparatePrimary() && s.savedR != "" && app == s.primaryPackage())
+	if app == "" {
+		return false
+	}
+	ordinaryPrimary := s.hasSeparatePrimary() && s.savedR != "" && app == s.primaryPackage()
+	if digest == composerSWriterSHA256 {
+		return ordinaryPrimary || s.ordinaryPredecessor(app) != nil
+	}
+	return digest == composerSuccessorWriterSHA256 && ordinaryPrimary &&
+		len(s.ordinaryPredecessors) != 0 && s.ordinaryPredecessors[0].WriterSHA256 == composerSWriterSHA256
 }
 
 // The longer chain requires the rebased writer whose packaged transport and
