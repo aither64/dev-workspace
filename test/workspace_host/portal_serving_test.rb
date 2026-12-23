@@ -682,6 +682,80 @@ class WorkspaceHostTest < Minitest::Test
       assert_equal(successor_argv, execution)
       execution.clear
       assert_snajpagent_start_dispatch(host, paths, runtime, web)
+
+      update_target = make_package(File.dirname(web), 'update-target')
+      FileUtils.cp(File.join(update_target, 'bin/workspace-portal'), File.join(update_target, 'bin/dev-session'))
+      update_marker = File.join(update_target, 'share/dev-workspace/snajpagent-update.json')
+      FileUtils.mkdir_p(File.dirname(update_marker))
+      File.write(update_marker, JSON.generate('schema' => 2, 'sources' => [newest], 'reader' => rebased_viewer.fetch('reader')))
+      with_ordinary = host.method(:portal_serving_store_path?)
+      host.define_singleton_method(:portal_serving_store_path?) { |path| path == update_target || with_ordinary.call(path) }
+      update_viewer = headed_viewer.merge('updatePackage' => update_target, 'updateHost' => update_host)
+      File.write(web_marker, JSON.generate(update_viewer))
+      host.send(:run_selected_portal, ['fixture'])
+      assert_equal(successor_argv, execution)
+      execution.clear
+      assert_snajpagent_start_dispatch(host, paths, runtime, web)
+      update = %w[restart session --backend snajpagent --update]
+      retry_receipt = 'a' * 64
+      update_retry = %w[restart session --backend=snajpagent --update] + ["--retry=#{retry_receipt}"]
+      host.define_singleton_method(:exec_with_workspace) do |_entry, command, *args, environment:|
+        attach.replace([command, args, environment])
+      end
+      [update, [*update, '--status'], update_retry, attach_argv].each do |argv|
+        assert_equal(0, host.run('dev-session', ['--workspace', 'fixture', *argv]))
+        command, args, environment = attach
+        assert_equal(File.join(web, 'libexec/workspace-portal/dev-session'), command)
+        assert_equal(argv, args.drop(args.index('--') + 1))
+        assert_equal(runtime, args.fetch(args.index('--expected-host-generation') + 1))
+        assert_equal(paths.fetch(:profile), args.fetch(args.index('--host-profile') + 1))
+        assert_equal(host.send(:profile_link_token), args.fetch(args.index('--expected-host-profile-token') + 1))
+        assert_equal(File.join(paths.fetch(:state), 'transition.lock'), args.fetch(args.index('--transition-lock') + 1))
+        assert_equal(host.instance_variable_get(:@config), environment.fetch('DEV_WORKSPACES_CONFIG'))
+      end
+      [
+        update_viewer.merge('updatePackage' => next_app),
+        update_viewer.merge('updatePackage' => newest),
+        update_viewer.merge('recoveryPackage' => recovery),
+        update_viewer.merge('updateHost' => File.join(host_root, 'bin/workspace-snajpagent-host'))
+      ].each do |invalid|
+        File.write(web_marker, JSON.generate(invalid))
+        assert_raises(DevWorkspaceHost::Error) { host.send(:run_selected_portal, ['fixture']) }
+      end
+      File.write(web_marker, JSON.generate(update_viewer))
+      assert_raises(DevWorkspaceHost::Error) do
+        host.send(:dispatch_serving_packages, entry.merge('root' => '/crossed'), 'restart', managed_update: :recover)
+      end
+      FileUtils.ln_sf(File.join(successor_of_s, 'bin/dev-session'), paths.fetch(:cli))
+      assert_raises(DevWorkspaceHost::Error) { host.send(:dispatch, ['--workspace', 'fixture', *update_retry], 'dev-session') }
+      FileUtils.ln_sf(cli, paths.fetch(:cli))
+
+      # Withdrawing the offer leaves receipt status and exact Retry on the
+      # matched ordinary viewer. It does not give a new offer to profile A.
+      File.write(web_marker, JSON.generate(headed_viewer.merge('updatePackage' => update_target)))
+      assert_raises(DevWorkspaceHost::Error) { host.send(:dispatch, ['--workspace', 'fixture', *update], 'dev-session') }
+      assert_equal([runtime, web], host.send(:dispatch_serving_packages, entry, 'attach'))
+      File.write(web_marker, JSON.generate(headed_viewer))
+      assert_raises(DevWorkspaceHost::Error) { host.send(:dispatch, ['--workspace', 'fixture', *update], 'dev-session') }
+      [[*update, '--status'], update_retry].each do |argv|
+        attach.clear
+        assert_equal(0, host.run('dev-session', ['--workspace', 'fixture', *argv]))
+        command, args, = attach
+        assert_equal(File.join(web, 'libexec/workspace-portal/dev-session'), command)
+        assert_equal(argv, args.drop(args.index('--') + 1))
+      end
+      assert_nil(host.send(:snajpagent_update_intent, %w[restart session --backend snajpagent -- --update]))
+      assert_nil(host.send(:snajpagent_update_intent, %w[restart session --backend codex --update]))
+      assert_equal([runtime, runtime], host.send(:dispatch_serving_packages, entry, 'restart'))
+      assert_equal([runtime, successor_of_s], host.send(:dispatch_serving_packages, entry, 'attach'))
+      File.write(web_marker, JSON.generate(rebased_viewer.merge('recoveryPackage' => recovery, 'updateHost' => update_host)))
+      %i[start recover].each do |intent|
+        assert_raises(DevWorkspaceHost::Error) do
+          host.send(:dispatch_serving_packages, entry, 'restart', managed_update: intent)
+        end
+      end
+      File.write(web_marker, JSON.generate(headed_viewer))
+
       [pin.merge('app' => rebased), pin.merge('writerSHA256' => 'wrong')].each do |wrong_pin|
         File.write(pins_path, JSON.generate([wrong_pin]))
         assert_raises(DevWorkspaceHost::Error) { host.send(:run_selected_portal, ['fixture']) }

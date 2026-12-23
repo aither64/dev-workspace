@@ -34,6 +34,7 @@ module DevWorkspaceHost
     --binding-revision --execution-generation
   ].freeze
   SNAJPAGENT_START_SELECTION_ERROR = 'To start a Snajpagent session, run dev-session from the selected portal package.'
+  SNAJPAGENT_UPDATE_SELECTION_ERROR = 'To update a Snajpagent session, use the compatible selected portal command.'
 
   def self.load_runtime_contract
     candidates = [
@@ -1912,6 +1913,7 @@ module DevWorkspaceHost
         raise Error, 'paired managed lifecycle requires an authorized portal command'
       end
       managed_start = snajpagent_start_intent?(argv)
+      managed_update = snajpagent_update_intent(argv)
       communication_report = argv.first(2) == %w[communication report-pair] ||
         argv.first(2) == %w[communication send] &&
           argv.drop(2).any? { |arg| arg == '--grant-id' || arg.start_with?('--grant-id=') || arg == '--request-stdin' } ||
@@ -1922,6 +1924,7 @@ module DevWorkspaceHost
       auto_archive_scan = argv.first(2) == %w[auto-archive scan]
       if (recovery = recovery_owner_dispatch(entry))
         raise Error, SNAJPAGENT_START_SELECTION_ERROR if managed_start
+        raise Error, SNAJPAGENT_UPDATE_SELECTION_ERROR if managed_update
         raise Error, 'paired managed lifecycle is not selected' if managed_lifecycle
 
         runtime, prior, companion = recovery
@@ -1935,7 +1938,7 @@ module DevWorkspaceHost
         end
       else
         runtime_package, command_package, scan_child = dispatch_serving_packages(
-          entry, command, managed_lifecycle:, managed_start:, paired_daybreak:, auto_archive_scan:
+          entry, command, managed_lifecycle:, managed_start:, managed_update:, paired_daybreak:, auto_archive_scan:
         )
       end
       if argv.first == 'coordination'
@@ -2181,9 +2184,10 @@ module DevWorkspaceHost
         if primary_mode && portal_serving_store_path?(primary) && ![root, data['runtimeRoot'], paired].include?(primary) &&
            portal_serving_reader_path?(data['reader'])
           fields << 'primaryPackage'
-          recovery = data['recoveryPackage']
-          if portal_serving_store_path?(recovery) && ![root, data['runtimeRoot'], paired, primary].include?(recovery)
-            fields << 'recoveryPackage'
+          replacement_key = data.key?('recoveryPackage') ? 'recoveryPackage' : 'updatePackage'
+          replacement = data[replacement_key]
+          if portal_serving_store_path?(replacement) && ![root, data['runtimeRoot'], paired, primary].include?(replacement)
+            fields << replacement_key
             update_host = data['updateHost']
             if update_host.is_a?(String) && update_host.end_with?('/bin/workspace-snajpagent-update-host') &&
                portal_serving_store_path?(update_host.delete_suffix('/bin/workspace-snajpagent-update-host'))
@@ -2247,7 +2251,7 @@ module DevWorkspaceHost
       selected = declaration.fetch('pairedPackage', package_root)
       if declaration.key?('pairedPackage')
         incumbent, _, unit_file, unit_link = portal_serving_declaration(selected)
-        expected = declaration.reject { |key, _| %w[pairedPackage primaryPackage previousPrimaryPackage useOwnWriter recoveryPackage updateHost].include?(key) }
+        expected = declaration.reject { |key, _| %w[pairedPackage primaryPackage previousPrimaryPackage useOwnWriter recoveryPackage updatePackage updateHost].include?(key) }
         viewer = declaration.key?('primaryPackage')
         primary_root = declaration.fetch('primaryPackage', package_root)
         ordinary = portal_serving_ordinary_predecessors
@@ -2309,6 +2313,18 @@ module DevWorkspaceHost
             raise Error, 'portal serving declaration has a conflicting recovery package'
           end
         end
+        if (update = declaration['updatePackage'])
+          reader_roots = [declaration, primary, incumbent, *predecessors].map do |writer|
+            writer.fetch('reader').delete_suffix('/bin/snajpagent')
+          end
+          share = File.join(update, 'share/dev-workspace')
+          unless viewer && !applications.include?(update) && !reader_roots.include?(update) &&
+                 File.file?(File.join(share, 'snajpagent-update.json')) &&
+                 !File.exist?(File.join(share, 'portal-serving.json')) &&
+                 %w[workspace-portal dev-session].all? { |command| File.executable?(File.join(update, 'bin', command)) }
+            raise Error, 'portal serving declaration has a conflicting update package'
+          end
+        end
         expected['reader'] = incumbent.fetch('reader')
         readers = [declaration.fetch('reader'), incumbent.fetch('reader')]
         unless incumbent == expected && (readers.first == readers.last || readers.none?(&:empty?))
@@ -2350,6 +2366,22 @@ module DevWorkspaceHost
       false
     end
 
+    def snajpagent_update_intent(argv)
+      return unless argv.first == 'restart'
+
+      arguments = argv.drop(1).take_while { |argument| argument != '--' }
+      backend = arguments.each_with_index.any? do |argument, index|
+        argument == '--backend=snajpagent' || (argument == '--backend' && arguments[index + 1] == 'snajpagent')
+      end
+      return unless backend && arguments.include?('--update')
+
+      if arguments.any? { |argument| argument == '--status' || argument == '--retry' || argument.start_with?('--retry=') }
+        :recover
+      else
+        :start
+      end
+    end
+
     def codex_daybreak_team_start?(argv)
       return false unless argv.first == 'start'
 
@@ -2363,13 +2395,14 @@ module DevWorkspaceHost
     end
 
     def dispatch_serving_packages(entry, command, managed_lifecycle: false, managed_start: false,
-                                  paired_daybreak: false, auto_archive_scan: false)
+                                  managed_update: nil, paired_daybreak: false, auto_archive_scan: false)
       companion = guarded_service_companion if command == 'service' || auto_archive_scan
       unless serving_declaration_present?
         raise Error, 'guarded service writer requires the selected own package' if companion
 
         raise Error, SNAJPAGENT_START_SELECTION_ERROR if managed_start
         raise Error, 'paired managed lifecycle is not selected' if managed_lifecycle
+        raise Error, SNAJPAGENT_UPDATE_SELECTION_ERROR if managed_update
 
         return [package_root, package_root]
       end
@@ -2379,9 +2412,14 @@ module DevWorkspaceHost
         allow_primary_package: true
       )
       primary = declaration['primaryPackage']
-      # The explicit viewer CLI must use the same service registry reader for
-      # registration and lifecycle cleanup. The portal still uses the primary.
-      viewer_command = primary && %w[service archive delete revive communication-report].include?(command)
+      if managed_update && (!primary || declaration.key?('recoveryPackage') ||
+                            entry.values_at('name', 'root') != declaration.values_at('workspaceName', 'workspaceRoot') ||
+                            (managed_update == :start && !declaration.key?('updateHost')))
+        raise Error, SNAJPAGENT_UPDATE_SELECTION_ERROR
+      end
+      # Use the viewer's selected portal for Update and its service registry
+      # for registration and lifecycle cleanup. The portal still uses the primary.
+      viewer_command = primary && (managed_update || %w[service archive delete revive communication-report].include?(command))
       if managed_lifecycle && (!declaration.key?('pairedPackage') || declaration['useOwnWriter'] ||
                                entry.fetch('name') != declaration.fetch('workspaceName'))
         raise Error, 'paired managed lifecycle is not selected for this workspace'
@@ -2416,8 +2454,8 @@ module DevWorkspaceHost
 
       # Use the viewer's Ruby entry point so its managed Attach resolves
       # the paired Go helper while the inherited profile stays on A.
-      recovered_attach = command == 'attach' && declaration.key?('recoveryPackage')
-      [original, (managed_start || paired_daybreak || viewer_command || recovered_attach) ? package_root : (primary || package_root)]
+      viewer_attach = command == 'attach' && (declaration.key?('recoveryPackage') || declaration.key?('updatePackage'))
+      [original, (managed_start || paired_daybreak || viewer_command || viewer_attach) ? package_root : (primary || package_root)]
     end
 
     def recovery_owner_dispatch(entry)
