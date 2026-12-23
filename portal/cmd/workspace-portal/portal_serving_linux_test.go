@@ -1094,10 +1094,21 @@ func TestPortalServingSavedPrimaryIntake(t *testing.T) {
 }
 
 func TestPortalServingFreshDurableComposerWriter(t *testing.T) {
+	const successorDigest = "4d93dcef9fab035bade8a962845b70d5ee52bc5892064b7ed13f019036ee2ede"
 	activeS := portalServingSelection{declaredPrimary: "S", savedR: "R", savedN: "N", savedPrimary: "H", previousPrimary: "D", packageRoot: "B"}
 	savedS := activeS
 	savedS.declaredPrimary = "successor"
 	savedS.ordinaryPredecessors = []portalServingOrdinaryPredecessor{{App: "S", WriterSHA256: composerSWriterSHA256}}
+	noPredecessor := savedS
+	noPredecessor.ordinaryPredecessors = nil
+	noSavedR := savedS
+	noSavedR.savedR = ""
+	savedSuccessor := savedS
+	savedSuccessor.declaredPrimary = "later"
+	savedSuccessor.ordinaryPredecessors = []portalServingOrdinaryPredecessor{
+		{App: "successor", WriterSHA256: successorDigest},
+		{App: "S", WriterSHA256: composerSWriterSHA256},
+	}
 	legacy := portalServingSelection{declaredPrimary: "N", savedPrimary: "H", previousPrimary: "D", packageRoot: "B"}
 	display := portalServingSelection{packageRoot: "B"}
 	for _, tt := range []struct {
@@ -1111,7 +1122,14 @@ func TestPortalServingFreshDurableComposerWriter(t *testing.T) {
 		{"S primary crossed writer", activeS, "S", rebasedWriterSHA256, false},
 		{"S saved crossed writer", savedS, "S", originalNWriterSHA256, false},
 		{"S saved missing hash", savedS, "S", "", false},
-		{"new head", savedS, "successor", "4d93dcef9fab035bade8a962845b70d5ee52bc5892064b7ed13f019036ee2ede", false},
+		{"qualified successor", savedS, "successor", successorDigest, true},
+		{"successor missing predecessor", noPredecessor, "successor", successorDigest, false},
+		{"successor missing saved R", noSavedR, "successor", successorDigest, false},
+		{"crossed immediate predecessor with older S", savedSuccessor, "later", successorDigest, false},
+		{"successor crossed app", savedS, "other", successorDigest, false},
+		{"successor crossed writer", savedS, "successor", rebasedWriterSHA256, false},
+		{"saved successor", savedSuccessor, "successor", successorDigest, false},
+		{"S saved below successor", savedSuccessor, "S", composerSWriterSHA256, true},
 		{"R crossed S writer", savedS, "R", composerSWriterSHA256, false},
 		{"N crossed S writer", savedS, "N", composerSWriterSHA256, false},
 		{"H crossed S writer", savedS, "H", composerSWriterSHA256, false},
