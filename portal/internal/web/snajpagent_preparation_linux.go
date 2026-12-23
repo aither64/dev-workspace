@@ -257,10 +257,10 @@ func (s *Server) handoffManagedNewLocked(ctx context.Context, transition *os.Fil
 		}
 		defer destination.Close()
 	}
-	var confirmSavedN bool
+	var confirmSaved bool
 	if options.accept != nil && !active {
 		defer func() {
-			if resultErr != nil || confirmSavedN {
+			if resultErr != nil || confirmSaved {
 				return
 			}
 			// A confirmed handoff belongs to the server even when the
@@ -334,8 +334,8 @@ func (s *Server) handoffManagedNewLocked(ctx context.Context, transition *os.Fil
 		options.discovery != nil && options.discovery.receipt.ReceiptID != "" && options.discovery.packageRoot != record.Managed.Package {
 		return zero, nil, sessionlaunch.ErrConflict
 	}
-	confirmSavedN = cli && options.checkRead != nil && options.confirm && options.retryID == "" && s.isSavedNManagedNewHandoff(record)
-	if cli && s.checkManagedNewCLIReceipt(ctx, peer, record, confirmSavedN) != nil {
+	confirmSaved = cli && options.checkRead != nil && options.confirm && options.retryID == "" && s.isSavedManagedNewHandoff(record)
+	if cli && s.checkManagedNewCLIReceipt(ctx, peer, record, confirmSaved) != nil {
 		return zero, nil, sessionlaunch.ErrHeld
 	}
 	if err := s.requireSnajpagentWriter(ctx, record.Managed.Package); err != nil {
@@ -350,7 +350,7 @@ func (s *Server) handoffManagedNewLocked(ctx context.Context, transition *os.Fil
 	if (confirming && record.State != "handed_off") || (active && record.Attempt != work.attempt) {
 		return zero, nil, sessionlaunch.ErrHeld
 	}
-	if !confirming && !confirmSavedN {
+	if !confirming && !confirmSaved {
 		s.preparations[id] = record
 	}
 	receipt := record.managedReceipt()
@@ -370,12 +370,12 @@ func (s *Server) handoffManagedNewLocked(ctx context.Context, transition *os.Fil
 		if err := confirmPublication(); err != nil {
 			return zero, nil, err
 		}
-		if err := s.checkManagedNewCLIReceipt(ctx, peer, record, confirmSavedN); err != nil {
+		if err := s.checkManagedNewCLIReceipt(ctx, peer, record, confirmSaved); err != nil {
 			return zero, nil, err
 		}
 		return record, nil, nil
 	}
-	if confirmCLI && (!confirmSavedN || winner != nil) {
+	if confirmCLI && (!confirmSaved || winner != nil) {
 		// The worker owns initialization. Confirm its publication without
 		// inspecting mutable launch progress or returning a provisioning grant.
 		return confirmCLIReceipt()
@@ -397,7 +397,7 @@ func (s *Server) handoffManagedNewLocked(ctx context.Context, transition *os.Fil
 		}
 		return s.resumeManagedFileReservation(ctx, transition, record, runtime)
 	}
-	if confirmSavedN {
+	if confirmSaved {
 		// This confirmation owns destination exclusion and proved occupancy.
 		// The saved writer never receives a new provisioning grant.
 		return confirmCLIReceipt()
