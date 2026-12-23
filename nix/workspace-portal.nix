@@ -161,8 +161,8 @@ let
       builtins.isAttrs portalServing
       && builtins.all (name: builtins.elem name [ "workspaceName" "workspaceRoot" "runtimePackage" "historyReader" "primaryHistoryReader" "savedNHistoryReader" "savedRHistoryReader" "freshManagedNew" "pairedPackage" "useOwnWriter" "primaryPackage" "previousPrimaryPackage" "recoveryPackage" "updateHost" "aServiceWriter" ]) (builtins.attrNames portalServing)
       && builtins.isBool (portalServing.freshManagedNew or false)
-      && builtins.match "[a-z0-9][a-z0-9-]{0,62}" portalServing.workspaceName != null
-      && builtins.match "/[^\n\r]+" portalServing.workspaceRoot != null
+      && builtins.match "[a-z0-9][a-z0-9-]{0,62}" (portalServing.workspaceName or "") != null
+      && builtins.match "/[^\n\r]+" (portalServing.workspaceRoot or "") != null
       && lib.isDerivation portalServing.runtimePackage
       && (paired == null || (
         (portalServing.freshManagedNew or false)
@@ -288,7 +288,7 @@ let
     "c241cc855afcca9b3729ee65edcfbd1de4fa2bd7" = "ad9f7708577e7394db2a16f4f55287a0d11aa9de";
   };
   recoverySourceH = "/nix/store/apissamx13yn1waqccfdsrwga104wap2-dev-workspace-0.2.0";
-  # The registered workspace roots stay in site inputs. Both package roles
+  # The registered workspace names and roots stay in site inputs. Both roles
   # must agree on one measured pair of predecessors for the same lane.
   recoveryLanes = [
     {
@@ -296,7 +296,7 @@ let
       priorB = "/nix/store/ygwcrfhqzgd3n5a5ixd75a54ig615j38-dev-workspace-0.2.0";
       companion = "/nix/store/f8x84g40k7r6rrzl579wyxdmzdn5jl5w-dev-workspace-a-service-writer";
       runtime = "/nix/store/n8j73jgpzpv239kjmblp2bnis9j92xjl-dev-workspace-0.2.0";
-      workspaceName = "vpsfree-cz";
+      workspaceNameSHA256 = "8eea1b63533a76914a9306c81692d962a7e2db29c478dac96d4bc3ac2261bf4a";
       workspaceRootSHA256 = "8a2a555cb2f65b336ae8727305f7aaaac277dbdf66f266adde8c8af18bf12836";
     }
     {
@@ -307,7 +307,7 @@ let
       priorB = "/nix/store/nwxp0120n0898b4s9ry9vzm994qnpz2k-dev-workspace-0.2.0";
       companion = "/nix/store/p7hmn65wlfgzjhlyd22ixsi2qcimwm29-dev-workspace-a-service-writer";
       runtime = "/nix/store/k4cyrpi5mq3miki7izpiic9mqlv1sjli-dev-workspace-0.2.0";
-      workspaceName = "fixture";
+      workspaceNameSHA256 = builtins.hashString "sha256" "fixture";
       workspaceRootSHA256 = "b5013468ccdefe99d050e108a68fe3c17dbccfaacb298146abc17b7377009f8f";
     }
   ];
@@ -318,7 +318,7 @@ let
   recoveryViewerLane = lib.findFirst (lane:
     toString portalServing.pairedPackage == lane.priorB
     && toString portalServing.runtimePackage == lane.runtime
-    && portalServing.workspaceName == lane.workspaceName
+    && builtins.hashString "sha256" portalServing.workspaceName == lane.workspaceNameSHA256
     && builtins.hashString "sha256" (toString portalServing.workspaceRoot) == lane.workspaceRootSHA256
   ) null recoveryLanes;
   validRecoverySources = lane: proof:
