@@ -59,9 +59,11 @@ type snajpagentReadyHistoryHost interface {
 	snajpagentReadyMemberObserver
 }
 
-func (runtime *snajpagentHistoryRuntime) verifyHistoryMember(ctx context.Context, op *SnajpagentTeamScope, address string) (teamruntime.SnajpagentReadyMember, error) {
+func (runtime *snajpagentHistoryRuntime) verifyHistoryMember(ctx context.Context, op *SnajpagentTeamScope, address string,
+	selected *snajpagentReleasedHistoryWriter,
+) (teamruntime.SnajpagentReadyMember, error) {
 	var zero teamruntime.SnajpagentReadyMember
-	proof, err := op.currentReadyMember(ctx, address)
+	proof, err := op.currentReadyMemberWithRelease(ctx, address, selected)
 	if err != nil {
 		return zero, err
 	}
@@ -95,6 +97,12 @@ func (runtime *snajpagentHistoryRuntime) inspectHistoryMember(ctx context.Contex
 }
 
 func (op *SnajpagentTeamScope) currentReadyMember(ctx context.Context, address string) (teamruntime.SnajpagentReadyMember, error) {
+	return op.currentReadyMemberWithRelease(ctx, address, nil)
+}
+
+func (op *SnajpagentTeamScope) currentReadyMemberWithRelease(ctx context.Context, address string,
+	selected *snajpagentReleasedHistoryWriter,
+) (teamruntime.SnajpagentReadyMember, error) {
 	member, exists := op.member(address)
 	if !exists || (len(op.recovery.Recovery) == 0 && member.PackageRoot != op.config.PackageRoot) {
 		return teamruntime.SnajpagentReadyMember{}, teamruntime.ErrSnajpagentTeamHeld
@@ -104,7 +112,7 @@ func (op *SnajpagentTeamScope) currentReadyMember(ctx context.Context, address s
 		return teamruntime.SnajpagentReadyMember{}, err
 	}
 	if len(op.recovery.Recovery) != 0 {
-		return op.currentRecoveredStartup(ctx, store, member)
+		return op.currentRecoveredStartup(ctx, store, member, selected)
 	}
 	return teamruntime.CurrentSnajpagentReadyMember(ctx, store, op.leadCaller().Session, member, op.Custody)
 }

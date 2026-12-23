@@ -48,3 +48,37 @@ func TestDiscoverStoppedJournalLocksBeforeReadingEOF(t *testing.T) {
 		t.Fatal("competing writer was accepted")
 	}
 }
+
+func TestDiscoverReleasedStoppedJournalKeepsBothLockNames(t *testing.T) {
+	want, stop := stoppedJournalFixture(t)
+	stop()
+	ctx := t.Context()
+	dir := filepath.Join(want.Dotdir, "sessions", want.Owner.SessionID)
+	lock, alias := filepath.Join(dir, "lock"), filepath.Join(dir, recoveryLockName)
+	check := func(ctx context.Context) error { return ctx.Err() }
+	reads := 0
+	read := func(_ context.Context, got StoppedJournalSnapshot) (sessionview.DirectWatermark, error) {
+		reads++
+		if got.Owner != want.Owner || got.Directory != want.Directory || got.Lock != want.Lock || got.Journal != want.Journal {
+			t.Fatal("released discovery substituted an original file identity")
+		}
+		return sessionview.DirectWatermark{Sequence: want.Sequence, End: want.End, SHA256: want.SHA256}, nil
+	}
+	if _, _, err := DiscoverReleasedStoppedJournal(ctx, want.Owner, want.Dotdir, want.Executable, check, read); err == nil || reads != 0 {
+		t.Fatalf("missing alias reached native EOF: reads=%d err=%v", reads, err)
+	}
+	if err := os.Link(lock, alias); err != nil {
+		t.Fatal(err)
+	}
+	pin, got, err := DiscoverReleasedStoppedJournal(ctx, want.Owner, want.Dotdir, want.Executable, check, read)
+	if err != nil || got != want || reads != 1 {
+		t.Fatalf("existing recovery lock pair was not retained: reads=%d err=%v", reads, err)
+	}
+	defer pin.Close()
+	if err := os.Remove(alias); err != nil {
+		t.Fatal(err)
+	}
+	if err := pin.Recheck(ctx); err == nil {
+		t.Fatal("withdrawn recovery alias left the stopped pin usable")
+	}
+}

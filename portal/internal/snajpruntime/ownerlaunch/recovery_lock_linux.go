@@ -101,6 +101,19 @@ func exactRecoveryLock(stat *unix.Stat_t, id JournalFileID) bool {
 // RecheckRecoveryState verifies the exact live successor on the preserved
 // two-name lock. The caller separately admits the operation and its scope.
 func (pin *JournalPin) RecheckRecoveryState(ctx context.Context, predecessor StoppedJournalSnapshot) (sessionview.State, error) {
+	return pin.recheckRecoveryState(ctx, predecessor, false)
+}
+
+// RecheckReleasedRecoveryState is for a separately admitted subsequent Cold
+// or Revive. The exact predecessor seal must use the current executable.
+// Changed-boot custody is checked by the caller's lifecycle chain.
+func (pin *JournalPin) RecheckReleasedRecoveryState(ctx context.Context, predecessor StoppedJournalSnapshot) (sessionview.State, error) {
+	return pin.recheckRecoveryState(ctx, predecessor, true)
+}
+
+func (pin *JournalPin) recheckRecoveryState(ctx context.Context, predecessor StoppedJournalSnapshot,
+	released bool,
+) (sessionview.State, error) {
 	var zero sessionview.State
 	state, err := pin.RecheckState(ctx)
 	if err != nil {
@@ -110,7 +123,9 @@ func (pin *JournalPin) RecheckRecoveryState(ctx context.Context, predecessor Sto
 	defer pin.mu.Unlock()
 	source := pin.journalSource
 	if source == nil || !source.currentNames() || source.snapshot.Owner.SessionID != predecessor.Owner.SessionID ||
-		source.snapshot.Owner.InstanceID == predecessor.Owner.InstanceID || source.snapshot.Owner.BootID != predecessor.Owner.BootID ||
+		source.snapshot.Owner.InstanceID == predecessor.Owner.InstanceID ||
+		!released && source.snapshot.Owner.BootID != predecessor.Owner.BootID ||
+		released && (source.snapshot.Executable != predecessor.Executable || source.snapshot.Dotdir != predecessor.Dotdir) ||
 		source.snapshot.Directory != predecessor.Directory || source.snapshot.Journal != predecessor.Journal {
 		return zero, errJournalCustody
 	}

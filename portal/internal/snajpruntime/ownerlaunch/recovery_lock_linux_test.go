@@ -33,6 +33,9 @@ func TestStoppedJournalRecoveryLockPair(t *testing.T) {
 		return pin
 	}
 	pin := open()
+	if _, err := pin.RecoverySnapshot(t.Context()); !errors.Is(err, errJournalCustody) {
+		t.Fatalf("admitted a single-link recovery snapshot: %v", err)
+	}
 	admitted = false
 	if err := pin.FenceLegacyWriters(t.Context()); !errors.Is(err, errJournalCustody) {
 		t.Fatalf("withdrew stopped admission: %v", err)
@@ -52,6 +55,9 @@ func TestStoppedJournalRecoveryLockPair(t *testing.T) {
 	}
 	pin.Close()
 	pin = open()
+	if actual, err := pin.RecoverySnapshot(t.Context()); err != nil || actual != want {
+		t.Fatalf("exact stopped recovery snapshot: %v", err)
+	}
 	if err := pin.RequireRecoveryLockPair(t.Context()); err != nil {
 		t.Fatal(err)
 	}
@@ -72,6 +78,9 @@ func TestStoppedJournalRecoveryLockPair(t *testing.T) {
 	}
 	if err := os.WriteFile(alias, nil, 0o600); err != nil {
 		t.Fatal(err)
+	}
+	if _, err := pin.RecoverySnapshot(t.Context()); !errors.Is(err, errJournalCustody) {
+		t.Fatalf("admitted a split recovery snapshot: %v", err)
 	}
 	for _, recheck := range []func(context.Context) error{pin.Recheck, pin.RequireRecoveryLockPair, pin.FenceLegacyWriters} {
 		if err := recheck(t.Context()); !errors.Is(err, errJournalCustody) {

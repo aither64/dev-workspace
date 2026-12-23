@@ -16,6 +16,7 @@ import (
 	"github.com/aither64/dev-workspace/portal/internal/agentbackend"
 	"github.com/aither64/dev-workspace/portal/internal/inputdelivery"
 	"github.com/aither64/dev-workspace/portal/internal/snajpruntime/history"
+	"github.com/aither64/dev-workspace/portal/internal/snajpruntime/ownerlaunch"
 	"github.com/aither64/dev-workspace/portal/internal/snajpruntime/sessionlaunch"
 	"github.com/aither64/dev-workspace/portal/internal/snajpruntime/sessionview"
 	"github.com/aither64/dev-workspace/portal/internal/snajpruntime/supervisor"
@@ -41,6 +42,7 @@ type SnajpagentRecoveryHistorySeat struct {
 	Conversation agentbackend.ConversationRef
 	Ready        *teamruntime.SnajpagentReadyMember
 	recovered    bool
+	released     snajpagentReleasedHistoryWriter
 	check        func(context.Context) error
 }
 
@@ -51,6 +53,7 @@ type SnajpagentRecoveryHistorySeat struct {
 // Close releases the projection's borrowed pin, not the caller's authority.
 type SnajpagentRecoveryHistoryProjection struct {
 	Admission     history.ProtectedIntervalAdmission
+	Writers       sessionlaunch.WriterContinuity
 	ReceiptSHA256 string
 	Recheck       func(context.Context) error
 	Close         func()
@@ -86,33 +89,62 @@ type snajpagentRecoveryHistoryCensus struct {
 	files  map[uint64]history.ProtectedTurnInput
 }
 
+type snajpagentRecoveryCensusIssuer struct {
+	owner          ownerlaunch.Owner
+	start, through history.Watermark
+}
+
+func snajpagentRecoveryCensusIssuers(admission history.ProtectedIntervalAdmission,
+	bound history.Watermark,
+) map[string]snajpagentRecoveryCensusIssuer {
+	issuers := make(map[string]snajpagentRecoveryCensusIssuer)
+	start := admission.Boundary
+	if admission.Chain != nil {
+		for _, seal := range admission.Chain.Seals {
+			through := history.Watermark{Sequence: seal.Sequence, End: seal.End, SHA256: seal.SHA256}
+			issuers[seal.Owner.InstanceID] = snajpagentRecoveryCensusIssuer{seal.Owner, start, through}
+			start = through
+		}
+	}
+	issuers[admission.Owner.InstanceID] = snajpagentRecoveryCensusIssuer{admission.Owner, start, bound}
+	return issuers
+}
+
 // Communication keys use the native session ID. Their steering records
 // identify a turn instead of a frontier, but still prove a bounded effect.
 func snajpagentRecoveryCensusRow(row inputdelivery.ManagedAttempt, ref agentbackend.ConversationRef,
-	admission history.ProtectedIntervalAdmission, bound history.Watermark,
-) bool {
+	admission history.ProtectedIntervalAdmission, issuers map[string]snajpagentRecoveryCensusIssuer,
+) (ownerlaunch.Owner, bool) {
+	var zero ownerlaunch.Owner
 	conversation := ref.Incarnation
 	if row.Key.Kind == inputdelivery.ManagedCommunication {
 		conversation = ref.NativeID
 	}
 	if row.Key.Conversation != conversation || row.Intent.Incarnation != ref.Incarnation ||
 		row.Claim == nil || row.Claim.SessionID != ref.NativeID {
-		return false
+		return zero, false
 	}
 	frontier, effect := row.Intent.Frontier.Sequence, row.InputProof.Sequence
-	floor := admission.Boundary.Sequence
-	if row.Claim.InstanceID != admission.Owner.InstanceID {
-		return frontier < floor && effect <= admission.Cut.Sequence
+	issuer, ok := issuers[row.Claim.InstanceID]
+	if !ok {
+		return zero, frontier < admission.Boundary.Sequence && effect <= admission.Cut.Sequence
 	}
 	steering := row.Key.Kind == inputdelivery.ManagedCommunication && row.Intent.TurnID != "" && frontier == 0
-	return (steering || frontier >= floor) && frontier <= bound.Sequence &&
-		(effect == 0 || effect > floor && effect <= bound.Sequence) &&
+	frontierWithin := frontier >= issuer.start.Sequence && frontier <= issuer.through.Sequence
+	if frontierWithin && admission.Chain != nil {
+		observed := history.Watermark(row.Intent.Frontier)
+		frontierWithin = (observed == issuer.start || observed.Sequence > issuer.start.Sequence && observed.End > issuer.start.End) &&
+			(observed == issuer.through || observed.Sequence < issuer.through.Sequence && observed.End < issuer.through.End) &&
+			messageDigestPattern.MatchString(observed.SHA256)
+	}
+	return issuer.owner, (steering || frontierWithin) &&
+		(effect == 0 || effect > issuer.start.Sequence && effect <= issuer.through.Sequence) &&
 		(!row.InputIssued || row.Retired || row.InputProof.State == inputdelivery.ManagedProofAccepted ||
 			row.InputProof.State == inputdelivery.ManagedProofRefused)
 }
 
-// The predecessor's ledger is evidence of the separate old scope. Retain its
-// fingerprint, while only exact successor receipts can qualify new rows.
+// Retain the old scope's ledger fingerprint. Exact post-boundary receipts
+// remain with their actual issuer across later cuts.
 func (s *Server) snajpagentRecoveryCensus(ctx context.Context, grant *snajpagentHistoryGrant,
 	seat SnajpagentRecoveryHistorySeat, admission history.ProtectedIntervalAdmission, bound history.Watermark,
 ) (result snajpagentRecoveryHistoryCensus, resultErr error) {
@@ -136,14 +168,16 @@ func (s *Server) snajpagentRecoveryCensus(ctx context.Context, grant *snajpagent
 		claim       uploads.HistoryClaim
 		inputSHA256 string
 	}
+	issuers := snajpagentRecoveryCensusIssuers(admission, bound)
 	track := func(row inputdelivery.ManagedAttempt) bool {
 		if row.Key.Member != ref.Member {
 			return true
 		}
-		if !snajpagentRecoveryCensusRow(row, ref, admission, bound) || encode.Encode(row) != nil {
+		issuer, scoped := snajpagentRecoveryCensusRow(row, ref, admission, issuers)
+		if !scoped || encode.Encode(row) != nil {
 			return false
 		}
-		if row.Claim.InstanceID != admission.Owner.InstanceID || row.Key.Kind != inputdelivery.ManagedDirect ||
+		if issuer == (ownerlaunch.Owner{}) || row.Key.Kind != inputdelivery.ManagedDirect ||
 			row.InputProof.State != inputdelivery.ManagedProofAccepted {
 			return true
 		}
@@ -152,11 +186,11 @@ func (s *Server) snajpagentRecoveryCensus(ctx context.Context, grant *snajpagent
 			return false
 		}
 		if ref.Member != "lead" {
-			receipt, err := snajpagentMemberDirectReceipt(row, ref, admission.Owner, proof)
+			receipt, err := snajpagentMemberDirectReceipt(row, ref, issuer, proof)
 			if err != nil || receipt.Status != sessionview.Committed || receipt.Sequence != seq || census.direct[seq].Request != "" {
 				return false
 			}
-			census.direct[seq] = history.MemberDirectInput{Request: receipt.Request.RequestID, Instance: admission.Owner.InstanceID}
+			census.direct[seq] = history.MemberDirectInput{Request: receipt.Request.RequestID, Instance: issuer.InstanceID}
 			return true
 		}
 		var details snajpagentDirectIntentDetail
@@ -171,7 +205,7 @@ func (s *Server) snajpagentRecoveryCensus(ctx context.Context, grant *snajpagent
 			lead := snajpagentHistoryLead{custody: seat.Lead, audience: grant.audience,
 				receipt: snajpagentCreationReceipt{ReceiptID: proof.ExpectedReceiptID}}
 			proved := history.Row{ID: "event/" + strconv.FormatUint(seq, 10) + "/input_received", Input: input}
-			claim := snajpagentDirectHistoryClaimOf(&lead, admission.Owner, proved, *row.Claim, row)
+			claim := snajpagentDirectHistoryClaimOf(&lead, issuer, proved, *row.Claim, row)
 			if claim.ScopeID == "" {
 				return false
 			}

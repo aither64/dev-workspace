@@ -225,7 +225,7 @@ let
         && toString savedRServingReader.package != toString reader.package
       ))
       && (!combinedRecoveryViewer || (
-        recoverySelection.writer.sourceRevision == lastingRecoveryWriterRevision
+        recoverySelection.passiveReader.package.sourceRevision == lastingRecoveryReaderRevision
         && recoverySelection ? sourcePackages
         && portalServing ? updateHost
         && toString recoveryPackage != toString savedRPackage
@@ -283,7 +283,7 @@ let
   nativeTeamPackage = lockedLinuxNative "native Team" snajpagentNativeTeamRevision;
   nativeTeamGoalsPackage = lockedLinuxNative "native Team goals" snajpagentNativeTeamGoalsRevision;
   nativeDirectPackage = lockedLinuxNative "native direct subscription" snajpagentNativeDirectRevision;
-  lastingRecoveryWriterRevision = "ffb41d49ff0931e436d43e27d15ee724b3efbf37";
+  lastingRecoveryReaderRevision = "b96ad210236d75b5c06dc92677c16fb04b9c61fe";
   recoveryReaderRevisions = {
     "c241cc855afcca9b3729ee65edcfbd1de4fa2bd7" = "ad9f7708577e7394db2a16f4f55287a0d11aa9de";
   };

@@ -13,6 +13,7 @@ import (
 	"github.com/aither64/dev-workspace/portal/internal/agentbackend"
 	"github.com/aither64/dev-workspace/portal/internal/inputdelivery"
 	"github.com/aither64/dev-workspace/portal/internal/snajpruntime/history"
+	"github.com/aither64/dev-workspace/portal/internal/snajpruntime/ownerlaunch"
 	"github.com/aither64/dev-workspace/portal/internal/snajpruntime/sessionlaunch"
 )
 
@@ -92,11 +93,82 @@ func TestSnajpagentRecoveryHistoryCensusScope(t *testing.T) {
 			row, claim := steering, *steering.Claim
 			row.Claim = &claim
 			tc.edit(&row)
-			if got := snajpagentRecoveryCensusRow(row, ref, admission, bound); got != tc.want {
+			issuers := snajpagentRecoveryCensusIssuers(admission, bound)
+			if _, got := snajpagentRecoveryCensusRow(row, ref, admission, issuers); got != tc.want {
 				t.Fatalf("admission = %t, want %t", got, tc.want)
 			}
 		})
 	}
+}
+
+func TestSnajpagentRecoveryHistoryCensusEarlierIssuer(t *testing.T) {
+	ref := agentbackend.ConversationRef{Incarnation: strings.Repeat("a", 64), NativeID: strings.Repeat("b", 32)}
+	origin := ownerlaunch.Owner{SessionID: ref.NativeID, InstanceID: strings.Repeat("c", 32)}
+	idle := ownerlaunch.Owner{SessionID: ref.NativeID, InstanceID: strings.Repeat("d", 32)}
+	current := ownerlaunch.Owner{SessionID: ref.NativeID, InstanceID: strings.Repeat("e", 32)}
+	old := strings.Repeat("f", 32)
+	first, end, latest := strings.Repeat("1", 64), strings.Repeat("2", 64), strings.Repeat("3", 64)
+	admission := history.ProtectedIntervalAdmission{
+		Owner: current, Cut: history.Watermark{Sequence: 11},
+		Boundary: history.Watermark{Sequence: 12, End: 1200, SHA256: first},
+		Chain: &history.ReleasedIntervalChain{BoundaryOwner: origin, Seals: []ownerlaunch.StoppedJournalSnapshot{
+			{JournalSnapshot: ownerlaunch.JournalSnapshot{Owner: origin, Sequence: 20, End: 2000, SHA256: end}},
+			{JournalSnapshot: ownerlaunch.JournalSnapshot{Owner: idle, Sequence: 20, End: 2000, SHA256: end}},
+		}},
+	}
+	issuers := snajpagentRecoveryCensusIssuers(admission, history.Watermark{Sequence: 29, End: 2900, SHA256: latest})
+	for _, tc := range []struct {
+		name, instance string
+		frontier       inputdelivery.ManagedFrontier
+		effect         uint64
+		state          inputdelivery.ManagedProofState
+		issuer         ownerlaunch.Owner
+		ok             bool
+	}{
+		{"original B owner", origin.InstanceID, inputdelivery.ManagedFrontier{Sequence: 12, End: 1200, SHA256: first}, 20, inputdelivery.ManagedProofAccepted, origin, true},
+		{"current owner", current.InstanceID, inputdelivery.ManagedFrontier{Sequence: 20, End: 2000, SHA256: end}, 21, inputdelivery.ManagedProofAccepted, current, true},
+		{"old prefix", old, inputdelivery.ManagedFrontier{Sequence: 10}, 11, inputdelivery.ManagedProofAccepted, ownerlaunch.Owner{}, true},
+		{"unknown fresh", old, inputdelivery.ManagedFrontier{Sequence: 12}, 13, inputdelivery.ManagedProofAccepted, ownerlaunch.Owner{}, false},
+		{"effect crosses cut", origin.InstanceID, inputdelivery.ManagedFrontier{Sequence: 12, End: 1200, SHA256: first}, 21, inputdelivery.ManagedProofAccepted, origin, false},
+		{"idle owner cannot produce", idle.InstanceID, inputdelivery.ManagedFrontier{Sequence: 20, End: 2000, SHA256: end}, 21, inputdelivery.ManagedProofAccepted, idle, false},
+		{"current cannot reach before own cut", current.InstanceID, inputdelivery.ManagedFrontier{Sequence: 12, End: 1200, SHA256: first}, 13, inputdelivery.ManagedProofAccepted, current, false},
+		{"frontier digest crossed", current.InstanceID, inputdelivery.ManagedFrontier{Sequence: 20, End: 2000, SHA256: latest}, 21, inputdelivery.ManagedProofAccepted, current, false},
+		{"frontier offset crossed", current.InstanceID, inputdelivery.ManagedFrontier{Sequence: 20, End: 2100, SHA256: end}, 21, inputdelivery.ManagedProofAccepted, current, false},
+		{"frontier after current cut", current.InstanceID, inputdelivery.ManagedFrontier{Sequence: 30, End: 3000, SHA256: latest}, 31, inputdelivery.ManagedProofAccepted, current, false},
+		{"prior unresolved input", origin.InstanceID, inputdelivery.ManagedFrontier{Sequence: 12, End: 1200, SHA256: first}, 0, inputdelivery.ManagedProofPending, origin, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			row := inputdelivery.ManagedAttempt{
+				Key:         inputdelivery.ManagedKey{Kind: inputdelivery.ManagedDirect, Conversation: ref.Incarnation},
+				Intent:      inputdelivery.ManagedIntent{Incarnation: ref.Incarnation, Frontier: tc.frontier},
+				Claim:       &inputdelivery.ManagedClaim{SessionID: ref.NativeID, InstanceID: tc.instance},
+				InputIssued: true, InputProof: inputdelivery.ManagedInputProof{State: tc.state, Sequence: tc.effect},
+			}
+			issuer, ok := snajpagentRecoveryCensusRow(row, ref, admission, issuers)
+			if ok != tc.ok || issuer != tc.issuer {
+				t.Fatalf("matched issuer or scope incorrectly: %t", ok)
+			}
+		})
+	}
+	t.Run("first owner still binds B", func(t *testing.T) {
+		admission.Owner = origin
+		admission.Chain = &history.ReleasedIntervalChain{BoundaryOwner: origin}
+		issuers := snajpagentRecoveryCensusIssuers(admission, history.Watermark{Sequence: 20, End: 2000, SHA256: end})
+		row := inputdelivery.ManagedAttempt{
+			Key: inputdelivery.ManagedKey{Kind: inputdelivery.ManagedDirect, Conversation: ref.Incarnation},
+			Intent: inputdelivery.ManagedIntent{Incarnation: ref.Incarnation,
+				Frontier: inputdelivery.ManagedFrontier{Sequence: 12, End: 1200, SHA256: first}},
+			Claim:       &inputdelivery.ManagedClaim{SessionID: ref.NativeID, InstanceID: origin.InstanceID},
+			InputIssued: true, InputProof: inputdelivery.ManagedInputProof{State: inputdelivery.ManagedProofAccepted, Sequence: 13},
+		}
+		if issuer, ok := snajpagentRecoveryCensusRow(row, ref, admission, issuers); !ok || issuer != origin {
+			t.Fatal("first owner did not retain the exact B frontier")
+		}
+		row.Intent.Frontier.SHA256 = end
+		if _, ok := snajpagentRecoveryCensusRow(row, ref, admission, issuers); ok {
+			t.Fatal("first owner accepted a crossed B frontier")
+		}
+	})
 }
 
 func TestSnajpagentRecoveryHistoryLeadCallerRefusesFallback(t *testing.T) {
