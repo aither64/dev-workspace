@@ -39,44 +39,52 @@ type IRCRoomOwner struct {
 }
 
 type IRCRoomGrant struct {
-	Endpoint string
-	Owners   []IRCRoomOwner // lead, then immutable preset order
+	Endpoint      string
+	Owners        []IRCRoomOwner // lead, then immutable preset order
+	RecoveryEpoch uint64         // zero for the legacy, terminal-cut protocol
 }
 
 type IRCRoomAuthority struct {
 	Admit func(context.Context, Observation, IRCWireRequest, func(IRCRoomGrant) error) error
 	// Watch reports a typed loss as it is recorded, before returning.
-	Watch func(context.Context, Observation, IRCWireRequest, func() bool, func(func() error), func(error)) error
-	Fence func(context.Context, Observation, IRCWireRequest) error
+	Watch          func(context.Context, Observation, IRCWireRequest, func() bool, func(func() error), func(error)) error
+	Fence          func(context.Context, Observation, IRCWireRequest) error
+	Recovery       *IRCRoomRecoveryAuthority
+	recoveryNative ircRoomRecoveryNative
 }
 
 // A room lives only in the supervisor that owns the authenticated writer
 // descriptors. The authority watcher can shut streams down immediately without
 // taking the mutation slot or closing descriptors in use by an offer.
 type ircRoom struct {
-	generation   string
-	grant        IRCRoomGrant
-	stop         context.CancelFunc
-	drain        func() error
-	watch        context.Context
-	pairs        map[string]*ircPair
-	run          map[string]*ircRoomCommand
-	release      ircRoomCommand
-	running      bool
-	hostAttached bool
-	released     bool
-	streamMu     sync.Mutex
-	cut          bool
-	recovering   atomic.Bool
-	loss         atomic.Pointer[IRCRoomLoss]
-	reportLoss   atomic.Bool
-	heldPeer     string // written under mutation and streamMu, observed by the watch
-	nextPeer     int    // next watch scan start in the immutable peer order, under streamMu
+	generation      string
+	grant           IRCRoomGrant
+	stop            context.CancelFunc
+	drain           func() error
+	watch           context.Context
+	pairs           map[string]*ircPair
+	latch           *ircRoomLatch
+	epochWriters    map[string]*ircRoomEpochWriter
+	run             map[string]*ircRoomCommand
+	release         ircRoomCommand
+	running         bool
+	hostAttached    bool
+	released        bool
+	streamMu        sync.Mutex
+	cut             bool
+	recovering      atomic.Bool
+	recoveryStarted atomic.Bool
+	recoveryBlocked bool // protected by the supervisor mutation slot
+	loss            atomic.Pointer[IRCRoomLoss]
+	reportLoss      atomic.Bool
+	heldPeer        string // written under mutation and streamMu, observed by the watch
+	nextPeer        int    // next watch scan start in the immutable peer order, under streamMu
 }
 
 func (r *ircRoom) cutStreams() {
 	r.streamMu.Lock()
 	defer r.streamMu.Unlock()
+	r.latch.cut()
 	r.cut = true
 	for _, pair := range r.pairs {
 		pair.cutStreams()
@@ -158,7 +166,7 @@ func (s *workerServer) handleIRCRoomRequest(ctx context.Context, request IRCWire
 	if request.Host != s.scope.Host.WorkerHost() || s.team == nil {
 		return reply
 	}
-	authority := s.team.RoomIRC
+	authority := s.roomAuthority()
 	if authority.Admit == nil || authority.Watch == nil || authority.Fence == nil {
 		return reply
 	}
@@ -182,8 +190,31 @@ func (s *workerServer) handleIRCRoomRequest(ctx context.Context, request IRCWire
 		return reply
 	}
 	room := s.ircRoom
-	if room != nil && (room.generation != request.Generation || !room.matches(grant)) {
+	if room != nil && (room.generation != request.Generation || !room.matches(grant) || room.grant.RecoveryEpoch != grant.RecoveryEpoch) {
 		return reply
+	}
+	if grant.RecoveryEpoch != 0 {
+		if !authority.canRecover() {
+			return reply
+		}
+		if request.Operation == IRCRoomRelease {
+			if room != nil && s.releaseLifecycleIRCRoomEpoch(ctx, room, request, authority) == nil {
+				reply.Outcome = "released"
+			}
+			return reply
+		}
+		// The initial Full launcher must already have written the capable
+		// grant. An ordinary request cannot restart or rebind a later epoch.
+		if room == nil && grant.RecoveryEpoch == 1 && request.Operation == IRCRoomAttach && s.ircPair == nil {
+			var err error
+			room, err = s.activateInitialIRCRoomEpoch(ctx, request, grant, authority)
+			if err != nil {
+				return reply
+			}
+		}
+		if room == nil || !room.running {
+			return reply
+		}
 	}
 	if room == nil {
 		if request.Operation != IRCRoomAttach || s.ircPair != nil {
@@ -206,11 +237,16 @@ func (s *workerServer) handleIRCRoomRequest(ctx context.Context, request IRCWire
 	}
 	admit := func(ctx context.Context, issue func() error) error {
 		return authority.Admit(ctx, s.scope.Host, request, func(current IRCRoomGrant) error {
-			if !room.matches(current) || !s.matchesIRCRoom(current) || !room.live() || room.drain() != nil {
+			if !room.matches(current) || room.grant.RecoveryEpoch != current.RecoveryEpoch ||
+				!s.matchesIRCRoom(current) || !room.live() || room.drain() != nil {
 				return ErrIdentity
 			}
 			return issue()
 		})
+	}
+	publish := ctx.Err
+	if room.grant.RecoveryEpoch != 0 {
+		publish = func() error { return room.verifyEpochReady(ctx) }
 	}
 	switch request.Operation {
 	case IRCRoomAttach:
@@ -223,7 +259,7 @@ func (s *workerServer) handleIRCRoomRequest(ctx context.Context, request IRCWire
 		}
 		_, err := s.proveIRCWriterJoins(ctx, room.grant.Endpoint, room.grant.Owners[0], false)
 		if err == nil &&
-			issueIRCEffect(ctx, admit, ctx.Err) == nil {
+			issueIRCEffect(ctx, admit, publish) == nil {
 			reply.Outcome = "running"
 		}
 	case IRCRoomRun, IRCRoomStatus:
@@ -240,7 +276,7 @@ func (s *workerServer) handleIRCRoomRequest(ctx context.Context, request IRCWire
 		if !room.running && s.runIRCRoom(ctx, room, admit, directory) != nil {
 			return reply
 		}
-		if issueIRCEffect(ctx, admit, ctx.Err) == nil {
+		if issueIRCEffect(ctx, admit, publish) == nil {
 			reply.Outcome = "running"
 		}
 	}
@@ -289,9 +325,33 @@ func (s *workerServer) matchesIRCRoom(grant IRCRoomGrant) bool {
 }
 
 func (s *workerServer) startIRCRoom(ctx context.Context, request IRCWireRequest, grant IRCRoomGrant, authority IRCRoomAuthority) *ircRoom {
+	room := s.newIRCRoom(request, grant)
+	if !s.watchIRCRoom(ctx, room, request, authority) {
+		return nil
+	}
+	return room
+}
+
+func (s *workerServer) newIRCRoom(request IRCWireRequest, grant IRCRoomGrant) *ircRoom {
 	watch, stop := context.WithCancel(s.teamContext)
 	room := &ircRoom{generation: request.Generation, grant: grant, stop: stop, watch: watch,
 		pairs: make(map[string]*ircPair), run: make(map[string]*ircRoomCommand)}
+	if grant.RecoveryEpoch != 0 {
+		// A persisted epoch without a latch is still an allocated epoch.
+		// It must stay closed and follow ordinary exact retirement.
+		room.latch, _ = newIRCRoomLatch()
+		room.epochWriters = make(map[string]*ircRoomEpochWriter, len(grant.Owners))
+	}
+	return room
+}
+
+func (s *workerServer) watchIRCRoom(ctx context.Context, room *ircRoom, request IRCWireRequest, authority IRCRoomAuthority) bool {
+	grant, watch := room.grant, room.watch
+	if grant.RecoveryEpoch != 0 && room.latch == nil {
+		room.cutStreams()
+		room.stop()
+		return false
+	}
 	armed := make(chan func() error, 1)
 	controls := make(map[string]*net.UnixConn, len(grant.Owners))
 	for _, owner := range grant.Owners {
@@ -312,14 +372,17 @@ func (s *workerServer) startIRCRoom(ctx context.Context, request IRCWireRequest,
 		err := authority.Watch(watch, s.scope.Host, request, checkWriters,
 			func(drain func() error) { armed <- drain }, room.rememberLoss)
 		lost := watch.Err() == nil
-		report := false
 		if lost {
 			room.rememberLoss(err)
-			report = room.claimLossReport(IRCRoomLoss{Kind: IRCRoomWatchUnknown})
 		}
-		stop()
 		room.cutStreams()
+		room.stop()
 		if lost {
+			if grant.RecoveryEpoch != 0 && authority.canRecover() {
+				s.recoverCutIRCRoom(room, request, authority)
+				return
+			}
+			report := room.claimLossReport(IRCRoomLoss{Kind: IRCRoomWatchUnknown})
 			fence, cancel := context.WithTimeout(s.teamContext, ircControlWait)
 			defer cancel()
 			fenced := authority.Fence(fence, s.scope.Host, request) == nil
@@ -332,13 +395,14 @@ func (s *workerServer) startIRCRoom(ctx context.Context, request IRCWireRequest,
 	select {
 	case room.drain = <-armed:
 		if room.drain != nil && room.live() {
-			return room
+			return true
 		}
 	case <-watch.Done():
 	case <-ctx.Done():
 	}
-	stop()
-	return nil
+	room.cutStreams()
+	room.stop()
+	return false
 }
 
 // Authority loss closes streams before trying the mutation slot. If native
@@ -384,7 +448,23 @@ func (s *workerServer) attachIRCRoomMember(ctx context.Context, room *ircRoom, a
 				}
 			}
 		}
-		if err := previous.releasePair(ctx, room.running); err != nil {
+		var releaseAdmit admitIRCEffect
+		if room.running && room.grant.RecoveryEpoch != 0 {
+			releaseAdmit = func(ctx context.Context, issue func() error) error {
+				return admit(ctx, func() error {
+					room.streamMu.Lock()
+					defer room.streamMu.Unlock()
+					if room.cut || room.watch.Err() != nil {
+						return errIRCRoomRecoveryCut
+					}
+					if err := ctx.Err(); err != nil {
+						return err
+					}
+					return issue()
+				})
+			}
+		}
+		if err := previous.releasePairAdmitted(ctx, room.running, releaseAdmit); err != nil {
 			if room.running {
 				if previous.releaseInvalid {
 					s.fenceIncompleteIRCRoom(room, address, IRCRoomInvalidRelease)
@@ -450,6 +530,15 @@ func (s *workerServer) attachIRCRoomMember(ctx context.Context, room *ircRoom, a
 }
 
 func (s *workerServer) fenceIncompleteIRCRoom(room *ircRoom, address string, kind IRCRoomLossKind) {
+	authority := s.roomAuthority()
+	if room.grant.RecoveryEpoch != 0 && authority.canRecover() {
+		room.rememberLoss(&IRCRoomLoss{Kind: kind})
+		room.recoveryBlocked = true
+		room.cutStreams()
+		room.stop()
+		go s.recoverCutIRCRoom(room, room.recoveryRequest(s.scope.Host), authority)
+		return
+	}
 	report := room.claimLossReport(IRCRoomLoss{Kind: kind})
 	room.cutStreams()
 	room.stop()
@@ -547,6 +636,10 @@ func (s *workerServer) proveIRCWriterJoins(ctx context.Context, endpoint string,
 		return sessionview.ManagedAuthDirectory{}, ErrIdentity
 	}
 	cut := writer.resumeRoomCut
+	return s.proveIRCWriterJoinsAfter(ctx, endpoint, owner, cut, wait)
+}
+
+func (s *workerServer) proveIRCWriterJoinsAfter(ctx context.Context, endpoint string, owner IRCRoomOwner, cut uint64, wait bool) (sessionview.ManagedAuthDirectory, error) {
 	dotdir := filepath.Join(s.scope.InstanceDirectory, "members", owner.Ref.Member, "dotdir")
 	ctx, cancel := context.WithTimeout(ctx, ircControlWait)
 	defer cancel()

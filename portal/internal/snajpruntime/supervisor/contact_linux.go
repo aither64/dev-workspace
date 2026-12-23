@@ -163,6 +163,10 @@ func (c *contactConnection) readReply(ctx context.Context) (byte, error) {
 }
 
 func (c *contactConnection) release(ctx context.Context) error {
+	return c.releaseAdmitted(ctx, nil)
+}
+
+func (c *contactConnection) releaseAdmitted(ctx context.Context, admit admitIRCEffect) error {
 	c.fence()
 	if c.released || !c.issued {
 		c.stopWatch()
@@ -192,7 +196,22 @@ func (c *contactConnection) release(ctx context.Context) error {
 	if !c.releaseIssued {
 		frame := c.frame
 		frame[1] = contactReleaseOp
-		if err := writeWriterPacket(ctx, writer.channel, frame[:]); err != nil {
+		if admit != nil {
+			err := issueIRCEffect(ctx, admit, func() error {
+				c.releaseIssued, writer.pendingContactRelease = true, c
+				c.pendingReply = frame
+				c.pendingReply[1] = contactReleasedOp
+				err := writeRoomEpochPacket(writer.channel, frame, nil)
+				if errors.Is(err, unix.EAGAIN) || errors.Is(err, unix.EINTR) {
+					c.releaseIssued, writer.pendingContactRelease, c.pendingReply = false, nil, ircFrame{}
+					return ErrIRCRoomRecoveryWait
+				}
+				return err
+			})
+			if err != nil {
+				return err
+			}
+		} else if err := writeWriterPacket(ctx, writer.channel, frame[:]); err != nil {
 			if !ircControlDelayed(err) {
 				closeWriterChannels(writer.channel)
 			}

@@ -124,7 +124,8 @@ func RecheckSnajpagentArchiveCohort(ctx context.Context, options SnajpagentArchi
 		(record.Phase != "quiescing" && record.Phase != "bound" && record.Phase != "prepared") {
 		return SnajpagentArchiveRecord{}, sessionlaunch.ErrHeld
 	}
-	if record.Phase == "quiescing" && record.Cohort.ReleaseGeneration() != "" && record.Cohort.Final == nil {
+	if record.Phase == "quiescing" && record.Cohort.Final == nil &&
+		(record.Cohort.RoomIRC != nil || record.Cohort.ReleaseGeneration() != "") {
 		if _, err := revokeSnajpagentArchiveIRC(ctx, options, record); err != nil {
 			return SnajpagentArchiveRecord{}, err
 		}

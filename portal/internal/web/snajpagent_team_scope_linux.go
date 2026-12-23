@@ -70,8 +70,13 @@ type SnajpagentTeamConfig struct {
 	CheckWriterPackage      func(context.Context, string) error
 	CheckGoalPolicy         func(context.Context) error
 	CheckDirectProviderMenu func(context.Context) error
-	IRCWatchPaths           []IRCAuthorityPath
-	requireSavedFullRoster  bool
+	// Select only a separately qualified Room recovery launcher and readers.
+	CheckRoomRecoveryPackage   func(context.Context, string) (bool, error)
+	RoomRecoveryAuthDirectory  string
+	OpenRoomRecoveryEnrollment func(context.Context) (*SnajpagentEnrollmentPin, error)
+	checkRoomRecovery          snajpagentRoomRecoveryProof
+	IRCWatchPaths              []IRCAuthorityPath
+	requireSavedFullRoster     bool
 	// CheckIRCRoomWatch can only withdraw an armed Full Room. It does not
 	// establish the transition lock ownership required by Check.
 	CheckIRCRoomWatch func(context.Context, *os.File) error
@@ -106,6 +111,7 @@ type SnajpagentTeamScope struct {
 	teams              *teamruntime.Store
 	bindings           session.BackendBindingStore
 	store              *inputdelivery.ManagedStore
+	roomEnrollment     *SnajpagentEnrollmentPin
 	Roster             *teamruntime.SnajpagentRoster
 	Original           session.BackendBinding
 	Custody            sessionlaunch.LeadCustody
@@ -284,6 +290,7 @@ func openSnajpagentTeamScopeLocked(ctx context.Context, config SnajpagentTeamCon
 		return nil, teamruntime.ErrSnajpagentTeamHeld
 	}
 	operation.config.PackageRoot = spec.Descriptor.AppStorePath
+
 	return operation, operation.Check(ctx)
 }
 
@@ -327,8 +334,12 @@ func (s *SnajpagentTeamScope) Delivery(ctx context.Context) (*inputdelivery.Mana
 
 func (s *SnajpagentTeamScope) Close(ctx context.Context) error {
 	var err error
+	if s.roomEnrollment != nil {
+		err = s.roomEnrollment.Close()
+		s.roomEnrollment = nil
+	}
 	if s.store != nil {
-		err = s.store.Close(context.WithoutCancel(ctx))
+		err = errors.Join(err, s.store.Close(context.WithoutCancel(ctx)))
 		s.store = nil
 	}
 	if s.release != nil {

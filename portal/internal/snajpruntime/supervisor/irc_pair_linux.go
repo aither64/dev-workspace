@@ -150,6 +150,7 @@ type ircPair struct {
 	streamMu          sync.Mutex
 	cut               bool
 	stopWatch         context.CancelFunc
+	epochRoom         *ircRoom
 }
 
 type admitIRCEffect func(context.Context, func() error) error
@@ -294,7 +295,24 @@ func (p *ircPair) exchangeRejoinStep(ctx context.Context, writer *ircWriter, adm
 	defer cancel()
 	written := false
 	err := issueIRCEffect(ctx, admit, func() error {
-		err := writeWriterPacket(ctx, writer.channel, request[:], fds...)
+		var err error
+		if room := p.epochRoom; room != nil {
+			room.streamMu.Lock()
+			defer room.streamMu.Unlock()
+			if room.cut || room.watch.Err() != nil {
+				return errIRCRoomRecoveryCut
+			}
+			var rights []byte
+			if len(fds) != 0 {
+				rights = unix.UnixRights(fds...)
+			}
+			err = writeRoomEpochPacket(writer.channel, request, rights)
+			if errors.Is(err, unix.EAGAIN) || errors.Is(err, unix.EINTR) {
+				return ErrIRCRoomRecoveryWait
+			}
+		} else {
+			err = writeWriterPacket(ctx, writer.channel, request[:], fds...)
+		}
 		written = err == nil
 		if !ircControlDelayed(err) {
 			p.activationPending = true
@@ -350,6 +368,10 @@ func (p *ircPair) release(ctx context.Context) error {
 }
 
 func (p *ircPair) releasePair(ctx context.Context, running bool) error {
+	return p.releasePairAdmitted(ctx, running, nil)
+}
+
+func (p *ircPair) releasePairAdmitted(ctx context.Context, running bool, admit admitIRCEffect) error {
 	p.shutdownStreams()
 	if p.stopWatch != nil {
 		p.stopWatch()
@@ -360,31 +382,8 @@ func (p *ircPair) releasePair(ctx context.Context, running bool) error {
 	ctx, cancel := context.WithTimeout(ctx, ircControlWait)
 	defer cancel()
 	if running {
-		for side, writer := range p.writers {
-			expected := p.pendingRejoin[side]
-			if expected[1] == 0 {
-				continue
-			}
-			if !writerChannelOpen(writer.channel) || writer.pendingRelease != p {
-				p.releaseInvalid = true
-				return ErrIdentity
-			}
-			op, err := readIRCControlReply(ctx, writer, expected, nil)
-			if op == 0 {
-				if errors.Is(err, ErrIdentity) {
-					p.releaseInvalid = true
-					p.abort()
-				}
-				return err
-			}
-			if op == ircAccepted {
-				p.offerAccepted[side] = true
-			}
-			p.pendingRejoin[side] = ircFrame{}
-			writer.pendingRelease = nil
-			if err != nil {
-				return err
-			}
+		if err := p.drainPendingRejoin(ctx); err != nil {
+			return err
 		}
 	}
 	var issueErr error
@@ -408,7 +407,20 @@ func (p *ircPair) releasePair(ctx context.Context, running bool) error {
 		frame[1] = ircRelease
 		// Once the packet may have reached native, only its exact reply can
 		// complete this side. Retrying disable never sends a second release.
-		if running {
+		if admit != nil {
+			err := issueIRCEffect(ctx, admit, func() error {
+				p.releaseIssued[side], writer.pendingRelease = true, p
+				err := writeRoomEpochPacket(writer.channel, frame, nil)
+				if errors.Is(err, unix.EAGAIN) || errors.Is(err, unix.EINTR) {
+					p.releaseIssued[side], writer.pendingRelease = false, nil
+					return ErrIRCRoomRecoveryWait
+				}
+				return err
+			})
+			if err != nil {
+				return err
+			}
+		} else if running {
 			if err := writeWriterPacket(ctx, writer.channel, frame[:]); err != nil {
 				p.releaseInvalid = !ircControlDelayed(err)
 				return err
@@ -422,36 +434,93 @@ func (p *ircPair) releasePair(ctx context.Context, running bool) error {
 			issueErr = errors.Join(issueErr, writeWriterPacket(ctx, writer.channel, frame[:]))
 		}
 	}
-	for side, writer := range p.writers {
-		if p.releaseProved[side] || p.rejoinHeld && !p.offerAccepted[side] {
-			continue
+	if running {
+		if err := p.drainIssuedRelease(ctx); err != nil {
+			return err
 		}
-		frame := p.offers[side]
-		frame[1] = ircReleased
-		var late error
-		if running {
-			op, err := readIRCControlReply(ctx, writer, frame, nil)
-			if op == 0 {
-				p.releaseInvalid = errors.Is(err, ErrIdentity)
-				return err
+	} else {
+		for side, writer := range p.writers {
+			if p.releaseProved[side] || p.rejoinHeld && !p.offerAccepted[side] {
+				continue
 			}
-			late = err
-		} else if err := readIRCFrame(ctx, writer, frame); err != nil {
-			var timeout net.Error
-			if ctx.Err() == nil && (!errors.As(err, &timeout) || !timeout.Timeout()) {
-				p.releaseInvalid = true
+			frame := p.offers[side]
+			frame[1] = ircReleased
+			if err := readIRCFrame(ctx, writer, frame); err != nil {
+				var timeout net.Error
+				if ctx.Err() == nil && (!errors.As(err, &timeout) || !timeout.Timeout()) {
+					p.releaseInvalid = true
+				}
+				return errors.Join(issueErr, err)
 			}
-			return errors.Join(issueErr, err)
-		}
-		p.releaseProved[side] = true
-		if writer.pendingRelease == p {
-			writer.pendingRelease = nil
-		}
-		if late != nil {
-			return late
+			p.releaseProved[side] = true
+			if writer.pendingRelease == p {
+				writer.pendingRelease = nil
+			}
 		}
 	}
 	p.writers[0].paired, p.writers[1].paired = false, false
+	return nil
+}
+
+// A cut can interrupt a peer-only release after either write. Drain the
+// exact outstanding replies without finishing the ordinary release.
+func (p *ircPair) drainIssuedRelease(ctx context.Context) error {
+	if p.releaseInvalid {
+		return ErrIdentity
+	}
+	ctx, cancel := context.WithTimeout(ctx, ircControlWait)
+	defer cancel()
+	for side, writer := range p.writers {
+		if !p.releaseIssued[side] || p.releaseProved[side] {
+			continue
+		}
+		if writer.pendingRelease != p || !writerChannelOpen(writer.channel) {
+			p.releaseInvalid = true
+			return ErrIdentity
+		}
+		frame := p.offers[side]
+		frame[1] = ircReleased
+		op, err := readIRCControlReply(ctx, writer, frame, nil)
+		if op == 0 {
+			p.releaseInvalid = errors.Is(err, ErrIdentity)
+			return err
+		}
+		p.releaseProved[side] = true
+		writer.pendingRelease = nil
+		if err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+func (p *ircPair) drainPendingRejoin(ctx context.Context) error {
+	for side, writer := range p.writers {
+		expected := p.pendingRejoin[side]
+		if expected[1] == 0 {
+			continue
+		}
+		if !writerChannelOpen(writer.channel) || writer.pendingRelease != p {
+			p.releaseInvalid = true
+			return ErrIdentity
+		}
+		op, err := readIRCControlReply(ctx, writer, expected, nil)
+		if op == 0 {
+			if errors.Is(err, ErrIdentity) {
+				p.releaseInvalid = true
+				p.abort()
+			}
+			return err
+		}
+		if op == ircAccepted {
+			p.offerAccepted[side] = true
+		}
+		p.pendingRejoin[side] = ircFrame{}
+		writer.pendingRelease = nil
+		if err != nil {
+			return err
+		}
+	}
 	return nil
 }
 
