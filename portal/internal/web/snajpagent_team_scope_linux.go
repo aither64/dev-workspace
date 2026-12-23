@@ -97,6 +97,8 @@ type SnajpagentTeamConfig struct {
 	checkRoomRecovery          snajpagentRoomRecoveryProof
 	IRCWatchPaths              []IRCAuthorityPath
 	requireSavedFullRoster     bool
+	liveRoomGeneration         string
+	liveRoomRecovery           *SnajpagentNewServices
 	// CheckIRCRoomWatch can only withdraw an armed Full Room. It does not
 	// establish the transition lock ownership required by Check.
 	CheckIRCRoomWatch func(context.Context, *os.File) error
@@ -266,6 +268,9 @@ func openSnajpagentTeamScopeLocked(ctx context.Context, config SnajpagentTeamCon
 	roster, err := operation.teams.LoadSnajpagent(scope.Slug)
 	if err == nil {
 		operation.Roster = &roster
+		if config.liveRoomRecovery != nil && roster.RoomIRC != nil && config.liveRoomGeneration == roster.RoomIRC.Generation {
+			operation.config = config.withReleasedRecovery(config.liveRoomRecovery)
+		}
 	} else if !errors.Is(err, os.ErrNotExist) {
 		return nil, err
 	}
@@ -311,7 +316,7 @@ func openSnajpagentTeamScopeLocked(ctx context.Context, config SnajpagentTeamCon
 	}
 	startup := snajpagentForkPeerStartup{roster: operation.Roster, address: startupAddress, addID: addID}
 	operation.Custody, _, err = openSnajpagentLeadCustodyWithResume(ctx, scope, binding, operation.admitReceipt, false,
-		verifyTeam, qualifyReceipt, startup, config.CheckReleasedRecovery)
+		verifyTeam, qualifyReceipt, startup, operation.config.CheckReleasedRecovery)
 	if err != nil {
 		return nil, err
 	}

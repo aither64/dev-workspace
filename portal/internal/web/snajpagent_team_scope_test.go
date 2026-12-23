@@ -673,6 +673,39 @@ func TestSnajpagentMemberActivitySamplesAfterSelectedProof(t *testing.T) {
 	}
 }
 
+func TestSnajpagentLiveRoomRecoveryGeneration(t *testing.T) {
+	generation := strings.Repeat("a", 32)
+	id := strings.Repeat("b", 32)
+	for _, test := range []struct {
+		action, address, message, handle string
+		retained, want                   bool
+	}{
+		{action: "irc-status", address: "lead", want: true},
+		{action: "irc-read", address: "lead", want: true},
+		{action: "irc-send", address: "lead", message: id, want: true},
+		{action: "irc-lookup", address: "lead", message: id, want: true},
+		{action: "irc-read", address: "lead", message: id},
+		{action: "irc-read", address: "lead", handle: "read-step"},
+		{action: "irc-lookup", address: "lead", message: "inexact"},
+		{action: "irc-status", address: "peer"},
+		{action: "irc-read", address: "lead", retained: true},
+		{action: "irc-enable", address: "lead"},
+		{action: "irc-disable", address: "lead"},
+		{action: "assign", address: "lead", message: id},
+	} {
+		request := teamRequestBody{Action: test.action, Address: test.address, MessageID: test.message,
+			IRC: &teamIRCRequest{Generation: generation, Retained: test.retained}}
+		got := snajpagentLiveRoomRecoveryGeneration(request, test.handle)
+		if (test.want && got != generation) || (!test.want && got != "") {
+			t.Errorf("%+v: authorized generation %q", test, got)
+		}
+		request.IRC.Generation = "inexact"
+		if got := snajpagentLiveRoomRecoveryGeneration(request, test.handle); got != "" {
+			t.Errorf("%+v: accepted inexact generation %q", test, got)
+		}
+	}
+}
+
 func TestSnajpagentRetainedIRCRejectsMutationFieldsBeforeAdmission(t *testing.T) {
 	for _, test := range []teamRequestBody{
 		{Action: "irc-send", IRC: &teamIRCRequest{Retained: true}},

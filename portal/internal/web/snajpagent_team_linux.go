@@ -131,8 +131,11 @@ func (s *Server) snajpagentTeamRequestConfig(r *http.Request, slug string) Snajp
 // These retained reads may qualify a released recovery. Team delivery and
 // ordinary writes still use snajpagentTeamRequestConfig.
 func (s *Server) snajpagentTeamRetainedReadConfig(r *http.Request, slug string) SnajpagentTeamConfig {
-	config := s.snajpagentTeamRequestConfig(r, slug)
-	if installed := s.config.SnajpagentNew; installed != nil && installed.CheckRecoveryCommandPackage != nil {
+	return s.snajpagentTeamRequestConfig(r, slug).withReleasedRecovery(s.config.SnajpagentNew)
+}
+
+func (config SnajpagentTeamConfig) withReleasedRecovery(installed *SnajpagentNewServices) SnajpagentTeamConfig {
+	if installed != nil && installed.CheckRecoveryCommandPackage != nil {
 		config.CheckReleasedRecovery = installed.CheckReleasedRecovery
 		config.CheckRecoveryCommandPackage = installed.CheckRecoveryCommandPackage
 		config.RecoveryWriterBoundaries = installed.RecoveryWriterBoundaries
@@ -196,6 +199,10 @@ func (s *Server) snajpagentTeamAPI(w http.ResponseWriter, r *http.Request, summa
 		return true
 	}
 	if request.IRC != nil {
+		if generation := snajpagentLiveRoomRecoveryGeneration(request, handle); generation != "" {
+			config.liveRoomGeneration = generation
+			config.liveRoomRecovery = s.config.SnajpagentNew
+		}
 		if err := s.snajpagentIRCAction(ctx, w, config, request, handle); err != nil {
 			s.writeJSON(w, http.StatusConflict, map[string]string{"error": "Team roster is unavailable."})
 		}
@@ -279,6 +286,26 @@ func (s *Server) snajpagentTeamAPI(w http.ResponseWriter, r *http.Request, summa
 	}
 	s.publishSnajpagentTeamJSON(ctx, w, payload)
 	return true
+}
+
+// Recovery may qualify only live automatic lead Room actions. The Team
+// scope confirms this generation against the locked Room before custody read.
+func snajpagentLiveRoomRecoveryGeneration(request teamRequestBody, handle string) string {
+	if request.IRC == nil || request.IRC.Retained || request.Address != "lead" || handle != "" ||
+		!snajpagentNativeID.MatchString(request.IRC.Generation) {
+		return ""
+	}
+	switch request.Action {
+	case "irc-status", "irc-read":
+		if request.MessageID == "" {
+			return request.IRC.Generation
+		}
+	case "irc-send", "irc-lookup":
+		if snajpagentNativeID.MatchString(request.MessageID) {
+			return request.IRC.Generation
+		}
+	}
+	return ""
 }
 
 func snajpagentTeamReadStep(r *http.Request, request teamRequestBody) (string, bool) {
