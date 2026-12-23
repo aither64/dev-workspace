@@ -264,6 +264,9 @@ func snajpagentRoomAuthority(config SnajpagentTeamConfig, helper string) supervi
 			}
 			scoped := config
 			scoped.Scope.Slug = host.Descriptor.Slug
+			if handled, err := trySnajpagentRecoveryRoom(ctx, scoped, host, request, issue); handled {
+				return err
+			}
 			progress, err := session.PendingLifecycleProgress(config.Scope.Workspace, scoped.Scope.Slug)
 			if err != nil {
 				return err

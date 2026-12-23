@@ -375,7 +375,7 @@ func TestColdStartingHostWaitRemainsBoundToItsInvocation(t *testing.T) {
 				if tc.cancel {
 					cancel()
 				}
-				_, err := c.waitColdStartingHost(ctx, record, cold, starting)
+				_, err := c.waitLinkedStartingHost(ctx, record, cold.CurrentBootID, cold.Predecessor.InvocationID, starting)
 				if !errors.Is(err, tc.want) {
 					t.Fatalf("cold startup returned %v, want %v", err, tc.want)
 				}

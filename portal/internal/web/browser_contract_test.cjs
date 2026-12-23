@@ -300,6 +300,7 @@ const conversationAssets = await import(pathToFileURL(conversationModulePath).hr
       this.parentNode = null;
     }
     setAttribute(name, value) { this.attributes.set(name, value); }
+    hasAttribute(name) { return this.attributes.has(name); }
   }
   class MutationObserver {
     observe() {}
@@ -439,25 +440,33 @@ const conversationAssets = await import(pathToFileURL(conversationModulePath).hr
     const privatePage = (rows, cursor = null) => ({threadId: pageResult.threadId, status: "idle", entries: rows, hasOlder: cursor !== null, olderCursor: cursor});
     const protectedResponse = (value, frontier, status = 200) =>
       new Response(JSON.stringify(value), {status, headers: frontier ? {"X-Workspace-Send-Frontier": frontier} : {}});
-    const mountedPaging = (fetchRequest, turns = false, viewport = null, earlier = false) => {
+    const mountedPaging = (fetchRequest, turns = false, viewport = null, earlier = false, interval = false, memberScope = "") => {
       const tab = Object.assign(new EventTarget(), {hidden: false});
       const window = Object.assign(new EventTarget(), {
-        MutationObserver, location: {hash: "", search: "", replace: path => navigations.push(path)},
+        MutationObserver, CustomEvent, location: {hash: "", search: memberScope ? "?member=implementer0" : "",
+          replace: path => navigations.push(path)},
       });
       const elements = Object.fromEntries(["transcript-entries", "conversation-connection", "load-older",
-        "repair-history", "history-controls", "protected-transcript-source"].map(id => [id, new Element()]));
+        "repair-history", "history-controls", "protected-transcript-source", "protected-history-interval-warning"].map(id => [id, new Element()]));
+      if (memberScope) elements["codex-member"] = Object.assign(new Element(), {closest: () => ({}),
+        options: [{value: "implementer0", dataset: {memberScope}}]});
       tab.createElement = () => new Element();
       tab.getElementById = id => id === "transcript" ? viewport : elements[id];
       tab.querySelectorAll = () => [];
-      tab.querySelector = () => null;
-      const target = {dataset: {...body.dataset, protectedPaging: "true", protectedTurns: String(turns)}};
-      if (earlier) target.dataset.sessionBackend = "snajpagent";
+      tab.querySelector = selector => interval && selector === 'meta[name="protected-conversation-binding"]' ?
+        {content: "a".repeat(64), hasAttribute: () => false,
+          dataset: {scope: target.dataset.conversationScope, protectedHistoryProjection: "interval-v1"}} : null;
+      const target = Object.assign(new Element(), {dataset: {...body.dataset, protectedPaging: "true", protectedTurns: String(turns)}});
+      if (earlier || interval) target.dataset.sessionBackend = "snajpagent";
       const view = mountProtectedLeadConversation({body: target, page: tab, browser: window, assets: sharedAssets,
         request: createRequest((path, options) => {
-          assert.equal(options.headers.get("X-Workspace-Conversation-Scope"), target.dataset.conversationScope);
+          assert.equal(options.headers.get("X-Workspace-Conversation-Scope"), memberScope || target.dataset.conversationScope);
           const url = new URL(path, "https://workspace.example.test");
-          assert.equal(url.pathname, "/codex/conversations/original-lead/thread/page");
-          assert.equal(options.headers.get("X-Workspace-History-Accept"), earlier ? "earlier-v1" : null);
+          if (memberScope) {
+            assert.equal(url.pathname, "/api/sessions/original-lead/team-thread");
+            assert.equal(url.searchParams.get("member"), "implementer0");
+          } else assert.equal(url.pathname, "/codex/conversations/original-lead/thread/page");
+          assert.equal(options.headers.get("X-Workspace-History-Accept"), interval ? "interval-v1" : earlier ? "earlier-v1" : null);
           return fetchRequest(url.searchParams.get("cursor"), options.signal);
         })});
       return {tab, window, target, elements, view, sync, runImmediate};
@@ -516,6 +525,73 @@ const conversationAssets = await import(pathToFileURL(conversationModulePath).hr
     secondTab.sync.destroy();
 
     const settle = () => new Promise(resolve => setImmediate(resolve));
+    {
+      const sealed = (rows, turn) => rows.map(row => ({...row, turnId: turn.repeat(32), turnStatus: "completed"}));
+      const intervalPage = (rows, cursor = null, headers = {}) => new Response(JSON.stringify(privatePage(rows, cursor)),
+        {headers: {"X-Workspace-History-Projection": "interval-v1", ...headers}});
+      const olderRows = sealed(original, "b");
+      const newestRows = sealed(latest, "c");
+      const calls = [];
+      let newest = () => intervalPage([]);
+      const fixture = mountedPaging(cursor => {
+        calls.push(cursor);
+        return cursor === "interval-older" ? intervalPage(olderRows) : newest();
+      }, true, null, false, true);
+      const warning = fixture.elements["protected-history-interval-warning"];
+      const older = fixture.elements["load-older"];
+      assert.equal(await fixture.sync.refresh(), true);
+      assert.equal(warning.hidden, false, "an empty interval still describes a gap");
+      assert.equal(older.hidden, true);
+      newest = () => intervalPage(newestRows, "interval-older");
+      assert.equal(await fixture.sync.refresh(), true);
+      assert.equal(warning.hidden, false);
+      assert.equal(older.hidden, false);
+      older.dispatchEvent(new Event("click"));
+      await settle();
+      assert.equal(calls.at(-1), "interval-older");
+      assert.equal(warning.hidden, false);
+      assert.equal(older.hidden, true);
+      assert.equal(fixture.view.sendFrontier(), "");
+      for (const bad of [
+        () => protectedResponse(privatePage(newestRows), undefined),
+        () => intervalPage(newestRows, null, {"X-Workspace-History-Earlier-Bound": tokenA}),
+        () => intervalPage(newestRows, null, {"X-Workspace-Send-Frontier": tokenA}),
+        () => protectedResponse({error: "denied"}, undefined, 403),
+      ]) {
+        newest = bad;
+        assert.equal(await fixture.sync.refresh(), false);
+        assert.equal(warning.hidden, true);
+        assert.equal(fixture.view.sendFrontier(), "");
+      }
+      fixture.sync.destroy();
+      const old = mountedPaging(() => intervalPage([]), true, null, true);
+      assert.equal(await old.sync.refresh(), false, "an unbound tab cannot consume a recovered page");
+      assert.equal(old.elements["protected-history-interval-warning"].hidden, true);
+      old.sync.destroy();
+      const memberScope = "e".repeat(64);
+      let memberStatus = "unknown", memberHeaders = {}, memberCode = 200, memberReads = 0;
+      const selected = mountedPaging(() => {
+        memberReads++;
+        return new Response(JSON.stringify({member: "implementer0", transcript: {
+          ...privatePage([]), threadId: memberScope, status: memberStatus,
+        }}), {status: memberCode, headers: {"X-Workspace-History-Projection": "interval-v1", ...memberHeaders}});
+      }, true, null, false, true, memberScope);
+      const memberWarning = selected.elements["protected-history-interval-warning"];
+      assert.equal(await selected.sync.refresh(), true, "Ready member uses its own scope and wrapped interval");
+      assert.equal(memberWarning.hidden, false);
+      memberStatus = "idle";
+      assert.equal(await selected.sync.refresh(), false, "a lead status cannot stand in for the selected member");
+      memberStatus = "unknown";
+      memberHeaders = {"X-Workspace-Send-Frontier": ""};
+      assert.equal(await selected.sync.refresh(), false);
+      memberHeaders = {};
+      memberCode = 404;
+      const beforeDenial = memberReads;
+      assert.equal(await selected.sync.refresh(), false);
+      assert.equal(memberReads, beforeDenial + 1, "denied recovery must not probe or fall back to another source");
+      assert.equal(memberWarning.hidden, true);
+      selected.sync.destroy();
+    }
     {
       const closed = (rows, turn) => rows.map(row => ({...row, turnId: turn.repeat(32), turnStatus: "completed"}));
       const complete = closed(latest, "c"), earlier = closed(original, "b");

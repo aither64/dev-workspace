@@ -17,6 +17,7 @@
   const protectedHistoryProjection = Symbol("protectedHistoryProjection");
   const protectedHistoryEarlierBound = Symbol("protectedHistoryEarlierBound");
   const earlierHistoryVersion = "earlier-v1";
+  const intervalHistoryVersion = "interval-v1";
   const protectedHistoryQueueOrigins = Symbol("protectedHistoryQueueOrigins");
   const protectedQueueOrigin = Symbol("protectedQueueOrigin");
   const protectedProvisionalInput = Symbol("protectedProvisionalInput");
@@ -81,6 +82,12 @@
     }
     if (readHistoryProjection && data && typeof data === "object") {
       data[protectedHistoryProjection] = response.headers.get("X-Workspace-History-Projection");
+      if (data[protectedHistoryProjection] === intervalHistoryVersion &&
+          (response.status !== 200 || ["X-Workspace-History-Earlier-Bound", "X-Workspace-Send-Frontier",
+            "X-Workspace-Ordinary-Send", "X-Workspace-Plan-Row", "X-Workspace-Plan-Same",
+            "X-Workspace-Plan-Transfer"].some(header => response.headers.has(header)))) {
+        throw new Error(conversationLoadFailure);
+      }
       if (data[protectedHistoryProjection] === earlierHistoryVersion && response.status === 200) {
         if (["X-Workspace-Send-Frontier", "X-Workspace-Ordinary-Send", "X-Workspace-Plan-Row",
           "X-Workspace-Plan-Same", "X-Workspace-Plan-Transfer", "X-Workspace-History-Queue-Origins",
@@ -2743,7 +2750,7 @@
     element.append(content);
   };
 
-  const createProtectedLeadClient = ({slug, scope, getScope = () => scope, paging = false, earlier = false, direct = false, stop = false, activity = stop, activityTiming = false, composer = false, request, requestPage = request, onRetired}) => {
+  const createProtectedLeadClient = ({slug, scope, getScope = () => scope, paging = false, earlier = false, interval = () => false, direct = false, stop = false, activity = stop, activityTiming = false, composer = false, request, requestPage = request, onRetired}) => {
     if (!/^[A-Za-z0-9][A-Za-z0-9_-]*$/.test(slug) || !/^[0-9a-f]{64}$/.test(scope)) return null;
     const unavailable = () => new Error(conversationLoadFailure);
     const readOrSend = (path, signal, options, send = request) => send(`/codex/conversations/${encodeURIComponent(slug)}/${path}`, {
@@ -2760,7 +2767,8 @@
         const query = cursor == null ? "" : `?cursor=${encodeURIComponent(cursor)}`;
         return readOrSend(`thread/page${query}`, signal, {
           readHistoryProjection: true, readSendFrontier: paging && cursor == null,
-          headers: earlier ? {"X-Workspace-History-Accept": earlierHistoryVersion} : {},
+          headers: interval() ? {"X-Workspace-History-Accept": intervalHistoryVersion} :
+            earlier ? {"X-Workspace-History-Accept": earlierHistoryVersion} : {},
         },
           (path, options) => requestPage(path, options, onAdvance));
       },
@@ -6492,6 +6500,9 @@
     let leadLandingPending = false, leadLandingRejected = false;
     const paging = body.dataset.protectedPaging === "true";
     const turns = paging && body.dataset.protectedTurns === "true";
+    const intervalBinding = proof => backend === "snajpagent" && turns &&
+      proof?.dataset.protectedHistoryProjection === intervalHistoryVersion;
+    let acceptInterval = scopeToken(identity) && initialBinding.dataset.scope === scope && intervalBinding(initialBinding);
     const directKey = body.dataset.protectedDirectKey || "";
     const direct = paging && /^[0-9a-f]{64}$/.test(directKey);
     const composerEnabled = direct && body.dataset.protectedComposer === "true";
@@ -6540,7 +6551,7 @@
     const stopAvailable = Boolean(page.getElementById("interrupt"));
     const activityTiming = Boolean(page.getElementById("codex-duration"));
     const acceptEarlier = backend === "snajpagent" && turns;
-    const client = createProtectedLeadClient({slug, scope, getScope, paging, earlier: acceptEarlier, direct, composer: composerEnabled, stop: stopAvailable,
+    const client = createProtectedLeadClient({slug, scope, getScope, paging, earlier: acceptEarlier, interval: () => acceptInterval, direct, composer: composerEnabled, stop: stopAvailable,
       activity: stopAvailable || Boolean(page.getElementById("codex-work")), activityTiming, request, requestPage, onRetired: retire});
     if (!entries || !notice) return;
     if (!client || !hasTranscriptPagingHelpers(assets)) {
@@ -6556,6 +6567,7 @@
         const reply = await send(`${apiPath(slug, operation)}?${params}`, {
           signal, mode: "same-origin", credentials: "same-origin", redirect: "error", cache: "no-store",
           headers: {"X-Workspace-Conversation-Scope": target.scope,
+            ...(acceptInterval && operation === "team-thread" ? {"X-Workspace-History-Accept": intervalHistoryVersion} : {}),
             ...(activityTiming && operation === "team-stats" ? protectedSessionTiming : {})},
           readControllerAttached: operation === "team-stats", readSendFrontier: operation === "team-stats",
           readTurnCounts: operation === "team-stats",
@@ -6568,7 +6580,7 @@
           if (error.code === "conversation_scope_retired") retire();
           // Member requests can hide other refusals behind an unqualified 404.
           // Check the lead grant at most once per ordinary transcript interval.
-          else if (operation === "team-thread" && scopeToken(identity) &&
+          else if (!acceptInterval && operation === "team-thread" && scopeToken(identity) &&
               Date.now() - (target.scopeChecked ?? -Infinity) >= refreshPolicy.transcriptMs) {
             target.scopeChecked = Date.now();
             try {
@@ -6655,6 +6667,8 @@
     const controls = page.getElementById("history-controls");
     const older = page.getElementById("load-older");
     const repair = page.getElementById("repair-history");
+    const intervalWarning = page.getElementById("protected-history-interval-warning");
+    let intervalHistory = false, intervalNewestCursor = null;
     let threadID = "", newestStatus = "", sync = null;
     let historyRead = null, displayedOffer = null, retryKind = "", recoveryViews = null;
     let earlierHistory = null, latestFailed = false;
@@ -6717,8 +6731,9 @@
       invalidateHistoryOffer();
     };
     const renderHistoryControls = () => {
-      if (!controls) return;
       const conversation = filter !== "team" && filter !== "sessions";
+      if (intervalWarning) intervalWarning.hidden = !conversation || !intervalHistory;
+      if (!controls) return;
       const historyFilter = conversation && (!earlierHistory || filter === "messages" || filter === "all");
       older.hidden = filter === "team" ? !roomPage?.before : !historyFilter || !history.hasOlder || history.gap || Boolean(retryKind);
       repair.hidden = !conversation || !history.repairCursor && !retryKind;
@@ -6819,6 +6834,8 @@
       returningSeat = false;
       if (earlierHistory) forkOpen?.removeAttribute("inert");
       earlierHistory = null;
+      intervalHistory = false;
+      intervalNewestCursor = null;
       history.clear();
       workingToolRows = [];
       workingCaption = null;
@@ -6956,6 +6973,8 @@
       if (landing === deniedLanding) return deniedLanding;
       const proof = landing?.content.querySelector(bindingMeta);
       if (proof?.content !== identity || !scopeToken(proof.dataset.scope) || (!allowCurrent && proof.dataset.scope === scope)) return null;
+      const interval = intervalBinding(proof);
+      if (proof.dataset.scope === scope && interval !== acceptInterval) return null;
       const seats = landingSeats(landing, selected);
       if (!seats || proof.dataset.scope === scope && !sameLandingSeats(seats)) return null;
       const team = landing.content.getElementById("team");
@@ -6971,6 +6990,7 @@
         navigationAtDispatch,
         handoff: Boolean(landing.content.getElementById("session-tab-handoff") && hasLeadAttach(landing.content)),
         readSteps: readStepsBinding(proof),
+        interval,
         deliveryAdmission: !selected ? deliveryBinding(proof) : null,
         sendLookupRenewal: proof.hasAttribute("data-send-lookup-renewal")};
     };
@@ -6993,6 +7013,7 @@
       if (member) { member.scope = memberScopes.get(member.address); member.scopeChecked = null; }
       scope = binding.scope;
       readSteps = binding.readSteps;
+      acceptInterval = binding.interval;
       applyRoomLanding(binding);
       deliveryAdmission = binding.deliveryAdmission;
       sendLookupRenewal = binding.sendLookupRenewal;
@@ -7276,10 +7297,12 @@
       const selected = member;
       const expected = selected?.scope || threadID;
       const source = selected ? memberClient(selected) : client;
+      const interval = acceptInterval;
       const activityAtDispatch = activityReadNumber;
       const result = await assets.readTranscriptPage({async threadPage(options) {
         const response = await source.threadPage({...options, onAdvance});
         if (!response?.threadId || expected && response.threadId !== expected) throw changedHistory;
+        if (interval !== (response[protectedHistoryProjection] === intervalHistoryVersion)) throw changedHistory;
         if (response[protectedHistoryProjection] === earlierHistoryVersion &&
             (selected || !acceptEarlier || !scopeToken(response[protectedHistoryEarlierBound]) ||
              response.status !== "unknown" || (response.metadataPending !== undefined && response.metadataPending !== false) ||
@@ -7305,6 +7328,21 @@
            !/^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d{1,9})?(?:Z|[+-]\d{2}:\d{2})$/.test(timestamp) ||
            !Number.isFinite(Date.parse(timestamp))))) throw changedHistory;
       const projection = result[protectedHistoryProjection];
+      if (projection === intervalHistoryVersion) {
+        if (result.legacy || result.status !== (selected ? "unknown" : "idle") ||
+            (result.metadataPending !== undefined && result.metadataPending !== false) ||
+            result.assistantPreview !== undefined || result[protectedHistoryEarlierBound] ||
+            result[protectedSendFrontier] || result[protectedOrdinarySend] != null ||
+            Object.values(result[protectedPlanOffer] || {}).some(Boolean) ||
+            result.hasOlder !== (result.olderCursor != null) || result.hasOlder && !result.entries.length ||
+            result.entries.length > 100 || new Set(result.entries.map(entry => entry.itemId)).size !== result.entries.length ||
+            result.entries.some(entry => provisionalInput(entry) || openToolEntry(entry) ||
+              entry?.kind === "tool" && !normalizeTool(entry, false) ||
+              typeof entry?.itemId !== "string" || entry.itemId.startsWith("fork/") || !validTurnEntry(entry))) throw changedHistory;
+        bindProtectedQueueOrigins(result[protectedHistoryQueueOrigins], result.entries);
+        result[protectedActivityRead] = activityAtDispatch;
+        return result;
+      }
       if (projection === earlierHistoryVersion) {
         if (result.hasOlder !== (result.olderCursor != null)) throw changedHistory;
         return result;
@@ -7978,7 +8016,7 @@
     const seatPaintBinding = () => {
       const roster = teamPanel?.dataset.protectedRoster;
       const selected = member && [...(memberSelect?.options || [])].find(option => option.value === member.address);
-      if (!boundScope() || !scopeToken(identity) || page.querySelector(bindingMeta)?.content !== identity ||
+      if (acceptInterval || !boundScope() || !scopeToken(identity) || page.querySelector(bindingMeta)?.content !== identity ||
           !scopeToken(scope) || !roster ||
           !teamScope || teamPanel.dataset.protectedTeam !== teamScope ||
           (!member && leadLandingRejected) ||
@@ -8243,11 +8281,13 @@
       if (!isCurrent()) return;
       if (retired || !currentHistoryScope()) return;
       const projection = result[protectedHistoryProjection];
+      const interval = projection === intervalHistoryVersion;
       viewport?.captureScroll();
       if (projection === earlierHistoryVersion) {
         applyEarlierPage(result, kind);
         return;
       }
+      if (interval !== intervalHistory && kind !== "newest" || interval && kind === "repair") throw changedHistory;
       const recoveringEarlier = Boolean(earlierHistory);
       if (recoveringEarlier && kind !== "newest") throw changedHistory;
       const projected = projection === "public-v1";
@@ -8264,7 +8304,10 @@
         const open = new Set([...captions, ...tools]);
         result = {...result, entries: result.entries.filter(entry => !open.has(entry))};
       }
-      const replacing = switching || rejoiningHistory || recoveringEarlier;
+      // The recovered Older cursor includes its settled end. A new cursor
+      // retires that window, including the first growth from an empty floor.
+      const intervalChanged = interval && kind === "newest" && intervalNewestCursor !== (result.olderCursor ?? null);
+      const replacing = switching || rejoiningHistory || recoveringEarlier || interval !== intervalHistory || intervalChanged;
       const savedViews = replacing && !recoveringEarlier ? [...views.values(), allView].filter(view => view.anchors?.length) : [];
       const previousKeys = savedViews.length ?
         new Map(history.rows.map(({entry, key}) => [key, entry.itemId])) : null;
@@ -8278,6 +8321,8 @@
         }
       }
       earlierHistory = null;
+      intervalHistory = interval;
+      if (kind === "newest") intervalNewestCursor = interval ? result.olderCursor ?? null : null;
       if (recoveringEarlier) forkOpen?.removeAttribute("inert");
       if (paging || member) {
         const rowContent = entry => {
@@ -8389,7 +8434,7 @@
         const activityAtDispatch = result[protectedActivityRead];
         const newerWork = activity?.[protectedActivityRead] > activityAtDispatch &&
           (activity.currentState === "working" || activity.currentState === "goals_active");
-        displayedOffer = result.status === "idle" && !newerWork && paging && !history.gap &&
+        displayedOffer = !interval && result.status === "idle" && !newerWork && paging && !history.gap &&
           /^[0-9a-f]{64}$/.test(value || "") && (ordinary == null || ordinary === "1") ?
           {selection: value, ordinary: ordinary === "1"} : null;
         if (!member && result.status === "idle") {
@@ -8401,7 +8446,7 @@
           if (!activeOffers.steer && !activeOffers.followUp) composer?.observeActionOffers();
         }
         retryKind = "";
-        planView?.setOffer(result.status === "idle" && !projected && ordinary == null ? result[protectedPlanOffer] : null, result.entries);
+        planView?.setOffer(!interval && result.status === "idle" && !projected && ordinary == null ? result[protectedPlanOffer] : null, result.entries);
         composer?.update(!passiveDelivery);
         if (!member && (reset || changed.size)) protectedSettings?.refresh();
       }
@@ -8425,7 +8470,7 @@
       const requestedGeneration = newestGeneration;
       const read = reads.begin(assets.refreshPolicy?.transcriptDeadlineMs);
       historyRead = read;
-      const retryMember = retryKind === kind ? member : null;
+      const retryMember = !acceptInterval && retryKind === kind ? member : null;
       retryKind = "";
       const isCurrent = () => historyRead === read && read.isCurrent() && currentHistoryScope() && !retired;
       const samePage = () => isCurrent() && version === history.repairVersion && cursor === pageCursor(kind);

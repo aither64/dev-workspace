@@ -120,35 +120,50 @@ func publishSnajpagentColdSource(ctx context.Context, scope SnajpagentReceiptSco
 	if err != nil {
 		return zero, err
 	}
+	digest, err := publishSnajpagentLinkedSource(ctx, scope, operation, raw)
+	if err != nil {
+		return zero, err
+	}
+	return sessionlaunch.ManagedColdResumeLink{OperationID: operation, SourceSHA256: digest}, nil
+}
+
+func publishSnajpagentLinkedSource(ctx context.Context, scope SnajpagentReceiptScope, operation string, raw []byte) (string, error) {
 	key := filepath.Base(userstate.WorkspaceDirectory(scope.UserStateRoot, "snajpagent", scope.Workspace))
 	parent, err := openRetainedSnajpagentDirectory(scope.UserStateRoot, "snajpagent", key)
 	if err != nil {
-		return zero, err
+		return "", err
 	}
 	defer parent.Close()
 	if err := unix.Mkdirat(int(parent.Fd()), "recovery", 0700); err != nil && !errors.Is(err, os.ErrExist) {
-		return zero, err
+		return "", err
 	}
 	if err := parent.Sync(); err != nil {
-		return zero, err
+		return "", err
 	}
 	directory, err := openRetainedSnajpagentDirectory(scope.UserStateRoot, "snajpagent", key, "recovery")
 	if err != nil {
-		return zero, err
+		return "", err
 	}
 	defer directory.Close()
-	link := sessionlaunch.ManagedColdResumeLink{OperationID: operation, SourceSHA256: planDigest(string(raw))}
-	path := filepath.Join(directory.Name(), operation+".json")
+	name := operation + ".json"
+	digest := planDigest(string(raw))
+	path := filepath.Join(directory.Name(), name)
 	if err := publishSnajpagentPrivateFile(path, raw); err != nil {
 		if !errors.Is(err, os.ErrExist) {
-			return zero, err
+			return "", err
 		}
-		if _, err := readSnajpagentColdSourceAt(ctx, scope, directory, link); err != nil {
-			return zero, err
+		file, err := openRetainedSnajpagentFile(directory, name)
+		if err != nil {
+			return "", err
+		}
+		saved, readErr := readSnajpagentPrivateRecord(file, session.MaxManagedCohortLifecycleBytes)
+		file.Close()
+		if readErr != nil || !bytes.Equal(saved, raw) {
+			return "", sessionlaunch.ErrHeld
 		}
 	}
 	if err := directory.Sync(); err != nil {
-		return zero, err
+		return "", err
 	}
-	return link, ctx.Err()
+	return digest, ctx.Err()
 }

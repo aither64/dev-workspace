@@ -1,0 +1,179 @@
+package web
+
+import (
+	"context"
+	"errors"
+	"reflect"
+
+	"github.com/aither64/dev-workspace/portal/internal/session"
+	"github.com/aither64/dev-workspace/portal/internal/snajpruntime/sessionlaunch"
+	"github.com/aither64/dev-workspace/portal/internal/snajpruntime/supervisor"
+	"github.com/aither64/dev-workspace/portal/internal/teamruntime"
+)
+
+// SnajpagentRecoverySupervisorProof comes from the independently held
+// continuing operation. Check reopens the original holder, stopped
+// authority, selected pair and current continuation under the Team guard.
+// The provider retains the four original flocks while callbacks run.
+type SnajpagentRecoverySupervisorProof struct {
+	Link     sessionlaunch.ManagedRecoveryResumeLink
+	Source   sessionlaunch.ManagedRecoveryResumeSource
+	Progress sessionlaunch.ManagedResumeProgress
+	Roster   teamruntime.SnajpagentRoster
+	Grant    *supervisor.IRCRoomGrant
+	Check    func(context.Context) error
+	Close    func()
+}
+
+func openSnajpagentRecoverySupervisor(ctx context.Context, config SnajpagentTeamConfig, host supervisor.Observation,
+	required bool,
+) (SnajpagentRecoverySupervisorProof, bool, error) {
+	var zero SnajpagentRecoverySupervisorProof
+	if config.OpenRecovery == nil {
+		if required {
+			return zero, true, sessionlaunch.ErrHeld
+		}
+		return zero, false, nil
+	}
+	proof, found, err := config.OpenRecovery(ctx, host)
+	if !found || err != nil {
+		if proof.Close != nil {
+			proof.Close()
+		}
+		if required || err != nil {
+			return zero, true, errors.Join(err, sessionlaunch.ErrHeld)
+		}
+		return zero, false, nil
+	}
+	close := proof.Close
+	ok := false
+	defer func() {
+		if !ok && close != nil {
+			close()
+		}
+	}()
+	s, r, link := proof.Source, proof.Progress, proof.Link
+	request := r.Request
+	if close == nil || proof.Check == nil || request.Recovery == nil || *request.Recovery != link || !link.Valid() ||
+		request.Archive != nil || request.Cold != nil || request.OperationID != link.OperationID ||
+		link.OperationID != sessionlaunch.RecoveryOperationID(s.Operation, s.TargetSHA256) || s.StoppedSHA256 != link.StoppedSHA256 ||
+		r.Supervisor != host || request.Spec.Descriptor != host.Descriptor || s.TargetApp != host.Descriptor.AppStorePath ||
+		s.SourceApp == s.TargetApp || host.BootID != s.Predecessor.BootID ||
+		host.InvocationID == s.Predecessor.InvocationID || s.Predecessor.InstanceID != host.Descriptor.InstanceID ||
+		s.Predecessor.RequestID != host.Descriptor.ReplacesRequestID ||
+		config.Scope.Workspace != host.Descriptor.Workspace || config.PackageRoot != s.TargetApp ||
+		proof.Roster.Scope().Workspace != host.Descriptor.Workspace || proof.Roster.Scope().Slug != host.Descriptor.Slug ||
+		proof.Roster.Scope().Incarnation != host.Descriptor.Incarnation || request.Cohort == nil ||
+		len(request.Cohort.Members) != 8 || len(s.Cut.Members) != 8 ||
+		r.Worker.Member != "lead" || r.Owner.SessionID != s.Cut.Lead.Journal.Owner.SessionID ||
+		r.Owner.InstanceID == s.Cut.Lead.Journal.Owner.InstanceID || r.Owner.BootID != host.BootID ||
+		(r.Phase != sessionlaunch.LeadProved && r.Phase != sessionlaunch.Ready) {
+		return zero, true, sessionlaunch.ErrHeld
+	}
+	conflict, err := session.PendingLifecycleProgress(config.Scope.Workspace, host.Descriptor.Slug)
+	if err != nil || conflict != nil {
+		return zero, true, sessionlaunch.ErrHeld
+	}
+	teams, err := teamruntime.NewStore(config.Scope.UserStateRoot, config.Scope.Workspace)
+	if err != nil {
+		return zero, true, err
+	}
+	unlock, err := teams.LockOperationShared(ctx, host.Descriptor.Slug)
+	if err != nil {
+		return zero, true, err
+	}
+	closeAdmission := close
+	proof.Close = func() { unlock(); closeAdmission() }
+	close = proof.Close
+	authoritative := proof.Check
+	proof.Check = func(ctx context.Context) error {
+		current, err := teams.LoadSnajpagent(host.Descriptor.Slug)
+		if err != nil || !reflect.DeepEqual(current, proof.Roster) {
+			return sessionlaunch.ErrHeld
+		}
+		return authoritative(ctx)
+	}
+	if err := proof.Check(ctx); err != nil {
+		return zero, true, err
+	}
+	ok = true
+	return proof, true, nil
+}
+
+func admitSnajpagentRecoveryWorker(ctx context.Context, config SnajpagentTeamConfig, host supervisor.Observation,
+	wire supervisor.WorkerWireRequest, stage supervisor.WorkerRequest,
+) (supervisor.MemberLaunchAdmission, error) {
+	var zero supervisor.MemberLaunchAdmission
+	proof, _, err := openSnajpagentRecoverySupervisor(ctx, config, host, true)
+	if err != nil {
+		return zero, err
+	}
+	progress := proof.Progress
+	for i, member := range progress.Request.Cohort.Members {
+		if member.Request.Member != stage.Member {
+			continue
+		}
+		expected, err := supervisor.MemberStageRef(host, member.Request)
+		if err == nil && i < len(progress.Members) && wire.Worker == expected && progress.Members[i] == expected &&
+			wire.Host == host.WorkerHost() && (wire.Operation == supervisor.WorkerWireInspect ||
+			wire.Operation == supervisor.WorkerWireResume && progress.Phase == sessionlaunch.LeadProved &&
+				i+1 == len(progress.Members) && i == len(progress.MemberReady)) &&
+			stage == member.Request && stage.ManagedResume.RecoveryOperation == proof.Source.Operation &&
+			stage.ManagedResume.Owner == proof.Source.Cut.Members[i].Journal.Owner && member.Startup != nil &&
+			member.Startup.ContextSHA256 == stage.HostContextSHA256 {
+			return supervisor.MemberLaunchAdmission{LeadRef: progress.Worker,
+				Lead: supervisor.WorkerReceipt{RequestID: progress.Worker.RequestID, State: supervisor.WorkerReady,
+					Owner: progress.Owner, PreviousOwner: proof.Source.Cut.Lead.Journal.Owner},
+				ContextSHA256: stage.HostContextSHA256, Check: proof.Check, Release: proof.Close}, nil
+		}
+		break
+	}
+	proof.Close()
+	return zero, sessionlaunch.ErrHeld
+}
+
+func trySnajpagentRecoveryRoom(ctx context.Context, config SnajpagentTeamConfig, host supervisor.Observation,
+	wire supervisor.IRCWireRequest, issue func(supervisor.IRCRoomGrant) error,
+) (bool, error) {
+	proof, found, err := openSnajpagentRecoverySupervisor(ctx, config, host, false)
+	if err != nil || !found {
+		return found, err
+	}
+	defer proof.Close()
+	if proof.Grant == nil || proof.Progress.Phase != sessionlaunch.Ready || wire.Host != host.WorkerHost() ||
+		issue == nil || proof.Roster.RoomIRC == nil || len(proof.Grant.Owners) != 9 ||
+		len(proof.Progress.Members) != 8 || len(proof.Progress.MemberReady) != 8 {
+		return true, sessionlaunch.ErrHeld
+	}
+	for i, owner := range proof.Grant.Owners {
+		prior := proof.Source.Cut.Lead.Journal.Owner
+		expected := proof.Progress.Worker
+		if i > 0 {
+			prior = proof.Source.Cut.Members[i-1].Journal.Owner
+			expected = proof.Progress.Members[i-1]
+			ready := proof.Progress.MemberReady[i-1]
+			if ready.Owner != owner.Owner || ready.PreviousOwner != prior || ready.State != supervisor.WorkerReady ||
+				ready.RequestID != expected.RequestID {
+				return true, sessionlaunch.ErrHeld
+			}
+		} else if owner.Owner != proof.Progress.Owner {
+			return true, sessionlaunch.ErrHeld
+		}
+		if owner.Ref != expected || owner.Owner.SessionID != prior.SessionID ||
+			owner.Owner.InstanceID == prior.InstanceID || owner.Owner.BootID != host.BootID {
+			return true, sessionlaunch.ErrHeld
+		}
+	}
+	room, err := newSnajpagentIRCRoom(proof.Roster, host, *proof.Grant)
+	if err != nil || !reflect.DeepEqual(room, *proof.Roster.RoomIRC) || !matchesSnajpagentColdRoomWire(room, wire) {
+		return true, sessionlaunch.ErrHeld
+	}
+	if wire.Operation == supervisor.IRCRoomRun && proof.Progress.Request.Spec.Worker.NativeDirect &&
+		(config.CheckDirectProviderMenu == nil || config.CheckDirectProviderMenu(ctx) != nil) {
+		return true, sessionlaunch.ErrHeld
+	}
+	if err := proof.Check(ctx); err != nil {
+		return true, err
+	}
+	return true, issue(*proof.Grant)
+}

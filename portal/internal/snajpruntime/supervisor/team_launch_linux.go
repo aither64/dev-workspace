@@ -221,7 +221,7 @@ func (s *workerServer) retainWriterChannels(ctx context.Context, witness workerO
 			version = 2
 		}
 		var resumeRoomCut uint64
-		if version == 2 && request.Action == WorkerResume {
+		if version == 2 && request.Action == WorkerResume && request.ManagedResume.RecoveryOperation == "" {
 			resumeRoomCut = ownerlaunch.ResumeCutSequence(request.ManagedResume.Cut)
 			if resumeRoomCut == 0 {
 				return witness, ErrWorkerHeld
@@ -234,6 +234,7 @@ func (s *workerServer) retainWriterChannels(ctx context.Context, witness workerO
 			}
 		} else {
 			writer.resumeRoomCut = resumeRoomCut
+			writer.recoveryOperation = request.ManagedResume.RecoveryOperation
 			writer.nativeTeamFallback = request.NativeTeamFallback
 			writer.nativeDirect = request.NativeDirect
 			writer.primaryDaybreak = request.PrimaryDaybreak

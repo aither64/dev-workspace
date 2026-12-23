@@ -15,8 +15,21 @@ import (
 // prepareColdStart runs under the managed caller's existing launch exclusion.
 // The privileged helper still owns the final host gate and the single issue.
 func (c *Controller) prepareColdStart(ctx context.Context, cold ColdObservation) error {
+	return c.prepareStoppedStart(ctx, cold.Predecessor.InstanceID, func(ctx context.Context) error {
+		fresh, err := c.InspectCold(ctx, cold.Predecessor)
+		if err != nil {
+			return err
+		}
+		if fresh != cold {
+			return fmt.Errorf("%w: cold predecessor changed before socket cleanup", ErrUnavailable)
+		}
+		return nil
+	})
+}
+
+func (c *Controller) prepareStoppedStart(ctx context.Context, instance string, proveStopped func(context.Context) error) error {
 	const socket = "control.sock"
-	path := filepath.Join(c.stateRoot, "instances", cold.Predecessor.InstanceID)
+	path := filepath.Join(c.stateRoot, "instances", instance)
 	if err := canonicalDirectory(path, true); err != nil {
 		return err
 	}
@@ -44,12 +57,8 @@ func (c *Controller) prepareColdStart(ctx context.Context, cold ColdObservation)
 		return fmt.Errorf("%w: cold supervisor socket", ErrIdentity)
 	}
 
-	fresh, err := c.InspectCold(ctx, cold.Predecessor)
-	if err != nil {
+	if err := proveStopped(ctx); err != nil {
 		return err
-	}
-	if fresh != cold {
-		return fmt.Errorf("%w: cold predecessor changed before socket cleanup", ErrUnavailable)
 	}
 	if err := c.checkStartAdmission(ctx); err != nil {
 		return err

@@ -48,6 +48,7 @@ type ircWriter struct {
 	paired             bool
 	version            byte
 	resumeRoomCut      uint64
+	recoveryOperation  string
 	nativeTeamFallback bool
 	nativeDirect       bool
 	primaryDaybreak    bool
