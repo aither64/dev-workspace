@@ -578,6 +578,22 @@ class WorkspaceHostTest < Minitest::Test
       host.send(:run_selected_portal, ['fixture'])
       assert_equal(expected, execution)
       execution.clear
+      host_root = File.join(File.dirname(paired), 'recovery-host')
+      with_recovery = host.method(:portal_serving_store_path?)
+      host.define_singleton_method(:portal_serving_store_path?) { |path| path == host_root || with_recovery.call(path) }
+      update_host = File.join(host_root, 'bin/workspace-snajpagent-update-host')
+      File.write(web_marker, JSON.generate(rebased_viewer.merge('recoveryPackage' => recovery, 'updateHost' => update_host)))
+      assert_equal([runtime, web], host.send(:dispatch_serving_packages, entry, 'attach'))
+      assert_equal([runtime, web], host.send(:dispatch_serving_packages, entry, 'start', managed_start: true))
+      [
+        rebased_viewer.merge('updateHost' => update_host),
+        rebased_viewer.merge('recoveryPackage' => recovery, 'updateHost' => File.join(host_root, 'bin/workspace-snajpagent-host')),
+        rebased_viewer.merge('recoveryPackage' => recovery, 'updateHost' => update_host, 'updatePackage' => recovery),
+        rebased_writer.merge('updateHost' => update_host)
+      ].each do |bad_declaration|
+        File.write(web_marker, JSON.generate(bad_declaration))
+        assert_raises(DevWorkspaceHost::Error) { host.send(:dispatch_serving_packages, entry, 'attach') }
+      end
       File.write(web_marker, JSON.generate(rebased_viewer.merge('recoveryPackage' => newest)))
       assert_raises(DevWorkspaceHost::Error) { host.send(:dispatch_serving_packages, entry, 'attach') }
       File.write(web_marker, JSON.generate(rebased_viewer))
@@ -716,6 +732,90 @@ class WorkspaceHostTest < Minitest::Test
     end
   ensure
     environment.delete(marker)
+  end
+
+  def test_non_serving_recovery_owner_uses_exact_prior_and_guarded_worker_routes
+    with_portal_serving_fixture(fresh: true) do |fixture, paths, _commands|
+      runtime = File.realpath(paths.fetch(:profile))
+      prior = paths.fetch(:serving)
+      root = paths.fetch(:workspace)
+      owner = make_package(File.dirname(prior), 'recovery-owner')
+      companion = File.join(File.dirname(prior), 'guarded-service-companion')
+      prior_unit = paths.fetch(:candidate)
+      prior_cli = File.join(prior, 'bin/dev-session')
+      File.symlink(RbConfig.ruby, prior_cli)
+      File.symlink(prior_unit, paths.fetch(:link))
+      File.unlink(paths.fetch(:cli))
+      File.symlink(prior_cli, paths.fetch(:cli))
+      declaration_path = File.join(prior, 'share/dev-workspace/portal-serving.json')
+      declaration = {
+        'schema' => 1, 'workspaceName' => 'fixture', 'workspaceRoot' => root,
+        'runtimeRoot' => runtime, 'reader' => '', 'freshManagedNew' => true
+      }
+      File.write(declaration_path, JSON.generate(declaration))
+      owner_tools = File.join(owner, 'libexec/workspace-portal')
+      prior_link = File.join(owner_tools, 'recovery-prior-b')
+      companion_link = File.join(owner_tools, 'recovery-companion')
+      File.symlink(prior, prior_link)
+      File.symlink(companion, companion_link)
+      File.write(File.join(owner, 'share/dev-workspace/snajpagent-recovery-pair.json'), '{}')
+      FileUtils.mkdir_p(File.join(companion, 'libexec'))
+      guarded = File.join(companion, 'libexec/a-service-writer-cli')
+      File.symlink(RbConfig.ruby, guarded)
+      selection = File.join(companion, 'libexec/selection.json')
+      expected = {'runtime' => runtime, 'workspaceName' => 'fixture', 'workspaceRoot' => root}
+      File.write(selection, JSON.generate(expected))
+
+      host = DevWorkspaceHost::Host.new(env: fixture.instance_variable_get(:@env))
+      host.define_singleton_method(:package_root) { owner }
+      host.define_singleton_method(:portal_serving_store_path?) { |path| [runtime, prior, owner, companion].include?(path) }
+      host.define_singleton_method(:codex_version) { |_command| '1.2.3' }
+      host.define_singleton_method(:find_command) { |_command| '/fixture/bin/tmux' }
+      dispatch = []
+      host.define_singleton_method(:exec_with_workspace) do |_entry, command, *args, environment:|
+        dispatch.replace([command, args, environment])
+      end
+      host.define_singleton_method(:exec) { |*args| dispatch.replace(args) }
+      service = %w[--workspace fixture service run session --as-is --name preview -- /bin/false]
+      scan = %w[--workspace=fixture auto-archive scan --dry-run --json]
+      assert_equal(0, host.run('dev-session', service.dup))
+      command, args, environment = dispatch
+      assert_equal(File.join(owner_tools, 'dev-session'), command)
+      assert_equal(service.drop(2), args.drop(args.index('--') + 1))
+      assert_equal(runtime, args.fetch(args.index('--expected-host-generation') + 1))
+      assert_equal(host.instance_variable_get(:@config), environment.fetch('DEV_WORKSPACES_CONFIG'))
+      assert_equal(0, host.run('dev-session', scan.dup))
+      assert_equal(guarded, dispatch.first)
+      assert_equal(runtime, dispatch[1].fetch(dispatch[1].index('--expected-host-generation') + 1))
+      assert_equal(scan.drop(1), dispatch[1].drop(dispatch[1].index('--') + 1))
+      assert_equal(0, host.run('dev-session', %w[--workspace fixture current --as-is]))
+      assert_equal([prior_cli, '--workspace', 'fixture', 'current', '--as-is'], dispatch)
+      dispatch.clear
+      assert_equal(1, host.run('dev-session', %w[--workspace fixture start example --backend snajpagent]))
+      assert_empty(dispatch)
+
+      paths.values_at(:profile, :link, :cli).each do |path|
+        original = File.readlink(path)
+        File.unlink(path)
+        File.symlink(owner, path)
+        assert_equal(1, host.run('dev-session', service.dup))
+        assert_equal(1, host.run('dev-session', scan.dup))
+        assert_empty(dispatch)
+        File.unlink(path)
+        File.symlink(original, path)
+      end
+      File.write(declaration_path, JSON.generate(declaration.merge('workspaceRoot' => '/crossed')))
+      assert_equal(1, host.run('dev-session', service.dup))
+      assert_empty(dispatch)
+      File.write(declaration_path, JSON.generate(declaration))
+      File.write(selection, JSON.generate(expected.merge('workspaceRoot' => '/crossed')))
+      assert_equal(1, host.run('dev-session', scan.dup))
+      assert_empty(dispatch)
+      File.write(selection, JSON.generate(expected))
+      File.unlink(prior_link)
+      assert_equal(1, host.run('dev-session', service.dup))
+      assert_empty(dispatch)
+    end
   end
 
   private def assert_guarded_own_service_and_scan(host, paths, runtime, own, entry)

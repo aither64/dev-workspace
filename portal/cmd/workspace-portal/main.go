@@ -1157,6 +1157,9 @@ func serve(args []string) error {
 			}
 			return checkPair(ctx)
 		}
+		if selection.recoveryReader != "" {
+			snajpagentNew.OpenRecoveryIntervalReader = selection.openRecoveryIntervalReader
+		}
 		if selection.reader != "" {
 			snajpagentNew.OpenHistoryReader = selection.openHistoryReader
 			snajpagentNew.SupportsHistoryActivity = selection.supportsHistoryActivity

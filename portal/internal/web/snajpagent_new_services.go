@@ -70,6 +70,9 @@ type SnajpagentNewServices struct {
 	// OpenHistoryReader qualifies a passive display helper for the proved writer.
 	// A nil callback keeps the original reader and grants no live display mode.
 	OpenHistoryReader func(context.Context, string) (string, error)
+	// OpenRecoveryIntervalReader qualifies the passive helper only for the
+	// checked recovered interval. A missing selection holds that interval.
+	OpenRecoveryIntervalReader func(ctx context.Context, app, writer string) (string, error)
 	// FailedDirectReaderMode qualifies the exact writer and passive reader
 	// for a private proof. It grants no Send authority.
 	FailedDirectReaderMode func(writer, reader string) history.FailedDirectProofMode

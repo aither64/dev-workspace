@@ -39,6 +39,9 @@
   snajpagentNativeTeamRevision ? null,
   snajpagentNativeTeamGoalsRevision ? null,
   snajpagentNativeDirectRevision ? null,
+  snajpagentRoomRecovery ? null,
+  snajpagentRecoveryPriorB ? null,
+  snajpagentRecoveryCompanion ? null,
   systemd,
   teamConfig ? null,
   coordinationConfig ? null,
@@ -59,6 +62,8 @@
 let
   aServiceWriter = if portalServing == null then null else portalServing.aServiceWriter or null;
   previousPrimary = if portalServing == null then null else portalServing.previousPrimaryPackage or null;
+  recoveryPackage = if portalServing == null then null else portalServing.recoveryPackage or null;
+  recoverySelection = if recoveryPackage == null then null else recoveryPackage.roomRecovery or null;
   servingReader = if portalServing == null then null else portalServing.historyReader or null;
   earlierHistoryReaderRevision = "f4ccd57b02be9dc3ad5b6922cca285ad2f103557";
   earlierFrontierReaderRevision = "772dc353cb2302694d826c2cd382071cebc0e3d0";
@@ -114,12 +119,11 @@ let
       reader = servingReader;
       paired = portalServing.pairedPackage or null;
       primary = primaryPackage;
-      recovery = portalServing.recoveryPackage or null;
       ownWriter = portalServing ? useOwnWriter;
     in
     assert lib.assertMsg (
       builtins.isAttrs portalServing
-      && builtins.all (name: builtins.elem name [ "workspaceName" "workspaceRoot" "runtimePackage" "historyReader" "primaryHistoryReader" "savedNHistoryReader" "freshManagedNew" "pairedPackage" "useOwnWriter" "primaryPackage" "previousPrimaryPackage" "recoveryPackage" "aServiceWriter" ]) (builtins.attrNames portalServing)
+      && builtins.all (name: builtins.elem name [ "workspaceName" "workspaceRoot" "runtimePackage" "historyReader" "primaryHistoryReader" "savedNHistoryReader" "freshManagedNew" "pairedPackage" "useOwnWriter" "primaryPackage" "previousPrimaryPackage" "recoveryPackage" "updateHost" "aServiceWriter" ]) (builtins.attrNames portalServing)
       && builtins.isBool (portalServing.freshManagedNew or false)
       && builtins.match "[a-z0-9][a-z0-9-]{0,62}" portalServing.workspaceName != null
       && builtins.match "/[^\n\r]+" portalServing.workspaceRoot != null
@@ -139,12 +143,14 @@ let
         && toString primary != toString paired
         && toString primary != toString portalServing.runtimePackage
       ))
-      && (recovery == null || (
-        primary != null && lib.isDerivation recovery
-        && toString recovery != toString primary
-        && toString recovery != toString paired
-        && toString recovery != toString portalServing.runtimePackage
+      && (recoveryPackage == null || (
+        primary != null && lib.isDerivation recoveryPackage
+        && recoverySelection != null && validRoomRecovery recoverySelection
+        && toString recoveryPackage != toString primary
+        && toString recoveryPackage != toString paired
+        && toString recoveryPackage != toString portalServing.runtimePackage
       ))
+      && (!(portalServing ? updateHost) || (recoveryPackage != null && lib.isDerivation portalServing.updateHost))
       && (previousPrimary == null || (
         ownWriter
         && primary == null
@@ -197,7 +203,10 @@ let
       // lib.optionalAttrs (paired != null) { pairedPackage = toString paired; }
       // lib.optionalAttrs ownWriter { useOwnWriter = true; }
       // lib.optionalAttrs (primary != null) { primaryPackage = toString primary; }
-      // lib.optionalAttrs (recovery != null) { recoveryPackage = toString recovery; }
+      // lib.optionalAttrs (recoveryPackage != null) { recoveryPackage = toString recoveryPackage; }
+      // lib.optionalAttrs (portalServing ? updateHost) {
+        updateHost = "${portalServing.updateHost}/bin/workspace-snajpagent-update-host";
+      }
       // lib.optionalAttrs (previousPrimary != null) { previousPrimaryPackage = toString previousPrimary; }));
   snajpagentRuntimeManifest = writeText "dev-workspace-snajpagent-runtime.json" (builtins.toJSON {
     schema = 1;
@@ -210,6 +219,57 @@ let
   nativeTeamPackage = lockedLinuxNative "native Team" snajpagentNativeTeamRevision;
   nativeTeamGoalsPackage = lockedLinuxNative "native Team goals" snajpagentNativeTeamGoalsRevision;
   nativeDirectPackage = lockedLinuxNative "native direct subscription" snajpagentNativeDirectRevision;
+  recoveryWriterRevision = "c241cc855afcca9b3729ee65edcfbd1de4fa2bd7";
+  recoverySourceH = "/nix/store/apissamx13yn1waqccfdsrwga104wap2-dev-workspace-0.2.0";
+  recoverySourceD = "/nix/store/sqjaycdfiwr8wkwcmh3wabs4kjqw21j6-dev-workspace-0.2.0";
+  validRecoverySources = proof:
+    if proof ? sourcePackages then
+      !(proof ? sourcePackage)
+      && builtins.isList proof.sourcePackages
+      && builtins.all lib.isDerivation proof.sourcePackages
+      && map toString proof.sourcePackages == [ recoverySourceH recoverySourceD ]
+    else
+      !(proof ? sourcePackage)
+      || (lib.isDerivation proof.sourcePackage && toString proof.sourcePackage == recoverySourceH);
+  validSHA256 = value: builtins.isString value && builtins.match "[0-9a-f]{64}" value != null;
+  validRecoveryReader = revision: reader:
+    builtins.isAttrs reader && builtins.attrNames reader == [ "package" "sha256" ]
+    && lib.isDerivation reader.package && (reader.package.sourceRevision or null) == revision
+    && validSHA256 reader.sha256;
+  validRoomRecovery = proof:
+    builtins.isAttrs proof
+    && builtins.attrNames (builtins.removeAttrs proof [ "sourcePackage" "sourcePackages" ]) ==
+      [ "decoderSHA256" "ownReader" "passiveReader" "writer" "writerSHA256" ]
+    && validRecoverySources proof
+    && lib.isDerivation proof.writer && (proof.writer.sourceRevision or null) == recoveryWriterRevision
+    && validSHA256 proof.writerSHA256 && validSHA256 proof.decoderSHA256
+    && validRecoveryReader "a17947484e2e88c959052ae3b2dc05c2a26ab9da" proof.ownReader
+    && validRecoveryReader "ad9f7708577e7394db2a16f4f55287a0d11aa9de" proof.passiveReader
+    && builtins.length (lib.unique (map toString [ proof.writer proof.ownReader.package proof.passiveReader.package ])) == 3;
+  recoveryOwner =
+    if snajpagentRoomRecovery == null then null else
+    assert lib.assertMsg (
+      portalServing == null && managedSessionPackage != null && nativeTeamPackage != null
+      && validRoomRecovery snajpagentRoomRecovery
+      && (!(snajpagentRoomRecovery ? sourcePackages) || recoveryWorkerRoots)
+      && usesCanonicalNative snajpagentRoomRecovery.writer
+    ) "Room recovery requires the exact measured owner writer, decoder and two reader roles";
+    snajpagentRoomRecovery;
+  recoveryWorkerRoots = snajpagentRecoveryPriorB != null || snajpagentRecoveryCompanion != null;
+  recoverySources =
+    if recoveryOwner == null then [ ] else
+    recoveryOwner.sourcePackages or (lib.optional (recoveryOwner ? sourcePackage) recoveryOwner.sourcePackage);
+  recoverySourceWriterProofs = [
+    nativeProofs."971f0d543f2f57be5fece21a7ee12e5d96af6906".sha256
+    nativeProofs."80ab8c2930d75b7ae40be18dd1e0aeaf15aa491e".sha256
+  ];
+  recoveryPairManifest =
+    if recoverySources == [ ] then null else
+    writeText "dev-workspace-snajpagent-recovery-pair.json" (builtins.toJSON {
+      schema = 2;
+      sources = map toString recoverySources;
+      reader = "${recoveryOwner.passiveReader.package}/bin/snajpagent";
+    });
   # These proofs exercise real credential xattrs on the exact packaged native
   # executable outside the Nix sandbox. Each marker keeps its own proof.
   nativeProofs = {
@@ -303,7 +363,13 @@ let
   };
   nativeProof =
     if managedSessionPackage == null then { }
-    else nativeProofs.${managedSessionPackage.sourceRevision} or { };
+    else (nativeProofs.${managedSessionPackage.sourceRevision} or { }) // lib.optionalAttrs (recoveryOwner != null) {
+      sha256 = recoveryOwner.writerSHA256;
+      testStoreSHA256 = recoveryOwner.decoderSHA256;
+      # The reviewed staged Full proof includes the fixed lead and fallback.
+      fixedPrimarySelection = true;
+      teamFallback = true;
+    };
   # Match the proof decoder built alongside the qualified native writer.
   nativeTeamTestStore =
     let package = if rebasedPrimaryOwnWriter then managedSessionPackage else nativeTeamPackage;
@@ -674,6 +740,14 @@ let
     }
   );
 in
+assert lib.assertMsg (
+  !recoveryWorkerRoots || (
+    recoveryOwner != null
+    && lib.isDerivation snajpagentRecoveryPriorB
+    && lib.isDerivation snajpagentRecoveryCompanion
+    && toString snajpagentRecoveryPriorB != toString snajpagentRecoveryCompanion
+  )
+) "recovery worker tools require a non-serving recovery owner and both prior B and companion roots";
 assert lib.assertMsg validActivationEnvironmentAliases
   "dev-workspace activation environment aliases must be unique uppercase names";
 assert lib.assertMsg (usesCanonicalNative attachPackage)
@@ -806,7 +880,12 @@ buildGoModule ({
       "-X main.portalServingSavedNReadStepsReader=${savedNServingReader.package}/bin/snajpagent"
     ++ lib.optional (savedNServingReader.sessionTiming or false)
       "-X main.portalServingSavedNSessionTimingReader=${savedNServingReader.package}/bin/snajpagent"
-  );
+  ) ++ lib.optionals (recoverySelection != null) [
+    "-X main.portalServingRecoveryPackage=${recoveryPackage}"
+    "-X main.portalServingRecoveryWriterSHA256=${recoverySelection.writerSHA256}"
+    "-X main.portalServingRecoveryIntervalReader=${recoverySelection.passiveReader.package}/bin/snajpagent"
+    "-X main.portalServingRecoveryIntervalReaderSHA256=${recoverySelection.passiveReader.sha256}"
+  ];
   nativeBuildInputs = [ makeWrapper ];
 
   postInstall = ''
@@ -1329,6 +1408,54 @@ buildGoModule ({
         ''}
       )
     ''}
+    ${lib.optionalString (recoveryOwner != null) ''
+      test -f "$out/share/dev-workspace/snajpagent-managed-session.json"
+      test -f "$out/share/dev-workspace/snajpagent-native-team.json"
+      test -f "$out/share/dev-workspace/snajpagent-native-team-primary-selection.json"
+      test -f "$out/share/dev-workspace/snajpagent-native-team-fallback.json"
+      test -x ${nativeTeamTestStore}
+      printf '%s  %s\n' \
+        '${recoveryOwner.writerSHA256}' "$out/bin/snajpagent" \
+        '${recoveryOwner.decoderSHA256}' '${nativeTeamTestStore}' \
+        '${recoveryOwner.ownReader.sha256}' '${recoveryOwner.ownReader.package}/bin/snajpagent' \
+        '${recoveryOwner.passiveReader.sha256}' '${recoveryOwner.passiveReader.package}/bin/snajpagent' | \
+        ${coreutils}/bin/sha256sum --check
+      ln -s ${nativeTeamTestStore} "$out/libexec/workspace-portal/snajpagent-recovery-decoder"
+      ln -s ${recoveryOwner.ownReader.package}/bin/snajpagent "$out/libexec/workspace-portal/snajpagent-recovery-reader"
+      ${lib.optionalString recoveryWorkerRoots ''
+        recovery_prior_b=${lib.escapeShellArg (toString snajpagentRecoveryPriorB)}
+        recovery_companion=${lib.escapeShellArg (toString snajpagentRecoveryCompanion)}
+        test -x "$recovery_prior_b/bin/dev-session"
+        test -x "$recovery_companion/libexec/a-service-writer-cli"
+        ${jq}/bin/jq -e --arg b "$recovery_prior_b" \
+          --slurpfile selection "$recovery_companion/libexec/selection.json" '
+            keys == ["freshManagedNew","reader","runtimeRoot","schema","workspaceName","workspaceRoot"]
+            and .schema == 1 and .freshManagedNew == true and .runtimeRoot != $b
+            and $selection == [{runtime: .runtimeRoot, workspaceName: .workspaceName, workspaceRoot: .workspaceRoot}]
+          ' "$recovery_prior_b/share/dev-workspace/portal-serving.json" >/dev/null
+        ln -s "$recovery_prior_b" "$out/libexec/workspace-portal/recovery-prior-b"
+        ln -s "$recovery_companion" "$out/libexec/workspace-portal/recovery-companion"
+      ''}
+      marker="$out/share/dev-workspace/snajpagent-room-recovery.json"
+      printf '%s\n' '{"schema":1,"room_recovery_contract":1}' >"$marker"
+      chmod 0444 "$marker"
+      ${lib.optionalString (recoveryPairManifest != null) ''
+        ${lib.concatStringsSep "\n" (lib.imap0 (index: source: ''
+          source_markers='${source}/share/dev-workspace'
+          printf '%s\n' '{"schema":1,"managed_session_contract":1}' | \
+            cmp - "$source_markers/snajpagent-managed-session.json"
+          printf '%s\n' '{"schema":1,"native_direct_contract":1}' | \
+            cmp - "$source_markers/snajpagent-native-direct.json"
+          printf '%s\n' '{"schema":1,"native_team_primary_selection_contract":1}' | \
+            cmp - "$source_markers/snajpagent-native-team-primary-selection.json"
+          printf '%s  %s\n' \
+            '${builtins.elemAt recoverySourceWriterProofs index}' '${source}/bin/snajpagent' | \
+            ${coreutils}/bin/sha256sum --check
+        '') recoverySources)}
+        install -Dm444 ${lib.escapeShellArg (toString recoveryPairManifest)} \
+          "$out/share/dev-workspace/snajpagent-recovery-pair.json"
+      ''}
+    ''}
     cmp ${codexModelCatalog} "$out/share/workspace-portal/codex-models.json"
     test "$(sha256sum "$out/share/workspace-portal/codex-models.json" | cut -d' ' -f1)" = 6ee3502083c2d11d597e370823db0ea850a77c56b621d9ea07fff7e87214814a
     test "$(wc -c < "$out/share/workspace-portal/codex-models.json")" -eq 62432
@@ -1450,7 +1577,21 @@ buildGoModule ({
           ]
         )}
       ''}
+      ${lib.optionalString (recoverySelection != null) ''
+        test -f '${recoveryPackage}/share/dev-workspace/snajpagent-room-recovery.json'
+        test '${recoverySelection.writer}/bin/snajpagent' -ef '${recoveryPackage}/bin/snajpagent'
+        printf '%s  %s\n' \
+          '${recoverySelection.writerSHA256}' '${recoveryPackage}/bin/snajpagent' \
+          '${recoverySelection.decoderSHA256}' '${recoveryPackage}/libexec/workspace-portal/snajpagent-recovery-decoder' \
+          '${recoverySelection.ownReader.sha256}' '${recoveryPackage}/libexec/workspace-portal/snajpagent-recovery-reader' \
+          '${recoverySelection.passiveReader.sha256}' '${recoverySelection.passiveReader.package}/bin/snajpagent' | \
+          ${coreutils}/bin/sha256sum --check
+      ''}
       install -Dm444 ${servingDeclaration} "$out/share/dev-workspace/portal-serving.json"
+      ${lib.optionalString (portalServing ? updateHost) ''
+        test -x "${portalServing.updateHost}/bin/workspace-snajpagent-update-host"
+        test -f "${portalServing.updateHost}/share/dev-workspace/snajpagent-update-policy.json"
+      ''}
       ${lib.optionalString (aServiceWriter != null) ''
         companion=${lib.escapeShellArg (toString aServiceWriter)}
         ${jq}/bin/jq -e \
@@ -1471,10 +1612,12 @@ buildGoModule ({
     ''}
   '';
 
-  passthru.rubyChecks = rubyChecks.checks // {
-    ruby-verification = rubyChecks.all;
-    ruby-essential-verification = rubyChecks.essential;
-  };
+  passthru = {
+    rubyChecks = rubyChecks.checks // {
+      ruby-verification = rubyChecks.all;
+      ruby-essential-verification = rubyChecks.essential;
+    };
+  } // lib.optionalAttrs (recoveryOwner != null) { roomRecovery = recoveryOwner; };
 
   meta = {
     description = "Persistent development workspaces backed by Codex App Server";
