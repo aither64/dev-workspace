@@ -190,11 +190,15 @@ func (s *Server) executeSnajpagentDurableComposer(ctx context.Context, lead *sna
 		}
 		return verifySelection(ctx, observed.selection)
 	}
-	if err := checkAction(ctx); err != nil {
-		return err
-	}
 	installed, worker := s.config.SnajpagentNew, lead.custody.Spec.Worker
 	checkEnrollment := func(ctx context.Context) error {
+		// Use the enrollment precheck for the same action check when it runs.
+		if !snajpagentComposerDependsOnEnrollment(installed, observed.selection, worker) ||
+			installed.CheckSubscriptionEnrollment == nil || observed.state.AuthDirectory.Inode == 0 {
+			if err := checkAction(ctx); err != nil {
+				return err
+			}
+		}
 		var superseded error
 		check := func(ctx context.Context) error {
 			err := checkAction(ctx)
@@ -276,9 +280,6 @@ func (s *Server) executeSnajpagentDurableComposer(ctx context.Context, lead *sna
 	if err != nil || prior.Status != sessionview.Unknown {
 		return sessionlaunch.ErrHeld
 	}
-	if err := checkAction(ctx); err != nil {
-		return err
-	}
 	if err := checkEnrollment(ctx); err != nil {
 		return err
 	}
@@ -301,19 +302,24 @@ func (s *Server) executeSnajpagentDurableComposer(ctx context.Context, lead *sna
 		if err != nil || settled != observed.settled {
 			return sessionlaunch.ErrHeld
 		}
-		won, err := store.IssueIntake(ctx, row, attempt, func(context.Context, inputdelivery.ManagedAttempt) error { return check() })
-		if err == nil && !won {
-			return inputdelivery.ErrConflict
+		issue := func(ctx context.Context) error {
+			ctx, cancel := context.WithTimeout(ctx, snajpagentSnapshotTimeout)
+			defer cancel()
+			won, err := store.IssueIntake(ctx, row, attempt, func(context.Context, inputdelivery.ManagedAttempt) error { return check() })
+			if err == nil && !won {
+				return inputdelivery.ErrConflict
+			}
+			return err
 		}
-		return err
+		if pass := snajpagentPlainSendPassFrom(ctx); pass != nil {
+			return pass.commit(ctx, issue)
+		}
+		return issue(ctx)
 	}()
 	if err != nil {
 		return err
 	}
 	delivery := snajpagentDirectDelivery{key: attempt.Key, store: store, checkRead: observed.read}
-	if err := checkAction(ctx); err != nil {
-		return s.finishUnwrittenSnajpagentComposer(ctx, store, row, attempt, delivery, err)
-	}
 	if err := checkEnrollment(ctx); err != nil {
 		return s.finishUnwrittenSnajpagentComposer(ctx, store, row, attempt, delivery, err)
 	}
@@ -324,10 +330,18 @@ func (s *Server) dispatchSnajpagentIssuedComposer(ctx context.Context, store *in
 	row inputdelivery.ManagedIntake, issued inputdelivery.ManagedAttempt, delivery snajpagentDirectDelivery,
 	exchange snajpagentComposerExchange, controller sessionview.Controller,
 ) error {
+	pass := snajpagentPlainSendPassFrom(ctx)
+	ctx, cancel := context.WithTimeout(ctx, snajpagentSnapshotTimeout)
+	defer cancel()
 	mayHaveIssued := false
 	receipt, err := exchange.dispatch(ctx, controller, func(ctx context.Context) error {
 		if err := ctx.Err(); err != nil {
 			return err
+		}
+		if pass != nil {
+			if err := pass.enterFrame(ctx); err != nil {
+				return err
+			}
 		}
 		mayHaveIssued = true
 		return nil

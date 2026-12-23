@@ -303,8 +303,14 @@ func (s *Server) processSnajpagentDurableSend(parent context.Context, discovery 
 	budget := snajpagentSnapshotTimeout
 	var hold *snajpagentDurableHold
 	started := time.Now()
-	if due.State == inputdelivery.ManagedIntakeQueued && snajpagentDurablePlainHead(due) {
+	queued := due.State == inputdelivery.ManagedIntakeQueued
+	issuePlain := queued && snajpagentDurablePlainHead(due)
+	installed := s.config.SnajpagentNew
+	issueComposer := queued && installed != nil && installed.DurableSendComposer && snajpagentDurableComposerHead(due)
+	if issuePlain || issueComposer {
 		budget = snajpagentDurableSendIssueTimeout
+	}
+	if issuePlain {
 		hold = &snajpagentDurableHold{stage: "custody", check: "none"}
 		if due.Revision == 1 && due.Attempt == 0 && due.NextAttemptMS == 0 {
 			hold.timing = &snajpagentPlainSendTiming{started: started}
@@ -313,13 +319,15 @@ func (s *Server) processSnajpagentDurableSend(parent context.Context, discovery 
 	}
 	ctx, cancel := context.WithTimeout(parent, budget)
 	defer cancel()
-	if hold != nil {
+	if issuePlain || issueComposer {
 		var pass *snajpagentPlainSendPass
 		ctx, pass = newSnajpagentPlainSendPass(ctx)
 		defer func() {
 			pass.finish()
-			if line := hold.timing.line(); line != "" {
-				s.config.Logger.Print(line)
+			if hold != nil {
+				if line := hold.timing.line(); line != "" {
+					s.config.Logger.Print(line)
+				}
 			}
 		}()
 	}
@@ -380,8 +388,10 @@ func (s *Server) withSnajpagentDurableHead(ctx context.Context, scope Snajpagent
 			return err
 		}
 		defer release()
-		// Give short observation holds time to clear before deferring the queued head.
-		waitBudget = 200 * time.Millisecond
+		if snajpagentDurablePlainHead(due) {
+			// Give short observation holds time to clear before deferring the queued plain head.
+			waitBudget = 200 * time.Millisecond
+		}
 	}
 	wait, cancel := context.WithTimeout(ctx, waitBudget)
 	unlock, err := lead.lockDeliveryDestination(wait, s, due.Destination.Handle.Conversation)
