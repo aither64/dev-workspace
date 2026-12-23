@@ -9,6 +9,7 @@ import (
 	"net/http"
 	"os"
 	"os/signal"
+	"strings"
 	"syscall"
 	"time"
 
@@ -84,9 +85,8 @@ func readSnajpagentRestartUpdate(reader io.Reader) (snajpagentRestartUpdateReque
 }
 
 func requestSnajpagentRestartUpdate(ctx context.Context, client *http.Client, origin string, input snajpagentRestartUpdateRequest) (json.RawMessage, error) {
-	// Requests are sent to the proved local portal socket, with the selected
-	// origin and slug. The helper never accepts a URL from stdin or a reply.
-	base := origin + "/api/sessions/" + input.Slug + "/"
+	// Use plain HTTP on the proved Unix socket, keeping the canonical HTTPS origin.
+	base := "http://" + strings.TrimPrefix(origin, "https://") + "/api/sessions/" + input.Slug + "/"
 	method, endpoint := http.MethodGet, "restart-update"
 	var payload []byte
 	switch input.Action {
