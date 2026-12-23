@@ -286,11 +286,11 @@ func snajpagentRoomAuthority(config SnajpagentTeamConfig, helper string) supervi
 			}
 			return issue(grant)
 		},
-		Watch: func(ctx context.Context, host supervisor.Observation, request supervisor.IRCWireRequest, alive func() bool, arm func(func() error)) error {
+		Watch: func(ctx context.Context, host supervisor.Observation, request supervisor.IRCWireRequest, alive func() bool, arm func(func() error), observeLoss func(error)) error {
 			if !match(host, request) {
 				return teamruntime.ErrSnajpagentTeamPolicy
 			}
-			return watchSnajpagentIRCRoom(ctx, config, host, request, alive, arm)
+			return watchSnajpagentIRCRoom(ctx, config, host, request, alive, arm, observeLoss)
 		},
 		Fence: func(ctx context.Context, host supervisor.Observation, request supervisor.IRCWireRequest) error {
 			if !match(host, request) {
@@ -353,43 +353,56 @@ func matchesSnajpagentRoomAuthority(roster teamruntime.SnajpagentRoster, host su
 }
 
 func watchSnajpagentIRCRoom(ctx context.Context, config SnajpagentTeamConfig, host supervisor.Observation,
-	request supervisor.IRCWireRequest, alive func() bool, arm func(func() error),
+	request supervisor.IRCWireRequest, alive func() bool, arm func(func() error), observeLoss func(error),
 ) error {
 	teams, err := teamruntime.NewStore(config.Scope.UserStateRoot, config.Scope.Workspace)
 	if err != nil || len(config.IRCWatchPaths) == 0 {
-		return errors.Join(err, teamruntime.ErrSnajpagentTeamHeld)
+		return errors.Join(err, ircWatchLoss(supervisor.IRCRoomWatchSetup, 0, 0))
 	}
 	slug, workspace := host.Descriptor.Slug, config.Scope.Workspace
 	config.Scope.Slug = slug
 	locks := filepath.Join(workspace, "worktrees", ".locks")
 	checkRoom := func(ctx context.Context) (bool, error) {
 		if !alive() {
-			return false, teamruntime.ErrSnajpagentTeamHeld
+			return false, ircWatchLoss(supervisor.IRCRoomWatchWriterControl, 0, 0)
 		}
 		roster, err := teams.LoadSnajpagent(slug)
 		if err != nil || !matchesSnajpagentRoomAuthority(roster, host, request) || roster.RoomIRC.State != "enabled" {
-			return false, teamruntime.ErrSnajpagentTeamHeld
+			return false, ircWatchLoss(supervisor.IRCRoomWatchRoster, supervisor.IRCRoomComponentRoster, 0)
 		}
 		progress, err := session.PendingLifecycleProgress(workspace, slug)
 		if err != nil {
-			return false, err
+			return false, errors.Join(err, ircWatchLoss(supervisor.IRCRoomWatchLifecycle, supervisor.IRCRoomComponentLifecycle, 0))
 		}
 		if progress != nil {
-			return true, checkSnajpagentLifecycleIRCRoomWatch(ctx, config, host, request)
+			err := checkSnajpagentLifecycleIRCRoomWatch(ctx, config, host, request)
+			if err != nil {
+				err = errors.Join(err, ircWatchLoss(supervisor.IRCRoomWatchLifecycle, supervisor.IRCRoomComponentLifecycle, 0))
+			}
+			return true, err
 		}
 		return false, nil
 	}
 	digest := sha256.Sum256([]byte(workspace))
 	paths := append(slices.Clone(config.IRCWatchPaths),
-		filepath.Join(config.Scope.UserStateRoot, "session-backends", hex.EncodeToString(digest[:]), slug+".json"),
-		filepath.Join(userstate.WorkspaceDirectory(config.Scope.UserStateRoot, "codex-teams", workspace), slug+".json"),
-		filepath.Join(config.AuthorityDir, slug+".lock"), filepath.Join(locks, slug+".archive.json"), filepath.Join(locks, slug+".removal.json"))
-	watch, err := watchIRCAuthority(paths)
+		IRCAuthorityPath{Path: filepath.Join(config.Scope.UserStateRoot, "session-backends", hex.EncodeToString(digest[:]), slug+".json"), Component: supervisor.IRCRoomComponentBinding},
+		IRCAuthorityPath{Path: filepath.Join(userstate.WorkspaceDirectory(config.Scope.UserStateRoot, "codex-teams", workspace), slug+".json"), Component: supervisor.IRCRoomComponentRoster},
+		IRCAuthorityPath{Path: filepath.Join(config.AuthorityDir, slug+".lock"), Component: supervisor.IRCRoomComponentRuntimeLock},
+		IRCAuthorityPath{Path: filepath.Join(locks, slug+".archive.json"), Component: supervisor.IRCRoomComponentLifecycle},
+		IRCAuthorityPath{Path: filepath.Join(locks, slug+".removal.json"), Component: supervisor.IRCRoomComponentLifecycle})
+	watch, err := watchIRCAuthorityPaths(paths)
 	if err != nil {
 		return err
 	}
 	defer watch.close()
-	check := func(ctx context.Context, armed bool) error {
+	watch.observeLoss = observeLoss
+	check := func(ctx context.Context, armed bool) (result error) {
+		defer func() {
+			var loss *supervisor.IRCRoomLoss
+			if result != nil && (ctx.Err() == nil || !errors.Is(result, ctx.Err())) && !errors.As(result, &loss) {
+				result = errors.Join(result, ircWatchLoss(supervisor.IRCRoomWatchAuthority, 0, 0))
+			}
+		}()
 		if lifecycle, err := checkRoom(ctx); err != nil || lifecycle {
 			return err
 		}
@@ -410,7 +423,11 @@ func watchSnajpagentIRCRoom(ctx context.Context, config SnajpagentTeamConfig, ho
 		// Recheck the existing Room without waiting for the transition lock.
 		return config.CheckIRCRoomWatch(ctx, lock)
 	}
-	if err := errors.Join(check(ctx, false), watch.drain()); err != nil {
+	checkErr := check(ctx, false)
+	if checkErr != nil && observeLoss != nil {
+		observeLoss(checkErr)
+	}
+	if err := errors.Join(checkErr, watch.drain()); err != nil {
 		return err
 	}
 	arm(watch.drain)

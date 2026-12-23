@@ -70,7 +70,7 @@ type SnajpagentTeamConfig struct {
 	CheckWriterPackage      func(context.Context, string) error
 	CheckGoalPolicy         func(context.Context) error
 	CheckDirectProviderMenu func(context.Context) error
-	IRCWatchPaths           []string
+	IRCWatchPaths           []IRCAuthorityPath
 	requireSavedFullRoster  bool
 	// CheckIRCRoomWatch can only withdraw an armed Full Room. It does not
 	// establish the transition lock ownership required by Check.
@@ -85,6 +85,14 @@ func (c SnajpagentTeamConfig) checkWriterPackage(ctx context.Context, app string
 		return teamruntime.ErrSnajpagentTeamHeld
 	}
 	return ctx.Err()
+}
+
+func (c SnajpagentTeamConfig) ircWatchPathNames() []string {
+	paths := make([]string, len(c.IRCWatchPaths))
+	for i, entry := range c.IRCWatchPaths {
+		paths[i] = entry.Path
+	}
+	return paths
 }
 
 // SnajpagentTeamScope keeps the exact current Team and receipt under the
