@@ -608,6 +608,15 @@ its exact saved package. Native Direct qualifications remain executable-specific
 The current own-writer CLI can participate in the longer chain, and the viewer
 with both passive reader bindings supplies the server for that shape.
 
+When the exact previous writer is selected for saved New requests, the current
+CLI can confirm a handoff whose reply was lost during the cut. Use the original
+`--request-id`, the exact dated slug with `--as-is`, and the same input and launch
+options. A status read uses the receipt from that handoff. The viewer checks
+the current CLI peer and the saved writer's authority independently.
+Confirmation creates no provisioning grant. A Web Retry for an accepted
+request still uses the saved writer and checks the original launch and input.
+Keep that writer rooted even after fresh New intake is withdrawn.
+
 Restore the previous override only if you can prove that the successor has
 no preparations, reservations or owners. Withdraw its exact readiness record
 under the same locks before reversing. If the successor has taken ownership or

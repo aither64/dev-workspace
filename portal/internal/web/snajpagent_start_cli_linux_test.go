@@ -280,3 +280,192 @@ func TestManagedNewCLIConfirmsLostHandoff(t *testing.T) {
 		t.Errorf("confirmation repeated work: discovery=%d stores=%d roots=%d owners=%d", f.calls(t), f.opens.Load(), f.roots.Load(), f.owners.Load())
 	}
 }
+
+func TestManagedNewCLIConfirmsLostSavedN(t *testing.T) {
+	f := newPairedNewSplitFixture(t, GatewayTurnsWrite, 2)
+	s := f.server
+	allow := func(ctx context.Context) error { return ctx.Err() }
+	oldApp, newApp := t.TempDir(), t.TempDir()
+	n := &SnajpagentPairedWriter{
+		PackageRoot: oldApp,
+		Check:       allow,
+		Fresh:       func(context.Context) (func(), error) { return func() {}, nil },
+	}
+	s.config.SnajpagentNew.PairedWriter = n
+	f.form.Set("automaticGoals", "false")
+	oldCLI := WithManagedNewCLI(t.Context(), oldApp, allow)
+	// Lose the accepted response. Pause the original worker before it has
+	// provisioned or issued anything, then reopen with the successor viewer.
+	f.file(t, "fail-2")
+	if got := f.request(oldCLI); got.Code != http.StatusAccepted {
+		t.Fatalf("original N handoff = %d, want accepted", got.Code)
+	}
+	s.operationWG.Wait()
+	record, err := s.readManagedPreparation(managedTestRequestID)
+	if err != nil || record.State != "handed_off" || record.Managed.Package != oldApp {
+		t.Fatalf("original N handoff did not survive: %v", err)
+	}
+	read := func(path string) []byte {
+		t.Helper()
+		value, err := os.ReadFile(path)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return value
+	}
+	recordPath, receiptPath := s.preparationPath(record.RequestID, false), s.creationPath(record.Slug)
+	reservation, receipt := read(recordPath), read(receiptPath)
+	config := s.config
+	installed := *config.SnajpagentNew
+	var savedChecks, freshChecks atomic.Int32
+	var savedWithdrawn, peerWithdrawn atomic.Bool
+	saved := &SnajpagentPairedWriter{
+		PackageRoot: oldApp,
+		Check: func(ctx context.Context) error {
+			savedChecks.Add(1)
+			if savedWithdrawn.Load() {
+				return sessionlaunch.ErrHeld
+			}
+			return ctx.Err()
+		},
+	}
+	installed.SavedNWriter = saved
+	installed.PairedWriter = &SnajpagentPairedWriter{
+		PackageRoot: newApp, Check: allow,
+		Fresh: func(context.Context) (func(), error) {
+			freshChecks.Add(1)
+			return nil, sessionlaunch.ErrHeld
+		},
+	}
+	config.SnajpagentNew = &installed
+	s.Close()
+	s = reopenManagedNewServer(t, config)
+	f.server = s
+	newCLI := WithManagedNewCLI(t.Context(), newApp, func(ctx context.Context) error {
+		if peerWithdrawn.Load() {
+			return sessionlaunch.ErrHeld
+		}
+		return ctx.Err()
+	})
+	const api = "/api/session-creations/" + managedTestRequestID
+	webRequest := func(ctx context.Context, method, path, receiptID, body string) *httptest.ResponseRecorder {
+		req := httptest.NewRequest(method, s.config.BaseURL+path, strings.NewReader(body)).WithContext(ctx)
+		req.Header.Set("Origin", s.config.BaseURL)
+		req.Header.Set("Content-Type", "application/json")
+		if receiptID != "" {
+			req.Header.Set("X-Workspace-Preparation-Receipt", receiptID)
+		}
+		got := httptest.NewRecorder()
+		s.Handler().ServeHTTP(got, req)
+		return got
+	}
+	poll := func(ctx context.Context, receiptID string) *httptest.ResponseRecorder {
+		return webRequest(ctx, http.MethodGet, api, receiptID, "")
+	}
+	exact := func(got *httptest.ResponseRecorder, code int) {
+		t.Helper()
+		var status preparationStatus
+		if got.Code != code || json.Unmarshal(got.Body.Bytes(), &status) != nil ||
+			status.RequestID != record.RequestID || status.ReceiptID != record.ReceiptID || status.Attempt != record.Attempt ||
+			status.Backend != snajpagentNewBackend || strings.Contains(got.Body.String(), record.Snapshot.Input.RawPrompt) {
+			t.Fatalf("original response = %d, want %d with original receipt and attempt", got.Code, code)
+		}
+	}
+	held := func(name string, got *httptest.ResponseRecorder) {
+		t.Helper()
+		if got.Code < http.StatusBadRequest || strings.Contains(got.Body.String(), record.ReceiptID) {
+			t.Errorf("%s disclosed the original request: status=%d", name, got.Code)
+		}
+	}
+
+	exact(f.request(newCLI), http.StatusAccepted)
+	exact(poll(newCLI, record.ReceiptID), http.StatusOK)
+	if got := freshChecks.Load(); got != 0 {
+		t.Fatalf("saved confirmation attempted fresh intake %d times", got)
+	}
+	held("stale N peer repeat", f.request(oldCLI))
+	held("stale N peer status", poll(oldCLI, record.ReceiptID))
+	held("receiptless", poll(newCLI, ""))
+	held("crossed receipt", poll(newCLI, strings.Repeat("f", 64)))
+	held("CLI status page", webRequest(newCLI, http.MethodGet, "/creations/"+record.RequestID+"/", record.ReceiptID, ""))
+	f.form.Set("goal", "different private fixture input")
+	held("changed full digest", f.request(newCLI))
+	f.form.Set("goal", record.Snapshot.Input.RawPrompt)
+	f.form.Set("name", "different-destination")
+	held("changed slug", f.request(newCLI))
+	f.form.Set("name", record.Snapshot.Input.CustomName)
+
+	// A different retained slot cannot provide the exception.
+	installed.SavedNWriter, installed.SavedPrimaryWriter = nil, saved
+	held("only saved H slot admits this app", f.request(newCLI))
+	held("saved H status", poll(newCLI, record.ReceiptID))
+	installed.SavedNWriter, installed.SavedPrimaryWriter = saved, nil
+
+	if err := os.Rename(receiptPath, receiptPath+".held"); err != nil {
+		t.Fatal(err)
+	}
+	held("missing creation receipt", f.request(newCLI))
+	held("missing status receipt", poll(newCLI, record.ReceiptID))
+	if _, err := os.Lstat(receiptPath); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("confirmation recreated the receipt: %v", err)
+	}
+	if err := os.Rename(receiptPath+".held", receiptPath); err != nil {
+		t.Fatal(err)
+	}
+
+	s.preparationSync = func(path string) error {
+		err := syncPreparationDirectory(path)
+		if path == s.creationDirectory() {
+			savedWithdrawn.Store(true)
+		}
+		return err
+	}
+	held("saved writer withdrawn during final confirmation", f.request(newCLI))
+	if !savedWithdrawn.Swap(false) {
+		t.Fatal("confirmation did not reach publication check")
+	}
+	s.preparationSync = func(path string) error {
+		err := syncPreparationDirectory(path)
+		if path == s.creationDirectory() {
+			peerWithdrawn.Store(true)
+		}
+		return err
+	}
+	held("current peer withdrawn during final confirmation", f.request(newCLI))
+	if !peerWithdrawn.Swap(false) {
+		t.Fatal("confirmation did not reach final peer check")
+	}
+	s.preparationSync = nil
+	if work := s.preparationWork[record.RequestID]; work.dispatched || work.managedProvision != nil {
+		t.Fatal("confirmation dispatched a worker or granted provisioning")
+	}
+
+	f.form.Set("clientRequestId", "00000000-0000-4000-8000-000000000057")
+	f.form.Set("name", "another-exact-name")
+	held("closed R intake", f.request(newCLI))
+	if freshChecks.Load() != 1 {
+		t.Fatal("new request did not reach the current R readiness check")
+	}
+	if _, err := s.readManagedPreparation(f.form.Get("clientRequestId")); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("closed intake left a reservation: %v", err)
+	}
+
+	// An explicit Web Retry reopens only the accepted N receipt. The held
+	// fixture has no rooted worker, so it remains held without a new grant.
+	retryBody, err := json.Marshal(struct {
+		ReceiptID string `json:"receiptId"`
+		Attempt   int    `json:"attempt"`
+	}{record.ReceiptID, record.Attempt})
+	if err != nil {
+		t.Fatal(err)
+	}
+	held("CLI retry", webRequest(newCLI, http.MethodPost, api+"/retry", record.ReceiptID, string(retryBody)))
+	checksBeforeRetry := savedChecks.Load()
+	exact(webRequest(t.Context(), http.MethodPost, api+"/retry", "", string(retryBody)), http.StatusAccepted)
+	s.operationWG.Wait()
+	if savedChecks.Load() <= checksBeforeRetry || freshChecks.Load() != 1 || f.roots.Load() != 0 || f.peer.started != 0 {
+		t.Fatal("Web Retry changed the admitted writer, fresh readiness or provisioning")
+	}
+	assertManagedNewFile(t, recordPath, reservation)
+	assertManagedNewFile(t, receiptPath, receipt)
+}
