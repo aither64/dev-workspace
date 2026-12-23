@@ -4,12 +4,27 @@ import "context"
 
 const ContextRecoveryCapability = "context_recovery_v1"
 
+const contextRecoveryReleaseCommand = "release_context_recovery"
+
 // ContextRecovery is scoped by the authenticated session view identity.
 // The boundary records a context gap, and grants no access to its prefix.
 type ContextRecovery struct {
 	Operation, Predecessor, ConfigSHA256, Role string
 	Cut, Boundary                              DirectWatermark
 	Status                                     string
+}
+
+// ContextRecoveryReleaseRef is the exact intent recorded before native issue.
+// Keep it for passive reconciliation even when the command reply is lost.
+type ContextRecoveryReleaseRef struct {
+	RequestID  string          `json:"request_id"`
+	Generation uint64          `json:"generation"`
+	Owner      Identity        `json:"owner"`
+	Recovery   ContextRecovery `json:"recovery"`
+}
+
+func (r ContextRecoveryReleaseRef) valid() bool {
+	return lowerHex(r.RequestID, 32) && r.Generation > 0 && r.Recovery.Status == "joining"
 }
 
 func decodeContextRecovery(raw []byte, current State, previous ContextRecovery) (ContextRecovery, error) {
@@ -87,11 +102,11 @@ func (s State) VerifyInitialRecovery(operation, predecessor, configuration, role
 func (c *Client) ReleaseContextRecovery(ctx context.Context, controller Controller, owner Identity,
 	target ContextRecovery, receiptID string,
 ) error {
-	const command = "release_context_recovery"
 	if owner != c.identity {
 		return ErrIdentity
 	}
-	if !lowerHex(receiptID, 32) || target.Status != "joining" {
+	ref := ContextRecoveryReleaseRef{RequestID: receiptID, Generation: controller.Generation, Owner: owner, Recovery: target}
+	if !ref.valid() {
 		return ErrInvalidInput
 	}
 	done, err := c.begin(ctx, true)
@@ -113,7 +128,7 @@ func (c *Client) ReleaseContextRecovery(ctx context.Context, controller Controll
 	}
 	c.contextRecoveryReleaseIssued = true
 	if err := c.send(ctx, map[string]any{
-		"type": command, "id": receiptID, "generation": c.generation,
+		"type": contextRecoveryReleaseCommand, "id": receiptID, "generation": c.generation,
 		"session": owner.SessionID, "instance": owner.InstanceID, "operation": target.Operation,
 		"predecessor": target.Predecessor, "config_sha256": target.ConfigSHA256, "role": target.Role,
 		"cut": target.Cut, "boundary": target.Boundary,
@@ -125,31 +140,79 @@ func (c *Client) ReleaseContextRecovery(ctx context.Context, controller Controll
 		if err != nil {
 			return err
 		}
-		var id, operation string
-		var status ReceiptStatus
-		if !reply.read("id", &id) || id != receiptID ||
-			!reply.read("operation", &operation) || operation != command || !reply.read("status", &status) ||
-			!matchesRecoveryReleaseExpected(reply["expected"], c.generation, owner, target) {
-			return c.fail(ctx, protocolField("context recovery release receipt"))
+		status, err := decodeContextRecoveryRelease(reply, ref, false)
+		if err != nil {
+			return c.fail(ctx, err)
 		}
-		if status == Pending && len(reply) == 5 {
+		if status == Pending {
 			continue
 		}
-		var cleared, seq uint64
-		var event string
-		if len(reply) != 8 || !reply.read("draft_cleared", &cleared) || cleared != 0 ||
-			!reply.read("seq", &seq) || seq != 0 || !reply.read("event", &event) {
-			return c.fail(ctx, protocolField("context recovery release result"))
-		}
-		switch {
-		case status == Committed && event == "":
+		if status == Committed {
 			return nil
-		case status == Rejected && event != "" && len(event) <= maxDirectDetailBytes:
-			return ErrRefused
-		default:
-			return c.fail(ctx, protocolField("context recovery release outcome"))
 		}
+		return ErrRefused
 	}
+}
+
+// LookupContextRecoveryRelease confirms the previously issued exact native
+// receipt without acquiring a controller or sending the release again.
+func (c *Client) LookupContextRecoveryRelease(ctx context.Context, ref ContextRecoveryReleaseRef) error {
+	if ref.Owner != c.identity {
+		return ErrIdentity
+	}
+	if !ref.valid() {
+		return ErrInvalidInput
+	}
+	done, err := c.begin(ctx, true)
+	if err != nil {
+		return err
+	}
+	defer done()
+	if !c.Supports(ContextRecoveryCapability) {
+		return ErrUnsupported
+	}
+	reply, err := c.lookupResult(ctx, ref.RequestID)
+	if err != nil {
+		return err
+	}
+	status, err := decodeContextRecoveryRelease(reply, ref, true)
+	if err != nil {
+		return c.fail(ctx, err)
+	}
+	switch status {
+	case Committed:
+		return nil
+	case Pending:
+		return ErrPendingReceipt
+	default:
+		return ErrRefused
+	}
+}
+
+func decodeContextRecoveryRelease(reply message, ref ContextRecoveryReleaseRef, lookup bool) (ReceiptStatus, error) {
+	var id, operation string
+	var status ReceiptStatus
+	if !reply.read("id", &id) || id != ref.RequestID || !reply.read("status", &status) {
+		return "", protocolField("context recovery release identity")
+	}
+	if lookup && status == Unknown && len(reply) == 3 {
+		return status, nil
+	}
+	if !reply.read("operation", &operation) || operation != contextRecoveryReleaseCommand ||
+		!matchesRecoveryReleaseExpected(reply["expected"], ref.Generation, ref.Owner, ref.Recovery) {
+		return "", protocolField("context recovery release receipt")
+	}
+	if status == Pending && len(reply) == 5 {
+		return status, nil
+	}
+	var cleared, seq uint64
+	var event string
+	if len(reply) != 8 || !reply.read("draft_cleared", &cleared) || cleared != 0 ||
+		!reply.read("seq", &seq) || seq != 0 || !reply.read("event", &event) ||
+		!(status == Committed && event == "" || status == Rejected && event != "" && len(event) <= maxDirectDetailBytes) {
+		return "", protocolField("context recovery release result")
+	}
+	return status, nil
 }
 
 func matchesRecoveryReleaseExpected(raw []byte, generation uint64, owner Identity, target ContextRecovery) bool {

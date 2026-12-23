@@ -204,3 +204,58 @@ func TestContextRecoveryReleaseUsesRecordedIDAndExactExpectation(t *testing.T) {
 		})
 	}
 }
+
+func TestLookupContextRecoveryReleaseUsesOnlyTheRecordedReceipt(t *testing.T) {
+	ref := ContextRecoveryReleaseRef{RequestID: testRequest, Generation: 7, Owner: testIdentity,
+		Recovery: ContextRecovery{
+			Operation: strings.Repeat("a", 32), Predecessor: strings.Repeat("b", 32),
+			ConfigSHA256: strings.Repeat("c", 64), Role: "startup", Status: "joining",
+			Cut:      DirectWatermark{Sequence: 4, End: 150, SHA256: strings.Repeat("d", 64)},
+			Boundary: DirectWatermark{Sequence: 5, End: 200, SHA256: strings.Repeat("e", 64)},
+		}}
+	for _, mode := range []struct {
+		name string
+		want error
+	}{
+		{"committed", nil}, {"unknown", ErrRefused}, {"pending", ErrPendingReceipt},
+		{"wrong generation", ErrProtocol}, {"wrong owner", ErrProtocol}, {"wrong boundary", ErrProtocol}, {"event", ErrProtocol},
+	} {
+		t.Run(mode.name, func(t *testing.T) {
+			socket := startOwner(t, func(o ownerFixture) {
+				o.hello(ContextRecoveryCapability, "receipts")
+				o.want(wireObject{"type": "receipt", "id": ref.RequestID})
+				target := ref.Recovery
+				expected := wireObject{
+					"generation": ref.Generation, "session": ref.Owner.SessionID, "instance": ref.Owner.InstanceID,
+					"operation": target.Operation, "predecessor": target.Predecessor, "config_sha256": target.ConfigSHA256,
+					"role": target.Role, "cut": target.Cut, "boundary": target.Boundary,
+				}
+				reply := terminalResult(ref.RequestID, Committed, 0, "")
+				switch mode.name {
+				case "unknown":
+					o.reply(result(ref.RequestID, Unknown))
+					return
+				case "pending":
+					reply = result(ref.RequestID, Pending)
+				case "wrong generation":
+					expected["generation"] = ref.Generation + 1
+				case "wrong owner":
+					expected["instance"] = ref.Recovery.Predecessor
+				case "wrong boundary":
+					expected["boundary"] = target.Cut
+				case "event":
+					reply["seq"] = 6
+				}
+				reply["expected"], reply["operation"] = expected, contextRecoveryReleaseCommand
+				o.reply(reply)
+				if !errors.Is(mode.want, ErrProtocol) {
+					o.wantClose()
+				}
+			})
+			client := dialTestOwner(t, socket)
+			if err := client.LookupContextRecoveryRelease(t.Context(), ref); !errors.Is(err, mode.want) {
+				t.Fatalf("receipt readback: got %v, want %v", err, mode.want)
+			}
+		})
+	}
+}
