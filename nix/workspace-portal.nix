@@ -120,6 +120,7 @@ let
     && managedSessionPackage.sourceRevision == ordinaryPrimaryWriterRevision;
   rebasedPrimaryViewer = savedNServingReader != null;
   ordinaryPrimaryViewer = savedRServingReader != null;
+  combinedRecoveryViewer = ordinaryPrimaryViewer && recoveryPackage != null;
   savedRPackage =
     if ordinaryPrimaryOwnWriter then previousPrimary
     else if ordinaryPrimaryViewer then primaryPackage.ordinaryNewSavedR or null
@@ -216,13 +217,21 @@ let
         ]
       ))
       && (!ordinaryPrimaryViewer || (
-        recoveryPackage == null
-        && rebasedPrimaryViewer
+        rebasedPrimaryViewer
         && primaryServingReader != null
         && validViewerReader rebasedViewerReaderProof savedRServingReader
         && toString savedRServingReader.package != toString primaryServingReader.package
         && toString savedRServingReader.package != toString savedNServingReader.package
         && toString savedRServingReader.package != toString reader.package
+      ))
+      && (!combinedRecoveryViewer || (
+        recoverySelection.writer.sourceRevision == lastingRecoveryWriterRevision
+        && recoverySelection ? sourcePackages
+        && portalServing ? updateHost
+        && toString recoveryPackage != toString savedRPackage
+        && builtins.all (ordinaryReader:
+          toString recoverySelection.passiveReader.package != toString ordinaryReader.package
+        ) [ reader primaryServingReader savedRServingReader savedNServingReader ]
       ))
       && (!rebasedPrimaryViewer || (
         primaryServingReader != null
@@ -274,7 +283,10 @@ let
   nativeTeamPackage = lockedLinuxNative "native Team" snajpagentNativeTeamRevision;
   nativeTeamGoalsPackage = lockedLinuxNative "native Team goals" snajpagentNativeTeamGoalsRevision;
   nativeDirectPackage = lockedLinuxNative "native direct subscription" snajpagentNativeDirectRevision;
-  recoveryWriterRevision = "c241cc855afcca9b3729ee65edcfbd1de4fa2bd7";
+  lastingRecoveryWriterRevision = "ffb41d49ff0931e436d43e27d15ee724b3efbf37";
+  recoveryReaderRevisions = {
+    "c241cc855afcca9b3729ee65edcfbd1de4fa2bd7" = "ad9f7708577e7394db2a16f4f55287a0d11aa9de";
+  };
   recoverySourceH = "/nix/store/apissamx13yn1waqccfdsrwga104wap2-dev-workspace-0.2.0";
   # The registered workspace roots stay in site inputs. Both package roles
   # must agree on one measured pair of predecessors for the same lane.
@@ -325,14 +337,19 @@ let
     && lib.isDerivation reader.package && (reader.package.sourceRevision or null) == revision
     && validSHA256 reader.sha256;
   validRoomRecovery = lane: proof:
+    let
+      writerRevision = proof.writer.sourceRevision or null;
+      readerRevision =
+        if builtins.isString writerRevision then recoveryReaderRevisions.${writerRevision} or null else null;
+    in
     builtins.isAttrs proof
     && builtins.attrNames (builtins.removeAttrs proof [ "sourcePackage" "sourcePackages" ]) ==
       [ "decoderSHA256" "ownReader" "passiveReader" "writer" "writerSHA256" ]
     && validRecoverySources lane proof
-    && lib.isDerivation proof.writer && (proof.writer.sourceRevision or null) == recoveryWriterRevision
+    && lib.isDerivation proof.writer && readerRevision != null
     && validSHA256 proof.writerSHA256 && validSHA256 proof.decoderSHA256
     && validRecoveryReader "a17947484e2e88c959052ae3b2dc05c2a26ab9da" proof.ownReader
-    && validRecoveryReader "ad9f7708577e7394db2a16f4f55287a0d11aa9de" proof.passiveReader
+    && validRecoveryReader readerRevision proof.passiveReader
     && builtins.length (lib.unique (map toString [ proof.writer proof.ownReader.package proof.passiveReader.package ])) == 3;
   recoveryOwner =
     if snajpagentRoomRecovery == null then null else

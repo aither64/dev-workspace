@@ -183,6 +183,15 @@ func readPortalServingPair(options serveOptions, allowServeOnly bool) (*portalSe
 			return nil, errPortalServingSelection
 		}
 		selection.recoveryReader = reader
+		if selection.savedR != "" {
+			marker, err := readSnajpagentRecoveryPair(selection.recoveryPackage)
+			if err != nil || marker.Reader != reader {
+				return nil, errPortalServingSelection
+			}
+			if _, err := checkSnajpagentRecoverySources(selection, selection.savedPrimary, selection.recoveryPackage, marker); err != nil {
+				return nil, errPortalServingSelection
+			}
+		}
 	}
 	if err := selection.checkRetainedHistoryReader(snajpagentDirectWriterDigest); err != nil {
 		return nil, err
@@ -486,9 +495,9 @@ func readPortalServingPackage(options serveOptions, executable string, allowServ
 			}
 		}
 	}
-	// This ordinary-only chain cannot replace the viewer pinned by a linked transfer.
 	if recovery := selection.recoveryPackage; recovery != "" &&
-		(selection.savedR != "" || recovery == selection.savedN || recovery == selection.savedPrimary || recovery == selection.previousPrimary) {
+		(selection.includesPairedPackage(recovery) || recovery == paired ||
+			selection.savedR != "" && selection.updateHost == "") {
 		return nil, errPortalServingSelection
 	}
 	decl.RecoveryPackage = ""

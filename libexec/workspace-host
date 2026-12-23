@@ -2270,7 +2270,10 @@ module DevWorkspaceHost
           end
         end
         if (recovery = declaration['recoveryPackage'])
-          unless viewer && predecessors.size < 4 && !applications.include?(recovery) &&
+          combined = predecessors.size == 4
+          unless viewer && !applications.include?(recovery) &&
+                 (!combined || (declaration.key?('updateHost') &&
+                    File.file?(File.join(recovery, 'share/dev-workspace/snajpagent-recovery-pair.json')))) &&
                  File.executable?(File.join(recovery, 'bin/workspace-portal'))
             raise Error, 'portal serving declaration has a conflicting recovery package'
           end

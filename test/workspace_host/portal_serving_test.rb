@@ -637,6 +637,23 @@ class WorkspaceHostTest < Minitest::Test
       File.write(web_marker, JSON.generate(next_viewer.merge('recoveryPackage' => recovery, 'updateHost' => update_host)))
       assert_raises(DevWorkspaceHost::Error) { host.send(:run_selected_portal, ['fixture']) }
       assert_raises(DevWorkspaceHost::Error) { host.send(:dispatch_serving_packages, entry, 'attach') }
+      recovery_pair = File.join(recovery, 'share/dev-workspace/snajpagent-recovery-pair.json')
+      FileUtils.mkdir_p(File.dirname(recovery_pair))
+      File.write(recovery_pair, JSON.generate({
+        'schema' => 2, 'sources' => [successor_root, primary], 'reader' => rebased_viewer.fetch('reader')
+      }))
+      host.send(:run_selected_portal, ['fixture'])
+      assert_equal(next_argv, execution)
+      execution.clear
+      assert_equal([runtime, web], host.send(:dispatch_serving_packages, entry, 'attach'))
+      assert_equal([runtime, web], host.send(:dispatch_serving_packages, entry, 'start', managed_start: true))
+      [
+        next_viewer.merge('recoveryPackage' => recovery),
+        next_viewer.merge('recoveryPackage' => rebased, 'updateHost' => update_host)
+      ].each do |bad_declaration|
+        File.write(web_marker, JSON.generate(bad_declaration))
+        assert_raises(DevWorkspaceHost::Error) { host.send(:dispatch_serving_packages, entry, 'attach') }
+      end
       File.write(web_marker, JSON.generate(next_viewer))
       File.write(primary_marker, JSON.generate(previous_writer.merge('previousPrimaryPackage' => next_app)))
       assert_raises(DevWorkspaceHost::Error) { host.send(:run_selected_portal, ['fixture']) }

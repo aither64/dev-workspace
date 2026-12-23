@@ -13,6 +13,7 @@ import (
 	"testing"
 
 	"github.com/aither64/dev-workspace/portal/internal/snajpruntime/history"
+	portalweb "github.com/aither64/dev-workspace/portal/internal/web"
 	"golang.org/x/sys/unix"
 )
 
@@ -1653,7 +1654,8 @@ func TestPortalServingOrdinaryChain(t *testing.T) {
 	a, b, d, h := store("a", "runtime"), store("b", "retained"), store("d", "previous"), store("h", "saved")
 	n, r, current, viewer := store("n", "saved-n"), store("r", "saved-r"), store("s", "successor"), store("v", "viewer")
 	for _, name := range []string{"viewer", "command", "own", "missing R", "extra", "loop", "crossed reader",
-		"stale CLI", "mixed recovery", "missing R reader", "crossed writer digest", "half Direct proof", "Direct proof"} {
+		"stale CLI", "combined recovery", "recovery without helper", "recovery aliases R",
+		"missing R reader", "crossed writer digest", "half Direct proof", "Direct proof"} {
 		t.Run(name, func(t *testing.T) {
 			options := serveOptions{workspaceName: "fixture", workspace: "/workspace/fixture", packageRoot: a,
 				devSession: filepath.Join(current, "bin", "dev-session"), pairedCommand: name == "command"}
@@ -1712,9 +1714,15 @@ func TestPortalServingOrdinaryChain(t *testing.T) {
 				portalServingSavedRReader = portalServingSavedNReader
 			case "stale CLI":
 				options.devSession = filepath.Join(r, "bin", "dev-session")
-			case "mixed recovery":
+			case "combined recovery", "recovery without helper", "recovery aliases R":
 				decl.RecoveryPackage = store("u", "transfer")
 				decl.UpdateHost = filepath.Join(store("z", "helper"), "bin", "workspace-snajpagent-update-host")
+				if name == "recovery without helper" {
+					decl.UpdateHost = ""
+				}
+				if name == "recovery aliases R" {
+					decl.RecoveryPackage = r
+				}
 				declarations[viewer] = decl
 			case "half Direct proof":
 				portalServingBoundFailedDirectWriterSHA256 = "ordinary"
@@ -1723,16 +1731,17 @@ func TestPortalServingOrdinaryChain(t *testing.T) {
 				portalServingBoundFailedDirectReaderSHA256 = "ordinary-viewer"
 			}
 			reads := 0
-			s, err := readPortalServingPackage(options, executable, name == "viewer", func(root string) ([]byte, error) {
+			readDeclaration := func(root string) ([]byte, error) {
 				reads++
 				decl, ok := declarations[root]
 				if !ok {
 					return nil, os.ErrNotExist
 				}
 				return json.Marshal(decl)
-			})
+			}
+			s, err := readPortalServingPackage(options, executable, name == "viewer", readDeclaration)
 			switch name {
-			case "viewer", "command", "own", "crossed writer digest", "half Direct proof", "Direct proof":
+			case "viewer", "command", "own", "combined recovery", "crossed writer digest", "half Direct proof", "Direct proof":
 				if err != nil {
 					t.Fatal(err)
 				}
@@ -1752,6 +1761,46 @@ func TestPortalServingOrdinaryChain(t *testing.T) {
 				!slices.Equal(s.intakePackages(d), []string{d, b}) || len(s.intakePackages(r)) != 0 ||
 				s.includesPairedPackage(a) || s.includesPairedPackage(viewer) {
 				t.Fatalf("wrong roles or number of reads (%d): %+v", reads, s)
+			}
+			if name == "combined recovery" {
+				pair := portalweb.SnajpagentRecoveryInstalledPair{
+					ViewerApp: viewer, SourceApp: h, TargetApp: decl.RecoveryPackage, UpdateHost: decl.UpdateHost,
+				}
+				if s.recoveryPackage != pair.TargetApp || s.updateHost != pair.UpdateHost || s.includesPairedPackage(pair.TargetApp) {
+					t.Fatal("combined recovery changed an ordinary role")
+				}
+				digests := map[string]string{r: rebasedWriterSHA256, n: originalNWriterSHA256}
+				native := func(root string) (string, error) { return root, nil }
+				digest := func(path string) string { return digests[path] }
+				selected, err := projectRecoverySupervisorViewer(options, pair, readDeclaration, native, digest)
+				if err != nil || selected.primaryPackage() != current || selected.savedR != r || selected.savedN != n ||
+					selected.savedPrimary != h || selected.previousPrimary != d || selected.recoveryWriter != pair.TargetApp {
+					t.Fatalf("wrong held five-role selection: %+v, %v", selected, err)
+				}
+				marker := snajpagentRecoveryPair{Schema: 2, Sources: []string{h, d}, Reader: read("u")}
+				if _, err := checkSnajpagentRecoverySources(selected, pair.SourceApp, pair.TargetApp, marker); err != nil {
+					t.Fatal(err)
+				}
+				marker.Sources = []string{d, h}
+				if _, err := checkSnajpagentRecoverySources(selected, pair.SourceApp, pair.TargetApp, marker); err == nil {
+					t.Fatal("accepted reversed H/D sources")
+				}
+				crossed := pair
+				crossed.UpdateHost += "-changed"
+				if _, err := projectRecoverySupervisorViewer(options, crossed, readDeclaration, native, digest); err == nil {
+					t.Fatal("accepted a crossed helper")
+				}
+				digests[r] = originalNWriterSHA256
+				if _, err := projectRecoverySupervisorViewer(options, pair, readDeclaration, native, digest); err == nil {
+					t.Fatal("accepted a shifted saved R writer")
+				}
+				decl.PrimaryPackage = r
+				declarations[viewer] = decl
+				four, err := projectRecoverySupervisorViewer(options, pair, readDeclaration, native, digest)
+				if err != nil || four.primaryPackage() != r || four.savedR != "" || four.savedN != n ||
+					four.savedPrimary != h || four.previousPrimary != d {
+					t.Fatalf("wrong held four-role selection: %+v, %v", four, err)
+				}
 			}
 			s.pairedWriter, s.primaryWriter, s.savedRWriter = "B", "new", "R"
 			s.savedNWriter, s.savedPrimaryWriter, s.previousPrimaryWriter = "N", "H", "D"
