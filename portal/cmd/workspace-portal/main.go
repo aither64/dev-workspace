@@ -1712,6 +1712,9 @@ func teamCommand(args []string) error {
 	case "remove":
 		err = service.Remove(ctx, *slug, *rootThread, *address)
 	case "assign":
+		if client.RetryAvailable() {
+			service.PreflightAssignment = client.PreflightAssignment
+		}
 		result, err = service.Assign(ctx, *slug, *rootThread, *from, *to, *message, *model, *effort, *messageID)
 	case "require-execution-idle":
 		err = service.RequireExecutionIdleAll(ctx, *slug, *rootThread)

@@ -669,7 +669,9 @@ func (c *Client) sendWithOptions(ctx context.Context, thread, text, id, action s
 	if ordinary {
 		entryLineage = lineage
 	}
-	receipt, found, err := c.reconcileRetrySend(ctx, &tx.State, thread, text, id, action, options, entryLineage, ordinary && lineage == nil)
+	warmed, _ := ctx.Value(assignmentDiscoveryKey{}).(assignmentDiscovery)
+	indexAbsence := lineage == nil && (ordinary || warmed == (assignmentDiscovery{c, thread, text, id, action}))
+	receipt, found, err := c.reconcileRetrySend(ctx, &tx.State, thread, text, id, action, options, entryLineage, indexAbsence)
 	if err != nil || found {
 		if err == nil {
 			retryReceiptDiagnostic(thread, recoverRetryReceipt(tx, id, text, receipt))
