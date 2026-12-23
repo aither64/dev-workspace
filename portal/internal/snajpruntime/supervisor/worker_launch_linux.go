@@ -4,7 +4,6 @@ package supervisor
 
 import (
 	"bytes"
-	"encoding/json"
 	"path/filepath"
 
 	"github.com/aither64/dev-workspace/portal/internal/snajpruntime/ownerlaunch"
@@ -37,24 +36,17 @@ func ReadWorkerLaunch(instanceDirectory string, host Observation, ref WorkerRequ
 	if err != nil {
 		return WorkerLaunchProjection{}, err
 	}
-	var raw workerAttempt
-	if json.Unmarshal(content, &raw) != nil {
-		return WorkerLaunchProjection{}, ErrIdentity
-	}
-	canonical, encodeErr := encodeWorkerAttempt(raw)
-	if encodeErr != nil || !bytes.Equal(content, canonical) || !digestPattern.MatchString(raw.Binding.EnvironmentDigest) {
+	raw, err := decodeWorkerAttempt(content)
+	if err != nil || !digestPattern.MatchString(raw.Binding.EnvironmentDigest) {
 		return WorkerLaunchProjection{}, ErrIdentity
 	}
 	binding := workerBinding{Observation: host, InstanceDirectory: instanceDirectory,
 		Executable: executable, AuthDirectory: authDirectory, EnvironmentDigest: raw.Binding.EnvironmentDigest}
 	record, err := readWorkerAttempt(directory, binding, ref.Member)
-	stageRef := LeadStageRef
-	if ref.Member != "lead" {
-		stageRef = MemberStageRef
+	if err != nil {
+		return WorkerLaunchProjection{}, ErrIdentity
 	}
-	expectedRef, refErr := stageRef(host, record.Request)
-	if err != nil || refErr != nil || record.State != WorkerReady || record.Owner != owner || expectedRef != ref ||
-		!record.Request.managed() {
+	if _, err := workerLaunchStage(host, ref, owner, record); err != nil {
 		return WorkerLaunchProjection{}, ErrIdentity
 	}
 	configPath := configSnapshot(directory, record.Request.ID)
@@ -62,10 +54,82 @@ func ReadWorkerLaunch(instanceDirectory string, host Observation, ref WorkerRequ
 	if err != nil {
 		return WorkerLaunchProjection{}, err
 	}
+	return projectWorkerLaunch(directory, host, ref, record, config), nil
+}
+
+// ReadRetainedWorkerLaunch reconstructs an original launch during recovery
+// reentry. readChecked must read each absolute original logical path through
+// the caller's verified backup inventory and enforce its byte limit. The
+// returned paths describe the original launch and confer no authority to open
+// or launch it. The caller still owns stopped-source and reentry admission.
+func ReadRetainedWorkerLaunch(instanceDirectory string, host Observation, ref WorkerRequestRef, owner ownerlaunch.Owner,
+	executable, authDirectory string, readChecked func(logicalPath string, limit int64) ([]byte, error),
+) (WorkerLaunchProjection, error) {
+	scope := WorkerScope{Host: host, InstanceDirectory: instanceDirectory}
+	directory, err := scope.logicalMemberDirectory(ref.Member)
+	if err != nil || readChecked == nil || !ref.valid(workerLaunchStageVersion(ref.Member)) {
+		return WorkerLaunchProjection{}, ErrIdentity
+	}
+	content, err := readChecked(filepath.Join(directory, workerRecordName), workerRecordLimit)
+	if err != nil {
+		return WorkerLaunchProjection{}, err
+	}
+	record, err := decodeWorkerAttempt(content)
+	if err != nil || !digestPattern.MatchString(record.Binding.EnvironmentDigest) {
+		return WorkerLaunchProjection{}, ErrIdentity
+	}
+	binding := workerBinding{Observation: host, InstanceDirectory: instanceDirectory,
+		Executable: executable, AuthDirectory: authDirectory, EnvironmentDigest: record.Binding.EnvironmentDigest}
+	if err := record.validateBinding(binding, ref.Member); err != nil {
+		return WorkerLaunchProjection{}, err
+	}
+	expectedStage, err := workerLaunchStage(host, ref, owner, record)
+	if err != nil {
+		return WorkerLaunchProjection{}, err
+	}
+	stage, err := readChecked(filepath.Join(directory, "requests", ref.RequestID+".json"), workerStageLimit)
+	if err != nil {
+		return WorkerLaunchProjection{}, err
+	}
+	if !bytes.Equal(stage, expectedStage) {
+		return WorkerLaunchProjection{}, ErrIdentity
+	}
+	config, err := readChecked(configSnapshot(directory, ref.RequestID), workerConfigLimit)
+	if err != nil {
+		return WorkerLaunchProjection{}, err
+	}
+	if err := validateWorkerConfig(config, record.Request.ConfigDigest); err != nil {
+		return WorkerLaunchProjection{}, err
+	}
+	return projectWorkerLaunch(directory, host, ref, record, bytes.Clone(config)), nil
+}
+
+func workerLaunchStageVersion(member string) int {
+	if member == "lead" {
+		return WorkerWireVersion
+	}
+	return MemberWorkerWireVersion
+}
+
+func workerLaunchStage(host Observation, ref WorkerRequestRef, owner ownerlaunch.Owner, record workerAttempt) ([]byte, error) {
+	if record.State != WorkerReady || record.Owner != owner || !record.Request.managed() {
+		return nil, ErrIdentity
+	}
+	stage, expectedRef, err := encodeWorkerStage(host, record.Request, workerLaunchStageVersion(ref.Member))
+	if err != nil || expectedRef != ref {
+		return nil, ErrIdentity
+	}
+	return stage, nil
+}
+
+func projectWorkerLaunch(directory string, host Observation, ref WorkerRequestRef, record workerAttempt,
+	config []byte,
+) WorkerLaunchProjection {
 	native := ownerlaunch.Request{
-		Executable: executable, WorkingDirectory: record.Request.WorkingDirectory,
-		Dotdir: filepath.Join(directory, "dotdir"), ConfigPath: configPath, AuthDirectory: authDirectory,
-		Name: record.Request.Name, SessionID: record.Request.SessionID,
+		Executable: record.Binding.Executable, WorkingDirectory: record.Request.WorkingDirectory,
+		Dotdir: filepath.Join(directory, "dotdir"), ConfigPath: configSnapshot(directory, ref.RequestID),
+		AuthDirectory: record.Binding.AuthDirectory,
+		Name:          record.Request.Name, SessionID: record.Request.SessionID,
 		ManagedNewV1: record.Request.ManagedNewV1, ConfigDigest: record.Request.ConfigDigest,
 		Cgroup: host.ControlGroup, ResumeCut: record.Request.ManagedResume.Cut,
 		AllowPrimarySelection: record.Request.AllowPrimarySelection, Fork: record.Request.Fork,
@@ -83,5 +147,5 @@ func ReadWorkerLaunch(instanceDirectory string, host Observation, ref WorkerRequ
 	}
 	return WorkerLaunchProjection{Request: record.Request, Native: native, Owner: record.Owner,
 		Predecessor:       ManagedResumePredecessor{Host: host, Worker: ref, EnvironmentDigest: record.Binding.EnvironmentDigest},
-		EnvironmentDigest: record.Binding.EnvironmentDigest, Config: config}, nil
+		EnvironmentDigest: record.Binding.EnvironmentDigest, Config: config}
 }

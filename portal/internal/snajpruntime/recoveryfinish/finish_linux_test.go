@@ -24,15 +24,38 @@ func TestFinishExactCohort(t *testing.T) {
 		t.Run(fmt.Sprint(size), func(t *testing.T) {
 			f := newFinishFixture(t, size)
 			f.requireHeld(t, "before finish verification", f.verify(t))
+			_, err := LoadTerminalBinding(t.Context(), f.dir, f.binding.Link, f.binding.ReceiptSHA256)
+			f.requireHeld(t, "load before terminal", err)
 			if err := f.publish(t); err != nil {
 				t.Fatal(err)
 			}
 			f.requireHeld(t, "verified only", f.verify(t))
 			terminal := f.approve(t)
 			f.requireHeld(t, "approval only", f.verify(t))
+			_, err = LoadTerminalBinding(t.Context(), f.dir, f.binding.Link, f.binding.ReceiptSHA256)
+			f.requireHeld(t, "load approval only", err)
 			f.write(t, "released.json", terminal)
+			binding, err := LoadTerminalBinding(t.Context(), f.dir, f.binding.Link, f.binding.ReceiptSHA256)
+			if err != nil || binding != f.binding {
+				t.Fatalf("load exact terminal binding: %v", err)
+			}
+			_, err = LoadTerminalBinding(t.Context(), f.dir, f.binding.Link, f.binding.HolderSHA256)
+			f.requireHeld(t, "crossed original receipt", err)
 			if err := f.verify(t); err != nil {
 				t.Fatalf("historical handback with separately checked current rights: %v", err)
+			}
+			checks := 0
+			boundaries, err := VerifyWithBoundaries(t.Context(), f.dir, f.binding, func(ctx context.Context) (Current, error) {
+				checks++
+				return f.readCurrent(ctx)
+			})
+			if err != nil || len(boundaries) != size || checks != 1 {
+				t.Fatalf("verified boundary projection: %d boundaries, %d current checks, %v", len(boundaries), checks, err)
+			}
+			for i, release := range f.checked.Releases {
+				if got, want := boundaries[i], (VerifiedBoundary{release.Worker, release.Owner, release.Target.Boundary}); got != want {
+					t.Fatalf("boundary at release position %d differs from sealed release", i)
+				}
 			}
 			f.requireHeld(t, "publish after handback", f.publish(t))
 			stale := f.binding
@@ -93,23 +116,73 @@ func TestFinishRechecksBeforePublication(t *testing.T) {
 }
 
 func TestFinishRejectsRechainedUnprovedVerification(t *testing.T) {
+	for _, tc := range []struct {
+		name   string
+		change func([]SeatRelease) []SeatRelease
+	}{
+		{"drop last", func(seats []SeatRelease) []SeatRelease { return seats[:len(seats)-1] }},
+		{"wrong boundary", func(seats []SeatRelease) []SeatRelease {
+			seats[0].Target.Boundary.End++
+			return seats
+		}},
+		{"crossed boundary", func(seats []SeatRelease) []SeatRelease {
+			seats[0].Target.Boundary = seats[1].Target.Boundary
+			seats[0].Released.Boundary = seats[1].Released.Boundary
+			return seats
+		}},
+		{"crossed final seat", func(seats []SeatRelease) []SeatRelease {
+			seats[len(seats)-1].Worker = seats[0].Worker
+			return seats
+		}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			f := newFinishFixture(t, 9)
+			if err := f.publish(t); err != nil {
+				t.Fatal(err)
+			}
+			name := f.verifiedName()
+			raw, err := os.ReadFile(filepath.Join(f.dir.Name(), name))
+			if err != nil {
+				t.Fatal(err)
+			}
+			var saved verification
+			if !decodeExact(raw, &saved) {
+				t.Fatal("invalid fixture verification")
+			}
+			saved.Releases = tc.change(saved.Releases)
+			f.write(t, name, saved)
+			f.write(t, "released.json", f.approve(t))
+			f.requireHeld(t, "unproved release under matching terminal chain", f.verify(t))
+			boundaries, err := VerifyWithBoundaries(t.Context(), f.dir, f.binding, f.readCurrent)
+			f.requireHeld(t, "unproved boundary under matching terminal chain", err)
+			if boundaries != nil {
+				t.Fatal("unproved chain exposed boundary data")
+			}
+		})
+	}
+}
+
+func TestFinishBoundaryProjectionRequiresUnchangedTerminal(t *testing.T) {
 	f := newFinishFixture(t, 9)
 	if err := f.publish(t); err != nil {
 		t.Fatal(err)
 	}
-	name := f.verifiedName()
-	raw, err := os.ReadFile(filepath.Join(f.dir.Name(), name))
-	if err != nil {
-		t.Fatal(err)
+	terminal := f.approve(t)
+	boundaries, err := VerifyWithBoundaries(t.Context(), f.dir, f.binding, f.readCurrent)
+	f.requireHeld(t, "no terminal release", err)
+	if boundaries != nil {
+		t.Fatal("approval alone exposed boundary data")
 	}
-	var saved verification
-	if !decodeExact(raw, &saved) {
-		t.Fatal("invalid fixture verification")
+	f.write(t, "released.json", terminal)
+	boundaries, err = VerifyWithBoundaries(t.Context(), f.dir, f.binding, func(ctx context.Context) (Current, error) {
+		terminal["approval_sha256"] = f.binding.ReservationSHA256
+		f.write(t, "released.json", terminal)
+		return f.readCurrent(ctx)
+	})
+	f.requireHeld(t, "terminal changed during admission", err)
+	if boundaries != nil {
+		t.Fatal("changed terminal exposed boundary data")
 	}
-	saved.Releases = saved.Releases[:8]
-	f.write(t, name, saved)
-	f.write(t, "released.json", f.approve(t))
-	f.requireHeld(t, "incomplete evidence under otherwise matching terminal chain", f.verify(t))
 }
 
 type finishFixture struct {

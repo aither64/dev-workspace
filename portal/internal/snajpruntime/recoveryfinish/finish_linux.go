@@ -77,6 +77,14 @@ type Checked struct {
 	Releases []SeatRelease
 }
 
+// VerifiedBoundary identifies a successor worker and owner at the exact
+// boundary recorded in its checked native release.
+type VerifiedBoundary struct {
+	Worker   supervisor.WorkerRequestRef
+	Owner    ownerlaunch.Owner
+	Boundary sessionview.DirectWatermark
+}
+
 type verification struct {
 	Schema             int           `json:"schema"`
 	Operation          string        `json:"operation"`
@@ -152,67 +160,65 @@ func Publish(ctx context.Context, custodyDir *os.File, expected Binding, check f
 // completed invocation, current owner and applicable rights, without invoking
 // public recovery admission recursively. Call again at any later use boundary.
 func Verify(ctx context.Context, custodyDir *os.File, expected Binding, check func(context.Context) (Current, error)) error {
+	_, err := verifyReleases(ctx, custodyDir, expected, check)
+	return err
+}
+
+// VerifyWithBoundaries performs the same terminal verification as Verify.
+// It returns the checked boundaries in original Startup roster order, then
+// the lead. Match both Worker and Owner at use under the caller's admission.
+func VerifyWithBoundaries(ctx context.Context, custodyDir *os.File, expected Binding,
+	check func(context.Context) (Current, error),
+) ([]VerifiedBoundary, error) {
+	releases, err := verifyReleases(ctx, custodyDir, expected, check)
+	if err != nil {
+		return nil, err
+	}
+	boundaries := make([]VerifiedBoundary, len(releases))
+	for i, release := range releases {
+		boundaries[i] = VerifiedBoundary{Worker: release.Worker, Owner: release.Owner, Boundary: release.Target.Boundary}
+	}
+	return boundaries, nil
+}
+
+func verifyReleases(ctx context.Context, custodyDir *os.File, expected Binding,
+	check func(context.Context) (Current, error),
+) ([]SeatRelease, error) {
 	if check == nil || ctx.Err() != nil {
-		return sessionlaunch.ErrHeld
+		return nil, sessionlaunch.ErrHeld
 	}
 	d, err := openDirectory(custodyDir, expected)
 	if err != nil {
-		return err
+		return nil, err
 	}
 	defer d.close()
-	name := finishName(expected.BorrowGeneration)
 	terminal, err := readFile(d.root, "released.json", "")
 	if err != nil {
-		return err
+		return nil, err
 	}
-	var finished release
-	if !decodeSorted(terminal, &finished) || !digest(finished.ApprovalSHA256) {
-		return sessionlaunch.ErrHeld
-	}
-	approved, err := readFile(d.root, name+".approved.json", finished.ApprovalSHA256)
+	chain, proof, err := d.terminalVerification(expected, terminal)
 	if err != nil {
-		return err
-	}
-	var accepted approval
-	if !decodeSorted(approved, &accepted) || accepted != finished.approval || accepted.Schema != 1 ||
-		accepted.Disposition != "finish" || accepted.BorrowGeneration != expected.BorrowGeneration ||
-		accepted.ReservationSHA256 != expected.ReservationSHA256 || accepted.HolderSHA256 != expected.HolderSHA256 ||
-		accepted.StoppedSHA256 != expected.Link.StoppedSHA256 || !digest(accepted.VerificationSHA256) {
-		return sessionlaunch.ErrHeld
-	}
-	verified, err := readFile(d.attempt, name+".verified.json", accepted.VerificationSHA256)
-	if err != nil {
-		return err
-	}
-	var proof verification
-	if !decodeExact(verified, &proof) {
-		return sessionlaunch.ErrHeld
+		return nil, err
 	}
 	current, err := check(ctx)
 	if err != nil || ctx.Err() != nil {
-		return sessionlaunch.ErrHeld
+		return nil, sessionlaunch.ErrHeld
 	}
 	want, err := d.project(expected, current, proof.Room, proof.Releases)
 	if err != nil {
-		return err
+		return nil, err
 	}
 	raw, err := encode(want)
-	if err != nil || !bytes.Equal(verified, raw) {
-		return sessionlaunch.ErrHeld
+	if err != nil || !bytes.Equal(chain.verified, raw) {
+		return nil, sessionlaunch.ErrHeld
 	}
-	for _, pin := range []struct {
-		fd           int
-		name, digest string
-	}{
-		{d.root, "released.json", hash(terminal)},
-		{d.root, name + ".approved.json", finished.ApprovalSHA256},
-		{d.attempt, name + ".verified.json", accepted.VerificationSHA256},
-	} {
-		if _, err := readFile(pin.fd, pin.name, pin.digest); err != nil {
-			return err
-		}
+	if err := d.recheckTerminal(chain); err != nil {
+		return nil, err
 	}
-	return errors.Join(ctx.Err(), d.recheck())
+	if err := errors.Join(ctx.Err(), d.recheck()); err != nil {
+		return nil, err
+	}
+	return proof.Releases, nil
 }
 
 func finishName(generation uint64) string { return "finish." + strconv.FormatUint(generation, 10) }

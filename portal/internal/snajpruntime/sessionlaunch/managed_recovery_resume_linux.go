@@ -40,11 +40,15 @@ type ManagedRecoveryResumeSource struct {
 	SourceApp, TargetApp    string
 }
 
+// ValidRecoveryMemberCount accepts the two Full presets in this operation.
+// The independently frozen ordered binding still selects the exact members.
+func ValidRecoveryMemberCount(members int) bool { return members == 7 || members == 8 }
+
 func (s ManagedRecoveryResumeSource) valid(link ManagedRecoveryResumeLink) bool {
 	host := s.Cut.Lead.Worker.Host
 	return hex32.MatchString(s.Operation) && hex64.MatchString(s.TargetSHA256) &&
 		link.OperationID == RecoveryOperationID(s.Operation, s.TargetSHA256) &&
-		s.StoppedSHA256 == link.StoppedSHA256 && len(s.Cut.Members) == 8 && s.Cut.Lead.Worker.Valid() &&
+		s.StoppedSHA256 == link.StoppedSHA256 && ValidRecoveryMemberCount(len(s.Cut.Members)) && s.Cut.Lead.Worker.Valid() &&
 		absolute(s.SourceApp) && absolute(s.TargetApp) && s.SourceApp != s.TargetApp &&
 		host.Descriptor.AppStorePath == s.SourceApp &&
 		host.Descriptor.InstanceID == s.Predecessor.InstanceID &&
@@ -63,6 +67,7 @@ func (s managedResumeSource) matchesRecoveryRequest(request ManagedResumeSpec) b
 		return request.Recovery == nil
 	}
 	return request.Recovery != nil && request.Spec.Descriptor.AppStorePath == s.recovery.TargetApp &&
+		request.memberCount() == len(s.recovery.Cut.Members) &&
 		request.Spec.Worker.ManagedResume.RecoveryOperation == s.recovery.Operation
 }
 
@@ -98,6 +103,9 @@ func (c *Controller) ResumeManagedRecovery(ctx context.Context, predecessor Lead
 ) (LeadCustody, error) {
 	if request.Recovery == nil || request.Archive != nil || request.Cold != nil {
 		return LeadCustody{}, ErrConflict
+	}
+	if c.BindRecoveryObservation == nil {
+		return LeadCustody{}, ErrHeld
 	}
 	return c.beginManagedResume(ctx, predecessor, request, releaseStopped)
 }

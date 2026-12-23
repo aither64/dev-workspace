@@ -28,6 +28,111 @@ type snajpagentRecoverySource struct {
 // original lead and roster cut proof, never a derived replacement receipt.
 type snajpagentRecoverySourceProof func(context.Context, snajpagentStoppedRecovery, snajpagentRecoveryProofs) (sessionlaunch.ManagedResumeCutProof, error)
 
+// SnajpagentReleasedRecoveryCheck verifies the completed handback chain and its
+// exact original and successor while the caller retains ordinary admission.
+type SnajpagentReleasedRecoveryCheck func(context.Context, SnajpagentReceiptScope, string,
+	sessionlaunch.ManagedRecoveryResumeSource, sessionlaunch.ManagedResumeRecord) error
+
+type SnajpagentRecoveryPackages struct {
+	OriginalApp, CurrentApp string
+	Recovery                []sessionlaunch.RecoveryLaunchPackages
+}
+
+// ReadSnajpagentRecoveryPackages is a retained-command package selector. The
+// caller keeps ordinary admission through use and supplies current custody or
+// the same independently admitted terminal archive used to select custody.
+func ReadSnajpagentRecoveryPackages(ctx context.Context, scope SnajpagentReceiptScope, current sessionlaunch.LeadCustody,
+	archive *SnajpagentArchiveRecord, admit SnajpagentReceiptAdmit, verify SnajpagentReleasedRecoveryCheck,
+) (SnajpagentRecoveryPackages, error) {
+	var zero SnajpagentRecoveryPackages
+	retained, err := openAdmittedSnajpagentReceipt(ctx, scope, admit)
+	if err != nil {
+		return zero, err
+	}
+	defer retained.directory.Close()
+	if current.Binding.CreationReceiptID != retained.facts.Creation.ReceiptID ||
+		current.Binding.SessionIncarnation != retained.facts.Creation.Session.Incarnation {
+		return zero, sessionlaunch.ErrHeld
+	}
+	check := func(ctx context.Context) error {
+		return recheckSnajpagentReceiptAdmission(ctx, scope, admit, retained.admission)
+	}
+	controller := snajpagentContinuityController(scope)
+	bindSnajpagentReleasedRecovery(&controller, scope, retained.facts.ReceiptSHA256, check, verify)
+	var terminal *sessionlaunch.ManagedResumeArchive
+	if archive != nil {
+		if archive.Sample.ReceiptID != retained.facts.Creation.ReceiptID || archive.Sample.ReceiptSHA256 != retained.facts.ReceiptSHA256 {
+			return zero, sessionlaunch.ErrHeld
+		}
+		value := archive.resumeArchive()
+		terminal = &value
+	}
+	original, recovery, err := controller.ReadRecoveryLaunchPackages(ctx, current, terminal)
+	if err != nil || check(ctx) != nil {
+		return zero, sessionlaunch.ErrHeld
+	}
+	return SnajpagentRecoveryPackages{OriginalApp: original, CurrentApp: current.Spec.Descriptor.AppStorePath, Recovery: recovery}, nil
+}
+
+func bindSnajpagentReleasedRecovery(controller *sessionlaunch.Controller, scope SnajpagentReceiptScope,
+	receiptSHA256 string, admit func(context.Context) error, verify SnajpagentReleasedRecoveryCheck,
+) {
+	if verify == nil || admit == nil {
+		return
+	}
+	read := func(ctx context.Context, link sessionlaunch.ManagedRecoveryResumeLink) (snajpagentRecoverySource, error) {
+		if !messageDigestPattern.MatchString(receiptSHA256) || admit(ctx) != nil {
+			return snajpagentRecoverySource{}, sessionlaunch.ErrHeld
+		}
+		record, err := readSnajpagentLinkedRecoverySource(ctx, scope, link)
+		if err != nil || record.ReceiptSHA256 != receiptSHA256 {
+			return snajpagentRecoverySource{}, sessionlaunch.ErrHeld
+		}
+		return record, ctx.Err()
+	}
+	controller.ResumeRecovery = func(ctx context.Context, link sessionlaunch.ManagedRecoveryResumeLink) (sessionlaunch.ManagedRecoveryResumeSource, error) {
+		record, err := read(ctx, link)
+		return record.Source, err
+	}
+	controller.VerifyRecovery = func(ctx context.Context, source sessionlaunch.ManagedRecoveryResumeSource, resume sessionlaunch.ManagedResumeRecord) error {
+		if resume.Request.Recovery == nil || resume.Phase != sessionlaunch.Ready || !resume.Complete() ||
+			!sessionlaunch.ValidRecoveryMemberCount(len(source.Cut.Members)) ||
+			len(resume.Members) != len(source.Cut.Members) || admit(ctx) != nil {
+			return sessionlaunch.ErrHeld
+		}
+		if err := verify(ctx, scope, receiptSHA256, source, resume); err != nil {
+			return err
+		}
+		return admit(ctx)
+	}
+}
+
+func openSnajpagentReleasedRecovery(ctx context.Context, scope SnajpagentReceiptScope, lead sessionlaunch.LeadCustody,
+	admit func(context.Context) error, verify SnajpagentReleasedRecoveryCheck,
+) (snajpagentRecoverySource, *sessionlaunch.ManagedResumeRecord, error) {
+	var zero snajpagentRecoverySource
+	if lead.Spec.Worker.ManagedResume.RecoveryOperation == "" || admit == nil || verify == nil || admit(ctx) != nil {
+		return zero, nil, sessionlaunch.ErrHeld
+	}
+	receipt, raw, err := readSnajpagentLifecycleReceipt(scope)
+	if err != nil || len(raw) == 0 || receipt.ReceiptID != lead.Binding.CreationReceiptID ||
+		retainedSnajpagentCreationRef(receipt).Session.Incarnation != lead.Binding.SessionIncarnation {
+		return zero, nil, sessionlaunch.ErrHeld
+	}
+	digest := planDigest(string(raw))
+	controller := snajpagentContinuityController(scope)
+	bindSnajpagentReleasedRecovery(&controller, scope, digest, admit, verify)
+	completed, err := controller.CompletedResume(ctx, lead)
+	if err != nil || completed == nil || completed.Request.Recovery == nil {
+		return zero, nil, sessionlaunch.ErrHeld
+	}
+	linked, err := readSnajpagentLinkedRecoverySource(ctx, scope, *completed.Request.Recovery)
+	if err != nil || linked.ReceiptSHA256 != digest || admit(ctx) != nil {
+		return zero, nil, sessionlaunch.ErrHeld
+	}
+	return linked, completed, ctx.Err()
+}
+
 func (r snajpagentRecoverySource) matches(scope SnajpagentReceiptScope, link sessionlaunch.ManagedRecoveryResumeLink) bool {
 	s := r.Source
 	d := s.Cut.Lead.Worker.Host.Descriptor
@@ -37,7 +142,8 @@ func (r snajpagentRecoverySource) matches(scope SnajpagentReceiptScope, link ses
 		s.StoppedSHA256 == link.StoppedSHA256 && s.SourceApp == d.AppStorePath && s.SourceApp != s.TargetApp &&
 		snajpagentAppStorePath.MatchString(s.SourceApp) && snajpagentAppStorePath.MatchString(s.TargetApp) &&
 		s.Predecessor.BootID == s.Cut.Lead.Journal.Owner.BootID &&
-		len(s.Cut.Members) == 8 && sessionlaunch.RecoveryOperationID(s.Operation, s.TargetSHA256) == link.OperationID
+		sessionlaunch.ValidRecoveryMemberCount(len(s.Cut.Members)) &&
+		sessionlaunch.RecoveryOperationID(s.Operation, s.TargetSHA256) == link.OperationID
 }
 
 func (r snajpagentRecoverySource) matchesStopped(record snajpagentStoppedRecovery) bool {
@@ -106,6 +212,18 @@ func publishSnajpagentRecoverySource(ctx context.Context, scope SnajpagentReceip
 func readSnajpagentRecoverySource(ctx context.Context, scope SnajpagentReceiptScope, operation *os.File,
 	want snajpagentRecoverySelection, link sessionlaunch.ManagedRecoveryResumeLink, prove snajpagentRecoverySourceProof,
 ) (snajpagentRecoverySource, error) {
+	source, err := readSnajpagentLinkedRecoverySource(ctx, scope, link)
+	if err != nil || compareSnajpagentRecoverySource(ctx, operation, want, link, source, prove) != nil {
+		return snajpagentRecoverySource{}, sessionlaunch.ErrHeld
+	}
+	return source, ctx.Err()
+}
+
+// Reopening canonical bytes establishes their identity, not current
+// authority. The held and released callers verify different boundaries.
+func readSnajpagentLinkedRecoverySource(ctx context.Context, scope SnajpagentReceiptScope,
+	link sessionlaunch.ManagedRecoveryResumeLink,
+) (snajpagentRecoverySource, error) {
 	var zero snajpagentRecoverySource
 	if !scope.valid() || !link.Valid() {
 		return zero, sessionlaunch.ErrHeld
@@ -122,8 +240,7 @@ func readSnajpagentRecoverySource(ctx context.Context, scope SnajpagentReceiptSc
 		return zero, sessionlaunch.ErrHeld
 	}
 	canonical, err := json.Marshal(source)
-	if err != nil || !bytes.Equal(raw, append(canonical, '\n')) ||
-		compareSnajpagentRecoverySource(ctx, operation, want, link, source, prove) != nil {
+	if err != nil || !bytes.Equal(raw, append(canonical, '\n')) {
 		return zero, sessionlaunch.ErrHeld
 	}
 	return source, ctx.Err()
@@ -134,7 +251,7 @@ func readSnajpagentRecoverySource(ctx context.Context, scope SnajpagentReceiptSc
 func pinSnajpagentRecoveryWriters(ctx context.Context, cut sessionlaunch.ManagedResumeCutProof, install bool,
 	check func(context.Context, ownerlaunch.StoppedJournalSnapshot) error,
 ) ([]*ownerlaunch.StoppedJournalPin, error) {
-	if len(cut.Members) != 8 || check == nil {
+	if !sessionlaunch.ValidRecoveryMemberCount(len(cut.Members)) || check == nil {
 		return nil, sessionlaunch.ErrHeld
 	}
 	writers := append([]sessionlaunch.SealedResumeWriter{cut.Lead}, cut.Members...)

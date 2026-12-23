@@ -53,6 +53,19 @@ func TestSnajpagentInventoryPairedWriterRelease(t *testing.T) {
 	if got := ReadSnajpagentInventory(t.Context(), scope, allowInventory); got.Disposition != "absent" {
 		t.Fatalf("release included an unrelated writer: %v", got)
 	}
+	scope.ReleaseApp = record.Managed.Package
+	scope.ReleaseRecoveryApp = "/nix/store/" + strings.Repeat("a", 32) + "-recovery-companion"
+	if got := ReadSnajpagentInventory(t.Context(), scope, allowInventory); got.Disposition != "unknown" {
+		t.Fatalf("recovery release admitted without terminal verifier: %v", got)
+	}
+	scope.CheckReleasedRecovery = func(context.Context, SnajpagentReceiptScope, string,
+		sessionlaunch.ManagedRecoveryResumeSource, sessionlaunch.ManagedResumeRecord) error {
+		t.Fatal("an accepted reservation must not be interpreted as a terminal recovery")
+		return sessionlaunch.ErrHeld
+	}
+	if got := ReadSnajpagentInventory(t.Context(), scope, allowInventory); got.Disposition != "retained" {
+		t.Fatalf("companion selection hid the original accepted reservation: %v", got)
+	}
 }
 
 func TestSnajpagentInventoryPortalTransitActivity(t *testing.T) {

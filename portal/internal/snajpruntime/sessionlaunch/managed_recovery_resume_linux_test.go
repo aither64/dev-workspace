@@ -54,7 +54,7 @@ func TestManagedRecoveryResumeShapeRequiresExactSeparateFullArm(t *testing.T) {
 	if record.sizeLimit() != ContinuationReadLimit {
 		t.Fatal("fixed Full recovery did not reserve the linked capacity")
 	}
-	for _, mode := range []string{"mixed Cold", "ordinary arm", "same package", "missing ninth seat", "crossed ninth operation"} {
+	for _, mode := range []string{"mixed Cold", "ordinary arm", "same package", "unsupported size", "crossed ninth operation"} {
 		t.Run(mode, func(t *testing.T) {
 			bad, cohort := request, *request.Cohort
 			cohort.Members = slices.Clone(cohort.Members)
@@ -66,8 +66,8 @@ func TestManagedRecoveryResumeShapeRequiresExactSeparateFullArm(t *testing.T) {
 				bad.Recovery = nil
 			case "same package":
 				bad.Spec.Descriptor.AppStorePath = original.Descriptor.AppStorePath
-			case "missing ninth seat":
-				bad.Cohort.Members = bad.Cohort.Members[:7]
+			case "unsupported size":
+				bad.Cohort.Members = bad.Cohort.Members[:6]
 			case "crossed ninth operation":
 				bad.Cohort.Members[7].Request.ManagedResume.RecoveryOperation = strings.Repeat("d", 32)
 			}
@@ -85,8 +85,16 @@ func TestManagedRecoveryResumeShapeRequiresExactSeparateFullArm(t *testing.T) {
 }
 
 func TestManagedRecoveryRequestBindsNineStoppedSourceExecutables(t *testing.T) {
+	for _, count := range []int{8, 9} {
+		t.Run(fmt.Sprint(count), func(t *testing.T) { checkManagedRecoveryRequestStoppedExecutables(t, count) })
+	}
+}
+
+func checkManagedRecoveryRequestStoppedExecutables(t *testing.T, count int) {
+	t.Helper()
 	_, original, peer, request := managedRecoveryRequestFixture(t)
-	binding := session.BackendBinding{Revision: 19, State: "ready", Conversations: []session.BackendConversation{{
+	request.Cohort.Members = request.Cohort.Members[:count-1]
+	binding := session.BackendBinding{Revision: uint64(3 + 2*(count-1)), State: "ready", Conversations: []session.BackendConversation{{
 		Address: "lead", Incarnation: original.LeadIncarnation, State: "ready", NativeID: peer.owner.SessionID,
 	}}}
 	addresses := []string{"lead", "architect0", "implementer0", "implementer1", "implementer2", "implementer3",
@@ -105,7 +113,7 @@ func TestManagedRecoveryRequestBindsNineStoppedSourceExecutables(t *testing.T) {
 	}
 	anchor := sessionview.StartupAnchor{Sequence: 1, End: 100, SHA256: strings.Repeat("5", 64), ContextSHA256: contextSHA}
 	seal := ManagedResumeCutProof{BindingRevision: binding.Revision, OriginSequence: 2, OriginOperation: original.InitialOperationID}
-	for i, address := range addresses[1:] {
+	for i, address := range addresses[1:count] {
 		old := supervisor.WorkerRequest{
 			ID: fmt.Sprintf("22222222-2222-4222-8222-%012d", i+20), Action: supervisor.WorkerStart,
 			Member: address, Name: "fixture/" + address, WorkingDirectory: original.Worker.WorkingDirectory,
@@ -152,7 +160,7 @@ func TestManagedRecoveryRequestBindsNineStoppedSourceExecutables(t *testing.T) {
 		t.Fatalf("fixture does not bind the exact predecessor and its nine seats: %v", err)
 	}
 	source := managedResumeSource{cut: &seal, recovery: &ManagedRecoveryResumeSource{
-		Operation: lead.RecoveryOperation, SourceApp: original.Descriptor.AppStorePath, TargetApp: request.Spec.Descriptor.AppStorePath,
+		Operation: lead.RecoveryOperation, SourceApp: original.Descriptor.AppStorePath, TargetApp: request.Spec.Descriptor.AppStorePath, Cut: seal,
 	}}
 	if err := checkResumeRequest(request, original, predecessor, source); err != nil {
 		t.Fatalf("rejected the exact predecessor executable in the stopped nine-seat proof: %v", err)
@@ -167,6 +175,20 @@ func TestManagedRecoveryRequestBindsNineStoppedSourceExecutables(t *testing.T) {
 			t.Errorf("accepted target executable for stopped %s: %v", writer.Worker.Worker.Member, err)
 		}
 		writer.Journal.Executable = oldExecutable
+	}
+	for _, mode := range []string{"dropped last", "reordered"} {
+		bad := *request.Cohort
+		bad.Members = slices.Clone(bad.Members)
+		if mode == "dropped last" {
+			bad.Members = bad.Members[:len(bad.Members)-1]
+		} else {
+			bad.Members[0], bad.Members[1] = bad.Members[1], bad.Members[0]
+		}
+		crossed := request
+		crossed.Cohort = &bad
+		if err := checkResumeRequest(crossed, original, predecessor, source); !errors.Is(err, ErrConflict) {
+			t.Errorf("accepted %s against the frozen roster: %v", mode, err)
+		}
 	}
 }
 

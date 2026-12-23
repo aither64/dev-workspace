@@ -60,16 +60,34 @@ func readWorkerAttempt(directory string, binding workerBinding, member string) (
 	if err != nil {
 		return workerAttempt{}, err
 	}
+	record, err := decodeWorkerAttempt(content)
+	if err != nil {
+		return workerAttempt{}, err
+	}
+	if err := record.validateBinding(binding, member); err != nil {
+		return workerAttempt{}, err
+	}
+	return record, nil
+}
+
+func decodeWorkerAttempt(content []byte) (workerAttempt, error) {
 	var record workerAttempt
-	if err := json.Unmarshal(content, &record); err != nil {
+	if len(content) > workerRecordLimit || json.Unmarshal(content, &record) != nil {
 		return workerAttempt{}, fmt.Errorf("%w: malformed worker record", ErrWorkerHeld)
 	}
 	// The writer always emits canonical JSON. Requiring those exact bytes also
 	// rejects unknown and duplicate keys, aliases, and null scalar fields.
 	encoded, err := encodeWorkerAttempt(record)
-	if err != nil || !bytes.Equal(content, encoded) || record.Schema != 1 || record.Binding != binding ||
-		record.Request.Member != member || record.Request.validate(binding.Descriptor.Workspace) != nil {
+	if err != nil || !bytes.Equal(content, encoded) {
 		return workerAttempt{}, fmt.Errorf("%w: worker record does not match the admitted invocation", ErrWorkerHeld)
+	}
+	return record, nil
+}
+
+func (record workerAttempt) validateBinding(binding workerBinding, member string) error {
+	if record.Schema != 1 || record.Binding != binding ||
+		record.Request.Member != member || record.Request.validate(binding.Descriptor.Workspace) != nil {
+		return fmt.Errorf("%w: worker record does not match the admitted invocation", ErrWorkerHeld)
 	}
 	previousBoot := binding.BootID
 	if !record.Request.ManagedResume.IsZero() {
@@ -79,25 +97,25 @@ func readWorkerAttempt(directory string, binding workerBinding, member string) (
 		record.Request.Action == WorkerResume && (!completeWorkerOwner(record.PreviousOwner, previousBoot) ||
 			record.PreviousOwner.SessionID != record.Request.SessionID ||
 			!record.Request.ManagedResume.IsZero() && record.PreviousOwner != record.Request.ManagedResume.Owner) {
-		return workerAttempt{}, fmt.Errorf("%w: worker record does not match the retained predecessor", ErrWorkerHeld)
+		return fmt.Errorf("%w: worker record does not match the retained predecessor", ErrWorkerHeld)
 	}
 	if record.Request.managed() && binding.AuthDirectory == "" {
-		return workerAttempt{}, fmt.Errorf("%w: managed New attempt lacks workspace auth custody", ErrWorkerHeld)
+		return fmt.Errorf("%w: managed New attempt lacks workspace auth custody", ErrWorkerHeld)
 	}
 	switch record.State {
 	case WorkerPending:
 		if record.Owner != (ownerlaunch.Owner{}) {
-			return workerAttempt{}, fmt.Errorf("%w: pending record contains a launch outcome", ErrWorkerHeld)
+			return fmt.Errorf("%w: pending record contains a launch outcome", ErrWorkerHeld)
 		}
 	case WorkerUnknown, WorkerRefused:
 	case WorkerReady:
 		if !record.completeOwner() {
-			return workerAttempt{}, fmt.Errorf("%w: ready record lacks exact native owner identity", ErrWorkerHeld)
+			return fmt.Errorf("%w: ready record lacks exact native owner identity", ErrWorkerHeld)
 		}
 	default:
-		return workerAttempt{}, fmt.Errorf("%w: unrecognized worker state", ErrWorkerHeld)
+		return fmt.Errorf("%w: unrecognized worker state", ErrWorkerHeld)
 	}
-	return record, nil
+	return nil
 }
 
 func encodeWorkerAttempt(record workerAttempt) ([]byte, error) {
@@ -139,10 +157,17 @@ func readWorkerConfig(path, digest string) ([]byte, error) {
 	if err != nil {
 		return nil, err
 	}
-	if sumHex(data) != digest {
-		return nil, fmt.Errorf("%w: worker config digest differs", ErrWorkerConflict)
+	if err := validateWorkerConfig(data, digest); err != nil {
+		return nil, err
 	}
 	return data, nil
+}
+
+func validateWorkerConfig(data []byte, digest string) error {
+	if len(data) > workerConfigLimit || sumHex(data) != digest {
+		return fmt.Errorf("%w: worker config digest differs", ErrWorkerConflict)
+	}
+	return nil
 }
 
 func readPrivateWorkerFile(path string, limit int64) ([]byte, error) {
