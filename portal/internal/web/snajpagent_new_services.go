@@ -165,6 +165,8 @@ type SnajpagentNewServices struct {
 	// OpenRecoveryHistory supplies checked, released successor custody. The
 	// paired relay holds admitted recovery when the producer cannot reprove it.
 	OpenRecoveryHistory SnajpagentRecoveryHistoryOpen
+	// CheckRecoveredDurableSend admits only the measured lasting writer and its interval reader.
+	CheckRecoveredDurableSend func(ctx context.Context, app, reader string) error
 	// Plan approval has separate grants for the original lead and a fresh
 	// destination. Both callers also require the paired operator and read grants.
 	CheckPlanSame     func(context.Context) error

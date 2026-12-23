@@ -311,6 +311,8 @@ type hostProfileIdentity struct {
 }
 
 type pageData struct {
+	ProtectedRecoveredDeliveryKey string
+
 	CodexMessageDiscovery        bool
 	TeamView                     *teamManagementView
 	ForkAvailable                bool

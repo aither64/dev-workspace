@@ -66,6 +66,16 @@ func (p snajpagentCommandRecovery) checkPackage(ctx context.Context, app string)
 	return ctx.Err()
 }
 
+// Only the installed lasting viewer binds this predicate. Each call checks
+// the current package with the same authority and the selected passive reader.
+func (p snajpagentCommandRecovery) checkDurableSend(ctx context.Context, app, reader string) error {
+	s := p.selection
+	if s == nil || app == "" || app != s.recoveryPackage || reader == "" || reader != s.recoveryReader {
+		return errPortalServingSelection
+	}
+	return p.checkPackage(ctx, app)
+}
+
 func (p snajpagentCommandRecovery) checkPackages(ctx context.Context, selected portalweb.SnajpagentRecoveryPackages) error {
 	// Each historical arm already passed verify, including both roots.
 	if err := p.checkPackage(ctx, selected.OriginalApp); err != nil {

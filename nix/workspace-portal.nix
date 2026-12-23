@@ -1041,7 +1041,8 @@ buildGoModule ({
     "-X main.portalServingRecoveryWriterSHA256=${recoverySelection.writerSHA256}"
     "-X main.portalServingRecoveryIntervalReader=${recoverySelection.passiveReader.package}/bin/snajpagent"
     "-X main.portalServingRecoveryIntervalReaderSHA256=${recoverySelection.passiveReader.sha256}"
-  ];
+  ] ++ lib.optional (combinedRecoveryViewer && recoverySelection.writer.sourceRevision == lastingRecoveryWriterRevision)
+    "-X main.portalServingRecoveryDurableSend=1";
   nativeBuildInputs = [ makeWrapper ];
 
   postInstall = ''

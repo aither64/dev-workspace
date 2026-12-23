@@ -5,7 +5,7 @@
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
   <meta name="style-nonce" content="{{.StyleNonce}}">
-  {{if .ProtectedContinuity}}<meta name="protected-conversation-binding" content="{{.ProtectedContinuity}}" data-scope="{{.ConversationScope}}"{{if .ProtectedOriginalPrevious}} data-original-previous-primary{{end}}{{if .ProtectedSendLookupRenewal}} data-send-lookup-renewal{{end}}{{if .ProtectedDurableDelivery}} data-durable-delivery="2"{{end}}{{if .ProtectedDeliverySelection}} data-delivery-selection="{{.ProtectedDeliverySelection}}"{{end}}{{if .ProtectedReadSteps}} data-protected-read-steps="1"{{end}}{{if .ProtectedRecoveryInterval}} data-protected-history-projection="interval-v1"{{end}}>{{end}}
+  {{if .ProtectedContinuity}}<meta name="protected-conversation-binding" content="{{.ProtectedContinuity}}" data-scope="{{.ConversationScope}}"{{if .ProtectedOriginalPrevious}} data-original-previous-primary{{end}}{{if .ProtectedSendLookupRenewal}} data-send-lookup-renewal{{end}}{{if .ProtectedDurableDelivery}} data-durable-delivery="2"{{end}}{{if .ProtectedRecoveredDeliveryKey}} data-recovered-delivery-key="{{.ProtectedRecoveredDeliveryKey}}"{{end}}{{if .ProtectedDeliverySelection}} data-delivery-selection="{{.ProtectedDeliverySelection}}"{{end}}{{if .ProtectedReadSteps}} data-protected-read-steps="1"{{end}}{{if .ProtectedRecoveryInterval}} data-protected-history-projection="interval-v1"{{end}}>{{end}}
   <title>{{.Session.Slug}} · Workspace</title>
   {{if or .ProtectedLead .HasConversation}}<link rel="modulepreload" href="/codex/assets/conversation.js?v=55">{{end}}
   {{if and .HasConversation (eq .SessionBackend "codex") (not .ProtectedLead) (not .LifecycleOnly)}}
@@ -80,7 +80,7 @@
           <div id="transcript" class="transcript"><div id="transcript-entries" role="log" aria-label="Conversation"><p class="empty">Loading conversation…</p></div></div>
         </div>
         {{template "session-composer-context" .}}
-        {{if or .ProtectedStop .ProtectedDirectKey}}{{template "session-composer" .}}{{end}}
+        {{if or .ProtectedStop .ProtectedDirectKey .ProtectedRecoveredDeliveryKey}}{{template "session-composer" .}}{{end}}
       </section>
       {{if .ProtectedTeam}}
       <section id="team" class="tab-panel" role="tabpanel" aria-labelledby="session-tab-team" data-protected-team="{{.TeamOperatorScope}}" data-protected-roster="{{.TeamManagement.RosterRevision}}"{{if and .TeamIRCAutomatic .TeamIRCGeneration}} data-team-irc="{{.TeamIRCGeneration}}" data-team-irc-automatic{{end}}{{if .TeamIRCClosing}} data-team-irc-closing{{end}}{{with .RoomLanding}} data-room-continuity="{{.Continuity}}" data-room-epoch="{{.Epoch}}" data-room-generation="{{.Generation}}"{{if .PreviousGeneration}} data-room-previous-generation="{{.PreviousGeneration}}"{{end}} data-room-phase="{{.Phase}}"{{end}}>
@@ -318,7 +318,7 @@
   {{template "session-goal-dialog" .}}
   {{if .ProtectedLead}}{{template "session-fork-dialog" .}}{{end}}
   {{if or (not .ProtectedLead) .ProtectedLifecycle}}{{template "session-lifecycle-dialogs" .}}{{end}}
-  <script src="/static/app.js?v=1742" defer></script>
+  <script src="/static/app.js?v=1744" defer></script>
   {{if not .ProtectedLead}}
   <script src="/static/session-attention-store.js?v=4" defer></script>
   <script src="/static/browser-notifications.js?v=6" defer></script>
@@ -435,7 +435,7 @@
 {{define "session-composer-context"}}
         <div class="composer-context">
           {{if and (not .ProtectedLead) .ConversationReady (not .PendingLifecycle)}}<div id="message-receipts" class="message-receipts" hidden></div>{{end}}
-          {{if or .ProtectedSend .ProtectedMemberSend .ProtectedComposer (and (not .ProtectedLead) .ConversationReady (not .PendingLifecycle))}}
+          {{if or .ProtectedSend .ProtectedMemberSend .ProtectedComposer .ProtectedRecoveredDeliveryKey (and (not .ProtectedLead) .ConversationReady (not .PendingLifecycle))}}
             {{template "session-queue-panel" .}}
             {{if or .ProtectedComposer .ConversationInteractive}}{{template "session-queue-status" .}}{{end}}
           {{end}}
@@ -447,9 +447,9 @@
 
 {{define "session-composer"}}
         {{if not .ProtectedLead}}<p id="message-input-status" class="notice warning" role="status" hidden></p>{{end}}
-        {{if or (not .ProtectedLead) .ProtectedDirectKey .ProtectedMemberSend}}<p id="message-submission-status" class="notice warning" role="status" hidden{{if .ProtectedLead}} data-protected-lead-only{{end}}></p>{{end}}
+        {{if or (not .ProtectedLead) .ProtectedDirectKey .ProtectedMemberSend .ProtectedRecoveredDeliveryKey}}<p id="message-submission-status" class="notice warning" role="status" hidden{{if .ProtectedLead}} data-protected-lead-only{{end}}></p>{{end}}
         {{if or (not .ProtectedLead) .ProtectedStop}}<p id="message-stop-status" class="notice warning" role="status" hidden{{if .ProtectedLead}} data-protected-lead-only{{end}}></p>{{end}}
-        {{if or (not .ProtectedLead) .ProtectedSend .ProtectedMemberSend}}
+        {{if or (not .ProtectedLead) .ProtectedSend .ProtectedMemberSend .ProtectedRecoveredDeliveryKey}}
           {{template "session-message-form" .}}
         {{else}}
           {{if .ProtectedDirectKey}}{{template "session-check-delivery" .}}{{end}}

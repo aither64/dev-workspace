@@ -29,6 +29,7 @@ type snajpagentDurableDirect struct {
 	admit         func(context.Context) error
 	selection     func(context.Context, snajpagentFrontierSelection) error
 	lookupRenewal bool
+	recoveredSend *snajpagentRecoveredSend
 	commit        func(context.Context, *inputdelivery.ManagedAttempt, inputdelivery.ManagedAttempt) error
 	onUnwritten   func(inputdelivery.ManagedAttempt, func(context.Context) error) error
 }
@@ -43,7 +44,8 @@ func (s *Server) executeSnajpagentDurableDirect(ctx context.Context, lead *snajp
 	scope, custody := lead.audience.receipt, lead.custody
 	writer := s.snajpagentDurableDirectWriter(lead)
 	installed, services := s.config.SnajpagentNew, s.snajpagentHistory.services.protected
-	if installed == nil || installed.CheckAuthority == nil || services.direct == nil || writer == nil ||
+	if installed == nil || installed.CheckAuthority == nil || services.direct == nil ||
+		lead.recovered != (job.recoveredSend != nil) || !lead.recovered && writer == nil ||
 		services.storeVersion != 2 || store == nil || job.admit == nil ||
 		job.intent.Recipient != lead.audience.handle.Conversation || job.intent.Files != nil ||
 		job.intent.PrivateInput != nil || job.intent.PlanContext != "" || job.intent.Ordinary ||
@@ -56,6 +58,11 @@ func (s *Server) executeSnajpagentDurableDirect(ctx context.Context, lead *snajp
 		}
 		if err := installed.CheckAuthority(ctx); err != nil {
 			return SnajpagentReceiptAdmission{}, err
+		}
+		if job.recoveredSend != nil && job.commit == nil {
+			if err := job.recoveredSend.check(ctx); err != nil {
+				return SnajpagentReceiptAdmission{}, err
+			}
 		}
 		return lead.admit(ctx, scope)
 	}
@@ -73,7 +80,7 @@ func (s *Server) executeSnajpagentDurableDirect(ctx context.Context, lead *snajp
 		},
 	}
 
-	if job.lookupRenewal && writer.AllowsDirectReadmission {
+	if job.lookupRenewal && writer != nil && writer.AllowsDirectReadmission {
 		access.renewLookup = job.commit == nil
 		access.resumeCheck = job.admit
 		access.readAttached = func(ctx context.Context, current sessionlaunch.LeadCustody) (bool, error) {
@@ -106,6 +113,15 @@ func (s *Server) executeSnajpagentDurableDirect(ctx context.Context, lead *snajp
 			}
 		}
 
+		var recoveredCut *SnajpagentRecoveryHistoryProjection
+		if job.recoveredSend != nil {
+			var err error
+			recoveredCut, err = s.openSnajpagentRecoveredSendCut(ctx, lead, job.recoveredSend)
+			if err != nil {
+				return held, err
+			}
+			defer recoveredCut.Close()
+		}
 		selection := lead.selection
 		var permitGatewayExpiry bool
 		action := func(ctx context.Context) error {
@@ -117,6 +133,9 @@ func (s *Server) executeSnajpagentDurableDirect(ctx context.Context, lead *snajp
 			}
 			if err := s.checkSnajpagentFixedProvider(ctx, lead); err != nil {
 				return err
+			}
+			if recoveredCut != nil && (job.recoveredSend.checkRoom(ctx) != nil || recoveredCut.Recheck(ctx) != nil) {
+				return sessionlaunch.ErrHeld
 			}
 			return services.admitSend(ctx, scope, custody, selection)
 		}
@@ -131,6 +150,13 @@ func (s *Server) executeSnajpagentDurableDirect(ctx context.Context, lead *snajp
 				return ctx.Err()
 			},
 			selection: func(ctx context.Context, _ snajpagentDirectIntent, snapshot ownerlaunch.JournalSnapshot, state sessionview.State) error {
+				if recoveredCut != nil {
+					pinned, err := recoveredCut.Admission.Pin.Snapshot()
+					if err != nil || state.Active || pinned != snapshot || !job.recoveredSend.writers.Through(snapshot) ||
+						recoveredCut.Recheck(ctx) != nil {
+						return sessionlaunch.ErrHeld
+					}
+				}
 				current, err := s.snajpagentDirectSelectionAtState(lead, state)
 				if err != nil || snapshot.Owner != custody.Owner || !validSnajpagentFrontierSelection(current) ||
 					!snajpagentGoalMarkerMatches(state, custody.Spec.Worker.GoalPolicyV1, current.Selectable) ||
@@ -153,7 +179,7 @@ func (s *Server) executeSnajpagentDurableDirect(ctx context.Context, lead *snajp
 				return s.snajpagentDirectEnrollment(ctx, state, permitGatewayExpiry, action)
 			}
 		}
-		if writer.DurableDirectSnapshotReady {
+		if job.recoveredSend != nil || writer.DurableDirectSnapshotReady {
 			issue.waitForTimer = s.snajpagentDurableDirectTimerProof
 		}
 	}
@@ -207,6 +233,9 @@ func (s *Server) snajpagentDurableDirectCanRenew(lead *snajpagentHistoryLead, re
 // The first durable worker supports only the qualified plain Direct pairs.
 // A retained read-only writer never supplies native issue authority.
 func (s *Server) snajpagentDurableDirectWriter(lead *snajpagentHistoryLead) *SnajpagentPairedWriter {
+	if lead.recovered {
+		return nil
+	}
 	writer := s.config.SnajpagentNew.primaryPairedWriter(lead.custody.Spec.Descriptor.AppStorePath)
 	if writer != nil && (writer.AllowsDirectReadmission || writer.DurableDirectSnapshotReady) {
 		return writer

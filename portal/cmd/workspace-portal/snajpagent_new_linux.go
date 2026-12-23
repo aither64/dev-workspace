@@ -250,6 +250,9 @@ func (decision *snajpagentColdDecision) composePaired(ctx context.Context) (*por
 			}
 			return reader, ctx.Err()
 		}
+		if portalServingRecoveryDurableSend == "1" && selection.savedR != "" && services.GatewayTurns == portalweb.GatewayTurnsWrite {
+			services.CheckRecoveredDurableSend = pair.checkDurableSend
+		}
 		services.RecoveredAttachCLI = filepath.Join(filepath.Dir(selection.executable), "dev-session")
 	}
 	menu, err := resolveSnajpagentSelectionMenu(authority)

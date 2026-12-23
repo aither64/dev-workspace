@@ -31,6 +31,7 @@ var portalServingRecoveryPackage string
 var portalServingRecoveryWriterSHA256 string
 var portalServingRecoveryIntervalReader string
 var portalServingRecoveryIntervalReaderSHA256 string
+var portalServingRecoveryDurableSend string
 
 type portalServingSelection struct {
 	executable, packageRoot, reader, writer           string

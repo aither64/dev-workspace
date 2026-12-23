@@ -17,6 +17,7 @@ import (
 	"github.com/aither64/dev-workspace/portal/internal/inputdelivery"
 	"github.com/aither64/dev-workspace/portal/internal/snajpruntime/ownerlaunch"
 	"github.com/aither64/dev-workspace/portal/internal/snajpruntime/sessionlaunch"
+	"github.com/aither64/dev-workspace/portal/internal/snajpruntime/sessionview"
 	"github.com/aither64/dev-workspace/portal/internal/snajpruntime/stop"
 	"golang.org/x/sys/unix"
 )
@@ -101,6 +102,7 @@ type snajpagentDurableSendRequest struct {
 	store           *inputdelivery.ManagedStore
 	publicationHeld bool
 	composerPost    bool
+	recoveredSend   *snajpagentRecoveredSend
 	queueSequence   bool
 
 	readComposerContinuity func() (sessionlaunch.WriterContinuity, error)
@@ -117,7 +119,8 @@ func (s *Server) resolveSnajpagentDurableSend(ctx context.Context, slug string, 
 	}
 	runtime := s.snajpagentHistory
 	grant, _ := ctx.Value(snajpagentHistoryGrantKey{}).(*snajpagentHistoryGrant)
-	if grant == nil || grant.audience.archived || !grant.audience.lookupSend || grant.audience.receipt != s.snajpagentHistoryScope(slug) {
+	if grant == nil || grant.audience.archived || grant.audience.receipt != s.snajpagentHistoryScope(slug) ||
+		!grant.audience.lookupSend && (!grant.audience.recovered || s.config.SnajpagentNew.CheckRecoveredDurableSend == nil) {
 		return zero, sessionlaunch.ErrHeld
 	}
 	ref := grant.audience.handle.Conversation
@@ -130,7 +133,7 @@ func (s *Server) resolveSnajpagentDurableSend(ctx context.Context, slug string, 
 	composerPost, _ := ctx.Value(snajpagentDurableComposerPostKey{}).(bool)
 	queueSequence, _ := ctx.Value(snajpagentDeliveryQueueSequenceKey{}).(bool)
 	op := &snajpagentDurableSendRequest{server: s, runtime: runtime, grant: grant, transport: transport, ctx: ctx,
-		composerPost: composerPost, queueSequence: queueSequence,
+		composerPost: composerPost && !grant.audience.recovered, queueSequence: queueSequence,
 		identity: backend.Identity{
 			BackendID: string(ref.Backend), ScopeKey: scope, ConversationID: ref.NativeID,
 			Directory: filepath.Join(ref.Session.Workspace, "work", slug), Generation: grant.audience.handle.Generation,
@@ -140,7 +143,7 @@ func (s *Server) resolveSnajpagentDurableSend(ctx context.Context, slug string, 
 		Capabilities: conversation.Capabilities{DurableDeliveryV2: true}, Release: op.release}
 	if mutation {
 		target.MutationLock = op
-	} else {
+	} else if !grant.audience.recovered {
 		op.readComposerContinuity = sync.OnceValues(func() (sessionlaunch.WriterContinuity, error) {
 			if err := op.checkPublication(ctx); err != nil {
 				return sessionlaunch.WriterContinuity{}, err
@@ -156,13 +159,20 @@ func (op *snajpagentDurableSendRequest) Verify(ctx context.Context, identity bac
 		return sessionlaunch.ErrHeld
 	}
 	scope := op.grant.audience.receipt
-	lead, err := op.server.openProtectedHistoryLead(ctx, scope)
+	lead, err := op.server.openProtectedHistoryLeadWithRoom(ctx, scope, nil, op.grant.audience.recovered)
 	if err != nil {
 		return err
 	}
 	op.lead = lead
-	if lead.audience != op.grant.audience || lead.custody.Spec.Worker.WorkingDirectory != identity.Directory ||
-		op.server.snajpagentDurableDirectWriter(lead) == nil {
+	if lead.audience != op.grant.audience || lead.custody.Spec.Worker.WorkingDirectory != identity.Directory {
+		return sessionlaunch.ErrHeld
+	}
+	if lead.recovered {
+		op.recoveredSend, err = op.server.openSnajpagentRecoveredSend(ctx, lead)
+		if err != nil {
+			return err
+		}
+	} else if op.server.snajpagentDurableDirectWriter(lead) == nil {
 		return sessionlaunch.ErrHeld
 	}
 	op.runtime.publication.RLock()
@@ -195,6 +205,9 @@ func (op *snajpagentDurableSendRequest) checkPublicationLocked(ctx context.Conte
 		!sameSnajpagentHistoryLock(op.lead.transition, op.server.config.TransitionLock) ||
 		op.checkOperator(ctx) != nil {
 		return sessionlaunch.ErrHeld
+	}
+	if op.recoveredSend != nil {
+		return op.recoveredSend.check(ctx)
 	}
 	_, err := op.lead.admit(ctx, scope)
 	return err
@@ -268,6 +281,11 @@ func (op *snajpagentDurableSendRequest) key(id string) inputdelivery.ManagedInta
 
 func (op *snajpagentDurableSendRequest) destination(ctx context.Context) (inputdelivery.ManagedIntakeDestination, error) {
 	lead, audience := op.lead, op.grant.audience
+	if op.recoveredSend != nil {
+		if err := op.checkPublication(ctx); err != nil {
+			return inputdelivery.ManagedIntakeDestination{}, err
+		}
+	}
 	if err := op.server.checkSnajpagentLeadSend(ctx, audience.receipt, lead); err != nil {
 		return inputdelivery.ManagedIntakeDestination{}, err
 	}
@@ -282,6 +300,9 @@ func (op *snajpagentDurableSendRequest) destination(ctx context.Context) (inputd
 }
 
 func (op *snajpagentDurableSendRequest) selectDestination(ctx context.Context, dest inputdelivery.ManagedIntakeDestination) (inputdelivery.ManagedIntakeDestination, error) {
+	if op.recoveredSend != nil && op.recoveredSend.checkRoom(ctx) != nil {
+		return dest, sessionlaunch.ErrHeld
+	}
 	target := stop.Target{Execution: dest.Handle, OriginalRoot: op.lead.custody.Owner.SessionID,
 		BindingRevision: dest.BindingRevision, Owner: op.lead.custody.Owner}
 	stopID, err := (stop.Store{Root: op.grant.audience.receipt.UserStateRoot}).ObserveIntakeBarrier(target)
@@ -291,6 +312,9 @@ func (op *snajpagentDurableSendRequest) selectDestination(ctx context.Context, d
 	settings, policy, _, err := op.server.snajpagentDurableLeadFingerprints(ctx, op.lead, op.store)
 	if err != nil {
 		return dest, err
+	}
+	if op.recoveredSend != nil {
+		policy = op.recoveredSend.policyDigest(policy)
 	}
 	dest.StopOperationID, dest.SettingsSHA256, dest.PolicySHA256 = stopID, settings, policy
 	return dest, nil
@@ -333,6 +357,7 @@ func (op *snajpagentDurableSendRequest) DeliveriesV2(ctx context.Context, _ back
 	if err != nil {
 		return out, op.publishStatus(ctx, err)
 	}
+	priorHead := op.recoveredSend != nil && op.hasPriorIntakeHead(rows)
 	if dest, err := op.destination(ctx); err == nil {
 		out.Modes = []backend.DeliveryMode{backend.DeliverySend}
 		if op.composerAllowed(backend.DeliverySteer) {
@@ -341,13 +366,20 @@ func (op *snajpagentDurableSendRequest) DeliveriesV2(ctx context.Context, _ back
 		if op.composerAllowed(backend.DeliveryQueue) {
 			out.Modes = append(out.Modes, backend.DeliveryQueue)
 		}
-		if selected, err := op.selectDestination(ctx, dest); err == nil {
-			out.CanEnqueue, out.Selection = true, snajpagentDurableSendSelection(selected)
+		if !priorHead {
+			if selected, err := op.selectDestination(ctx, dest); err == nil {
+				out.CanEnqueue, out.Selection = true, snajpagentDurableSendSelection(selected)
+			}
 		}
 	}
 	recent := 0
 	for _, row := range slices.Backward(rows) {
-		status, err := op.status(ctx, row)
+		// A mounted recovered inbox owns only its current generation. Older
+		// rows retain the same WAL order and are never adopted by the browser.
+		if op.recoveredSend != nil && row.Destination.Handle != op.lead.audience.handle {
+			continue
+		}
+		status, err := op.status(ctx, row, false)
 		if err != nil {
 			return out, op.publishStatus(ctx, err)
 		}
@@ -372,12 +404,12 @@ func (op *snajpagentDurableSendRequest) DeliveriesV2(ctx context.Context, _ back
 }
 
 func (op *snajpagentDurableSendRequest) DeliveryV2(ctx context.Context, _ backend.Identity, id string) (backend.DeliveryStatusV2, error) {
-	return op.respond(ctx, op.store.LoadIntake, op.key(id))
+	return op.respond(ctx, op.store.LoadIntake, op.key(id), true)
 }
 
 func (op *snajpagentDurableSendRequest) composerAllowed(mode backend.DeliveryMode) bool {
 	installed := op.server.config.SnajpagentNew
-	return installed.DurableSendComposer && op.server.snajpagentProtectedComposer() &&
+	return op.recoveredSend == nil && installed.DurableSendComposer && op.server.snajpagentProtectedComposer() &&
 		(mode != backend.DeliveryQueue || installed.composerEnqueueAllowed(op.lead.custody))
 }
 
@@ -483,9 +515,10 @@ func (op *snajpagentDurableSendRequest) AdmitDeliveryV2(ctx context.Context, _ b
 		(op.server.uploadStore == nil || op.server.uploadStore.ValidateInitialText(input.Message) == nil) {
 		return op.respond(ctx, func(ctx context.Context, key inputdelivery.ManagedIntakeKey) (inputdelivery.ManagedIntake, error) {
 			return op.admitComposer(ctx, key, input)
-		}, op.key(input.ClientUserMessageID))
+		}, op.key(input.ClientUserMessageID), false)
 	}
-	if input.Mode != backend.DeliverySend || len(input.AttachmentIDs) != 0 || !validSnajpagentOrdinaryText(input.Message) {
+	if input.Mode != backend.DeliverySend || len(input.AttachmentIDs) != 0 || !validSnajpagentOrdinaryText(input.Message) ||
+		op.recoveredSend != nil && input.TurnID != "" {
 		return backend.DeliveryStatusV2{}, &backend.DeliveryError{Code: "delivery_invalid"}
 	}
 	return op.respond(ctx, func(ctx context.Context, key inputdelivery.ManagedIntakeKey) (inputdelivery.ManagedIntake, error) {
@@ -505,6 +538,19 @@ func (op *snajpagentDurableSendRequest) AdmitDeliveryV2(ctx context.Context, _ b
 			}
 			return row, err
 		}
+		if op.recoveredSend != nil {
+			rows, err := op.store.ListIntake(ctx, key, 0)
+			if err != nil {
+				return inputdelivery.ManagedIntake{}, err
+			}
+			if op.hasPriorIntakeHead(rows) {
+				row, err := op.store.ResolvePlainIntake(ctx, key, selected, request, false, op.admitLocked)
+				if errors.Is(err, inputdelivery.ErrNotFound) {
+					return row, &backend.DeliveryError{Code: "delivery_unavailable"}
+				}
+				return row, err
+			}
+		}
 		if input.Selection != snajpagentDurableSendSelection(selected) {
 			return op.store.ResolvePlainIntake(ctx, key, selected, request, true, op.admitLocked)
 		}
@@ -513,7 +559,7 @@ func (op *snajpagentDurableSendRequest) AdmitDeliveryV2(ctx context.Context, _ b
 			op.server.wakeSnajpagentDurableSend()
 		}
 		return row, err
-	}, op.key(input.ClientUserMessageID))
+	}, op.key(input.ClientUserMessageID), false)
 }
 
 func (op *snajpagentDurableSendRequest) DropDeliveryV2(ctx context.Context, _ backend.Identity, id string) (backend.DeliveryStatusV2, error) {
@@ -527,24 +573,25 @@ func (op *snajpagentDurableSendRequest) DropDeliveryV2(ctx context.Context, _ ba
 			op.server.wakeSnajpagentDurableSend()
 		}
 		return row, err
-	}, op.key(id))
+	}, op.key(id), false)
 }
 
 func (op *snajpagentDurableSendRequest) respond(ctx context.Context,
 	read func(context.Context, inputdelivery.ManagedIntakeKey) (inputdelivery.ManagedIntake, error), key inputdelivery.ManagedIntakeKey,
+	exactLookup bool,
 ) (backend.DeliveryStatusV2, error) {
 	row, err := read(ctx, key)
 	op.Unlock()
 	if err != nil {
 		return backend.DeliveryStatusV2{}, op.publishStatus(ctx, err)
 	}
-	out, err := op.status(ctx, row)
+	out, err := op.status(ctx, row, exactLookup)
 	if errors.Is(err, inputdelivery.ErrConflict) {
 		// The worker may settle between loading a row and reading its link.
 		// Refresh the exact row without repeating the mutation.
 		row, err = op.store.LoadIntake(ctx, key)
 		if err == nil {
-			out, err = op.status(ctx, row)
+			out, err = op.status(ctx, row, exactLookup)
 		}
 	}
 	return out, op.publishStatus(ctx, err)
@@ -557,8 +604,39 @@ func (op *snajpagentDurableSendRequest) publishStatus(ctx context.Context, err e
 	return durableSendError(err)
 }
 
-func (op *snajpagentDurableSendRequest) status(ctx context.Context, row inputdelivery.ManagedIntake) (backend.DeliveryStatusV2, error) {
+func (op *snajpagentDurableSendRequest) status(ctx context.Context, row inputdelivery.ManagedIntake, exactLookup bool) (backend.DeliveryStatusV2, error) {
 	out := backend.DeliveryStatusV2{Version: 2, Scope: op.identity.ScopeKey, Sequence: uint64(row.Sequence), ClientUserMessageID: row.Key.ID}
+	if op.recoveredSend != nil {
+		if row.Destination.Handle != op.lead.audience.handle {
+			if !exactLookup || row.Key != op.key(row.Key.ID) || !snajpagentRecoveredPlainIntake(row.Request) ||
+				(row.State != inputdelivery.ManagedIntakeSent && row.State != inputdelivery.ManagedIntakeNotSent &&
+					row.State != inputdelivery.ManagedIntakeDispatching) {
+				return out, inputdelivery.ErrNotFound
+			}
+			receipt, err := readSnajpagentPriorDurableReceipt(ctx, op.lead, op.store, row,
+				op.recoveredSend.writers, op.recoveredSend.check)
+			if err != nil {
+				return out, err
+			}
+			out.Mode = backend.DeliverySend
+			switch receipt.Status {
+			case sessionview.Committed:
+				if receipt.Event != "input_received" || receipt.Sequence == 0 {
+					return out, inputdelivery.ErrInvalid
+				}
+				out.State = backend.DeliverySent
+				out.Receipt = &backend.DeliveryReceiptV2{EventKind: receipt.Event, EventSequence: receipt.Sequence}
+			case sessionview.Rejected:
+				out.State = backend.DeliveryNotSent
+			default:
+				return out, inputdelivery.ErrInvalid
+			}
+			return out, nil
+		}
+		if err := op.checkRecoveredSendStatus(ctx, row); err != nil {
+			return out, err
+		}
+	}
 	if row.Request != nil {
 		switch row.Request.Mode {
 		case inputdelivery.ManagedIntakeSend:
@@ -656,10 +734,22 @@ func (op *snajpagentDurableSendRequest) checkComposerStatus(ctx context.Context,
 
 // Landing already holds the same local Ready and publication guards as status.
 func (s *Server) setSnajpagentDurableSendLanding(ctx context.Context, data *pageData, grant *snajpagentHistoryGrant, lead *snajpagentHistoryLead) {
-	if !s.snajpagentDurableSendConfigured() || !grant.audience.lookupSend || s.snajpagentDurableDirectWriter(lead) == nil {
+	if !s.snajpagentDurableSendConfigured() {
 		return
 	}
 	op := snajpagentDurableSendRequest{server: s, runtime: s.snajpagentHistory, grant: grant, lead: lead, publicationHeld: true}
+	if lead.recovered {
+		if op.checkOperator(ctx) != nil {
+			return
+		}
+		var err error
+		op.recoveredSend, err = s.openSnajpagentRecoveredSend(ctx, lead)
+		if err != nil {
+			return
+		}
+	} else if !grant.audience.lookupSend || s.snajpagentDurableDirectWriter(lead) == nil {
+		return
+	}
 	if op.checkPublication(ctx) != nil {
 		return
 	}
@@ -673,14 +763,24 @@ func (s *Server) setSnajpagentDurableSendLanding(ctx context.Context, data *page
 		return
 	}
 	op.store = store
+	var priorHead bool
+	if op.recoveredSend != nil {
+		rows, err := store.ListIntake(ctx, op.key(""), 0)
+		priorHead = err != nil || op.hasPriorIntakeHead(rows)
+	}
 	var selection string
-	if destination, err := op.destination(ctx); err == nil {
-		if selected, err := op.selectDestination(ctx, destination); err == nil {
-			selection = snajpagentDurableSendSelection(selected)
+	if !priorHead {
+		if destination, err := op.destination(ctx); err == nil {
+			if selected, err := op.selectDestination(ctx, destination); err == nil {
+				selection = snajpagentDurableSendSelection(selected)
+			}
 		}
 	}
 	if op.checkPublication(ctx) == nil {
 		data.ProtectedDurableDelivery = true
 		data.ProtectedDeliverySelection = selection
+		if op.recoveredSend != nil {
+			data.ProtectedRecoveredDeliveryKey = op.recoveredSend.browserKey(lead)
+		}
 	}
 }

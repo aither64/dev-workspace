@@ -221,18 +221,24 @@ async function checkProtectedDurableComposer(browser, baseURL, slug, scenario) {
   const passiveRetry = scenario.endsWith("-passive-retry");
   const historyDenial = scenario.endsWith("-history-denial");
   const earlierHistory = scenario === "durable-composer-earlier-history";
+  const recoveredSend = scenario === "durable-composer-recovered-send";
   const unresolvedID = "81000000-0000-4000-8000-000000000001";
   const url = `${baseURL}/${slug}/`;
   const scope = "e".repeat(64), inboxScope = "2".repeat(64), selection = "1".repeat(64);
   const threadId = "a".repeat(32), turnId = "b".repeat(32);
+  const recoveredTurnId = "c".repeat(32);
+  const recoveredStopFrontier = "d".repeat(32);
   const steerFrontier = "c".repeat(64), queueFrontier = "d".repeat(64);
   const message = "Equal input";
   const entries = [{itemId: "event/3/input_received", kind: "userMessage", text: message}];
   for (let index = 0; index < 23; index++) entries.push({
     itemId: `${turnId}/${index}`, kind: "agentMessage", text: `History row ${index}`,
   });
+  if (recoveredSend) entries.forEach(row => Object.assign(row, {turnId, turnStatus: "completed"}));
   const committed = new Map(), posts = [], lookups = [], drops = [], legacy = [];
   const goalWrites = [];
+  const recoveredGoalReads = [], recoveredRoomReads = [];
+  let recoveredStops = 0;
   const lookupPages = [], postPages = [];
   const newestReads = [], observedSent = Promise.withResolvers();
   const collectionReads = [];
@@ -243,6 +249,7 @@ async function checkProtectedDurableComposer(browser, baseURL, slug, scenario) {
   let historyStatus = 200;
   let earlier = false;
   let canEnqueue = true, sendRights = true;
+  let recoveredHoldOnRefresh = false, recoveredCollectionFailure = false;
   let reloadAdmissionHeld = true;
   let currentSelection = selection, selectionProbe = false, refusalVisible = false;
   const acceptedWinner = "Accepted before selector changed";
@@ -319,6 +326,12 @@ async function checkProtectedDurableComposer(browser, baseURL, slug, scenario) {
           "X-Workspace-History-Earlier-Bound": "7".repeat(64)}, json: {threadId, entries: rows, status: "unknown",
           hasOlder: !cursor, olderCursor: cursor ? null : "prefix-older", metadataPending: false}});
       }
+      if (recoveredSend) {
+        assert.equal(route.request().headers()["x-workspace-history-accept"], "interval-v1");
+        assert.ok(route.request().headers()["x-workspace-read-step"]);
+        return route.fulfill({headers: {"X-Workspace-History-Projection": "interval-v1"},
+          json: {threadId, entries, status: "idle", hasOlder: false}});
+      }
       return route.fulfill({headers: {"X-Workspace-History-Projection": "public-v1",
         ...(ordinarySend ? {"X-Workspace-Ordinary-Send": "1"} : {}),
         ...(!working ? {"X-Workspace-Send-Frontier": selection} : {})}, json: {
@@ -328,26 +341,62 @@ async function checkProtectedDurableComposer(browser, baseURL, slug, scenario) {
     await context.route("**/activity", async route => {
       if (passiveActivity) activityReads.push(working);
       return route.fulfill({headers: working ? {"X-Workspace-Steer-Frontier": steerFrontier,
-        "X-Workspace-Queue-Frontier": queueFrontier, ...(passiveActivity ? {"X-Workspace-Turn-Counts": "1"} : {})} : {}, json: {
+        "X-Workspace-Queue-Frontier": queueFrontier, ...(passiveActivity ? {"X-Workspace-Turn-Counts": "1"} : {}),
+        ...(recoveredSend ? {"X-Workspace-Stop-Frontier": recoveredStopFrontier} : {})} : {}, json: {
         threadId, observedAtMs: Date.now(), currentState: working ? "working" : "idle", currentTurnId: working ? turnId : "",
         ...(passiveActivity ? {stateSinceMs: Date.now() - 100, messages: 0, toolCalls: 0} : {}),
       }});
     });
     await context.route("**/queue", route => route.fulfill({json: earlierHistory || passiveActivity && working ?
       [{id: "9".repeat(64), text: "Native queue fixture", editable: false}] : []}));
-    if (earlierHistory) await context.route("**/goal?*", route => {
+    if (earlierHistory || recoveredSend) await context.route("**/goal?*", route => {
       const request = route.request(), params = new URL(request.url()).searchParams;
       assert.equal(request.headers()["x-workspace-conversation-scope"], scope);
+      if (recoveredSend) {
+        assert.equal(request.headers()["x-workspace-read-step"], undefined);
+        assert.deepEqual([...params.keys()], params.has("field") ? ["view", "scope", "id", "field"] : ["view"]);
+        recoveredGoalReads.push(params.get("field") || "directory");
+      }
       if (request.method() !== "GET") {
         goalWrites.push(request.method());
         return route.fulfill({status: 403, json: {}});
       }
-      if (params.has("field")) return route.fulfill({status: 503, json: {code: "goal_unavailable"}});
+      if (params.has("field")) {
+        const [scope, id, field] = ["scope", "id", "field"].map(key => params.get(key));
+        if (!recoveredSend || id.endsWith("2") && field === "blocker") {
+          return route.fulfill({status: 503, json: {code: "goal_unavailable"}});
+        }
+        return route.fulfill({json: {scope, id, field, value: field === "objective" ? `Fixture goal ${id.at(-1)}` : null}});
+      }
       const goals = [1, 2].map(value => ({id: String(value).padStart(32, "0"), status: "blocked", revision: "1",
         locked: false, turns: "0", parent: null, replacedBy: null,
-        accounting: {tokenBudget: null, tokensUsed: String(value), activeMs: "0"}}));
+        ...(earlierHistory ? {accounting: {tokenBudget: null, tokensUsed: String(value), activeMs: "0"}} : {})}));
       return route.fulfill({json: {scope: "fixture-goals", goals, next: null}});
     });
+    if (recoveredSend) {
+      await context.route(`**/api/sessions/${slug}/team`, route => {
+        const request = route.request(), input = request.postDataJSON();
+        assert.equal(request.headers()["x-workspace-team-scope"], "b".repeat(64));
+        assert.equal(request.headers()["x-workspace-read-step"], undefined);
+        assert.ok(["irc-status", "irc-read"].includes(input.action));
+        recoveredRoomReads.push(input.action);
+        return route.continue({headers: {...request.headers(), "X-Fixture-IRC-Sequence": "40"}});
+      });
+      await context.route("**/goal-policy", route => {
+        assert.equal(route.request().method(), "GET");
+        assert.equal(route.request().headers()["x-workspace-conversation-scope"], scope);
+        return route.fulfill({json: {enabled: false, idle: true, pending: false}});
+      });
+      await context.route("**/interrupt", route => {
+        const request = route.request();
+        assert.equal(request.method(), "POST");
+        assert.equal(request.headers()["x-workspace-conversation-scope"], scope);
+        assert.equal(request.headers()["x-workspace-stop-frontier"], recoveredStopFrontier);
+        recoveredStops++;
+        working = false;
+        return route.fulfill({status: 202, json: {goalPaused: true, interrupted: true, idle: true}});
+      });
+    }
     await context.route(`**/uploads/s-${slug}`, route => {
       assert.equal(route.request().method(), "GET");
       assert.equal(route.request().headers()["x-workspace-conversation-scope"], scope);
@@ -358,7 +407,9 @@ async function checkProtectedDurableComposer(browser, baseURL, slug, scenario) {
       assert.equal(request.headers()["x-workspace-conversation-scope"], scope);
       if (request.method() === "GET") {
         if (foreground) collectionReads.push(Date.now());
-        return route.fulfill({json: {version: 2, scope: inboxScope, canEnqueue, ...(canEnqueue ? {selection: currentSelection} : {}),
+        if (recoveredCollectionFailure) return route.fulfill({status: 503, json: {code: "delivery_unavailable"}});
+        const enqueues = canEnqueue && !recoveredHoldOnRefresh;
+        return route.fulfill({json: {version: 2, scope: inboxScope, canEnqueue: enqueues, ...(enqueues ? {selection: currentSelection} : {}),
           modes: sendRights ? ["send"] : [],
           entries: [...committed.values()].filter(row => row.clientUserMessageId !== acceptedWinnerID &&
             (refusalVisible || row.clientUserMessageId !== selectionProbe?.id))}});
@@ -503,6 +554,122 @@ async function checkProtectedDurableComposer(browser, baseURL, slug, scenario) {
     await page.locator('[data-session-tab="codex"]').click();
   };
   let acceptedWinnerID = "";
+  if (recoveredSend) {
+    first.resolve(); second.resolve(); history.resolve();
+    checkFailure = canEnqueue = false;
+    const target = await mount();
+    try {
+      const {page, draft, send, receipts} = target;
+      const legacyKey = `workspace-portal.protected-direct.${"d".repeat(64)}`;
+      const savedPrevious = "held previous tab record";
+      await page.evaluate(({legacyKey, savedPrevious}) => sessionStorage.setItem(legacyKey, savedPrevious), {legacyKey, savedPrevious});
+      await expect(page.locator("body")).not.toHaveAttribute("data-protected-direct-key");
+      await expect(page.locator("#message-queue, #message-uploads")).toHaveCount(0);
+      await expect(page.locator("#transcript").getByText(message, {exact: true})).toHaveCount(1);
+      await expect(page.locator('meta[name="protected-conversation-binding"]')).not.toHaveAttribute("data-delivery-selection");
+      await draft.fill("Hold the draft at landing");
+      await expect(send).toBeDisabled();
+      await send.dispatchEvent("click");
+      assert.deepEqual(posts, []);
+      canEnqueue = true;
+      await returnToConversation(page);
+      await expect(send).toBeEnabled();
+      await expect(draft).toHaveValue("Hold the draft at landing");
+      await page.getByRole("tab", {name: "Team", exact: true}).click();
+      await expect.poll(() => recoveredRoomReads.includes("irc-read")).toBe(true);
+      await expect(page.locator("#transcript .message").filter({hasText: "Shared content 40"})).toHaveCount(1);
+      await page.getByRole("tab", {name: "Messages", exact: true}).click();
+      await page.getByRole("button", {name: "Goals", exact: true}).click();
+      const goals = page.getByRole("dialog", {name: "Goals"});
+      await expect(goals.getByText("Fixture goal 1", {exact: true})).toBeVisible();
+      await expect(goals.getByText("Couldn’t load the blocker.")).toBeVisible();
+      await expect(goals.getByText("Blocked", {exact: true})).toHaveCount(2);
+      await goals.getByRole("button", {name: "Close", exact: true}).click();
+      assert.equal(recoveredGoalReads[0], "directory");
+      assert.ok(recoveredGoalReads.includes("objective") && recoveredGoalReads.includes("blocker"));
+      assert.deepEqual(goalWrites, []);
+      await page.locator('[data-session-tab="settings"]').click();
+      await page.locator("#settings-tab-automation").click();
+      await expect(page.locator("#goal-policy-enabled")).toBeEnabled();
+      await expect(page.locator("#goal-policy-enabled")).not.toBeChecked();
+      await page.locator('[data-session-tab="codex"]').click();
+      await draft.fill("/help");
+      await expect(send).toBeDisabled();
+      await draft.fill(acceptedWinner);
+      await expect(send).toBeEnabled();
+      await send.click();
+      await expect.poll(() => posts.length).toBe(1);
+      const accepted = posts[0].clientUserMessageId;
+      await draft.fill("Keep the next recovered draft");
+      await page.locator('[data-session-tab="team"]').click();
+      await page.locator('[data-session-tab="codex"]').click();
+      await expect(draft).toHaveValue("Keep the next recovered draft");
+      await page.reload();
+      await expect.poll(() => lookups.includes(accepted)).toBe(true);
+      await expect(receipts.filter({hasText: acceptedWinner})).toHaveAttribute("data-receipt-state", "queued");
+      await expect(draft).toHaveValue("Keep the next recovered draft");
+      assert.deepEqual(posts.map(post => post.clientUserMessageId), [accepted]);
+      // The landing still carries its approved selection. A previous head
+      // crossing the next collection must disable capture but keep exact reads.
+      for (const failed of [false, true]) {
+        const count = lookups.length;
+        recoveredHoldOnRefresh = !failed;
+        recoveredCollectionFailure = failed;
+        const collection = page.waitForResponse(response => response.url().endsWith("/deliveries") &&
+          response.request().method() === "GET" && response.status() === (failed ? 503 : 200));
+        await returnToConversation(page);
+        await collection;
+        await expect.poll(() => lookups.slice(count).includes(accepted)).toBe(true);
+        await expect(send).toBeDisabled();
+        await send.dispatchEvent("click");
+        await expect(draft).toHaveValue("Keep the next recovered draft");
+        assert.deepEqual(posts.map(post => post.clientUserMessageId), [accepted]);
+        recoveredHoldOnRefresh = recoveredCollectionFailure = false;
+        await returnToConversation(page);
+        await expect(send).toBeEnabled();
+      }
+      committed.set(accepted, {...committed.get(accepted), state: "sent",
+        receipt: {eventKind: "input_received", eventSequence: 60, turnId: recoveredTurnId}});
+      entries.push({itemId: "event/60/input_received", kind: "userMessage", text: acceptedWinner, turnId: recoveredTurnId, turnStatus: "completed"},
+        {itemId: `${recoveredTurnId}/60`, kind: "agentMessage", text: "Recovered answer", turnId: recoveredTurnId, turnStatus: "completed"});
+      await returnToConversation(page);
+      await expect(page.locator("#transcript").getByText("Recovered answer", {exact: true})).toHaveCount(1);
+      await expect(page.locator("#transcript").getByText(acceptedWinner, {exact: true})).toHaveCount(1);
+
+      await draft.fill("Lost before commit");
+      await expect(send).toBeEnabled();
+      await send.click();
+      await expect.poll(() => posts.length).toBe(2);
+      const unknown = posts[1].clientUserMessageId;
+      await page.reload();
+      await expect.poll(() => lookups.includes(unknown)).toBe(true);
+      await expect(receipts.filter({hasText: "Lost before commit"})).toHaveAttribute("data-receipt-state", "unconfirmed");
+      const deliveryChecks = lookups.length;
+      await returnToConversation(page);
+      await expect.poll(() => lookups.length).toBeGreaterThan(deliveryChecks);
+      assert.equal(posts.filter(post => post.clientUserMessageId === unknown).length, 1, "an ambiguous miss never reposts");
+      assert.deepEqual(legacy, [], "the recovered composer cannot enter legacy Send");
+      assert.equal(await page.evaluate(key => sessionStorage.getItem(key), legacyKey), savedPrevious);
+      working = true;
+      await page.reload();
+      const stop = page.locator("#interrupt");
+      await expect(stop).toBeEnabled();
+      await stop.click();
+      await expect(page.locator("#message-stop-status")).toHaveText("Stop confirmed.");
+      assert.equal(recoveredStops, 1);
+      await page.close();
+      acceptedWinnerID = "";
+      const reopened = await target.context.newPage();
+      const reopenedInbox = reopened.waitForResponse(response => response.url().endsWith("/deliveries") &&
+        response.request().method() === "GET" && response.ok());
+      await reopened.goto(url);
+      await expect(reopened.locator("#transcript").getByText("Recovered answer", {exact: true})).toHaveCount(1);
+      const {entries: reopenedRows} = await (await reopenedInbox).json();
+      assert.deepEqual(reopenedRows.map(row => [row.clientUserMessageId, row.state]), [[accepted, "sent"]]);
+      assert.deepEqual(posts.map(post => post.clientUserMessageId), [accepted, unknown]);
+    } finally { await target.context.close(); }
+    return;
+  }
   if (earlierHistory) {
     first.resolve(); second.resolve(); history.resolve();
     checkFailure = false;
