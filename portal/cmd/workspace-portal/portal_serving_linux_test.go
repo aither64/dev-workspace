@@ -1533,13 +1533,24 @@ func TestPortalServingRecoveredCommandsKeepPrimary(t *testing.T) {
 	originalWriter := incumbent
 	originalWriter.Reader, originalWriter.PairedPackage, originalWriter.UseOwnWriter = primaryReader, paired, true
 
-	for _, mode := range []string{"qualified", "ordinary", "crossed primary", "crossed viewer", "conflated own"} {
+	for _, mode := range []string{"qualified", "ordinary", "qualified helper", "helper without recovery",
+		"wrong helper", "helper on own", "crossed primary", "crossed viewer", "conflated own"} {
 		t.Run(mode, func(t *testing.T) {
 			decl := incumbent
 			decl.PairedPackage, decl.PrimaryPackage, decl.RecoveryPackage = paired, primary, recovered
+			helper := filepath.Join(store("3", "helper"), "bin", "workspace-snajpagent-update-host")
 			switch mode {
 			case "ordinary":
 				decl.RecoveryPackage = ""
+			case "qualified helper":
+				decl.UpdateHost = helper
+			case "helper without recovery":
+				decl.RecoveryPackage, decl.UpdateHost = "", helper
+			case "wrong helper":
+				decl.UpdateHost = filepath.Join(store("3", "helper"), "bin", "workspace-snajpagent-host")
+			case "helper on own":
+				decl = originalWriter
+				decl.UpdateHost = helper
 			case "crossed primary":
 				decl.RecoveryPackage = primary
 			case "crossed viewer":
@@ -1562,7 +1573,7 @@ func TestPortalServingRecoveredCommandsKeepPrimary(t *testing.T) {
 			}
 			selected, err := readPortalServingPackage(options, filepath.Join(viewer, "bin", "workspace-portal"), false, read)
 			switch mode {
-			case "qualified", "ordinary":
+			case "qualified", "ordinary", "qualified helper":
 				if err != nil || selected.primaryPackage() != primary ||
 					!slices.Equal(selected.intakePackages(primary), []string{primary, paired}) ||
 					selected.includesPairedPackage(recovered) || len(selected.intakePackages(recovered)) != 0 {
@@ -1571,11 +1582,67 @@ func TestPortalServingRecoveredCommandsKeepPrimary(t *testing.T) {
 				if selected.recoveryPackage != decl.RecoveryPackage {
 					t.Fatal("recovered package role did not survive the pair check")
 				}
+				if selected.updateHost != decl.UpdateHost {
+					t.Fatal("the held helper role did not survive the pair check")
+				}
 			default:
 				if err == nil {
 					t.Fatal("crossed recovery package was accepted")
 				}
 			}
 		})
+	}
+}
+
+func TestPortalServingRecoveryIntervalReader(t *testing.T) {
+	root := t.TempDir()
+	app := filepath.Join(root, "recovery")
+	writer := filepath.Join(root, "writer")
+	link := filepath.Join(app, "bin", "snajpagent")
+	if err := os.MkdirAll(filepath.Dir(link), 0700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(writer, nil, 0700); err != nil {
+		t.Fatal(err)
+	}
+	alias := filepath.Join(root, "alias")
+	for _, path := range []string{link, alias} {
+		if err := os.Symlink(writer, path); err != nil {
+			t.Fatal(err)
+		}
+	}
+	selection := portalServingSelection{
+		recoveryPackage: app,
+		recoveryWriter:  writer,
+		recoveryReader:  filepath.Join(root, "passive"),
+		check:           func() error { return nil },
+	}
+	for _, tc := range []struct {
+		name, app, writer string
+		allowed           bool
+	}{
+		{"owner link", app, link, true},
+		{"resolved owner", app, writer, true},
+		{"crossed app", root, writer, false},
+		{"crossed link", app, alias, false},
+		{"missing writer", app, filepath.Join(root, "missing"), false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			got, err := selection.openRecoveryIntervalReader(t.Context(), tc.app, tc.writer)
+			if tc.allowed {
+				if err != nil || got != selection.recoveryReader {
+					t.Fatalf("qualified interval reader held: %v", err)
+				}
+			} else if !errors.Is(err, errPortalServingSelection) || got != "" {
+				t.Fatalf("unqualified interval reader selected: %v", err)
+			}
+		})
+	}
+	if got, err := selection.openHistoryReader(t.Context(), link); !errors.Is(err, errPortalServingSelection) || got != "" {
+		t.Fatal("ordinary History borrowed recovery reader")
+	}
+	selection.check = func() error { return errPortalServingSelection }
+	if got, err := selection.openRecoveryIntervalReader(t.Context(), app, link); !errors.Is(err, errPortalServingSelection) || got != "" {
+		t.Fatal("withdrawn serving selection retained recovery reader")
 	}
 }

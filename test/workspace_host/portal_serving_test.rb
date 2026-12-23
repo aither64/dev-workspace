@@ -578,6 +578,22 @@ class WorkspaceHostTest < Minitest::Test
       host.send(:run_selected_portal, ['fixture'])
       assert_equal(expected, execution)
       execution.clear
+      host_root = File.join(File.dirname(paired), 'recovery-host')
+      with_recovery = host.method(:portal_serving_store_path?)
+      host.define_singleton_method(:portal_serving_store_path?) { |path| path == host_root || with_recovery.call(path) }
+      update_host = File.join(host_root, 'bin/workspace-snajpagent-update-host')
+      File.write(web_marker, JSON.generate(rebased_viewer.merge('recoveryPackage' => recovery, 'updateHost' => update_host)))
+      assert_equal([runtime, web], host.send(:dispatch_serving_packages, entry, 'attach'))
+      assert_equal([runtime, web], host.send(:dispatch_serving_packages, entry, 'start', managed_start: true))
+      [
+        rebased_viewer.merge('updateHost' => update_host),
+        rebased_viewer.merge('recoveryPackage' => recovery, 'updateHost' => File.join(host_root, 'bin/workspace-snajpagent-host')),
+        rebased_viewer.merge('recoveryPackage' => recovery, 'updateHost' => update_host, 'updatePackage' => recovery),
+        rebased_writer.merge('updateHost' => update_host)
+      ].each do |bad_declaration|
+        File.write(web_marker, JSON.generate(bad_declaration))
+        assert_raises(DevWorkspaceHost::Error) { host.send(:dispatch_serving_packages, entry, 'attach') }
+      end
       File.write(web_marker, JSON.generate(rebased_viewer.merge('recoveryPackage' => newest)))
       assert_raises(DevWorkspaceHost::Error) { host.send(:dispatch_serving_packages, entry, 'attach') }
       File.write(web_marker, JSON.generate(rebased_viewer))

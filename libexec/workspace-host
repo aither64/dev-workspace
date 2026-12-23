@@ -2169,6 +2169,11 @@ module DevWorkspaceHost
           recovery = data['recoveryPackage']
           if portal_serving_store_path?(recovery) && ![root, data['runtimeRoot'], paired, primary].include?(recovery)
             fields << 'recoveryPackage'
+            update_host = data['updateHost']
+            if update_host.is_a?(String) && update_host.end_with?('/bin/workspace-snajpagent-update-host') &&
+               portal_serving_store_path?(update_host.delete_suffix('/bin/workspace-snajpagent-update-host'))
+              fields << 'updateHost'
+            end
           end
         end
         if own_writer && !data.key?('primaryPackage') && portal_serving_reader_path?(data['reader']) &&
@@ -2208,7 +2213,7 @@ module DevWorkspaceHost
       selected = declaration.fetch('pairedPackage', package_root)
       if declaration.key?('pairedPackage')
         incumbent, _, unit_file, unit_link = portal_serving_declaration(selected)
-        expected = declaration.reject { |key, _| %w[pairedPackage primaryPackage previousPrimaryPackage useOwnWriter recoveryPackage].include?(key) }
+        expected = declaration.reject { |key, _| %w[pairedPackage primaryPackage previousPrimaryPackage useOwnWriter recoveryPackage updateHost].include?(key) }
         viewer = declaration.key?('primaryPackage')
         primary_root = declaration.fetch('primaryPackage', package_root)
         if viewer || declaration['useOwnWriter']

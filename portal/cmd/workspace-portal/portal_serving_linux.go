@@ -42,6 +42,7 @@ type portalServingDeclaration struct {
 	PrimaryPackage         string `json:"primaryPackage,omitempty"`
 	PreviousPrimaryPackage string `json:"previousPrimaryPackage,omitempty"`
 	RecoveryPackage        string `json:"recoveryPackage,omitempty"`
+	UpdateHost             string `json:"updateHost,omitempty"`
 }
 
 func openPortalServingSelection(options serveOptions, allowServeOnly bool) (*portalServingSelection, error) {
@@ -110,6 +111,13 @@ func readPortalServingPair(options serveOptions, allowServeOnly bool) (*portalSe
 	if err != nil {
 		return nil, err
 	}
+	if selection.recoveryPackage != portalServingRecoveryPackage {
+		return nil, errPortalServingSelection
+	}
+	if selection.recoveryPackage == "" && (portalServingRecoveryIntervalReader != "" ||
+		portalServingRecoveryWriterSHA256 != "" || portalServingRecoveryIntervalReaderSHA256 != "") {
+		return nil, errPortalServingSelection
+	}
 	writer, err := snajpagentReadNative(options.packageRoot)
 	if err != nil {
 		return nil, errPortalServingSelection
@@ -157,9 +165,17 @@ func readPortalServingPair(options serveOptions, allowServeOnly bool) (*portalSe
 	}
 	if selection.recoveryPackage != "" {
 		ok, err := supervisor.ReadRoomRecoveryMarker(selection.recoveryPackage)
-		if err != nil || !ok {
+		reader := portalServingRecoveryIntervalReader
+		if err != nil || !ok || !snajpagentStoreProgram(reader, "snajpagent") ||
+			slices.Contains(readers, reader) || slices.Contains(writers, reader) ||
+			checkPortalServingReader(reader, selection.recoveryWriter) != nil ||
+			portalServingRecoveryWriterSHA256 == "" ||
+			snajpagentDirectWriterDigest(selection.recoveryWriter) != portalServingRecoveryWriterSHA256 ||
+			portalServingRecoveryIntervalReaderSHA256 == "" ||
+			snajpagentDirectWriterDigest(reader) != portalServingRecoveryIntervalReaderSHA256 {
 			return nil, errPortalServingSelection
 		}
+		selection.recoveryReader = reader
 	}
 	if err := selection.checkRetainedHistoryReader(snajpagentDirectWriterDigest); err != nil {
 		return nil, err
@@ -280,7 +296,7 @@ func readPortalServingPackage(options serveOptions, executable string, allowServ
 	}
 	selection := &portalServingSelection{executable: executable, packageRoot: root, reader: decl.Reader,
 		freshManagedNew: decl.FreshManagedNew, useOwnWriter: decl.UseOwnWriter, declaredPrimary: decl.PrimaryPackage,
-		previousPrimary: decl.PreviousPrimaryPackage, recoveryPackage: decl.RecoveryPackage}
+		previousPrimary: decl.PreviousPrimaryPackage, recoveryPackage: decl.RecoveryPackage, updateHost: decl.UpdateHost}
 	paired := decl.PairedPackage
 	if paired == "" {
 		return selection, nil
@@ -405,6 +421,7 @@ func readPortalServingPackage(options serveOptions, executable string, allowServ
 		return nil, errPortalServingSelection
 	}
 	decl.RecoveryPackage = ""
+	decl.UpdateHost = ""
 	decl.PairedPackage = ""
 	decl.PrimaryPackage = ""
 	decl.PreviousPrimaryPackage = ""
@@ -435,6 +452,7 @@ func checkPortalServingPrimary(decl portalServingDeclaration, app string, allowP
 	}
 	decl.PrimaryPackage = ""
 	decl.RecoveryPackage = ""
+	decl.UpdateHost = ""
 	decl.PreviousPrimaryPackage = previous
 	decl.UseOwnWriter = true
 	decl.Reader = primary.Reader
@@ -501,6 +519,9 @@ func decodePortalServingDeclaration(raw []byte, options serveOptions, allowServe
 		decl.RecoveryPackage != decl.RuntimeRoot && decl.RecoveryPackage != decl.PairedPackage &&
 		decl.RecoveryPackage != decl.PrimaryPackage {
 		fields = append(fields, "recoveryPackage")
+		if snajpagentStoreProgram(decl.UpdateHost, "workspace-snajpagent-update-host") {
+			fields = append(fields, "updateHost")
+		}
 	}
 	if requireSnajpagentInstalledFields(raw, fields) != nil {
 		return portalServingDeclaration{}, errPortalServingSelection
