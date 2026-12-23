@@ -424,6 +424,14 @@ and the existing unit retains its startup authority. The ordinary add-on
 packages `libexec/workspace-snajpagent-update-host.rb` separately. The
 incumbent and assisted recovery recipes keep their own sources.
 
+An optional ordinary viewer sets `updatePackage` and `updateHost` together.
+The Update target is a separate application outside the serving chain. The
+marker and helper policy name the exact saved N application. If the target
+shares R's native executable, the viewer resolves History through the exact
+target application's writer link. Update, its status and Retry use the
+selected viewer's verified portal socket. Attach uses the viewer command
+while New retains the selected primary command.
+
 The operand-free `start-update` reports `{"schema":2,"outcome":"update_ready"}`
 after checking the installed incumbent authority and the target's
 schema-2 `snajpagent-update.json`. The marker must name the same source

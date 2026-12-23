@@ -14,6 +14,10 @@ func nginxOperatorConnection() func(context.Context, net.Conn) context.Context {
 
 func authenticatedWorkspaceRouter(next http.Handler) http.Handler { return next }
 
+func bindSnajpagentPairedUpdate(context.Context, serveOptions, *portalServingSelection, *portalweb.SnajpagentNewServices) error {
+	return nil
+}
+
 func installedPortalOperatorConnection(serveOptions) func(context.Context, net.Conn) context.Context {
 	return nil
 }

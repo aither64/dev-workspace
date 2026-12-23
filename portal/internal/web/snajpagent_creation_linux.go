@@ -373,6 +373,13 @@ func (installed *SnajpagentNewServices) primaryPairedWriter(app string) *Snajpag
 	return nil
 }
 
+// CanBindUpdateWriter keeps a distinct target from shadowing an existing owner.
+func (installed *SnajpagentNewServices) CanBindUpdateWriter(app string) bool {
+	return installed != nil && app != "" && installed.UpdateWriter == nil &&
+		installed.primaryPairedWriter(app) == nil &&
+		(installed.RetainedPairedWriter == nil || installed.RetainedPairedWriter.PackageRoot != app)
+}
+
 func (installed *SnajpagentNewServices) isPrimaryPairedWriter(app string) bool {
 	return installed.primaryPairedWriter(app) != nil
 }

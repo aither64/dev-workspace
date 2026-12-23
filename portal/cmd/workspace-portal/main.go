@@ -1201,11 +1201,10 @@ func serve(args []string) error {
 			snajpagentNew.SavedRWriter = savedR
 			snajpagentNew.SavedOrdinaryWriters = ordinary
 			snajpagentNew.FailedDirectReaderMode = selection.failedDirectReaderMode
-			attachPackage := filepath.Dir(filepath.Dir(selection.executable))
-			if selection.declaredPrimary != "" {
-				attachPackage = selection.primaryPackage()
+			if err := bindSnajpagentPairedUpdate(stopContext, *options, selection, snajpagentNew); err != nil {
+				return err
 			}
-			snajpagentNew.AttachCLI = filepath.Join(attachPackage, "bin", "dev-session")
+			snajpagentNew.AttachCLI = selection.attachCLI()
 			snajpagentNew.HoldPairedQueue = selection.displayPair()
 			snajpagentNew.PairedLifecycleCLI = selection.pairedLifecycleCLI()
 			if selection.hasSeparatePrimary() {

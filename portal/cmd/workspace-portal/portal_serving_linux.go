@@ -49,6 +49,7 @@ type portalServingDeclaration struct {
 	PrimaryPackage         string `json:"primaryPackage,omitempty"`
 	PreviousPrimaryPackage string `json:"previousPrimaryPackage,omitempty"`
 	RecoveryPackage        string `json:"recoveryPackage,omitempty"`
+	UpdatePackage          string `json:"updatePackage,omitempty"`
 	UpdateHost             string `json:"updateHost,omitempty"`
 }
 
@@ -118,7 +119,7 @@ func readPortalServingPair(options serveOptions, allowServeOnly bool) (*portalSe
 	if err != nil {
 		return nil, err
 	}
-	if selection.recoveryPackage != portalServingRecoveryPackage {
+	if selection.recoveryPackage != portalServingRecoveryPackage || selection.updatePackage != portalServingUpdatePackage {
 		return nil, errPortalServingSelection
 	}
 	if selection.recoveryPackage == "" && (portalServingRecoveryIntervalReader != "" ||
@@ -209,6 +210,11 @@ func readPortalServingPair(options serveOptions, allowServeOnly bool) (*portalSe
 	}
 	if err := selection.checkPrimaryHistoryReader(snajpagentDirectWriterDigest); err != nil {
 		return nil, err
+	}
+	if selection.updatePackage != "" {
+		if err := selection.checkUpdateTarget(); err != nil {
+			return nil, err
+		}
 	}
 	if selection.savedR != "" {
 		if enabled, err := supervisor.ReadRoomRecoveryMarker(selection.primaryPackage()); err != nil || !enabled {
@@ -432,12 +438,13 @@ func readPortalServingPackageWithPredecessors(options serveOptions, executable s
 		return nil, errPortalServingSelection
 	}
 	decl, err := decodePortalServingDeclaration(raw, options, allowServeOnly)
-	if err != nil || root == decl.RuntimeRoot || root == decl.PrimaryPackage || root == decl.PreviousPrimaryPackage || root == decl.RecoveryPackage {
+	if err != nil || root == decl.RuntimeRoot || root == decl.PrimaryPackage || root == decl.PreviousPrimaryPackage || root == decl.RecoveryPackage || root == decl.UpdatePackage {
 		return nil, errPortalServingSelection
 	}
 	selection := &portalServingSelection{executable: executable, packageRoot: root, reader: decl.Reader,
 		freshManagedNew: decl.FreshManagedNew, useOwnWriter: decl.UseOwnWriter, declaredPrimary: decl.PrimaryPackage,
-		previousPrimary: decl.PreviousPrimaryPackage, recoveryPackage: decl.RecoveryPackage, updateHost: decl.UpdateHost}
+		previousPrimary: decl.PreviousPrimaryPackage, recoveryPackage: decl.RecoveryPackage,
+		updatePackage: decl.UpdatePackage, updateHost: decl.UpdateHost}
 	paired := decl.PairedPackage
 	if len(ordinary) != 0 && (!selection.hasSeparatePrimary() || paired == "" || decl.RecoveryPackage != "") {
 		return nil, errPortalServingSelection
@@ -573,7 +580,12 @@ func readPortalServingPackageWithPredecessors(options serveOptions, executable s
 		return nil, errPortalServingSelection
 	}
 	decl.RecoveryPackage = ""
+	decl.UpdatePackage = ""
 	decl.UpdateHost = ""
+	if target := selection.updatePackage; target != "" &&
+		(selection.savedN == "" || selection.savedR == "" || selection.includesPairedPackage(target) || target == paired) {
+		return nil, errPortalServingSelection
+	}
 	decl.PairedPackage = ""
 	decl.PrimaryPackage = ""
 	decl.PreviousPrimaryPackage = ""
@@ -628,6 +640,7 @@ func checkPortalServingPrimary(decl portalServingDeclaration, app string, allowP
 	}
 	decl.PrimaryPackage = ""
 	decl.RecoveryPackage = ""
+	decl.UpdatePackage = ""
 	decl.UpdateHost = ""
 	decl.PreviousPrimaryPackage = previous
 	decl.UseOwnWriter = true
@@ -698,6 +711,12 @@ func decodePortalServingDeclaration(raw []byte, options serveOptions, allowServe
 		if snajpagentStoreProgram(decl.UpdateHost, "workspace-snajpagent-update-host") {
 			fields = append(fields, "updateHost")
 		}
+	}
+	if decl.UpdatePackage != "" && decl.RecoveryPackage == "" && !decl.UseOwnWriter && decl.PrimaryPackage != "" &&
+		snajpagentNewStorePath.MatchString(decl.UpdatePackage) && canonicalAbsolutePath(decl.UpdatePackage) &&
+		decl.UpdatePackage != decl.RuntimeRoot && decl.UpdatePackage != decl.PairedPackage &&
+		decl.UpdatePackage != decl.PrimaryPackage && snajpagentStoreProgram(decl.UpdateHost, "workspace-snajpagent-update-host") {
+		fields = append(fields, "updatePackage", "updateHost")
 	}
 	if requireSnajpagentInstalledFields(raw, fields) != nil {
 		return portalServingDeclaration{}, errPortalServingSelection
@@ -823,7 +842,8 @@ func checkInstalledSnajpagentWriter(ctx context.Context, options serveOptions, a
 
 func preparePairedSnajpagentWriter(ctx context.Context, options serveOptions, authority snajpagentNewAuthority,
 	selection *portalServingSelection, app string) (*portalweb.SnajpagentPairedWriter, error) {
-	if !selection.includesPairedPackage(app) {
+	update := app != "" && app == selection.updatePackage
+	if !selection.includesPairedPackage(app) && !update {
 		return nil, errPortalServingSelection
 	}
 	original := options.packageRoot
@@ -851,6 +871,8 @@ func preparePairedSnajpagentWriter(ctx context.Context, options serveOptions, au
 			expected = selection.primaryWriter
 		case ordinary != nil:
 			expected = ordinary.writer
+		case update:
+			expected = selection.updateWriter
 		case savedR:
 			expected = selection.savedRWriter
 		case savedN:
@@ -930,7 +952,7 @@ func preparePairedSnajpagentWriter(ctx context.Context, options serveOptions, au
 		selection.pairedWriter = native
 	}
 	var nativeDigest string
-	if primary || previous || saved || savedN || savedR || ordinary != nil {
+	if primary || previous || saved || savedN || savedR || ordinary != nil || update {
 		nativeDigest = snajpagentDirectWriterDigest(native)
 	}
 	readmission, snapshotReady, err := selection.pairedWriterDirectCapabilities(app, nativeDigest)
@@ -973,6 +995,13 @@ const originalDWriterSHA256 = "576f4bf307bae53acd06040f8fd381dfc4bd025eeacac94f5
 // The longer chain requires the rebased writer whose packaged transport and
 // History are qualified together. Original D and H keep their Direct grants.
 func (s *portalServingSelection) pairedWriterDirectCapabilities(app, digest string) (bool, bool, error) {
+	if app != "" && app == s.updatePackage {
+		// Update qualification does not inherit R's Failed Direct readmission proof.
+		if s.updateWriter == "" || digest != rebasedWriterSHA256 {
+			return false, false, errPortalServingSelection
+		}
+		return false, false, nil
+	}
 	primary := s.savedPrimary != "" && app == s.primaryPackage()
 	if s.savedR != "" {
 		savedR, savedN := app == s.savedR, app == s.savedN

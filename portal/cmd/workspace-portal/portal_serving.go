@@ -27,6 +27,7 @@ var portalServingSavedRSessionTimingReader string
 var portalServingSavedNReader string
 var portalServingSavedNReadStepsReader string
 var portalServingSavedNSessionTimingReader string
+var portalServingUpdatePackage string
 var portalServingRecoveryPackage string
 var portalServingRecoveryWriterSHA256 string
 var portalServingRecoveryIntervalReader string
@@ -50,6 +51,7 @@ type portalServingSelection struct {
 	savedN, savedNWriter                              string
 	ordinaryPredecessors                              []portalServingOrdinaryPredecessor
 	recoveryPackage, recoveryWriter, recoveryReader   string
+	updatePackage, updateWriter, updateReader         string
 	updateHost                                        string
 	previousPrimaryWriter, savedPrimaryWriter         string
 	savedRReader, originalSavedRReader                string
@@ -134,6 +136,12 @@ func (s *portalServingSelection) openHistoryReader(ctx context.Context, writer s
 		return "", err
 	}
 	actual, err := filepath.EvalSymlinks(writer)
+	if s.isUpdateWriterLink(writer) {
+		if err != nil || actual != s.updateWriter || s.updateReader == "" || s.check() != nil {
+			return "", errPortalServingSelection
+		}
+		return s.updateReader, ctx.Err()
+	}
 	if err == nil {
 		for _, predecessor := range s.ordinaryPredecessors {
 			if actual == predecessor.writer || writer == filepath.Join(predecessor.App, "bin", "snajpagent") {
@@ -201,14 +209,27 @@ func (s *portalServingSelection) openRecoveryIntervalReader(ctx context.Context,
 	return s.recoveryReader, ctx.Err()
 }
 
+func (s *portalServingSelection) attachCLI() string {
+	app := filepath.Dir(filepath.Dir(s.executable))
+	if s.declaredPrimary != "" && s.updatePackage == "" {
+		app = s.primaryPackage()
+	}
+	return filepath.Join(app, "bin", "dev-session")
+}
+
 // A receipt carries the app's writer link; a different app or alias cannot
 // borrow the native executable's reader qualification.
 func matchesServingWriter(writer, actual, app string) bool {
 	return writer == actual || app != "" && writer == filepath.Join(app, "bin", "snajpagent")
 }
 
+func (s *portalServingSelection) isUpdateWriterLink(writer string) bool {
+	// The target shares R's native executable, but each app owns its own receipts.
+	return s.updatePackage != "" && writer == filepath.Join(s.updatePackage, "bin", "snajpagent")
+}
+
 func (s *portalServingSelection) failedDirectReaderMode(writer, reader string) history.FailedDirectProofMode {
-	if writer == "" || reader == "" {
+	if writer == "" || reader == "" || s.isUpdateWriterLink(writer) {
 		return 0
 	}
 	actual, err := filepath.EvalSymlinks(writer)

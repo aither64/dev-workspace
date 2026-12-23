@@ -62,6 +62,7 @@
 let
   aServiceWriter = if portalServing == null then null else portalServing.aServiceWriter or null;
   previousPrimary = if portalServing == null then null else portalServing.previousPrimaryPackage or null;
+  updatePackage = if portalServing == null then null else portalServing.updatePackage or null;
   recoveryPackage = if portalServing == null then null else portalServing.recoveryPackage or null;
   recoverySelection = if recoveryPackage == null then null else recoveryPackage.roomRecovery or null;
   servingReader = if portalServing == null then null else portalServing.historyReader or null;
@@ -180,7 +181,7 @@ let
     in
     assert lib.assertMsg (
       builtins.isAttrs portalServing
-      && builtins.all (name: builtins.elem name [ "workspaceName" "workspaceRoot" "runtimePackage" "historyReader" "primaryHistoryReader" "savedNHistoryReader" "savedRHistoryReader" "freshManagedNew" "pairedPackage" "useOwnWriter" "primaryPackage" "previousPrimaryPackage" "ordinaryPredecessors" "recoveryPackage" "updateHost" "aServiceWriter" ]) (builtins.attrNames portalServing)
+      && builtins.all (name: builtins.elem name [ "workspaceName" "workspaceRoot" "runtimePackage" "historyReader" "primaryHistoryReader" "savedNHistoryReader" "savedRHistoryReader" "freshManagedNew" "pairedPackage" "useOwnWriter" "primaryPackage" "previousPrimaryPackage" "ordinaryPredecessors" "recoveryPackage" "updatePackage" "updateHost" "aServiceWriter" ]) (builtins.attrNames portalServing)
       && builtins.isBool (portalServing.freshManagedNew or false)
       && builtins.match "[a-z0-9][a-z0-9-]{0,62}" (portalServing.workspaceName or "") != null
       && builtins.match "/[^\n\r]+" (portalServing.workspaceRoot or "") != null
@@ -207,7 +208,18 @@ let
         && toString recoveryPackage != toString paired
         && toString recoveryPackage != toString portalServing.runtimePackage
       ))
-      && (!(portalServing ? updateHost) || (recoveryPackage != null && lib.isDerivation portalServing.updateHost))
+      && (!(portalServing ? updatePackage) || (
+        ordinaryPrimaryViewer && recoveryPackage == null && lib.isDerivation updatePackage
+        && portalServing ? updateHost
+        && toString updatePackage != toString primary
+        && toString updatePackage != toString paired
+        && toString updatePackage != toString portalServing.runtimePackage
+        && toString updatePackage != toString savedRPackage
+        && !builtins.elem (toString updatePackage) (map (pin: toString pin.package) ordinaryPredecessors)
+      ))
+      && (!(portalServing ? updateHost) || (
+        (recoveryPackage != null || updatePackage != null) && lib.isDerivation portalServing.updateHost
+      ))
       && (previousPrimary == null || (
         ownWriter
         && primary == null
@@ -304,6 +316,7 @@ let
       // lib.optionalAttrs ownWriter { useOwnWriter = true; }
       // lib.optionalAttrs (primary != null) { primaryPackage = toString primary; }
       // lib.optionalAttrs (recoveryPackage != null) { recoveryPackage = toString recoveryPackage; }
+      // lib.optionalAttrs (updatePackage != null) { updatePackage = toString updatePackage; }
       // lib.optionalAttrs (portalServing ? updateHost) {
         updateHost = "${portalServing.updateHost}/bin/workspace-snajpagent-update-host";
       }
@@ -1091,6 +1104,7 @@ buildGoModule ({
     "-X main.portalServingOrdinaryOwnReaderSHA256=${ordinaryOwnReaderProof.sha256}"
   ] ++ lib.optional (ordinaryPredecessorPins != null)
     "-X main.portalServingOrdinaryPredecessorFile=${ordinaryPredecessorPins}"
+  ++ lib.optional (updatePackage != null) "-X main.portalServingUpdatePackage=${updatePackage}"
   ++ lib.optionals (recoverySelection != null) [
     "-X main.portalServingRecoveryPackage=${recoveryPackage}"
     "-X main.portalServingRecoveryWriterSHA256=${recoverySelection.writerSHA256}"
@@ -1822,6 +1836,12 @@ buildGoModule ({
       install -Dm444 ${servingDeclaration} "$out/share/dev-workspace/portal-serving.json"
       ${lib.optionalString (ordinaryPredecessorPins != null) ''
         install -Dm444 ${ordinaryPredecessorPins} "$out/share/dev-workspace/portal-serving-ordinary-predecessors.json"
+      ''}
+      ${lib.optionalString (updatePackage != null) ''
+        test ! -e "${updatePackage}/share/dev-workspace/portal-serving.json"
+        test -f "${updatePackage}/share/dev-workspace/snajpagent-update.json"
+        test -x "${updatePackage}/bin/workspace-portal"
+        test -x "${updatePackage}/bin/dev-session"
       ''}
       ${lib.optionalString (portalServing ? updateHost) ''
         test -x "${portalServing.updateHost}/bin/workspace-snajpagent-update-host"

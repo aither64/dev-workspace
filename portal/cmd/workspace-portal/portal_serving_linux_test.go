@@ -1682,7 +1682,7 @@ func TestPortalServingOrdinaryChain(t *testing.T) {
 	for _, name := range []string{"viewer", "command", "own", "missing R", "extra", "loop", "crossed reader",
 		"stale CLI", "combined recovery", "recovery without helper", "recovery aliases R",
 		"missing R reader", "crossed writer digest", "half Direct proof", "Direct proof",
-		"S viewer", "S missing", "S wrong pin", "S crossed reader", "S crossed digest", "S missing timing", "S mixed recovery"} {
+		"S viewer", "S missing", "S wrong pin", "S crossed reader", "S crossed digest", "S missing timing", "S mixed recovery", "S Update", "S Update aliases S", "S Update aliases R", "S Update with recovery"} {
 		t.Run(name, func(t *testing.T) {
 			options := serveOptions{workspaceName: "fixture", workspace: "/workspace/fixture", packageRoot: a,
 				devSession: filepath.Join(current, "bin", "dev-session"), pairedCommand: name == "command"}
@@ -1776,6 +1776,18 @@ func TestPortalServingOrdinaryChain(t *testing.T) {
 					decl.RecoveryPackage = r
 				}
 				declarations[viewer] = decl
+			case "S Update", "S Update aliases S", "S Update aliases R", "S Update with recovery":
+				decl.UpdatePackage = store("u", "update")
+				decl.UpdateHost = filepath.Join(store("z", "helper"), "bin", "workspace-snajpagent-update-host")
+				switch name {
+				case "S Update aliases S":
+					decl.UpdatePackage = savedS
+				case "S Update aliases R":
+					decl.UpdatePackage = r
+				case "S Update with recovery":
+					decl.RecoveryPackage = store("q", "recovery")
+				}
+				declarations[viewer] = decl
 			case "half Direct proof":
 				portalServingBoundFailedDirectWriterSHA256 = "ordinary"
 			case "Direct proof":
@@ -1793,7 +1805,7 @@ func TestPortalServingOrdinaryChain(t *testing.T) {
 			}
 			s, err := readPortalServingPackageWithPredecessors(options, executable, name == "viewer" || name == "S viewer", readDeclaration, predecessors)
 			switch name {
-			case "viewer", "command", "own", "combined recovery", "crossed writer digest", "half Direct proof", "Direct proof", "S viewer", "S crossed digest", "S missing timing":
+			case "viewer", "command", "own", "combined recovery", "crossed writer digest", "half Direct proof", "Direct proof", "S viewer", "S crossed digest", "S missing timing", "S Update":
 				if err != nil {
 					t.Fatal(err)
 				}
@@ -1823,6 +1835,12 @@ func TestPortalServingOrdinaryChain(t *testing.T) {
 				!slices.Equal(s.intakePackages(d), []string{d, b}) || len(s.intakePackages(r)) != 0 ||
 				s.includesPairedPackage(a) || s.includesPairedPackage(viewer) {
 				t.Fatalf("wrong roles or number of reads (%d): %+v", reads, s)
+			}
+			if name == "S Update" {
+				if s.updatePackage != decl.UpdatePackage || s.primaryPackage() != current ||
+					s.attachCLI() != filepath.Join(viewer, "bin", "dev-session") || s.includesPairedPackage(s.updatePackage) || len(s.intakePackages(s.updatePackage)) != 0 {
+					t.Fatal("Update displaced an existing app or inherited fresh intake")
+				}
 			}
 			if name == "combined recovery" {
 				pair := portalweb.SnajpagentRecoveryInstalledPair{
