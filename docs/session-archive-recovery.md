@@ -334,7 +334,9 @@ When the owning package pins an automatic archive companion, a selected managed
 worker's public command routes service commands to the owning package. An admitted
 scan keeps the selected runtime and runs through the pinned companion. Packages
 without the companion use the original command routing. Existing service locks
-and saved cleanup continue to govern the operation.
+and saved cleanup continue to govern the operation. The companion leaves a
+private `0700` directory alone and repairs incorrect modes. An older absolute
+command path uses that package's writer.
 
 Retry the original archive or delete command with its saved mode. Cleanup
 preserves verified partial progress and never launches a replacement. Status
