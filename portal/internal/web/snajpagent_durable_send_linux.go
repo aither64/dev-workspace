@@ -221,14 +221,17 @@ func (s *Server) withSnajpagentDurableHead(ctx context.Context, scope Snajpagent
 		return errSnajpagentDurableSendCustody
 	}
 	snajpagentDurableStage(ctx, "destination_lock")
+	waitBudget := 50 * time.Millisecond
 	if pass := snajpagentPlainSendPassFrom(ctx); pass != nil {
 		release, err := s.snajpagentPlainSendPriority.register(lead.audience.handle, pass)
 		if err != nil {
 			return err
 		}
 		defer release()
+		// Give short observation holds time to clear before deferring the queued head.
+		waitBudget = 200 * time.Millisecond
 	}
-	wait, cancel := context.WithTimeout(ctx, 50*time.Millisecond)
+	wait, cancel := context.WithTimeout(ctx, waitBudget)
 	unlock, err := lead.lockDeliveryDestination(wait, s, due.Destination.Handle.Conversation)
 	cancel()
 	if err != nil {
