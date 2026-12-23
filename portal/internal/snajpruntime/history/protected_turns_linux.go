@@ -52,13 +52,13 @@ func decodeProtectedTurnGroups(fields helperFields, bound Watermark, req protect
 			groupLimit++
 		}
 	}
-	allowEmpty := req.Before == 0 && req.Final == 0 && (req.Startup.Valid() || req.Live == 1)
+	allowEmpty := req.Before == 0 && req.Final == 0 && (req.Startup.Valid() || req.Live == 1 || req.intervalFloor.Sequence != 0)
 	if end, err := proofs.Token(); err != nil || end != json.Delim(']') ||
 		d.start == 0 && !allowEmpty || len(d.rows) != 0 {
 		return nil, 0, 0, nil, false, ErrSourceLost
 	}
 	var more bool
-	if req.Startup.Valid() && d.start != 0 && (!fields.read("more", &more) || !more && !d.firstPeerInput) {
+	if req.intervalFloor.Sequence == 0 && req.Startup.Valid() && d.start != 0 && (!fields.read("more", &more) || !more && !d.firstPeerInput) {
 		return nil, 0, 0, nil, false, ErrSourceLost
 	}
 	var final *ProtectedFinalAnswer
@@ -81,6 +81,9 @@ func decodeProtectedTurnGroups(fields helperFields, bound Watermark, req protect
 
 func (d *protectedTurnDecoder) group(proof helperFields) bool {
 	d.finalTurn, d.lastTurnFailed = "", false
+	if d.request.intervalFloor.Sequence != 0 {
+		return proof["v"] != nil && d.turn(proof)
+	}
 	switch {
 	case proof["fork"] != nil:
 		if d.start != 0 || d.request.Fork == (protectedFork{}) {
@@ -145,7 +148,8 @@ func (d *protectedTurnDecoder) turn(fields helperFields) bool {
 		return false
 	}
 	producer := d.request.producer(start)
-	if instance != producer.instance || !producer.covers(close, receipt, receipt.Sequence) {
+	if instance != producer.instance || !producer.covers(close, receipt, receipt.Sequence) ||
+		close.End <= d.request.intervalFloor.End {
 		return false
 	}
 	var input protectedInitial
@@ -256,6 +260,9 @@ func (d *protectedTurnDecoder) inherited(id string) bool {
 }
 
 func (d *protectedTurnDecoder) validOrigin(start uint64, input, kind string) bool {
+	if floor := d.request.intervalFloor.Sequence; floor != 0 {
+		return start > floor && kind != "goal" && (input == "" || input != d.request.Initial.ID)
+	}
 	if d.request.Startup.Valid() {
 		return start > d.request.Startup.Sequence
 	}
@@ -305,6 +312,13 @@ func (d *protectedTurnDecoder) bindItems(raw json.RawMessage, turn, status, lead
 		if len(item) != 3 || !item.read("seq", &seq) || seq < sequence || seq >= close ||
 			!item.read("id", &id) || id != row.ID || !item.read("role", &role) || role != row.Role {
 			return false
+		}
+		// The projected event ID carries the origin for queued input and
+		// steering. A fresh consumption position cannot admit an old source.
+		if floor := d.request.intervalFloor.Sequence; floor != 0 {
+			if source, _, ok := protectedTurnEventID(id); ok && source <= floor {
+				return false
+			}
 		}
 		if used == 0 && leading != "" {
 			if seq != start || role != "user" || !validLeadingTurnRow(id, start, leading) {

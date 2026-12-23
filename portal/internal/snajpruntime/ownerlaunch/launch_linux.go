@@ -60,6 +60,10 @@ type Request struct {
 	// ResumeCut binds a managed retained launch to its stopped journal and
 	// original Submit. It is empty for fresh and ordinary retained launches.
 	ResumeCut string
+	// RecoveryOperation distinguishes a same-boot fresh-context replacement
+	// from an ordinary Resume. RecoveryPredecessor is the original view ID.
+	RecoveryOperation   string
+	RecoveryPredecessor string
 	// AllowPrimarySelection opts the committed fresh managed owner into exact
 	// idle selection.
 	AllowPrimarySelection bool
@@ -368,6 +372,19 @@ func verifyManagedNewPolicy(ctx context.Context, req Request, owner Owner, attac
 	if err != nil {
 		return err
 	}
+	if req.RecoveryOperation != "" {
+		role := "lead"
+		if req.IRCStartupPeer {
+			role = "startup"
+		}
+		parts := strings.Split(req.ResumeCut, ":")
+		cut := sessionview.DirectWatermark{
+			Sequence: parseResumeUint(parts[6]), End: parseResumeUint(parts[7]), SHA256: parts[8],
+		}
+		if err := state.VerifyInitialRecovery(req.RecoveryOperation, req.RecoveryPredecessor, req.ConfigDigest, role, cut); err != nil {
+			return err
+		}
+	}
 	expected := sessionview.ManagedGoalPolicy{}
 	if req.GoalPolicyV1 {
 		expected = sessionview.ManagedGoalPolicy{Selectable: req.AllowPrimarySelection, Phase: sessionview.GoalPolicyActive}
@@ -435,6 +452,13 @@ func (r Request) validate() error {
 		(r.HostTool != nil && r.IRCControl != nil && r.HostTool.Fd() == r.IRCControl.Fd()) {
 		return errors.New("private Team channels require an exact managed owner")
 	}
+	if r.RecoveryOperation != "" || r.RecoveryPredecessor != "" {
+		if !r.managed() || !nativeID(r.RecoveryOperation) || !nativeID(r.RecoveryPredecessor) ||
+			r.SessionID == "" || !r.Fork.IsZero() || !r.ForkRole.IsZero() ||
+			!ValidResumeCut(r.ResumeCut) || r.HostContextSHA256 == "" || r.IRCControl == nil {
+			return errors.New("managed context recovery requires the exact original Full owner and cut")
+		}
+	}
 	if r.managed() {
 		if r.AuthDirectory == "" || (!r.IRCStartupPeer && !lowerHex(r.ManagedNewV1, 64)) ||
 			!lowerHex(r.ConfigDigest, 64) || r.Cgroup == "/" || !filepath.IsAbs(r.Cgroup) || filepath.Clean(r.Cgroup) != r.Cgroup {
@@ -483,7 +507,9 @@ func (r Request) command() *exec.Cmd {
 	if r.AuthDirectory != "" {
 		args = append(args, "--auth-dir", r.AuthDirectory)
 	}
-	if r.SessionID == "" {
+	if r.RecoveryOperation != "" {
+		args = append(args, "--recover-context-v1", r.SessionID)
+	} else if r.SessionID == "" {
 		args = append(args, "--name", r.Name)
 	} else {
 		args = append(args, "--resume", r.SessionID)
@@ -491,7 +517,10 @@ func (r Request) command() *exec.Cmd {
 	if r.managed() {
 		args = append([]string{"--internal-managed-new-v1"}, args...)
 		args = append(args, "--config-sha256", r.ConfigDigest)
-		if r.Fork != (ForkSeed{}) {
+		if r.RecoveryOperation != "" {
+			args = append(args, "--recovery-cut", r.ResumeCut, "--recovery-operation",
+				r.RecoveryOperation, "--recovery-predecessor", r.RecoveryPredecessor)
+		} else if r.Fork != (ForkSeed{}) {
 			args = append(args, "--fork-sha256", r.ManagedNewV1)
 		} else if !r.ForkRole.IsZero() {
 			args = append(args, "--fork-sha256", r.ForkRole.SHA256, "--fork-address", r.ForkRole.Address)

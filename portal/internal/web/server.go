@@ -332,6 +332,7 @@ type pageData struct {
 	ProtectedPaging              bool
 	ProtectedTurns               bool
 	ProtectedReadSteps           bool
+	ProtectedRecoveryInterval    bool
 	ProtectedComposer            bool
 	ProtectedPlan                bool
 	ProtectedPlanGateway         string

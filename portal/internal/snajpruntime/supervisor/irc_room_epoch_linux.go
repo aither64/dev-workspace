@@ -260,7 +260,7 @@ func (n ircRoomWireRecovery) proveRoutes(ctx context.Context, room *ircRoom) (se
 			}
 		}
 		cut := room.epochWriters[address].cut
-		current, err := n.server.proveIRCWriterJoinsAfter(ctx, room.grant.Endpoint, owner, cut, true)
+		current, err := n.server.proveIRCWriterJoinsAfter(ctx, room.grant.Endpoint, owner, n.server.ircWriters[address], cut, true)
 		if err != nil {
 			return directory, roomRecoveryReplyError(err)
 		}

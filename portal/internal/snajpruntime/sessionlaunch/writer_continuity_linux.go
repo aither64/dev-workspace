@@ -167,7 +167,7 @@ func managedCut(projection supervisor.ManagedResumeProjection, spec Spec, origin
 		JournalSnapshot: ownerlaunch.JournalSnapshot{
 			Owner:      projection.Owner,
 			Dotdir:     filepath.Join(spec.InstanceDirectory, "members", prior.Member, "dotdir"),
-			Executable: filepath.Join(spec.Descriptor.AppStorePath, "bin", "snajpagent"),
+			Executable: filepath.Join(projection.Predecessor.Host.Descriptor.AppStorePath, "bin", "snajpagent"),
 			Directory:  ownerlaunch.JournalFileID{Device: seq(0), Inode: seq(1)},
 			Journal:    ownerlaunch.JournalFileID{Device: seq(4), Inode: seq(5)},
 			Sequence:   seq(6), End: seq(7), SHA256: fields[8],
@@ -266,12 +266,14 @@ func (c *Controller) resolveResumeChain(ctx context.Context, original continuati
 			key = "archive:" + arm.Request.Archive.ArchiveOperation
 		case arm.Request.Cold != nil:
 			key = "cold:" + arm.Request.Cold.OperationID
+		case arm.Request.Recovery != nil:
+			key = "recovery:" + arm.Request.Recovery.OperationID
 		}
 		if key != "" && seen[key] {
 			return zero, empty, nil, ErrHeld
 		}
 		seen[key] = true
-		source, err := c.loadResumeSource(ctx, arm.Request.Archive, arm.Request.Cold)
+		source, err := c.loadResumeSource(ctx, arm.Request.Archive, arm.Request.Cold, arm.Request.Recovery)
 		if err != nil {
 			return zero, empty, nil, err
 		}
@@ -294,7 +296,7 @@ func (c *Controller) resolveResumeChain(ctx context.Context, original continuati
 			return zero, empty, nil, ErrConflict
 		}
 		lead.Binding = prefix
-		if r.Request.validate(original.Spec, lead) != nil || !step.Source.matchesPredecessor(lead) ||
+		if r.Request.validate(original.Spec, lead) != nil || !step.Source.matchesRecoveryRequest(r.Request) || !step.Source.matchesPredecessor(lead) ||
 			!step.Source.matchesSuccessor(r.Running) {
 			return zero, empty, nil, ErrConflict
 		}
@@ -365,8 +367,8 @@ func (c *Controller) ReadWriterContinuity(ctx context.Context, current LeadCusto
 	if archive != nil {
 		last = archive.Completed
 	}
-	lead, proof, _, err := c.resolveResumeChain(ctx, *r, current.Binding, last)
-	if err != nil || !reflect.DeepEqual(lead, current) {
+	lead, proof, transfers, err := c.resolveResumeChain(ctx, *r, current.Binding, last)
+	if err != nil || !reflect.DeepEqual(lead, current) || recoveryInResumeChain(transfers) {
 		return WriterContinuity{}, ErrHeld
 	}
 	if archive != nil {
@@ -482,7 +484,7 @@ func (c *Controller) ReadMemberWriterContinuity(ctx context.Context, lead LeadCu
 		last = archive.Completed
 	}
 	got, _, transfers, err := c.resolveResumeChain(ctx, *record, lead.Binding, last)
-	if err != nil || !reflect.DeepEqual(got, lead) {
+	if err != nil || !reflect.DeepEqual(got, lead) || recoveryInResumeChain(transfers) {
 		return zero, ErrConflict
 	}
 	proof := WriterContinuity{FirstOwner: first.Owner, FirstInput: input, Startup: startup, ForkOrigin: fork}
@@ -539,6 +541,12 @@ func (c *Controller) ReadMemberWriterContinuity(ctx context.Context, lead LeadCu
 		return zero, ErrHeld
 	}
 	return proof, nil
+}
+
+// Earlier readers cannot bridge a recovery boundary. The recovery interval
+// has a separate owner, boundary, scope and negotiated reader.
+func recoveryInResumeChain(transfers []resumeTransfer) bool {
+	return slices.ContainsFunc(transfers, func(step resumeTransfer) bool { return step.Resume.Request.Recovery != nil })
 }
 
 // FromRemoval proves the original continuation held by one already admitted

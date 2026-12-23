@@ -37,6 +37,15 @@ to the pinned directory, and syncs the directory before issue. The privileged
 helper repeats the host checks before the single Start. Reconcile uncertainty
 through passive `Inspect` of the same staged successor.
 
+For an explicitly admitted preserved-context recovery, `StartRecovery` uses
+the qualified additive `start-update` executable. The caller must establish
+independent package and stopped-cohort authority and retain exclusion before
+issue. The predecessor boot must match the running kernel, and the original
+helper must confirm the exact current stopped invocation. The additive helper
+uses the original root ledger, unit and lock to verify the durable drain and
+the exact package pair. Reconcile a lost reply using the incumbent `Inspect`
+on the saved successor request.
+
 Host `running` is distinct from application readiness. After a successful
 passive supervisor exchange, compare the exact descriptor, digest, boot,
 invocation, cgroup and PID using `VerifyReady`. Pass a fresh host observation

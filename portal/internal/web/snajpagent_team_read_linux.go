@@ -447,6 +447,16 @@ func (s *Server) snajpagentTeamThreadAPI(w http.ResponseWriter, r *http.Request,
 	}
 	policy := planDigest(grant.policyRevision + "\x00" + identity.ScopeKey)
 	identity.Generation = planDigest(policy + "\x00" + identity.Generation)
+	seat := SnajpagentRecoveryHistorySeat{Scope: op.config.Scope, Lead: op.Custody, Conversation: ref, Ready: &proof}
+	projection, err := s.openSnajpagentRecoveryHistory(ctx, seat, acceptsSnajpagentRecoveryHistory(r.Header))
+	if err != nil {
+		http.NotFound(w, r)
+		return true
+	}
+	if projection != nil {
+		s.serveSnajpagentRecoveryMemberHistory(ctx, w, r, op, seat, grant, projection, identity, cursor, handle)
+		return true
+	}
 	var continuity *history.ProtectedContinuity
 	var startup sessionview.StartupAnchor
 	var memberDirect func(context.Context, uint64) (*history.MemberDirectInputs, error)

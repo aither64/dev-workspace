@@ -77,10 +77,11 @@ type ColdObservation struct {
 type helperRunner func(context.Context, string, []string) ([]byte, int, error)
 
 type Controller struct {
-	stateRoot string
-	storeDir  string
-	helper    string
-	run       helperRunner
+	stateRoot      string
+	storeDir       string
+	helper         string
+	recoveryHelper string
+	run            helperRunner
 
 	admitStart func(context.Context) error
 }
@@ -289,12 +290,16 @@ func (c *Controller) exchange(ctx context.Context, args []string) ([]byte, int, 
 	}
 	ctx, cancel := context.WithTimeout(ctx, HelperTimeout)
 	defer cancel()
-	if args[0] == "start" || args[0] == "start-cold" {
+	if args[0] == "start" || args[0] == "start-cold" || args[0] == "start-update" {
 		if err := c.checkStartAdmission(ctx); err != nil {
 			return nil, 0, err
 		}
 	}
-	output, exitCode, err := c.run(ctx, c.helper, args)
+	helper := c.helper
+	if args[0] == "start-update" {
+		helper = c.recoveryHelper
+	}
+	output, exitCode, err := c.run(ctx, helper, args)
 	if ctx.Err() != nil {
 		return nil, 0, errors.Join(ErrUnavailable, ctx.Err())
 	}

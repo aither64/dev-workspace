@@ -62,6 +62,21 @@ New uses exact Inspect on the original supervisor after Start. On failure
 the launcher closes and reaps its frontend while leaving native owner
 recovery to the supervisor.
 
+An explicitly admitted fresh-context recovery preserves the original
+session ID and starts a distinct native view instance. It uses
+`--recover-context-v1` with the exact stopped cut and role anchor. The first
+authenticated view must attest `context_recovery_v1` in the held phase at the
+new journal boundary. A launch receipt by itself grants no permission to
+open ingress or resume provider work.
+
+Before that boundary is written, the stopped pin can add and sync
+`lock.recovery` as a second name for the original empty `lock`. Both names
+must remain on the same inode so legacy writable opens and offline repair
+refuse after the owner dies. Every authorized restore must preserve that
+hard link and reprove the replacement's exact custody. Refuse a split pair
+and preserve the existing files for reconciliation. Rollback across a
+recovery boundary requires a writer that understands it.
+
 Verification uses a scoped PTY process test and synthetic terminal status
 frames. The opt-in `TestPinnedNativeLaunchAttachResume` uses the selected
 source-built snajpagent with model `none` in an isolated registered fixture.

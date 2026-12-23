@@ -323,6 +323,11 @@ func SnajpagentSupervisorTeam(config SnajpagentTeamConfig, helper string) *super
 			return issue(grant.Endpoint)
 		},
 		Member: func(ctx context.Context, host supervisor.Observation, wire supervisor.WorkerWireRequest, stage supervisor.WorkerRequest) (proof supervisor.MemberLaunchAdmission, resultErr error) {
+			if stage.ManagedResume.RecoveryOperation != "" {
+				scoped := config
+				scoped.Scope.Slug = host.Descriptor.Slug
+				return admitSnajpagentRecoveryWorker(ctx, scoped, host, wire, stage)
+			}
 			if stage.Action == supervisor.WorkerResume {
 				if progress, err := session.PendingLifecycleProgress(config.Scope.Workspace, host.Descriptor.Slug); err != nil {
 					return proof, err

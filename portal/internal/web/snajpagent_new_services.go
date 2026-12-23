@@ -142,6 +142,9 @@ type SnajpagentNewServices struct {
 	// CheckOperator verifies the original request's transport-owned operator
 	// provenance. A nil callback holds operator actions for a qualified pair.
 	CheckOperator func(context.Context) error
+	// OpenRecoveryHistory supplies checked, released successor custody. The
+	// paired relay holds admitted recovery when the producer cannot reprove it.
+	OpenRecoveryHistory SnajpagentRecoveryHistoryOpen
 	// Plan approval has separate grants for the original lead and a fresh
 	// destination. Both callers also require the paired operator and read grants.
 	CheckPlanSame     func(context.Context) error

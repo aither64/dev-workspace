@@ -92,10 +92,11 @@ func (p ManagedResumePredecessor) Valid() bool {
 // predecessor and the native cut. ReadySHA256 is rechecked by the lifecycle
 // caller against the frozen LeadCustody before staging.
 type ManagedResumeProjection struct {
-	Predecessor ManagedResumePredecessor `json:"predecessor"`
-	Owner       ownerlaunch.Owner        `json:"owner"`
-	ReadySHA256 string                   `json:"ready_sha256"`
-	Cut         string                   `json:"cut"`
+	Predecessor       ManagedResumePredecessor `json:"predecessor"`
+	Owner             ownerlaunch.Owner        `json:"owner"`
+	ReadySHA256       string                   `json:"ready_sha256"`
+	Cut               string                   `json:"cut"`
+	RecoveryOperation string                   `json:"recovery_operation,omitempty"`
 }
 
 func (p ManagedResumeProjection) IsZero() bool {
@@ -106,6 +107,7 @@ func (p ManagedResumeProjection) valid() bool {
 	return p.Predecessor.Valid() &&
 		completeWorkerOwner(p.Owner, p.Predecessor.Host.BootID) &&
 		digestPattern.MatchString(p.ReadySHA256) &&
+		(p.RecoveryOperation == "" || invocationPattern.MatchString(p.RecoveryOperation)) &&
 		ownerlaunch.ValidResumeCut(p.Cut)
 }
 
@@ -333,6 +335,10 @@ func launchWorker(ctx context.Context, scope WorkerScope, request WorkerRequest,
 		native.ConfigDigest = request.ConfigDigest
 		native.Cgroup = binding.ControlGroup
 		native.ResumeCut = request.ManagedResume.Cut
+		if request.ManagedResume.RecoveryOperation != "" {
+			native.RecoveryOperation = request.ManagedResume.RecoveryOperation
+			native.RecoveryPredecessor = request.ManagedResume.Owner.InstanceID
+		}
 		native.AllowPrimarySelection = request.AllowPrimarySelection
 		native.FixedPrimarySelection = request.FixedPrimarySelection
 		native.GoalPolicyV1 = request.GoalPolicyV1
@@ -356,16 +362,19 @@ func launchWorker(ctx context.Context, scope WorkerScope, request WorkerRequest,
 func managedResumeBinding(scope WorkerScope, current workerBinding, projection ManagedResumeProjection) (workerBinding, error) {
 	old, next := projection.Predecessor.Host, scope.Host
 	oldDescriptor, nextDescriptor := old.Descriptor, next.Descriptor
+	recovering := projection.RecoveryOperation != ""
+	crossesApp := oldDescriptor.AppStorePath != nextDescriptor.AppStorePath
 	if !projection.valid() || nextDescriptor.ReplacesRequestID != oldDescriptor.RequestID ||
+		recovering != crossesApp || recovering && (next.BootID != old.BootID || next.InvocationID == old.InvocationID) ||
 		oldDescriptor.InstanceID != nextDescriptor.InstanceID || oldDescriptor.InstanceID != filepath.Base(scope.InstanceDirectory) ||
 		oldDescriptor.Workspace != nextDescriptor.Workspace || oldDescriptor.Slug != nextDescriptor.Slug ||
 		oldDescriptor.Incarnation != nextDescriptor.Incarnation || oldDescriptor.BindingRevision != nextDescriptor.BindingRevision ||
-		oldDescriptor.AppStorePath != nextDescriptor.AppStorePath || current.InstanceDirectory != scope.InstanceDirectory ||
-		current.Executable != filepath.Join(oldDescriptor.AppStorePath, "bin", "snajpagent") {
+		current.InstanceDirectory != scope.InstanceDirectory ||
+		current.Executable != filepath.Join(nextDescriptor.AppStorePath, "bin", "snajpagent") {
 		return workerBinding{}, ErrIdentity
 	}
 	return workerBinding{Observation: old, InstanceDirectory: scope.InstanceDirectory,
-		Executable: current.Executable, AuthDirectory: current.AuthDirectory,
+		Executable: filepath.Join(oldDescriptor.AppStorePath, "bin", "snajpagent"), AuthDirectory: current.AuthDirectory,
 		EnvironmentDigest: projection.Predecessor.EnvironmentDigest}, nil
 }
 
@@ -536,6 +545,9 @@ func (r WorkerRequest) validate(workspace string) error {
 	}
 	managedResume := !r.ManagedResume.IsZero()
 	managedFork := !r.Fork.IsZero()
+	if r.ManagedResume.RecoveryOperation != "" && (!r.ManagedResume.valid() || r.HostContextSHA256 == "" || !r.IRCControl) {
+		return ErrIdentity
+	}
 	if !r.ForkRole.IsZero() && !r.ValidForkRole() {
 		return ErrIdentity
 	}

@@ -75,6 +75,7 @@ type helperMember struct {
 	forkTransfer          bool
 	earlier               bool
 	earlierPage           bool
+	interval              bool
 }
 
 type helperKey struct {

@@ -114,6 +114,7 @@ func (r ManagedResumeRecord) validateMembers() error {
 		w, prior := m.Request, m.Request.ManagedResume
 		if _, err := supervisor.MemberStageRef(lead.Predecessor.Host, w); err != nil ||
 			w.Action != supervisor.WorkerResume || prior.Predecessor.Host != lead.Predecessor.Host ||
+			prior.RecoveryOperation != lead.RecoveryOperation ||
 			w.WorkingDirectory != r.Request.Spec.Worker.WorkingDirectory ||
 			members[w.Member] || adds[w.AddID] || requests[w.ID] || sessions[w.SessionID] || instances[prior.Owner.InstanceID] {
 			return ErrConflict
