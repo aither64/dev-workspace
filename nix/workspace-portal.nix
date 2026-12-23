@@ -57,6 +57,7 @@
   src,
 }:
 let
+  aServiceWriter = if portalServing == null then null else portalServing.aServiceWriter or null;
   previousPrimary = if portalServing == null then null else portalServing.previousPrimaryPackage or null;
   servingReader = if portalServing == null then null else portalServing.historyReader or null;
   earlierHistoryReaderRevision = "f4ccd57b02be9dc3ad5b6922cca285ad2f103557";
@@ -117,7 +118,7 @@ let
     in
     assert lib.assertMsg (
       builtins.isAttrs portalServing
-      && builtins.all (name: builtins.elem name [ "workspaceName" "workspaceRoot" "runtimePackage" "historyReader" "primaryHistoryReader" "savedNHistoryReader" "freshManagedNew" "pairedPackage" "useOwnWriter" "primaryPackage" "previousPrimaryPackage" ]) (builtins.attrNames portalServing)
+      && builtins.all (name: builtins.elem name [ "workspaceName" "workspaceRoot" "runtimePackage" "historyReader" "primaryHistoryReader" "savedNHistoryReader" "freshManagedNew" "pairedPackage" "useOwnWriter" "primaryPackage" "previousPrimaryPackage" "aServiceWriter" ]) (builtins.attrNames portalServing)
       && builtins.isBool (portalServing.freshManagedNew or false)
       && builtins.match "[a-z0-9][a-z0-9-]{0,62}" portalServing.workspaceName != null
       && builtins.match "/[^\n\r]+" portalServing.workspaceRoot != null
@@ -128,6 +129,7 @@ let
         && toString paired != toString portalServing.runtimePackage
       ))
       && (!ownWriter || (portalServing.useOwnWriter == true && paired != null && reader != null))
+      && (aServiceWriter == null || (ownWriter && lib.isDerivation aServiceWriter))
       && (primary == null || (
         !ownWriter
         && paired != null
@@ -1441,6 +1443,17 @@ buildGoModule ({
         )}
       ''}
       install -Dm444 ${servingDeclaration} "$out/share/dev-workspace/portal-serving.json"
+      ${lib.optionalString (aServiceWriter != null) ''
+        companion=${lib.escapeShellArg (toString aServiceWriter)}
+        ${jq}/bin/jq -e \
+          --arg runtime ${lib.escapeShellArg (toString portalServing.runtimePackage)} \
+          --arg name ${lib.escapeShellArg portalServing.workspaceName} \
+          --arg root ${lib.escapeShellArg portalServing.workspaceRoot} \
+          '. == {runtime: $runtime, workspaceName: $name, workspaceRoot: $root}' \
+          "$companion/libexec/selection.json" >/dev/null
+        test -x "$companion/libexec/a-service-writer-cli"
+        ln -s "$companion/libexec/a-service-writer-cli" "$out/libexec/workspace-portal/a-service-writer-cli"
+      ''}
       servingUnit="$out/share/dev-workspace/portal-serving/workspace-portal@${portalServing.workspaceName}.service"
       install -Dm644 "$out/share/systemd/user/workspace-portal@.service" "$servingUnit"
       substituteInPlace "$servingUnit" --replace-fail \

@@ -237,6 +237,7 @@ class WorkspaceHostTest < Minitest::Test
       assert_equal(runtime, arguments.fetch(arguments.index('--expected-host-generation') + 1))
       assert_equal(File.join(runtime, 'bin/workspace-portal'), arguments.fetch(arguments.index('--portal-command') + 1))
       assert_snajpagent_start_dispatch(host, paths, runtime, web)
+      assert_guarded_own_service_and_scan(host, paths, runtime, web, entry)
 
       %w[install restore close-new].each do |command|
         assert_raises(DevWorkspaceHost::Error) { host.send(:portal_serving, [command]) }
@@ -685,6 +686,79 @@ class WorkspaceHostTest < Minitest::Test
     end
   ensure
     environment.delete(marker)
+  end
+
+  private def assert_guarded_own_service_and_scan(host, paths, runtime, own, entry)
+    dispatch = []
+    host.define_singleton_method(:exec_with_workspace) do |_entry, command, *args, environment:|
+      dispatch.replace([command, args, environment])
+    end
+    host.define_singleton_method(:system_env!) do |environment, command, *args, pass_fds:|
+      dispatch.replace([command, args, environment, pass_fds])
+    end
+
+    stock = File.join(runtime, 'libexec/workspace-portal/dev-session')
+    guarded = File.join(own, 'libexec/workspace-portal/a-service-writer-cli')
+    scan = %w[--workspace=fixture auto-archive scan --dry-run --json]
+    assert_equal(0, host.run('dev-session', scan.dup))
+    assert_equal(stock, dispatch.first)
+    _, stock_args, stock_env = dispatch
+    assert_equal([runtime, runtime], host.send(:dispatch_serving_packages, entry, 'service'))
+
+    File.symlink(RbConfig.ruby, guarded)
+    service = %w[--workspace fixture service run session --as-is --name preview -- /bin/false]
+    assert_equal(0, host.run('dev-session', service.dup))
+    command, args, environment = dispatch
+    assert_equal(File.join(own, 'libexec/workspace-portal/dev-session'), command)
+    assert_equal(service.drop(2), args.drop(args.index('--') + 1))
+    assert_equal(runtime, args.fetch(args.index('--expected-host-generation') + 1))
+    assert_equal(host.instance_variable_get(:@config), environment.fetch('DEV_WORKSPACES_CONFIG'))
+
+    assert_equal(0, host.run('dev-session', scan.dup))
+    assert_equal([guarded, stock_args, stock_env], dispatch)
+    host.send(:with_transition_lock, File::LOCK_EX) do |file|
+      env = host.instance_variable_get(:@env)
+      env['DEV_WORKSPACE_TRANSITION_LOCK_FD'] = file.fileno.to_s
+      assert_equal(0, host.run('dev-session', scan.dup))
+      command, args, environment, descriptors = dispatch
+      assert_equal(guarded, command)
+      assert_equal(stock_args.dup.insert(stock_args.index('--'), '--transition-lock-fd', file.fileno.to_s), args)
+      assert_equal([file.fileno], descriptors.map(&:fileno))
+      assert_equal(stock_env.merge('DEV_WORKSPACE_TRANSITION_LOCK_FD' => file.fileno.to_s), environment)
+    ensure
+      env.delete('DEV_WORKSPACE_TRANSITION_LOCK_FD')
+    end
+
+    [%w[auto-archive status], %w[current]].each do |argv|
+      assert_equal(0, host.run('dev-session', ['--workspace', 'fixture', *argv]))
+      assert_equal(stock, dispatch.first)
+    end
+    assert_raises(DevWorkspaceHost::Error) do
+      host.send(:dispatch_serving_packages, entry.merge('root' => '/crossed'), 'service')
+    end
+    env = host.instance_variable_get(:@env)
+    env['DEV_WORKSPACE_PAIRED_MANAGED_LIFECYCLE'] = '1'
+    assert_equal(1, host.run('dev-session', scan.dup))
+    assert_equal(1, host.run('dev-session', service.dup))
+    env.delete('DEV_WORKSPACE_PAIRED_MANAGED_LIFECYCLE')
+    paths.values_at(:profile, :link, :cli).each do |path|
+      target = File.readlink(path)
+      File.unlink(path)
+      File.symlink(own, path)
+      dispatch.clear
+      assert_equal(1, host.run('dev-session', service.dup))
+      assert_equal(1, host.run('dev-session', scan.dup))
+      assert_empty(dispatch)
+      File.unlink(path)
+      File.symlink(target, path)
+    end
+    File.unlink(guarded)
+    File.symlink(File.join(own, 'missing-companion'), guarded)
+    dispatch.clear
+    assert_equal(1, host.run('dev-session', scan.dup))
+    assert_empty(dispatch)
+  ensure
+    File.unlink(guarded) if guarded && File.symlink?(guarded)
   end
 
   private def assert_viewer_service_and_lifecycle_dispatch(host, paths, runtime, viewer, entry)
