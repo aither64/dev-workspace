@@ -238,7 +238,7 @@ func (decision *snajpagentColdDecision) composePaired(ctx context.Context) (*por
 		services.CheckReleasedRecovery = verify
 		services.CheckRecoveryCommandPackage = pair.checkPackage
 		services.RecoveryWriterBoundaries = pair.writerBoundaries
-		services.OpenRecoveryHistory = portalweb.NewSnajpagentReleasedRecoveryHistory(verify)
+		services.OpenRecoveryHistory = portalweb.NewSnajpagentReleasedRecoveryHistory(services.RecoveryWriterBoundaries)
 		services.OpenRecoveryIntervalReader = func(ctx context.Context, app, writer string) (string, error) {
 			reader, err := selection.openRecoveryIntervalReader(ctx, app, writer)
 			if err != nil {

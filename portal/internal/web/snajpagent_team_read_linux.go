@@ -431,7 +431,8 @@ func (s *Server) snajpagentTeamThreadAPI(w http.ResponseWriter, r *http.Request,
 		http.NotFound(w, r)
 		return true
 	}
-	proof, err := runtime.verifyHistoryMember(ctx, op, address[0])
+	var selected snajpagentReleasedHistoryWriter
+	proof, err := runtime.verifyHistoryMember(ctx, op, address[0], &selected)
 	if err != nil {
 		http.NotFound(w, r)
 		return true
@@ -448,7 +449,7 @@ func (s *Server) snajpagentTeamThreadAPI(w http.ResponseWriter, r *http.Request,
 	policy := planDigest(grant.policyRevision + "\x00" + identity.ScopeKey)
 	identity.Generation = planDigest(policy + "\x00" + identity.Generation)
 	seat := SnajpagentRecoveryHistorySeat{Scope: op.config.Scope, Lead: op.Custody, Conversation: ref, Ready: &proof,
-		recovered: len(op.recovery.Recovery) != 0, check: op.Check}
+		recovered: len(op.recovery.Recovery) != 0, released: selected, check: op.Check}
 	projection, err := s.openSnajpagentRecoveryHistory(ctx, seat, acceptsSnajpagentRecoveryHistory(r.Header))
 	if err != nil {
 		http.NotFound(w, r)

@@ -42,6 +42,7 @@ type SnajpagentRecoveryHistorySeat struct {
 	Conversation agentbackend.ConversationRef
 	Ready        *teamruntime.SnajpagentReadyMember
 	recovered    bool
+	released     snajpagentReleasedHistoryWriter
 	check        func(context.Context) error
 }
 
@@ -52,6 +53,7 @@ type SnajpagentRecoveryHistorySeat struct {
 // Close releases the projection's borrowed pin, not the caller's authority.
 type SnajpagentRecoveryHistoryProjection struct {
 	Admission     history.ProtectedIntervalAdmission
+	Writers       sessionlaunch.WriterContinuity
 	ReceiptSHA256 string
 	Recheck       func(context.Context) error
 	Close         func()

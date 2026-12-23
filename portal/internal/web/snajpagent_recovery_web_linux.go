@@ -48,7 +48,7 @@ func checkSnajpagentRetainedPackage(ctx context.Context, scope SnajpagentReceipt
 // Delivery has already checked the full retained package selection. Reopen
 // exact Startup custody and the finish chain with the same ordinary guards.
 func (op *SnajpagentTeamScope) currentRecoveredStartup(ctx context.Context, store *inputdelivery.ManagedStore,
-	member teamruntime.SnajpagentRosterMember,
+	member teamruntime.SnajpagentRosterMember, selected *snajpagentReleasedHistoryWriter,
 ) (teamruntime.SnajpagentReadyMember, error) {
 	var zero teamruntime.SnajpagentReadyMember
 	if op.config.RecoveryWriterBoundaries == nil {
@@ -64,6 +64,21 @@ func (op *SnajpagentTeamScope) currentRecoveredStartup(ctx context.Context, stor
 		return recheckSnajpagentReceiptAdmission(ctx, scope, op.admitReceipt, retained.admission)
 	}
 	read := op.config.RecoveryWriterBoundaries(scope, retained.facts.ReceiptSHA256)
+	var proof sessionlaunch.ReleasedRecovery
+	if selected != nil && read != nil {
+		verify := read
+		read = func(ctx context.Context, source sessionlaunch.ManagedRecoveryResumeSource, arm sessionlaunch.ManagedResumeRecord,
+		) ([]sessionlaunch.RecoveryWriterBoundary, error) {
+			if proof.Arm.Request.Recovery != nil || arm.Request.Recovery == nil {
+				return nil, sessionlaunch.ErrHeld
+			}
+			rows, err := verify(ctx, source, arm)
+			if err == nil {
+				proof.Source, proof.Arm, proof.Boundaries = source, arm, rows
+			}
+			return rows, err
+		}
+	}
 	if read == nil {
 		return zero, sessionlaunch.ErrHeld
 	}
@@ -86,11 +101,18 @@ func (op *SnajpagentTeamScope) currentRecoveredStartup(ctx context.Context, stor
 				proof.Caller.Owner.InstanceID, proof.Caller.Identity.Generation = ready.Owner.InstanceID, ready.Owner.InstanceID
 				return inputdelivery.Digest(proof)
 			}
-			_, err = controller.ReadRecoveryMemberWriterIssuers(ctx, op.Custody, nil, read,
+			proof.Writers, err = controller.ReadRecoveryMemberWriterIssuers(ctx, op.Custody, nil, read,
 				original.WorkerRef, original.Worker, current.Worker, current.WorkerRef, original.FirstInput,
 				member.Ready.BindingRevision, digest, original.Startup, roles...)
 			if err != nil {
 				return err
+			}
+			if selected != nil {
+				if proof.Arm.Request.Recovery == nil || proof.Source.TargetApp != op.Custody.Spec.Descriptor.AppStorePath ||
+					proof.Writers.Owner != current.Worker.Owner {
+					return sessionlaunch.ErrHeld
+				}
+				*selected = snajpagentReleasedHistoryWriter{recovery: proof, receiptSHA256: retained.facts.ReceiptSHA256}
 			}
 			return check(ctx)
 		})
