@@ -168,7 +168,8 @@ class DevSessionTest < Minitest::Test
 
       test = self
       proof = {calls: [], response: "ready\n"}
-      runner.instance_variable_get(:@command_runner).define_singleton_method(:capture) do |argv, pass_fds:|
+      runner.instance_variable_get(:@command_runner).define_singleton_method(:capture) do |argv, allow_failure:, pass_fds:|
+        test.assert(allow_failure)
         proof[:calls] << argv
         test.assert_equal([File.join(package, 'bin/workspace-portal'), 'snajpagent-runtime', 'worktree', 'check'], argv.first(4))
         test.assert_equal(slug, argv.fetch(argv.index('--slug') + 1))
