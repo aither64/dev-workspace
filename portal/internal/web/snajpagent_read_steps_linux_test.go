@@ -3,9 +3,12 @@ package web
 import (
 	"context"
 	"errors"
+	"io"
+	"net"
 	"net/http"
 	"net/http/httptest"
 	"strings"
+	"sync"
 	"testing"
 
 	"github.com/aither64/dev-workspace/portal/internal/snajpruntime/history"
@@ -86,6 +89,93 @@ func TestSnajpagentReadProgressUsesOnlyAuthorizedStepEnvelope(t *testing.T) {
 				if strings.HasPrefix(name, "X-Workspace-") {
 					t.Fatalf("private metadata escaped: %s", name)
 				}
+			}
+		})
+	}
+}
+
+func TestSnajpagentReadProgressHTTP1Publication(t *testing.T) {
+	for _, name := range []string{"accepted", "withdrawn"} {
+		t.Run(name, func(t *testing.T) {
+			token := strings.Repeat("a", 64)
+			want := `{"continuation":"` + token + `"}` + "\n"
+			flushed := make(chan context.Context, 1)
+			proceed := make(chan struct{})
+			release := sync.OnceFunc(func() { close(proceed) })
+			defer release()
+			finished := make(chan bool, 1)
+			client, _ := startProtectedHistoryPipe(t, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				writer := &timingPublicationWriter{ResponseWriter: w, snajpagentHistoryTerminal: w.(snajpagentHistoryTerminal)}
+				writer.afterFlush = func() {
+					flushed <- r.Context()
+					<-proceed
+				}
+				guard := newSnajpagentHistoryTransport(writer)
+				defer func() { finished <- guard.finished }()
+				defer guard.abortUnfinished()
+				check := func(ctx context.Context) error {
+					select {
+					case <-proceed:
+						if name == "withdrawn" {
+							return sessionlaunch.ErrHeld
+						}
+					default:
+					}
+					return ctx.Err()
+				}
+				if err := guard.bindReadProgress(r.Context(), &history.ReadProgress{Continuation: token}, check); err != nil {
+					t.Error(err)
+					return
+				}
+				if err := guard.writeReadProgress(); err != nil {
+					t.Error(err)
+					return
+				}
+				guard.finish()
+			}), nil)
+			// Match the portal router's closing upstream HTTP transport.
+			upstream := &http.Transport{
+				DisableKeepAlives: true,
+				DialContext: func(context.Context, string, string) (net.Conn, error) {
+					return client, nil
+				},
+			}
+			req, err := http.NewRequestWithContext(t.Context(), http.MethodGet, "http://origin.test/", nil)
+			if err != nil {
+				t.Fatal(err)
+			}
+			reply, err := upstream.RoundTrip(req)
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer reply.Body.Close()
+			body := make([]byte, len(want))
+			if _, err := io.ReadFull(reply.Body, body); err != nil || string(body) != want ||
+				reply.StatusCode != http.StatusAccepted || reply.Proto != "HTTP/1.1" ||
+				reply.Header.Get("Cache-Control") != "no-store" {
+				t.Fatalf("wrong progress frame: status %d, protocol %s, read error %v", reply.StatusCode, reply.Proto, err)
+			}
+
+			origin := <-flushed
+			fixedLength := reply.ContentLength >= 0
+			if fixedLength {
+				// Consuming the fixed-length body closes the upstream connection.
+				// Hold the guard after flush until it observes that cancellation.
+				awaitProtectedHistorySignal(t, origin.Done())
+			}
+			release()
+			rest, err := io.ReadAll(reply.Body)
+			published := <-finished
+			if name == "withdrawn" {
+				if published || !errors.Is(err, io.ErrUnexpectedEOF) {
+					t.Fatalf("withdrawn progress completed: published %t, EOF result %v", published, err)
+				}
+			} else if !published || err != nil {
+				t.Fatalf("HTTP/1.1 202 lost publication: content length %d, request error %v, published %t, EOF result %v",
+					reply.ContentLength, origin.Err(), published, err)
+			}
+			if fixedLength || len(rest) != 0 {
+				t.Fatalf("unexpected progress framing: content length %d, trailing bytes %d", reply.ContentLength, len(rest))
 			}
 		})
 	}

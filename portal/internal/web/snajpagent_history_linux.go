@@ -2315,7 +2315,13 @@ func (w *snajpagentHistoryTransport) Write(data []byte) (int, error) {
 		w.checkAdditionalPublication()
 		// The shared JSON encoder supplies the complete response, including
 		// the newline, in one Write. Encode reuses its buffer after return.
-		header.Set("Content-Length", strconv.Itoa(size))
+		if w.stepProgress != nil {
+			// Let HTTP finish the frame after the guarded continuation is
+			// published. A fixed length lets the upstream close during finish.
+			header.Del("Content-Length")
+		} else {
+			header.Set("Content-Length", strconv.Itoa(size))
+		}
 		if (w.checkBodyFirst || w.rememberTiming != nil) && !bytes.HasSuffix(data, []byte("}\n")) {
 			w.abort()
 		}
