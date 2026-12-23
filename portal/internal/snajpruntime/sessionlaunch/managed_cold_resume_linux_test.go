@@ -270,6 +270,18 @@ func testManagedColdResumeChain(t *testing.T, fork bool) {
 				t.Fatalf("partial cold arm escaped as current custody: %v", err)
 			}
 			checkCalls(t, peer)
+			got, gotPhase, found, err := c.CurrentColdTarget(ctx, original, request.Spec.Descriptor)
+			if err != nil || !found || got != *request.Cold || gotPhase != WorkerIssued {
+				t.Fatalf("saved partial Cold target did not route to the exact issue: %v %v %v", got, gotPhase, err)
+			}
+			crossed := request.Spec.Descriptor
+			crossed.ReplacesRequestID = original.Spec.Descriptor.RequestID
+			if crossed == request.Spec.Descriptor {
+				crossed.ReplacesRequestID = request.Spec.Descriptor.RequestID
+			}
+			if _, _, known, err := c.CurrentColdTarget(ctx, original, crossed); !known || !errors.Is(err, ErrConflict) {
+				t.Fatalf("crossed immediate predecessor escaped the known Cold route: %t %v", known, err)
+			}
 			peer.workerResumeErr = nil
 		}
 		if transfer == 3 {

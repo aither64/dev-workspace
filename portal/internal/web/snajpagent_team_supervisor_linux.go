@@ -177,8 +177,9 @@ func SnajpagentSupervisorTeam(config SnajpagentTeamConfig, helper string) *super
 		return op, nil
 	}
 	return &supervisor.TeamAuthority{
-		RoomIRC: snajpagentRoomAuthority(config, helper),
-		Contact: SnajpagentSupervisorContact(config),
+		RoomIRC:            snajpagentRoomAuthority(config, helper),
+		ResumeReleasedLead: snajpagentReleasedColdLeadAdmission(config),
+		Contact:            SnajpagentSupervisorContact(config),
 		WatchIRC: func(ctx context.Context, host supervisor.Observation, request supervisor.IRCWireRequest, arm func(func() error)) error {
 			teams, err := teamruntime.NewStore(config.Scope.UserStateRoot, config.Scope.Workspace)
 			if err != nil {
@@ -414,7 +415,12 @@ func SnajpagentSupervisorTeam(config SnajpagentTeamConfig, helper string) *super
 				if wire.Operation != supervisor.WorkerWireInspect || op.Custody.Supervisor != host {
 					return proof, teamruntime.ErrSnajpagentTeamHeld
 				}
-				current, err := teamruntime.CurrentSnajpagentReadyMember(ctx, store, op.leadCaller().Session, member, op.Custody)
+				var current teamruntime.SnajpagentReadyMember
+				if len(op.recovery.Recovery) != 0 {
+					current, err = op.currentRecoveredStartup(ctx, store, member, nil)
+				} else {
+					current, err = teamruntime.CurrentSnajpagentReadyMember(ctx, store, op.leadCaller().Session, member, op.Custody)
+				}
 				if err != nil || current.WorkerRef != wire.Worker || current.Worker.PreviousOwner != stage.ManagedResume.Owner {
 					return proof, teamruntime.ErrSnajpagentTeamHeld
 				}

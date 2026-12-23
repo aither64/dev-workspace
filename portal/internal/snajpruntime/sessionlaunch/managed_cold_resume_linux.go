@@ -108,6 +108,19 @@ func (c *Controller) loadResumeSource(ctx context.Context, archive *ManagedResum
 // CurrentColdLink reads only the current arm's selector and phase from exact
 // original custody. The selector alone grants no host or worker operation.
 func (c *Controller) CurrentColdLink(ctx context.Context, original LeadCustody) (ManagedColdResumeLink, Phase, bool, error) {
+	return c.currentColdLink(ctx, original, nil)
+}
+
+// CurrentColdTarget is only structural routing for a supervisor. Ordinary
+// admission must still reopen the source, terminal handback, and worker
+// phase under its own locks before issuing anything.
+func (c *Controller) CurrentColdTarget(ctx context.Context, original LeadCustody, current supervisor.Descriptor,
+) (ManagedColdResumeLink, Phase, bool, error) {
+	return c.currentColdLink(ctx, original, &current)
+}
+
+func (c *Controller) currentColdLink(ctx context.Context, original LeadCustody, current *supervisor.Descriptor,
+) (ManagedColdResumeLink, Phase, bool, error) {
 	var zero ManagedColdResumeLink
 	record, binding, err := c.loadColdOriginal(ctx, original)
 	if err != nil {
@@ -117,7 +130,10 @@ func (c *Controller) CurrentColdLink(ctx context.Context, original LeadCustody) 
 		return zero, "", false, nil
 	}
 	if !record.Resume.Complete() && record.Resume.Request.verifyCohortBinding(binding) != nil {
-		return zero, "", false, ErrConflict
+		return zero, "", current != nil, ErrConflict
+	}
+	if current != nil && *current != record.Resume.Request.Spec.Descriptor {
+		return zero, "", true, ErrConflict
 	}
 	return *record.Resume.Request.Cold, record.Resume.Phase, true, nil
 }

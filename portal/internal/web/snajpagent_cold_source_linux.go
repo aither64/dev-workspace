@@ -22,15 +22,17 @@ import (
 // snajpagentColdSource records the predecessor before a replacement is
 // staged. It is also read after later boots and never grants execution.
 type snajpagentColdSource struct {
-	Schema             int                                   `json:"schema"`
-	Session            agentbackend.SessionRef               `json:"session"`
-	ReceiptID          string                                `json:"receipt_id"`
-	ReceiptSHA256      string                                `json:"receipt_sha256"`
-	Source             sessionlaunch.ManagedColdResumeSource `json:"source"`
-	DeliveriesSHA256   string                                `json:"deliveries_sha256"`
-	TeamAttemptsSHA256 string                                `json:"team_attempts_sha256,omitempty"`
-	RosterSHA256       string                                `json:"roster_sha256,omitempty"`
-	Room               *teamruntime.SnajpagentIRCRoom        `json:"room,omitempty"`
+	Schema             int                                      `json:"schema"`
+	Session            agentbackend.SessionRef                  `json:"session"`
+	ReceiptID          string                                   `json:"receipt_id"`
+	ReceiptSHA256      string                                   `json:"receipt_sha256"`
+	Source             sessionlaunch.ManagedColdResumeSource    `json:"source"`
+	DeliveriesSHA256   string                                   `json:"deliveries_sha256"`
+	TeamAttemptsSHA256 string                                   `json:"team_attempts_sha256,omitempty"`
+	RosterSHA256       string                                   `json:"roster_sha256,omitempty"`
+	Room               *teamruntime.SnajpagentIRCRoom           `json:"room,omitempty"`
+	RoomRecovery       *teamruntime.SnajpagentIRCRoomRecovery   `json:"room_recovery,omitempty"`
+	Released           *sessionlaunch.ManagedRecoveryResumeLink `json:"released,omitempty"`
 }
 
 func (r snajpagentColdSource) operationID() string {
@@ -55,12 +57,30 @@ func (r snajpagentColdSource) matches(scope SnajpagentReceiptScope, operation st
 		return false
 	}
 	if r.Room == nil {
-		return len(cut.Members) == 0 && cut.BindingRevision == 3 && r.RosterSHA256 == "" && r.TeamAttemptsSHA256 == ""
+		return r.RoomRecovery == nil && r.Released == nil && len(cut.Members) == 0 && cut.BindingRevision == 3 &&
+			r.RosterSHA256 == "" && r.TeamAttemptsSHA256 == ""
 	}
-	return len(cut.Members) >= 5 && len(cut.Members) <= 9 && r.Room.State == "enabled" &&
+	if r.Released != nil {
+		if !r.Released.Valid() || !sessionlaunch.ValidRecoveryMemberCount(len(cut.Members)) ||
+			cut.Completed == nil || !cut.Completed.Complete() || cut.Completed.Request.Spec.Descriptor != d ||
+			!releasedRoomDesired(r.ReceiptID, r.frozenRoom()) {
+			return false
+		}
+	} else if r.RoomRecovery != nil || r.Room.State != "enabled" {
+		return false
+	}
+	return len(cut.Members) >= 5 && len(cut.Members) <= 9 &&
 		len(r.Room.Owners) == len(cut.Members)+1 && cut.BindingRevision == r.Room.RosterRevision+3 &&
 		messageDigestPattern.MatchString(r.RosterSHA256) && messageDigestPattern.MatchString(r.TeamAttemptsSHA256) &&
 		r.Room.SupervisorSHA256 == inputdelivery.Digest(lead.WorkerHost())
+}
+
+// frozenRoom restores the separately sealed private projection. The legacy
+// grant's JSON deliberately omits Recovery.
+func (r snajpagentColdSource) frozenRoom() teamruntime.SnajpagentIRCRoom {
+	room := *r.Room
+	room.Recovery = r.RoomRecovery
+	return room
 }
 
 func (r snajpagentColdSource) encode() ([]byte, error) {

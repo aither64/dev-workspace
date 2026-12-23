@@ -125,6 +125,14 @@ func installedSnajpagentSupervisorTeam(ctx context.Context, instance, auth strin
 			return checkCurrent(ctx)
 		}}
 	config.OpenRecovery, config.CheckReleasedRecovery = openRecovery, finish
+	if recovered && openRecovery == nil {
+		pair, _, err := composeSnajpagentCommandRecovery(options, authority, selected, checkCurrent)
+		if err != nil {
+			return nil
+		}
+		config.RecoveryWriterBoundaries, config.CheckRecoveryCommandPackage = pair.writerBoundaries, pair.checkPackage
+		config.ReleasedColdSupervisor = true
+	}
 	config.RoomRecoveryAuthDirectory = auth
 	config.CheckRoomRecoveryPackage = func(ctx context.Context, candidate string) (bool, error) {
 		if candidate != app {
