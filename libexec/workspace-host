@@ -2222,20 +2222,34 @@ module DevWorkspaceHost
               if applications.include?(tail_root)
                 raise Error, 'portal serving declaration does not match the previous primary'
               end
-              oldest = selected_portal_serving_writer(tail_root, own_writer)
-              if oldest.key?('previousPrimaryPackage')
-                raise Error, 'portal serving declaration does not match the previous primary'
-              end
+              tail = selected_portal_serving_writer(tail_root, own_writer)
               applications << tail_root
               readers = viewer ? [reader, primary_reader] : [primary_reader]
-              retained_readers = [incumbent, previous, oldest].map { |writer| writer.fetch('reader') }
+              retained_writers = [incumbent, tail]
+              oldest_root = tail['previousPrimaryPackage']
+              if oldest_root
+                # The rebased writer adds one predecessor to the existing N/H/D chain.
+                if applications.include?(oldest_root)
+                  raise Error, 'portal serving declaration does not match the previous primary'
+                end
+                oldest = selected_portal_serving_writer(oldest_root, own_writer)
+                if oldest.key?('previousPrimaryPackage')
+                  raise Error, 'portal serving declaration does not match the previous primary'
+                end
+                applications << oldest_root
+                readers << previous.fetch('reader')
+                retained_writers << oldest
+              else
+                retained_writers << previous
+              end
+              retained_readers = retained_writers.map { |writer| writer.fetch('reader') }
               reader_conflict = readers.any? do |path|
                 retained_readers.include?(path) || applications.include?(path.delete_suffix('/bin/snajpagent'))
               end
               if reader_conflict || readers.uniq != readers
                 raise Error, 'portal serving declaration has a conflicting viewer reader'
               end
-              previous_root = tail_root
+              previous_root = oldest_root || tail_root
             elsif viewer && reader != primary_reader
               if [incumbent.fetch('reader'), previous.fetch('reader')].include?(reader) ||
                  [reader, primary_reader].any? { |path| applications.include?(path.delete_suffix('/bin/snajpagent')) }
