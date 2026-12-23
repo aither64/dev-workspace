@@ -1,6 +1,7 @@
 package web
 
 import (
+	"bytes"
 	"encoding/json"
 	"net/http"
 	"net/http/httptest"
@@ -9,6 +10,8 @@ import (
 	"strings"
 	"testing"
 	"time"
+
+	"github.com/aither64/dev-workspace/portal/internal/session"
 )
 
 func TestSessionPageDuringPlanRewrite(t *testing.T) {
@@ -178,6 +181,34 @@ func TestSessionDetailsDiscoversLateWorktreesAndCuratedArtifacts(t *testing.T) {
 	if html := after["artifactsHTML"].(string); !strings.Contains(html, `data-artifact-path="report.md"`) || strings.Contains(html, "private.md") {
 		t.Fatalf("curated artifact section = %s", html)
 	}
+	mixedManifest := manifest + "repositories:\n" +
+		"  - name: late\n    project: late\n    github: example-org/late\n    branch: recorded\n    default_branch: master\n" +
+		"  - name: retired\n    project: late\n    github: example-org/late\n    branch: retired\n    default_branch: master\n" +
+		"artifacts:\n  - label: Late report\n    path: report.md\n"
+	writeManifest(mixedManifest)
+	mixed := readDetails()
+	panel := mixed["repositoriesHTML"].(string)
+	local, retained, found := strings.Cut(panel, `data-repository-section="retained"`)
+	if mixed["repositoryCount"] != float64(2) || !found ||
+		!strings.Contains(local, "Local checkouts (1)") || !strings.Contains(local, "<h3>late</h3>") ||
+		!strings.Contains(local, "conflicts with its portal registration") ||
+		!strings.Contains(local, `data-review-worktree="staged"`) ||
+		!strings.Contains(retained, "Branches without a local checkout (1)") || !strings.Contains(retained, "<h3>retired</h3>") ||
+		!strings.Contains(retained, `data-review-branch`) || strings.Contains(retained, `data-review-worktree`) {
+		t.Fatalf("mixed checkout inventory = %#v", mixed)
+	}
+	unknownPath := filepath.Join(filepath.Dir(worktree), "retired")
+	if err := os.Mkdir(unknownPath, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	unknown := readDetails()["repositoriesHTML"].(string)
+	if !strings.Contains(unknown, "Checkout status unverified") ||
+		strings.Contains(unknown, "Branches without a local checkout") || strings.Contains(unknown, "Local checkouts (") {
+		t.Fatalf("unverified path was counted as a checkout or classified as absent: %s", unknown)
+	}
+	if err := os.Remove(unknownPath); err != nil {
+		t.Fatal(err)
+	}
 	// An unrelated broken canonical repository must not hide verified worktrees
 	// or prevent independently curated artifacts from being refreshed.
 	if err := os.MkdirAll(filepath.Join(server.config.Workspace, "repos", "broken.git"), 0o755); err != nil {
@@ -185,9 +216,11 @@ func TestSessionDetailsDiscoversLateWorktreesAndCuratedArtifacts(t *testing.T) {
 	}
 	expireDiscovery()
 	partial := readDetails()
-	if partial["repositoryCount"] != float64(1) || partial["artifactCount"] != float64(3) ||
+	if partial["repositoryCount"] != float64(2) || partial["artifactCount"] != float64(3) ||
 		!strings.Contains(partial["repositoriesHTML"].(string), "Some live worktrees could not be verified") ||
-		!strings.Contains(partial["repositoriesHTML"].(string), "<h3>late</h3>") {
+		!strings.Contains(partial["repositoriesHTML"].(string), "<h3>late</h3>") ||
+		strings.Contains(partial["repositoriesHTML"].(string), "Local checkouts (") ||
+		!strings.Contains(partial["repositoriesHTML"].(string), "Branches without a local checkout (1)") {
 		t.Fatalf("partial discovery lost available details: %#v", partial)
 	}
 
@@ -195,6 +228,27 @@ func TestSessionDetailsDiscoversLateWorktreesAndCuratedArtifacts(t *testing.T) {
 	writeManifest(manifest)
 	if result := readDetails(); result["artifactCount"] != float64(2) || strings.Contains(result["artifactsHTML"].(string), "report.md") {
 		t.Fatalf("removed artifact still offered: %#v", result)
+	}
+}
+
+func TestArchivedRepositoryPanelPreservesFinalRevision(t *testing.T) {
+	server := newTestServer(t)
+	final := strings.Repeat("a", 40)
+	summary := &session.Summary{Manifest: session.Manifest{Slug: "example"}, Archived: true}
+	data := pageData{Session: summary, Repositories: server.repository.Skeleton("example", []session.Repository{{
+		Name: "late", Project: "late", GitHub: "example-org/late", Branch: "retained", DefaultBranch: "master",
+		InitialBaseSHA: strings.Repeat("b", 40), FinalHeadSHA: final,
+	}}, true)}
+	server.loadRepositoryCheckoutPresence(&data)
+	var fragment bytes.Buffer
+	if err := server.templates.ExecuteTemplate(&fragment, "repositories", data); err != nil {
+		t.Fatal(err)
+	}
+	panel := fragment.String()
+	if !strings.Contains(panel, `data-repository-head="`+final+`"`) || !strings.Contains(panel, "Final HEAD") ||
+		!strings.Contains(panel, `data-review-branch`) ||
+		strings.Contains(panel, `data-repository-section=`) || strings.Contains(panel, `data-review-worktree=`) {
+		t.Fatalf("archived repository panel = %s", panel)
 	}
 }
 

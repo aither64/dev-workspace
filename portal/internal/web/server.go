@@ -388,6 +388,8 @@ type pageData struct {
 	Session                      *session.Summary
 	Repositories                 []repository.Status
 	RepositoryWarning            string
+	repositoryCheckoutPresence   map[string]checkoutPresence
+	repositoryCheckoutCountKnown bool
 	Clusters                     []cluster.Status
 	ClusterCount                 countSnapshot
 	Services                     *serviceProjection
@@ -1986,6 +1988,7 @@ func (s *Server) sessionPage(w http.ResponseWriter, r *http.Request, slug string
 		data.Error = "Session lifecycle state is unsafe: " + err.Error()
 	}
 	data.Repositories = s.repository.Skeleton(summary.Slug, summary.Repositories, summary.Archived)
+	s.loadRepositoryCheckoutPresence(&data)
 	data.Clusters, err = s.clusters.InspectSessionContext(r.Context(), summary.Slug, summary.ObservationIdentity)
 	if err != nil {
 		s.config.Logger.Printf("inspect clusters for %s: %v", summary.Slug, err)
@@ -2122,6 +2125,7 @@ func (s *Server) sessionDetails(w http.ResponseWriter, r *http.Request, summary 
 	statuses := s.repositories(r.Context(), summary)
 	stage()
 	data := pageData{Session: summary, Repositories: statuses, RepositoryWarning: warning, Artifacts: session.AvailableArtifacts(summary), AgentTeams: s.agentTeamsPage()}
+	s.loadRepositoryCheckoutPresence(&data)
 	data.TeamPresets = s.directTeamPresets()
 	// A null list leaves the browser's selection in place while readiness
 	// is unverified. A verified empty list excludes all member selections.
