@@ -67,14 +67,16 @@ func (c messageDiscoveryCursor) decode(token string, count int) int {
 // AdvanceConversationMessageIndex warms only disposable evidence on this
 // serving client. A nonempty reply resumes at the first unfinished target.
 // The caller budgets for a separate, final scope check before releasing it.
-func (c *Client) AdvanceConversationMessageIndex(ctx context.Context, deadline time.Time, scope MessageDiscoveryScope, token string, key [32]byte) (string, error) {
+func (c *Client) AdvanceConversationMessageIndex(ctx context.Context, startBy, finishBy time.Time, scope MessageDiscoveryScope, token string, key [32]byte) (string, error) {
 	step, ok := any(c.Client).(messageIdentityAdvancer)
-	if c.Client == nil || !ok || deadline.IsZero() {
+	if c.Client == nil || !ok || startBy.IsZero() || finishBy.IsZero() {
 		return "", errors.New("message discovery is unavailable")
 	}
-	pages, finish := context.WithDeadline(ctx, deadline)
+	pages, finish := context.WithDeadline(ctx, finishBy)
 	defer finish()
-	pagingDeadline, _ := pages.Deadline()
+	if pagingDeadline, _ := pages.Deadline(); pagingDeadline.Before(startBy) {
+		startBy = pagingDeadline
+	}
 	thread := scope.Thread
 	generation, _ := c.ObserverGeneration()
 	lineage, err := c.bindingReceiptTargets(thread)
@@ -103,7 +105,7 @@ func (c *Client) AdvanceConversationMessageIndex(ctx context.Context, deadline t
 	index := cursor.decode(token, len(targets))
 	advanced := false
 	var longest time.Duration
-	for index < len(targets) && (!advanced || time.Until(pagingDeadline) > longest) {
+	for index < len(targets) && time.Until(startBy) > longest {
 		started := time.Now()
 		done, err := step.AdvanceMessageIdentityIndex(pages, targets[index])
 		if err != nil {
@@ -131,6 +133,9 @@ func (c *Client) AdvanceConversationMessageIndex(ctx context.Context, deadline t
 	}
 	if err := ctx.Err(); err != nil {
 		return "", err
+	}
+	if !advanced {
+		return "", context.DeadlineExceeded
 	}
 	if index < len(targets) {
 		return cursor.encode(index), nil

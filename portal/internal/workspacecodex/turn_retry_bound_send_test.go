@@ -205,7 +205,8 @@ func TestBoundDiscoveryContinuesAcrossSlowTargets(t *testing.T) {
 			cursor := ""
 			for pass := range len(targets) * 2 {
 				read := w.client.ReadyReadContext()(t.Context())
-				next, err := w.client.AdvanceConversationMessageIndex(read, time.Now().Add(readBudget), scope, cursor, key)
+				deadline := time.Now().Add(readBudget)
+				next, err := w.client.AdvanceConversationMessageIndex(read, deadline, deadline, scope, cursor, key)
 				if err != nil {
 					t.Fatalf("pass %d did not yield within the same read budget: %v", pass+1, err)
 				}
@@ -384,7 +385,7 @@ func TestOrdinaryBoundSendReconcilesCurrentLineage(t *testing.T) {
 				read := w.client.ReadyReadContext()(ctx)
 				scope := MessageDiscoveryScope{Slug: "example", Thread: boundCurrent}
 				deadline, _ := ctx.Deadline()
-				if next, err := w.client.AdvanceConversationMessageIndex(read, deadline, scope, "", [32]byte{1}); err != nil || next != "" {
+				if next, err := w.client.AdvanceConversationMessageIndex(read, deadline, deadline, scope, "", [32]byte{1}); err != nil || next != "" {
 					t.Fatalf("bound read: continued=%v err=%v", next != "", err)
 				}
 				w.mu.Lock()
