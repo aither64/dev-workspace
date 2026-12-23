@@ -205,3 +205,51 @@ func TestManagedDirectOwnerArgumentsAndResumeCut(t *testing.T) {
 		t.Fatal("direct Full accepted gateway fallback")
 	}
 }
+
+func TestReleasedRecoveryResumeRequiresQualifiedFullShape(t *testing.T) {
+	for _, peer := range []bool{false, true} {
+		role := "lead"
+		if peer {
+			role = "startup"
+		}
+		t.Run(role, func(t *testing.T) {
+			r := makeRequest(t, "/bin/snajpagent")
+			r.AuthDirectory, r.Cgroup = t.TempDir(), "/user.slice/managed-fixture"
+			r.Name, r.SessionID = "", strings.Repeat("a", 32)
+			r.HostTool, r.IRCControl = os.Stdin, os.Stdout
+			r.ConfigDigest, r.HostContextSHA256 = strings.Repeat("b", 64), strings.Repeat("c", 64)
+			r.NativeTeamFallback, r.IRCStartupPeer, r.FixedPrimarySelection = true, peer, !peer
+			r.ResumeCut = "1:2:1:3:1:4:3:8192:" + strings.Repeat("d", 64)
+			if peer {
+				r.ResumeCut += ":peer:1024:" + strings.Repeat("e", 64) + ":" + r.HostContextSHA256
+			} else {
+				r.ManagedNewV1 = strings.Repeat("f", 64)
+				r.ResumeCut += ":2:" + strings.Repeat("e", 32)
+			}
+			r.ResumeCut += ":" + strings.Repeat("b", 32) + ".1.2.3.4"
+			ordinary := r.command().Args
+			r.ReleasedRecoveryPredecessor = strings.Repeat("c", 32)
+			want := slices.Insert(slices.Clone(ordinary), 14, "--released-recovery-v1", r.ReleasedRecoveryPredecessor)
+			if err := r.validate(); err != nil || !slices.Equal(r.command().Args, want) {
+				t.Fatalf("checked Full Resume did not insert the exact argument after its cut: %v", err)
+			}
+			for name, change := range map[string]func(*Request){
+				"fresh": func(bad *Request) { bad.SessionID, bad.ResumeCut, bad.Name = "", "", "fresh" },
+				"first recovery": func(bad *Request) {
+					bad.RecoveryOperation, bad.RecoveryPredecessor = strings.Repeat("d", 32), strings.Repeat("e", 32)
+				},
+				"direct":   func(bad *Request) { bad.NativeTeamFallback, bad.NativeDirect = false, true },
+				"no prior": func(bad *Request) { bad.ReleasedRecoveryPredecessor = "malformed" },
+				"no room":  func(bad *Request) { bad.IRCControl = nil },
+			} {
+				t.Run(name, func(t *testing.T) {
+					bad := r
+					change(&bad)
+					if bad.validate() == nil {
+						t.Fatal("ineligible launch accepted released recovery argv")
+					}
+				})
+			}
+		})
+	}
+}

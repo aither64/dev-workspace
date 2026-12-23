@@ -64,6 +64,10 @@ type Request struct {
 	// from an ordinary Resume. RecoveryPredecessor is the original view ID.
 	RecoveryOperation   string
 	RecoveryPredecessor string
+	// ReleasedRecoveryPredecessor is a transient launch authorization from
+	// the verified later Cold or Revive arm. It identifies that arm's
+	// immediate predecessor, which need not be the original B issuer.
+	ReleasedRecoveryPredecessor string
 	// AllowPrimarySelection opts the committed fresh managed owner into exact
 	// idle selection.
 	AllowPrimarySelection bool
@@ -372,7 +376,7 @@ func verifyManagedNewPolicy(ctx context.Context, req Request, owner Owner, attac
 	if err != nil {
 		return err
 	}
-	if req.RecoveryOperation != "" {
+	if req.RecoveryOperation != "" || req.ReleasedRecoveryPredecessor != "" {
 		role := "lead"
 		if req.IRCStartupPeer {
 			role = "startup"
@@ -381,8 +385,14 @@ func verifyManagedNewPolicy(ctx context.Context, req Request, owner Owner, attac
 		cut := sessionview.DirectWatermark{
 			Sequence: parseResumeUint(parts[6]), End: parseResumeUint(parts[7]), SHA256: parts[8],
 		}
-		if err := state.VerifyInitialRecovery(req.RecoveryOperation, req.RecoveryPredecessor, req.ConfigDigest, role, cut); err != nil {
-			return err
+		if req.ReleasedRecoveryPredecessor == "" {
+			if err := state.VerifyInitialRecovery(req.RecoveryOperation, req.RecoveryPredecessor, req.ConfigDigest, role, cut); err != nil {
+				return err
+			}
+		} else if recovery := state.ContextRecovery; recovery.Status != "held" ||
+			recovery.ConfigSHA256 != req.ConfigDigest || recovery.Role != role || state.Active ||
+			state.Sequence != cut.Sequence || state.End != cut.End || state.SHA256 != cut.SHA256 {
+			return errors.New("released recovery Resume did not retain the exact held startup cut")
 		}
 	}
 	expected := sessionview.ManagedGoalPolicy{}
@@ -459,6 +469,14 @@ func (r Request) validate() error {
 			return errors.New("managed context recovery requires the exact original Full owner and cut")
 		}
 	}
+	if r.ReleasedRecoveryPredecessor != "" {
+		if !nativeID(r.ReleasedRecoveryPredecessor) || r.SessionID == "" || !ValidResumeCut(r.ResumeCut) ||
+			r.RecoveryOperation != "" || r.RecoveryPredecessor != "" || !r.Fork.IsZero() || !r.ForkRole.IsZero() ||
+			r.NativeDirect || !r.NativeTeamFallback || !r.IRCStartupPeer && !r.FixedPrimarySelection ||
+			r.HostContextSHA256 == "" || r.IRCControl == nil {
+			return errors.New("released recovery Resume requires an exact retained Full owner and cut")
+		}
+	}
 	if r.managed() {
 		if r.AuthDirectory == "" || (!r.IRCStartupPeer && !lowerHex(r.ManagedNewV1, 64)) ||
 			!lowerHex(r.ConfigDigest, 64) || r.Cgroup == "/" || !filepath.IsAbs(r.Cgroup) || filepath.Clean(r.Cgroup) != r.Cgroup {
@@ -530,6 +548,9 @@ func (r Request) command() *exec.Cmd {
 			args = append(args, "--initial-sha256", r.ManagedNewV1)
 		} else {
 			args = append(args, "--resume-cut", r.ResumeCut)
+			if r.ReleasedRecoveryPredecessor != "" {
+				args = append(args, "--released-recovery-v1", r.ReleasedRecoveryPredecessor)
+			}
 		}
 		if r.AllowPrimarySelection {
 			args = append(args, "--allow-primary-selection")
