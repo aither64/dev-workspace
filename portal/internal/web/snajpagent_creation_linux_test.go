@@ -311,7 +311,7 @@ func (p *snajpagentCompositionPeer) ExchangeWorker(_ context.Context, _ hostcont
 	}, nil
 }
 
-func TestSnajpagentRebasedWriterDispatch(t *testing.T) {
+func TestSnajpagentSavedWriterDispatch(t *testing.T) {
 	ctx := context.Background()
 	var checked string
 	pair := func(app string) *SnajpagentPairedWriter {
@@ -321,11 +321,11 @@ func TestSnajpagentRebasedWriterDispatch(t *testing.T) {
 		}}
 	}
 	services := &SnajpagentNewServices{
-		PairedWriter: pair("/R"), SavedNWriter: pair("/N"), SavedPrimaryWriter: pair("/H"),
+		PairedWriter: pair("/successor"), SavedRWriter: pair("/R"), SavedNWriter: pair("/N"), SavedPrimaryWriter: pair("/H"),
 		PreviousPrimaryWriter: pair("/D"), RetainedPairedWriter: pair("/B"),
 	}
 	s := &Server{config: Config{PackageRoot: "/A", SnajpagentNew: services}}
-	for _, want := range []*SnajpagentPairedWriter{services.PairedWriter, services.SavedNWriter, services.SavedPrimaryWriter,
+	for _, want := range []*SnajpagentPairedWriter{services.PairedWriter, services.SavedRWriter, services.SavedNWriter, services.SavedPrimaryWriter,
 		services.PreviousPrimaryWriter, services.RetainedPairedWriter} {
 		checked = ""
 		if s.snajpagentPairedWriter(want.PackageRoot) != want || s.requireSnajpagentWriter(ctx, want.PackageRoot) != nil ||

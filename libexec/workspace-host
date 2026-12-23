@@ -2236,57 +2236,44 @@ module DevWorkspaceHost
           primary = viewer ? selected_portal_serving_writer(primary_root, own_writer) : declaration
           previous_root = primary['previousPrimaryPackage']
           applications = [package_root, primary_root, selected, declaration.fetch('runtimeRoot')]
-          if previous_root
-            if applications.include?(previous_root)
+          predecessors = []
+          while previous_root
+            if predecessors.size == 4 || applications.include?(previous_root)
               raise Error, 'portal serving declaration does not match the previous primary'
             end
             previous = selected_portal_serving_writer(previous_root, own_writer)
+            predecessors << previous
             applications << previous_root
-            reader = declaration.fetch('reader')
-            primary_reader = primary.fetch('reader')
-            tail_root = previous['previousPrimaryPackage']
-            if tail_root
-              if applications.include?(tail_root)
-                raise Error, 'portal serving declaration does not match the previous primary'
-              end
-              tail = selected_portal_serving_writer(tail_root, own_writer)
-              applications << tail_root
-              readers = viewer ? [reader, primary_reader] : [primary_reader]
-              retained_writers = [incumbent, tail]
-              oldest_root = tail['previousPrimaryPackage']
-              if oldest_root
-                # The rebased writer adds one predecessor to the existing N/H/D chain.
-                if applications.include?(oldest_root)
-                  raise Error, 'portal serving declaration does not match the previous primary'
-                end
-                oldest = selected_portal_serving_writer(oldest_root, own_writer)
-                if oldest.key?('previousPrimaryPackage')
-                  raise Error, 'portal serving declaration does not match the previous primary'
-                end
-                applications << oldest_root
-                readers << previous.fetch('reader')
-                retained_writers << oldest
-              else
-                retained_writers << previous
-              end
-              retained_readers = retained_writers.map { |writer| writer.fetch('reader') }
-              reader_conflict = readers.any? do |path|
-                retained_readers.include?(path) || applications.include?(path.delete_suffix('/bin/snajpagent'))
-              end
-              if reader_conflict || readers.uniq != readers
-                raise Error, 'portal serving declaration has a conflicting viewer reader'
-              end
-              previous_root = oldest_root || tail_root
-            elsif viewer && reader != primary_reader
-              if [incumbent.fetch('reader'), previous.fetch('reader')].include?(reader) ||
-                 [reader, primary_reader].any? { |path| applications.include?(path.delete_suffix('/bin/snajpagent')) }
-                raise Error, 'portal serving declaration has a conflicting viewer reader'
-              end
+            previous_root = previous['previousPrimaryPackage']
+          end
+          previous_root = applications.last unless predecessors.empty?
+          reader = declaration.fetch('reader')
+          primary_reader = primary.fetch('reader')
+          if predecessors.size >= 2
+            reader_paths = viewer ? [reader, primary_reader] : [primary_reader]
+            retained_readers = [incumbent, *predecessors].map { |writer| writer.fetch('reader') }
+            if predecessors.size >= 3
+              reader_paths.concat(retained_readers.drop(1))
+              retained_readers = [incumbent.fetch('reader')]
+            end
+            reader_conflict = reader_paths.any? do |path|
+              retained_readers.include?(path) || applications.include?(path.delete_suffix('/bin/snajpagent'))
+            end
+            if reader_conflict || reader_paths.uniq != reader_paths
+              raise Error, 'portal serving declaration has a conflicting viewer reader'
+            end
+          elsif predecessors.size == 1 && viewer && reader != primary_reader
+            if [incumbent.fetch('reader'), predecessors.first.fetch('reader')].include?(reader) ||
+               [reader, primary_reader].any? { |path| applications.include?(path.delete_suffix('/bin/snajpagent')) }
+              raise Error, 'portal serving declaration has a conflicting viewer reader'
             end
           end
         end
         if (recovery = declaration['recoveryPackage'])
+          combined = predecessors.size == 4
           unless viewer && !applications.include?(recovery) &&
+                 (!combined || (declaration.key?('updateHost') &&
+                    File.file?(File.join(recovery, 'share/dev-workspace/snajpagent-recovery-pair.json')))) &&
                  File.executable?(File.join(recovery, 'bin/workspace-portal'))
             raise Error, 'portal serving declaration has a conflicting recovery package'
           end
@@ -2297,7 +2284,7 @@ module DevWorkspaceHost
           raise Error, 'portal serving declaration does not match the selected pair'
         end
       end
-      [selected, unit_file, unit_link, previous_root, !tail_root.nil?]
+      [selected, unit_file, unit_link, previous_root, predecessors && predecessors.size >= 2]
     end
 
     def selected_portal_serving_writer(root, expected)

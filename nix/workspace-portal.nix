@@ -77,8 +77,14 @@ let
   primaryPackage = if portalServing == null then null else portalServing.primaryPackage or null;
   primaryServingReader = if portalServing == null then null else portalServing.primaryHistoryReader or null;
   savedNServingReader = if portalServing == null then null else portalServing.savedNHistoryReader or null;
+  savedRServingReader = if portalServing == null then null else portalServing.savedRHistoryReader or null;
   newPrimaryWriterRevision = "a3b672cd62b73af1f699eda0de2512473da174ed";
   rebasedPrimaryWriterRevision = "37f4aa8e64a0edfd12699b4f91c4ceda49e6be26";
+  ordinaryPrimaryWriterRevision = "2b541f31408ffcd06172319db70eaf649a8edaf1";
+  savedRPackages = [
+    "/nix/store/frpbnrv6dp1yajpfgldfv6ji87fk89nb-dev-workspace-0.2.0"
+    "/nix/store/0ag36gzhnj2qnakk66cbyxf6qsg6fwrf-dev-workspace-0.2.0"
+  ];
   originalPrimaryReaderProof = {
     revision = "0cca80ce3670c2f8e26af0cedc19803fb18e8b6e";
     sha256 = "6924e59d074d2ebed099d1cebefb1ec69c923c5ecb2bcf39af362ac1e3dd0b3b";
@@ -95,15 +101,45 @@ let
     revision = "6b462bdd4cefe0b86967c838567cc26349e9d824";
     sha256 = "9f01499471dc03f5ba3736a6743a4e7462995c9ec8bb959e77d53a3433e6e012";
   };
+  ordinaryOwnReaderProof = {
+    revision = "a17947484e2e88c959052ae3b2dc05c2a26ab9da";
+    sha256 = "be1e7bea2fccc4146f162afe9fa5281bec6fead3f625df889eea7e19bad2b8b2";
+  };
+  ordinaryViewerReaderProof = {
+    revision = "ad9f7708577e7394db2a16f4f55287a0d11aa9de";
+    sha256 = "9d930e4338d0cf152536a18f9b418ccf19ab58ed9ddbe88afcc06b013e289f1d";
+  };
   newPrimaryOwnWriter = (portalServing.useOwnWriter or false)
     && managedSessionPackage != null
     && managedSessionPackage.sourceRevision == newPrimaryWriterRevision;
   rebasedPrimaryOwnWriter = (portalServing.useOwnWriter or false)
     && managedSessionPackage != null
     && managedSessionPackage.sourceRevision == rebasedPrimaryWriterRevision;
+  ordinaryPrimaryOwnWriter = (portalServing.useOwnWriter or false)
+    && managedSessionPackage != null
+    && managedSessionPackage.sourceRevision == ordinaryPrimaryWriterRevision;
   rebasedPrimaryViewer = savedNServingReader != null;
-  primaryReaderProof = if rebasedPrimaryViewer then rebasedViewerReaderProof else viewerPrimaryReaderProof;
-  primaryWriterProof = nativeProofs.${if rebasedPrimaryViewer then rebasedPrimaryWriterRevision else newPrimaryWriterRevision};
+  ordinaryPrimaryViewer = savedRServingReader != null;
+  combinedRecoveryViewer = ordinaryPrimaryViewer && recoveryPackage != null;
+  savedRPackage =
+    if ordinaryPrimaryOwnWriter then previousPrimary
+    else if ordinaryPrimaryViewer then primaryPackage.ordinaryNewSavedR or null
+    else null;
+  ordinaryWriterProof = nativeProofs.${ordinaryPrimaryWriterRevision} or { };
+  ordinaryWriterQualified =
+    validSHA256 (ordinaryWriterProof.sha256 or null)
+    && validSHA256 (ordinaryWriterProof.testStoreSHA256 or null)
+    && builtins.all (feature: ordinaryWriterProof.${feature} or false) [
+      "directSubscription" "fileContinuity" "fixedPrimarySelection" "teamFallback" "wholeFork" "wholeForkDirectV1"
+      "roomRecovery"
+    ];
+  primaryReaderProof =
+    if ordinaryPrimaryViewer then ordinaryViewerReaderProof
+    else if rebasedPrimaryViewer then rebasedViewerReaderProof
+    else viewerPrimaryReaderProof;
+  primaryWriterProof =
+    if ordinaryPrimaryViewer then ordinaryWriterProof
+    else nativeProofs.${if rebasedPrimaryViewer then rebasedPrimaryWriterRevision else newPrimaryWriterRevision};
   validViewerReader = proof: reader:
     builtins.attrNames (builtins.removeAttrs reader [ "readSteps" "sessionTiming" ]) == [ "package" "revision" ]
     && builtins.isBool (reader.readSteps or false)
@@ -123,10 +159,10 @@ let
     in
     assert lib.assertMsg (
       builtins.isAttrs portalServing
-      && builtins.all (name: builtins.elem name [ "workspaceName" "workspaceRoot" "runtimePackage" "historyReader" "primaryHistoryReader" "savedNHistoryReader" "freshManagedNew" "pairedPackage" "useOwnWriter" "primaryPackage" "previousPrimaryPackage" "recoveryPackage" "updateHost" "aServiceWriter" ]) (builtins.attrNames portalServing)
+      && builtins.all (name: builtins.elem name [ "workspaceName" "workspaceRoot" "runtimePackage" "historyReader" "primaryHistoryReader" "savedNHistoryReader" "savedRHistoryReader" "freshManagedNew" "pairedPackage" "useOwnWriter" "primaryPackage" "previousPrimaryPackage" "recoveryPackage" "updateHost" "aServiceWriter" ]) (builtins.attrNames portalServing)
       && builtins.isBool (portalServing.freshManagedNew or false)
-      && builtins.match "[a-z0-9][a-z0-9-]{0,62}" portalServing.workspaceName != null
-      && builtins.match "/[^\n\r]+" portalServing.workspaceRoot != null
+      && builtins.match "[a-z0-9][a-z0-9-]{0,62}" (portalServing.workspaceName or "") != null
+      && builtins.match "/[^\n\r]+" (portalServing.workspaceRoot or "") != null
       && lib.isDerivation portalServing.runtimePackage
       && (paired == null || (
         (portalServing.freshManagedNew or false)
@@ -145,7 +181,7 @@ let
       ))
       && (recoveryPackage == null || (
         primary != null && lib.isDerivation recoveryPackage
-        && recoverySelection != null && validRoomRecovery recoverySelection
+        && recoverySelection != null && validRoomRecovery recoveryViewerLane recoverySelection
         && toString recoveryPackage != toString primary
         && toString recoveryPackage != toString paired
         && toString recoveryPackage != toString portalServing.runtimePackage
@@ -168,6 +204,34 @@ let
       ))
       && (!rebasedPrimaryOwnWriter || (
         previousPrimary != null && reader.revision == rebasedOwnReaderProof.revision
+      ))
+      && (!(ordinaryPrimaryOwnWriter || ordinaryPrimaryViewer) || (
+        lib.isDerivation savedRPackage && builtins.elem (toString savedRPackage) savedRPackages
+      ))
+      && (!ordinaryPrimaryOwnWriter || (
+        reader.revision == ordinaryOwnReaderProof.revision
+        && aServiceWriter != null
+        && builtins.all (package: package != null) [
+          standaloneAttach standaloneEnrollment standaloneManagedNew standaloneGatewayTurns
+          nativeTeamPackage nativeTeamGoalsPackage nativeDirectPackage
+        ]
+      ))
+      && (!ordinaryPrimaryViewer || (
+        rebasedPrimaryViewer
+        && primaryServingReader != null
+        && validViewerReader rebasedViewerReaderProof savedRServingReader
+        && toString savedRServingReader.package != toString primaryServingReader.package
+        && toString savedRServingReader.package != toString savedNServingReader.package
+        && toString savedRServingReader.package != toString reader.package
+      ))
+      && (!combinedRecoveryViewer || (
+        recoverySelection.writer.sourceRevision == lastingRecoveryWriterRevision
+        && recoverySelection ? sourcePackages
+        && portalServing ? updateHost
+        && toString recoveryPackage != toString savedRPackage
+        && builtins.all (ordinaryReader:
+          toString recoverySelection.passiveReader.package != toString ordinaryReader.package
+        ) [ reader primaryServingReader savedRServingReader savedNServingReader ]
       ))
       && (!rebasedPrimaryViewer || (
         primaryServingReader != null
@@ -219,15 +283,51 @@ let
   nativeTeamPackage = lockedLinuxNative "native Team" snajpagentNativeTeamRevision;
   nativeTeamGoalsPackage = lockedLinuxNative "native Team goals" snajpagentNativeTeamGoalsRevision;
   nativeDirectPackage = lockedLinuxNative "native direct subscription" snajpagentNativeDirectRevision;
-  recoveryWriterRevision = "c241cc855afcca9b3729ee65edcfbd1de4fa2bd7";
+  lastingRecoveryWriterRevision = "ffb41d49ff0931e436d43e27d15ee724b3efbf37";
+  recoveryReaderRevisions = {
+    "c241cc855afcca9b3729ee65edcfbd1de4fa2bd7" = "ad9f7708577e7394db2a16f4f55287a0d11aa9de";
+  };
   recoverySourceH = "/nix/store/apissamx13yn1waqccfdsrwga104wap2-dev-workspace-0.2.0";
-  recoverySourceD = "/nix/store/sqjaycdfiwr8wkwcmh3wabs4kjqw21j6-dev-workspace-0.2.0";
-  validRecoverySources = proof:
+  # The registered workspace names and roots stay in site inputs. Both roles
+  # must agree on one measured pair of predecessors for the same lane.
+  recoveryLanes = [
+    {
+      sources = [ recoverySourceH "/nix/store/sqjaycdfiwr8wkwcmh3wabs4kjqw21j6-dev-workspace-0.2.0" ];
+      priorB = "/nix/store/ygwcrfhqzgd3n5a5ixd75a54ig615j38-dev-workspace-0.2.0";
+      companion = "/nix/store/f8x84g40k7r6rrzl579wyxdmzdn5jl5w-dev-workspace-a-service-writer";
+      runtime = "/nix/store/n8j73jgpzpv239kjmblp2bnis9j92xjl-dev-workspace-0.2.0";
+      workspaceNameSHA256 = "8eea1b63533a76914a9306c81692d962a7e2db29c478dac96d4bc3ac2261bf4a";
+      workspaceRootSHA256 = "8a2a555cb2f65b336ae8727305f7aaaac277dbdf66f266adde8c8af18bf12836";
+    }
+    {
+      sources = [
+        "/nix/store/w162mib3pki9ipmm7hq1sfdi1n08r74s-dev-workspace-0.2.0"
+        "/nix/store/a2wp45sy951xp6rkv8dllj5gymzvyiax-dev-workspace-0.2.0"
+      ];
+      priorB = "/nix/store/nwxp0120n0898b4s9ry9vzm994qnpz2k-dev-workspace-0.2.0";
+      companion = "/nix/store/p7hmn65wlfgzjhlyd22ixsi2qcimwm29-dev-workspace-a-service-writer";
+      runtime = "/nix/store/k4cyrpi5mq3miki7izpiic9mqlv1sjli-dev-workspace-0.2.0";
+      workspaceNameSHA256 = builtins.hashString "sha256" "fixture";
+      workspaceRootSHA256 = "b5013468ccdefe99d050e108a68fe3c17dbccfaacb298146abc17b7377009f8f";
+    }
+  ];
+  recoveryOwnerLane = lib.findFirst (lane:
+    toString snajpagentRecoveryPriorB == lane.priorB
+    && toString snajpagentRecoveryCompanion == lane.companion
+  ) null recoveryLanes;
+  recoveryViewerLane = lib.findFirst (lane:
+    toString portalServing.pairedPackage == lane.priorB
+    && toString portalServing.runtimePackage == lane.runtime
+    && builtins.hashString "sha256" portalServing.workspaceName == lane.workspaceNameSHA256
+    && builtins.hashString "sha256" (toString portalServing.workspaceRoot) == lane.workspaceRootSHA256
+  ) null recoveryLanes;
+  validRecoverySources = lane: proof:
     if proof ? sourcePackages then
       !(proof ? sourcePackage)
       && builtins.isList proof.sourcePackages
       && builtins.all lib.isDerivation proof.sourcePackages
-      && map toString proof.sourcePackages == [ recoverySourceH recoverySourceD ]
+      && lane != null
+      && map toString proof.sourcePackages == lane.sources
     else
       !(proof ? sourcePackage)
       || (lib.isDerivation proof.sourcePackage && toString proof.sourcePackage == recoverySourceH);
@@ -236,21 +336,26 @@ let
     builtins.isAttrs reader && builtins.attrNames reader == [ "package" "sha256" ]
     && lib.isDerivation reader.package && (reader.package.sourceRevision or null) == revision
     && validSHA256 reader.sha256;
-  validRoomRecovery = proof:
+  validRoomRecovery = lane: proof:
+    let
+      writerRevision = proof.writer.sourceRevision or null;
+      readerRevision =
+        if builtins.isString writerRevision then recoveryReaderRevisions.${writerRevision} or null else null;
+    in
     builtins.isAttrs proof
     && builtins.attrNames (builtins.removeAttrs proof [ "sourcePackage" "sourcePackages" ]) ==
       [ "decoderSHA256" "ownReader" "passiveReader" "writer" "writerSHA256" ]
-    && validRecoverySources proof
-    && lib.isDerivation proof.writer && (proof.writer.sourceRevision or null) == recoveryWriterRevision
+    && validRecoverySources lane proof
+    && lib.isDerivation proof.writer && readerRevision != null
     && validSHA256 proof.writerSHA256 && validSHA256 proof.decoderSHA256
     && validRecoveryReader "a17947484e2e88c959052ae3b2dc05c2a26ab9da" proof.ownReader
-    && validRecoveryReader "ad9f7708577e7394db2a16f4f55287a0d11aa9de" proof.passiveReader
+    && validRecoveryReader readerRevision proof.passiveReader
     && builtins.length (lib.unique (map toString [ proof.writer proof.ownReader.package proof.passiveReader.package ])) == 3;
   recoveryOwner =
     if snajpagentRoomRecovery == null then null else
     assert lib.assertMsg (
       portalServing == null && managedSessionPackage != null && nativeTeamPackage != null
-      && validRoomRecovery snajpagentRoomRecovery
+      && validRoomRecovery recoveryOwnerLane snajpagentRoomRecovery
       && (!(snajpagentRoomRecovery ? sourcePackages) || recoveryWorkerRoots)
       && usesCanonicalNative snajpagentRoomRecovery.writer
     ) "Room recovery requires the exact measured owner writer, decoder and two reader roles";
@@ -272,6 +377,7 @@ let
     });
   # These proofs exercise real credential xattrs on the exact packaged native
   # executable outside the Nix sandbox. Each marker keeps its own proof.
+  # Ordinary writer measurements alone confer no inherited capability.
   nativeProofs = {
     "2b177b849d910b9a2857a747448f402af13d73de" = {
       sha256 = "01ed3d0b531221ce4728c510bfaa6357c6fc82f254b3fa2a8a59064b53a3a5b3";
@@ -360,6 +466,19 @@ let
       wholeFork = true;
       wholeForkDirectV1 = true;
     };
+    "${ordinaryPrimaryWriterRevision}" = {
+      sha256 = "a15896244fa4c84503c70c81712e5a0551a6e86509d408218cc34ae23f3fe28b";
+      testStoreSHA256 = "1f370ea9e5d6f0e3a33d414f653c371b075ad676fe671cc213e4408316262870";
+      teamFallback = true;
+      fixedPrimarySelection = true;
+      directSubscription = true;
+      fileContinuity = true;
+      wholeFork = true;
+      wholeForkDirectV1 = true;
+      roomRecovery = true;
+      # The ordinary viewer proof is for this exact writer and reader pair.
+      boundFailedDirect = true;
+    };
   };
   nativeProof =
     if managedSessionPackage == null then { }
@@ -372,7 +491,7 @@ let
     };
   # Match the proof decoder built alongside the qualified native writer.
   nativeTeamTestStore =
-    let package = if rebasedPrimaryOwnWriter then managedSessionPackage else nativeTeamPackage;
+    let package = if rebasedPrimaryOwnWriter || ordinaryPrimaryOwnWriter then managedSessionPackage else nativeTeamPackage;
     in if package == null || !(nativeProof ? testStoreSHA256) then null
     else package.overrideAttrs {
       pname = "snajpagent-writer-proof-test-store";
@@ -775,6 +894,9 @@ assert lib.assertMsg (
   )
 ) "snajpagent native Team goals require the exact locked native Team executable";
 assert lib.assertMsg (
+  !(ordinaryPrimaryOwnWriter || ordinaryPrimaryViewer) || ordinaryWriterQualified
+) "ordinary New requires measured writer, decoder and inherited native role proofs";
+assert lib.assertMsg (
   nativeDirectPackage == null || (
     managedSessionPackage != null
     && nativeDirectPackage.drvPath == managedSessionPackage.drvPath
@@ -861,8 +983,8 @@ buildGoModule ({
     ++ lib.optional ((servingReader.earlier or false) && servingReader.revision == earlierFrontierReaderRevision)
       "-X main.portalServingEarlierFrontierReader=${servingReader.package}/bin/snajpagent"
   ) ++ lib.optionals (primaryServingReader != null) (
-    [
-      "-X main.portalServingPrimaryReader=${primaryServingReader.package}/bin/snajpagent"
+    [ "-X main.portalServingPrimaryReader=${primaryServingReader.package}/bin/snajpagent" ]
+    ++ lib.optionals (!ordinaryPrimaryViewer || (ordinaryWriterProof.boundFailedDirect or false)) [
       "-X main.portalServingBoundFailedDirectWriterSHA256=${primaryWriterProof.sha256}"
       "-X main.portalServingBoundFailedDirectReaderSHA256=${primaryReaderProof.sha256}"
     ]
@@ -880,7 +1002,21 @@ buildGoModule ({
       "-X main.portalServingSavedNReadStepsReader=${savedNServingReader.package}/bin/snajpagent"
     ++ lib.optional (savedNServingReader.sessionTiming or false)
       "-X main.portalServingSavedNSessionTimingReader=${savedNServingReader.package}/bin/snajpagent"
-  ) ++ lib.optionals (recoverySelection != null) [
+  ) ++ lib.optionals ordinaryPrimaryViewer (
+    [
+      "-X main.portalServingOrdinaryViewerReaderSHA256=${ordinaryViewerReaderProof.sha256}"
+      "-X main.portalServingSavedRReader=${savedRServingReader.package}/bin/snajpagent"
+      "-X main.portalServingSavedRFailedDirectWriterSHA256=${nativeProofs.${rebasedPrimaryWriterRevision}.sha256}"
+      "-X main.portalServingSavedRFailedDirectReaderSHA256=${rebasedViewerReaderProof.sha256}"
+    ]
+    ++ lib.optional (savedRServingReader.readSteps or false)
+      "-X main.portalServingSavedRReadStepsReader=${savedRServingReader.package}/bin/snajpagent"
+    ++ lib.optional (savedRServingReader.sessionTiming or false)
+      "-X main.portalServingSavedRSessionTimingReader=${savedRServingReader.package}/bin/snajpagent"
+  ) ++ lib.optionals (ordinaryPrimaryOwnWriter || ordinaryPrimaryViewer) [
+    "-X main.portalServingOrdinaryWriterSHA256=${ordinaryWriterProof.sha256}"
+    "-X main.portalServingOrdinaryOwnReaderSHA256=${ordinaryOwnReaderProof.sha256}"
+  ] ++ lib.optionals (recoverySelection != null) [
     "-X main.portalServingRecoveryPackage=${recoveryPackage}"
     "-X main.portalServingRecoveryWriterSHA256=${recoverySelection.writerSHA256}"
     "-X main.portalServingRecoveryIntervalReader=${recoverySelection.passiveReader.package}/bin/snajpagent"
@@ -1407,6 +1543,16 @@ buildGoModule ({
           chmod 0444 "$direct_v1_marker"
         ''}
       )
+    ''}${lib.optionalString ordinaryPrimaryOwnWriter ''
+      test -f "$out/share/dev-workspace/snajpagent-managed-session.json"
+      test -f "$out/share/dev-workspace/snajpagent-native-team.json"
+      test -f "$out/share/dev-workspace/snajpagent-native-team-primary-selection.json"
+      test -f "$out/share/dev-workspace/snajpagent-native-team-fallback.json"
+      printf '%s  %s\n' '${ordinaryWriterProof.sha256}' "$out/bin/snajpagent" | \
+        ${coreutils}/bin/sha256sum --check
+      marker="$out/share/dev-workspace/snajpagent-room-recovery.json"
+      printf '%s\n' '{"schema":1,"room_recovery_contract":1}' >"$marker"
+      chmod 0444 "$marker"
     ''}
     ${lib.optionalString (recoveryOwner != null) ''
       test -f "$out/share/dev-workspace/snajpagent-managed-session.json"
@@ -1548,7 +1694,7 @@ buildGoModule ({
         printf '%s  %s\n' '${originalPrimaryReaderProof.sha256}' '${servingReader.package}/bin/snajpagent' | \
           ${coreutils}/bin/sha256sum --check
       ''}
-      ${lib.optionalString rebasedPrimaryOwnWriter ''
+      ${lib.optionalString (rebasedPrimaryOwnWriter || ordinaryPrimaryOwnWriter) ''
         printf '%s  %s\n' '${nativeProof.testStoreSHA256}' '${nativeTeamTestStore}' | \
           ${coreutils}/bin/sha256sum --check
       ''}
@@ -1565,7 +1711,7 @@ buildGoModule ({
             (if previousPrimary == null then "" else toString previousPrimary)
             (if primaryServingReader == null then "" else "${primaryServingReader.package}/bin/snajpagent")
             originalPrimaryReaderProof.sha256
-          ] ++ lib.optionals (rebasedPrimaryOwnWriter || rebasedPrimaryViewer) [
+          ] ++ lib.optionals (rebasedPrimaryOwnWriter || rebasedPrimaryViewer || ordinaryPrimaryOwnWriter) [
             nativeProofs.${rebasedPrimaryWriterRevision}.sha256
             rebasedOwnReaderProof.sha256
             nativeProofs.${newPrimaryWriterRevision}.sha256
@@ -1574,11 +1720,21 @@ buildGoModule ({
             nativeProofs."f8710c27fc7670f363ef8105ebdccbb4d3d69639".sha256
             (if savedNServingReader == null then "" else "${savedNServingReader.package}/bin/snajpagent")
             viewerPrimaryReaderProof.sha256
+          ] ++ lib.optionals (ordinaryPrimaryOwnWriter || ordinaryPrimaryViewer) [
+            (toString savedRPackage)
+            ordinaryWriterProof.sha256
+            ordinaryOwnReaderProof.sha256
+            (if savedRServingReader == null then "" else "${savedRServingReader.package}/bin/snajpagent")
+            rebasedViewerReaderProof.sha256
           ]
         )}
       ''}
       ${lib.optionalString (recoverySelection != null) ''
         test -f '${recoveryPackage}/share/dev-workspace/snajpagent-room-recovery.json'
+        ${lib.optionalString combinedRecoveryViewer ''
+          ${jq}/bin/jq -e --arg reader '${recoverySelection.passiveReader.package}/bin/snajpagent' \
+            '.reader == $reader' '${recoveryPackage}/share/dev-workspace/snajpagent-recovery-pair.json' >/dev/null
+        ''}
         test '${recoverySelection.writer}/bin/snajpagent' -ef '${recoveryPackage}/bin/snajpagent'
         printf '%s  %s\n' \
           '${recoverySelection.writerSHA256}' '${recoveryPackage}/bin/snajpagent' \
@@ -1617,7 +1773,8 @@ buildGoModule ({
       ruby-verification = rubyChecks.all;
       ruby-essential-verification = rubyChecks.essential;
     };
-  } // lib.optionalAttrs (recoveryOwner != null) { roomRecovery = recoveryOwner; };
+  } // lib.optionalAttrs (recoveryOwner != null) { roomRecovery = recoveryOwner; }
+    // lib.optionalAttrs ordinaryPrimaryOwnWriter { ordinaryNewSavedR = savedRPackage; };
 
   meta = {
     description = "Persistent development workspaces backed by Codex App Server";

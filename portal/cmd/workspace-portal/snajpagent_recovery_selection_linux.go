@@ -188,6 +188,12 @@ func readRecoverySupervisorViewer(options serveOptions, pair portalweb.Snajpagen
 	read := func(root string) ([]byte, error) {
 		return readSnajpagentAuthorityFile(filepath.Join(root, "share", "dev-workspace", "portal-serving.json"), 0)
 	}
+	return projectRecoverySupervisorViewer(options, pair, read, snajpagentReadNative, snajpagentDirectWriterDigest)
+}
+
+func projectRecoverySupervisorViewer(options serveOptions, pair portalweb.SnajpagentRecoveryInstalledPair,
+	read func(string) ([]byte, error), readNative func(string) (string, error), digest func(string) string,
+) (*portalServingSelection, error) {
 	raw, err := read(pair.ViewerApp)
 	if err != nil {
 		return nil, err
@@ -195,7 +201,7 @@ func readRecoverySupervisorViewer(options serveOptions, pair portalweb.Snajpagen
 	decl, err := decodePortalServingDeclaration(raw, options, false)
 	if err != nil || decl.PairedPackage == "" || decl.PrimaryPackage == "" || decl.UseOwnWriter || !decl.FreshManagedNew ||
 		decl.RecoveryPackage != pair.TargetApp || decl.UpdateHost != pair.UpdateHost ||
-		decl.PairedPackage == pair.ViewerApp || decl.PairedPackage == pair.TargetApp {
+		pair.ViewerApp == options.packageRoot || decl.PairedPackage == pair.ViewerApp || decl.PairedPackage == pair.TargetApp {
 		return nil, sessionlaunch.ErrHeld
 	}
 	raw, err = read(decl.PairedPackage)
@@ -206,44 +212,48 @@ func readRecoverySupervisorViewer(options serveOptions, pair portalweb.Snajpagen
 	if err != nil || incumbent.PairedPackage != "" || incumbent.UseOwnWriter {
 		return nil, sessionlaunch.ErrHeld
 	}
+	seenRoots := []string{pair.ViewerApp, options.packageRoot, pair.TargetApp, decl.PairedPackage}
+	owners, err := readPortalServingPredecessors(decl, decl.PrimaryPackage, 5, seenRoots, options, read)
+	if err != nil || len(owners) < 4 {
+		return nil, sessionlaunch.ErrHeld
+	}
+	roleCount := len(owners)
 	selected := &portalServingSelection{executable: filepath.Join(pair.ViewerApp, "bin", "workspace-portal"),
 		packageRoot: decl.PairedPackage, declaredPrimary: decl.PrimaryPackage, reader: decl.Reader, freshManagedNew: true,
-		recoveryPackage: decl.RecoveryPackage, updateHost: decl.UpdateHost}
-	if selected.writer, err = snajpagentReadNative(options.packageRoot); err != nil {
-		return nil, err
+		recoveryPackage: decl.RecoveryPackage, updateHost: decl.UpdateHost,
+		savedN: owners[roleCount-3].root, savedPrimary: owners[roleCount-2].root, previousPrimary: owners[roleCount-1].root}
+	if roleCount == 5 {
+		selected.savedR = owners[1].root
 	}
-	if selected.recoveryWriter, err = snajpagentReadNative(pair.TargetApp); err != nil {
-		return nil, err
-	}
-	if selected.pairedWriter, err = snajpagentReadNative(decl.PairedPackage); err != nil {
-		return nil, err
-	}
-	seen := map[string]bool{pair.ViewerApp: true, options.packageRoot: true, pair.TargetApp: true, decl.PairedPackage: true}
-	type role struct {
-		app    *string
-		native *string
-	}
-	roles := []role{{nil, &selected.primaryWriter}, {&selected.savedN, &selected.savedNWriter},
-		{&selected.savedPrimary, &selected.savedPrimaryWriter}, {&selected.previousPrimary, &selected.previousPrimaryWriter}}
-	for i, root := 0, decl.PrimaryPackage; root != ""; i++ {
-		if i >= len(roles) || seen[root] {
+	seenWriters := make(map[string]bool)
+	for _, role := range []struct {
+		root string
+		path *string
+	}{
+		{options.packageRoot, &selected.writer},
+		{pair.TargetApp, &selected.recoveryWriter},
+		{decl.PairedPackage, &selected.pairedWriter},
+		{decl.PrimaryPackage, &selected.primaryWriter},
+		{selected.savedR, &selected.savedRWriter},
+		{selected.savedN, &selected.savedNWriter},
+		{selected.savedPrimary, &selected.savedPrimaryWriter},
+		{selected.previousPrimary, &selected.previousPrimaryWriter},
+	} {
+		if role.root == "" {
+			continue
+		}
+		writer, err := readNative(role.root)
+		if err != nil || writer == "" || seenWriters[writer] {
 			return nil, sessionlaunch.ErrHeld
 		}
-		seen[root] = true
-		entry, err := checkPortalServingPrimary(decl, root, i+1 < len(roles), options, read)
-		if err != nil {
-			return nil, err
-		}
-		role := roles[i]
-		native, err := snajpagentReadNative(root)
-		if err != nil || native == selected.recoveryWriter {
-			return nil, sessionlaunch.ErrHeld
-		}
-		if role.app != nil {
-			*role.app = root
-		}
-		*role.native = native
-		root = entry.PreviousPrimaryPackage
+		seenWriters[writer] = true
+		*role.path = writer
+	}
+	// The held policy independently verifies H, D and the actual source.
+	// On the combined chain also refuse a shifted ordinary predecessor.
+	if selected.savedR != "" &&
+		(digest(selected.savedRWriter) != rebasedWriterSHA256 || digest(selected.savedNWriter) != originalNWriterSHA256) {
+		return nil, sessionlaunch.ErrHeld
 	}
 	return selected, nil
 }

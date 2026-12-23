@@ -37,7 +37,17 @@ func (s *Server) openSnajpagentIRCRoom(ctx context.Context, config SnajpagentTea
 		return err
 	}
 	defer func() { result = errors.Join(result, op.Close(ctx)) }()
-	if err := op.selectRoomRecovery(ctx); err != nil {
+	lead := op.Custody
+	worker := lead.Spec.Worker
+	var receipt snajpagentCreationReceipt
+	if !statusOnly && (worker.NativeTeamFallback || worker.NativeDirect) {
+		receipt, _, err = readSnajpagentLifecycleReceipt(config.Scope)
+		if err != nil || receipt.ReceiptID != lead.Spec.ReceiptID || !matchesSnajpagentLeadCommitment(lead, receipt) ||
+			!s.snajpagentNewTeamRouteAvailable(ctx, receipt.Snajpagent) {
+			return teamruntime.ErrSnajpagentTeamHeld
+		}
+	}
+	if err := op.selectInitialRoomRecovery(ctx, receipt); err != nil {
 		return err
 	}
 	config = op.config
@@ -45,7 +55,6 @@ func (s *Server) openSnajpagentIRCRoom(ctx context.Context, config SnajpagentTea
 	if err != nil {
 		return err
 	}
-	lead := op.Custody
 	check := op.Check
 	if !statusOnly && lead.Spec.Worker.GoalPolicyV1 {
 		receipt, err := op.fullGoalReceipt()
@@ -66,14 +75,7 @@ func (s *Server) openSnajpagentIRCRoom(ctx context.Context, config SnajpagentTea
 		}
 	}
 	var enrollment *SnajpagentEnrollmentPin
-	var receipt snajpagentCreationReceipt
-	if !statusOnly && (lead.Spec.Worker.NativeTeamFallback || lead.Spec.Worker.NativeDirect) {
-		var err error
-		receipt, _, err = readSnajpagentLifecycleReceipt(config.Scope)
-		if err != nil || receipt.ReceiptID != lead.Spec.ReceiptID || !matchesSnajpagentLeadCommitment(lead, receipt) ||
-			!s.snajpagentNewTeamRouteAvailable(ctx, receipt.Snajpagent) {
-			return teamruntime.ErrSnajpagentTeamHeld
-		}
+	if !statusOnly && (worker.NativeTeamFallback || worker.NativeDirect) {
 		if _, err := s.installedSnajpagentProviderConfig(receipt); err != nil {
 			return err
 		}
