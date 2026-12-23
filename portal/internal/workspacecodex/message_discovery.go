@@ -105,6 +105,8 @@ func (c *Client) AdvanceConversationMessageIndex(ctx context.Context, startBy, f
 	index := cursor.decode(token, len(targets))
 	advanced := false
 	var longest time.Duration
+	// startBy gates entry to each SDK call. Queue wait and native paging
+	// inside that call share the effective finish deadline.
 	for index < len(targets) && time.Until(startBy) > longest {
 		started := time.Now()
 		done, err := step.AdvanceMessageIdentityIndex(pages, targets[index])

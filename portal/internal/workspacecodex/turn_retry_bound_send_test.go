@@ -6,13 +6,16 @@ import (
 	"encoding/base64"
 	"encoding/binary"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"log"
 	"net/http"
 	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -38,6 +41,7 @@ type boundSendWire struct {
 	discoveryMetadata       map[string]int
 	discoveryMetadataDelay  time.Duration
 	discoveryConn           *websocket.Conn
+	onDiscoveryPage         func(string)
 }
 
 // The settings fixture provides native metadata, lifecycle and the existing
@@ -58,6 +62,11 @@ func (r *boundSendWire) serve(w *retrySettingsWire, conn *websocket.Conn) error 
 		w.mu.Lock()
 		result, failure, notify := r.reply(w, req)
 		w.mu.Unlock()
+		if req["method"] == "thread/items/list" && r.onDiscoveryPage != nil {
+			params, _ := req["params"].(map[string]any)
+			cursor, _ := params["cursor"].(string)
+			r.onDiscoveryPage(cursor)
+		}
 		reply := map[string]any{"id": req["id"], "result": result}
 		if failure != "" {
 			delete(reply, "result")
@@ -132,6 +141,145 @@ func (r *boundSendWire) reply(w *retrySettingsWire, req map[string]any) (any, st
 		w.t.Error("ordinary fixture unexpectedly started an idle turn")
 	}
 	return w.reply(req)
+}
+
+func TestBoundDiscoverySDKEntryWhileQueueHeld(t *testing.T) {
+	for _, mode := range []string{"release after cutoff", "hold through finish"} {
+		t.Run(mode, func(t *testing.T) {
+			ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+			defer cancel()
+			firstPage := make(chan struct{})
+			releasePage := make(chan struct{})
+			release := sync.OnceFunc(func() { close(releasePage) })
+
+			type pageRequest struct {
+				cursor string
+				at     time.Time
+			}
+			var requests []pageRequest
+			var requestsMu sync.Mutex
+			wire := &boundSendWire{onDiscoveryPage: func(cursor string) {
+				requestsMu.Lock()
+				requests = append(requests, pageRequest{cursor, time.Now()})
+				first := len(requests) == 1
+				requestsMu.Unlock()
+				if first {
+					close(firstPage)
+					select {
+					case <-releasePage:
+					case <-ctx.Done():
+					}
+				}
+			}}
+			w := newRetrySettingsWireWithServer(t, false, "default", wire.serve, nil)
+			if !w.client.SupportsMessageDiscovery() {
+				t.Skip("requires the paired SDK")
+			}
+			bindSendFixture(t, w)
+			w.mu.Lock()
+			wire.history = make(map[string][]any)
+			for _, id := range []string{"old-1", "old-2"} {
+				wire.history[boundCurrent] = append(wire.history[boundCurrent], map[string]any{
+					"turnId": "old-turn", "item": map[string]any{"id": id, "type": "assistantMessage"},
+				})
+			}
+			wire.discoveryRollouts = map[string]string{boundCurrent: w.rollout}
+			wire.discoveryMetadata = make(map[string]int)
+			resumes := w.resumes
+			w.mu.Unlock()
+			if err := w.client.VerifyThread(ctx, boundCurrent, w.cwd); err != nil {
+				t.Fatal(err)
+			}
+
+			read := w.client.ReadyReadContext()(ctx)
+			advancer := any(w.client.Client).(messageIdentityAdvancer)
+			holder := make(chan error, 1)
+			go func() {
+				defer close(holder)
+				done, err := advancer.AdvanceMessageIdentityIndex(read, boundCurrent)
+				if err == nil && done {
+					err = errors.New("holder unexpectedly finished the index on its first page")
+				}
+				holder <- err
+			}()
+			defer func() {
+				release()
+				<-holder
+			}()
+			select {
+			case <-firstPage:
+			case err := <-holder:
+				t.Fatalf("holder failed to reach the first native page: %v", err)
+			case <-ctx.Done():
+				t.Fatal(ctx.Err())
+			}
+
+			start := time.Now()
+			startBy, finishBy := start.Add(200*time.Millisecond), start.Add(900*time.Millisecond)
+			// The first native page holds the queue while the adapter enters
+			// its own SDK call. Only the positive case releases it on time.
+			if mode == "release after cutoff" {
+				timer := time.AfterFunc(time.Until(startBy)+50*time.Millisecond, release)
+				defer timer.Stop()
+			}
+			scope := MessageDiscoveryScope{Slug: "example", Thread: boundCurrent}
+			next, err := w.client.AdvanceConversationMessageIndex(read, startBy, finishBy, scope, "", [32]byte{1})
+			returned := time.Now()
+			release()
+			select {
+			case holderErr := <-holder:
+				if holderErr != nil {
+					t.Fatal(holderErr)
+				}
+			case <-ctx.Done():
+				t.Fatal(ctx.Err())
+			}
+
+			requestsMu.Lock()
+			got := slices.Clone(requests)
+			requestsMu.Unlock()
+			if mode == "release after cutoff" {
+				if err != nil || next == "" || returned.After(finishBy) {
+					t.Fatalf("queued discovery did not return partial progress by finishBy: cursor=%t, elapsed=%v, err=%v",
+						next != "", returned.Sub(start), err)
+				}
+				offset, decodeErr := base64.RawURLEncoding.DecodeString(next)
+				// The last backfill page still needs a fresh head check, so
+				// the continuation remains on this target.
+				if decodeErr != nil || len(offset) != 4+32 || binary.BigEndian.Uint32(offset[:4]) != 0 {
+					t.Fatal("continuation did not retain the current target")
+				}
+				if len(got) != 2 || got[0].cursor != "" || got[1].cursor != "old-1" ||
+					!got[1].at.After(startBy) || !got[1].at.Before(finishBy) {
+					t.Fatalf("want holder page and exactly one late continuation page: %+v", got)
+				}
+				t.Logf("first continuation page at %v, validated progress returned at %v", got[1].at.Sub(start), returned.Sub(start))
+			} else {
+				if !errors.Is(err, context.DeadlineExceeded) || next != "" || returned.Before(finishBy) ||
+					returned.After(finishBy.Add(500*time.Millisecond)) || ctx.Err() != nil {
+					t.Fatalf("queue wait did not end at finishBy: cursor=%t, elapsed=%v, err=%v, parent=%v",
+						next != "", returned.Sub(start), err, ctx.Err())
+				}
+				if len(got) != 1 || got[0].cursor != "" {
+					t.Fatalf("expired queue wait reached native paging: %+v", got)
+				}
+				t.Logf("queue wait expired at %v with no continuation page", returned.Sub(start))
+			}
+
+			w.mu.Lock()
+			inputs, extraResumes := wire.inputs+w.starts, w.resumes-resumes
+			queued, sourceReads := len(w.queue), wire.discoveryMetadata[boundCurrent]
+			w.mu.Unlock()
+			if sourceReads != len(got) {
+				t.Fatalf("native source reads=%d for %d pages", sourceReads, len(got))
+			}
+			files, storageErr := os.ReadDir(filepath.Dir(w.client.submissionLedgerPath))
+			if inputs != 0 || extraResumes != 0 || queued != 0 || storageErr != nil || len(files) != 0 {
+				t.Fatalf("discovery caused submission effects: inputs=%d resumes=%d queued=%d files=%d err=%v",
+					inputs, extraResumes, queued, len(files), storageErr)
+			}
+		})
+	}
 }
 
 func TestBoundDiscoveryContinuesAcrossSlowTargets(t *testing.T) {
