@@ -240,6 +240,9 @@ func TestRunningIRCRoomHoldsDroppedPeerWithoutLosingRoom(t *testing.T) {
 						room.live() || sibling.streamsLive() || fences != 1 {
 						t.Fatal("wrong late reply failed to fence the cohort", err)
 					}
+					if loss := room.loss.Load(); loss == nil || loss.Kind != IRCRoomInvalidRelease {
+						t.Fatalf("wrong late reply loss = %+v", loss)
+					}
 					return
 				}
 			} else if denied < 4 {
@@ -429,7 +432,7 @@ func TestIRCRoomWatchFencesClosedPeerControl(t *testing.T) {
 	sample, healthy := make(chan struct{}), make(chan bool, 1)
 	lost, fenced := make(chan struct{}), make(chan struct{})
 	authority := IRCRoomAuthority{
-		Watch: func(ctx context.Context, _ Observation, _ IRCWireRequest, alive func() bool, arm func(func() error)) error {
+		Watch: func(ctx context.Context, _ Observation, _ IRCWireRequest, alive func() bool, arm func(func() error), _ func(error)) error {
 			// Keep the samples on one thread for the syscall interruption control.
 			runtime.LockOSThread()
 			defer runtime.UnlockOSThread()

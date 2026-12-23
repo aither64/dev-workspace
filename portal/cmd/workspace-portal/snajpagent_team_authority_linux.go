@@ -86,7 +86,12 @@ func installedSnajpagentSupervisorTeam(ctx context.Context, instance, auth strin
 	}
 	config := portalweb.SnajpagentTeamConfig{PackageRoot: app, HostStateRoot: authority.StateRoot, AuthorityDir: paths.AuthorityDir,
 		Catalog: catalog, CheckDirectProviderMenu: checkDirectMenu,
-		IRCWatchPaths: []string{snajpagentNewAuthorityPath, paths.Registry, paths.HostProfile, options.transitionLock}, Scope: portalweb.SnajpagentReceiptScope{
+		IRCWatchPaths: []portalweb.IRCAuthorityPath{
+			{Path: snajpagentNewAuthorityPath, Component: supervisor.IRCRoomComponentAuthority},
+			{Path: paths.Registry, Component: supervisor.IRCRoomComponentRegistry},
+			{Path: paths.HostProfile, Component: supervisor.IRCRoomComponentProfile},
+			{Path: options.transitionLock, Component: supervisor.IRCRoomComponentTransition},
+		}, Scope: portalweb.SnajpagentReceiptScope{
 			WorkspaceName: authority.WorkspaceName, Workspace: authority.WorkspaceRoot, UserStateRoot: paths.UserStateRoot,
 		}, Check: func(ctx context.Context, transition *os.File, write bool) error {
 			if !validSnajpagentColdTransition(options, transition) {

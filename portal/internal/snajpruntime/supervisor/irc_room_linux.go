@@ -45,7 +45,8 @@ type IRCRoomGrant struct {
 
 type IRCRoomAuthority struct {
 	Admit func(context.Context, Observation, IRCWireRequest, func(IRCRoomGrant) error) error
-	Watch func(context.Context, Observation, IRCWireRequest, func() bool, func(func() error)) error
+	// Watch reports a typed loss as it is recorded, before returning.
+	Watch func(context.Context, Observation, IRCWireRequest, func() bool, func(func() error), func(error)) error
 	Fence func(context.Context, Observation, IRCWireRequest) error
 }
 
@@ -67,6 +68,8 @@ type ircRoom struct {
 	streamMu     sync.Mutex
 	cut          bool
 	recovering   atomic.Bool
+	loss         atomic.Pointer[IRCRoomLoss]
+	reportLoss   atomic.Bool
 	heldPeer     string // written under mutation and streamMu, observed by the watch
 }
 
@@ -297,6 +300,7 @@ func (s *workerServer) startIRCRoom(ctx context.Context, request IRCWireRequest,
 	checkWriters := func() bool {
 		for _, owner := range grant.Owners {
 			if !writerChannelOpen(controls[owner.Ref.Member]) {
+				room.rememberLoss(&IRCRoomLoss{Kind: IRCRoomWatchWriterControl})
 				return false
 			}
 		}
@@ -304,16 +308,23 @@ func (s *workerServer) startIRCRoom(ctx context.Context, request IRCWireRequest,
 		return true
 	}
 	go func() {
-		_ = authority.Watch(watch, s.scope.Host, request, checkWriters,
-			func(drain func() error) { armed <- drain })
+		err := authority.Watch(watch, s.scope.Host, request, checkWriters,
+			func(drain func() error) { armed <- drain }, room.rememberLoss)
 		lost := watch.Err() == nil
+		report := false
+		if lost {
+			room.rememberLoss(err)
+			report = room.claimLossReport(IRCRoomLoss{Kind: IRCRoomWatchUnknown})
+		}
 		stop()
 		room.cutStreams()
 		if lost {
 			fence, cancel := context.WithTimeout(s.teamContext, ircControlWait)
 			defer cancel()
-			if authority.Fence(fence, s.scope.Host, request) == nil {
-				s.retireIRCRoom(fence, room)
+			fenced := authority.Fence(fence, s.scope.Host, request) == nil
+			released := fenced && s.retireIRCRoom(fence, room)
+			if report {
+				room.logLoss(fenced, released)
 			}
 		}
 	}()
@@ -331,23 +342,22 @@ func (s *workerServer) startIRCRoom(ctx context.Context, request IRCWireRequest,
 
 // Authority loss closes streams before trying the mutation slot. If native
 // still owns control, retain an exact release witness for ordinary recovery.
-func (s *workerServer) retireIRCRoom(ctx context.Context, room *ircRoom) {
+func (s *workerServer) retireIRCRoom(ctx context.Context, room *ircRoom) bool {
 	ticker := time.NewTicker(20 * time.Millisecond)
 	defer ticker.Stop()
 	for ctx.Err() == nil {
 		generation := s.mutation.Load()
 		if generation%2 == 0 && s.mutation.CompareAndSwap(generation, generation+1) {
 			defer s.mutation.Add(1)
-			if s.ircRoom == room {
-				_ = s.releaseIRCRoom(ctx, room)
-			}
-			return
+			return s.ircRoom == room && s.releaseIRCRoom(ctx, room) == nil
 		}
 		select {
 		case <-ctx.Done():
+			return false
 		case <-ticker.C:
 		}
 	}
+	return false
 }
 
 func (s *workerServer) attachIRCRoomMember(ctx context.Context, room *ircRoom, address string, admit admitIRCEffect,
@@ -376,7 +386,7 @@ func (s *workerServer) attachIRCRoomMember(ctx context.Context, room *ircRoom, a
 		if err := previous.releasePair(ctx, room.running); err != nil {
 			if room.running {
 				if previous.releaseInvalid {
-					s.fenceIncompleteIRCRoom(room, address)
+					s.fenceIncompleteIRCRoom(room, address, IRCRoomInvalidRelease)
 				} else {
 					room.holdPeer(address)
 				}
@@ -424,7 +434,7 @@ func (s *workerServer) attachIRCRoomMember(ctx context.Context, room *ircRoom, a
 		}
 		// An interrupted descriptor transfer can retire the host control.
 		// Shut down every link on this endpoint before reporting the hold.
-		s.fenceIncompleteIRCRoom(room, address)
+		s.fenceIncompleteIRCRoom(room, address, IRCRoomUncertainOffer)
 	} else if checkClient != nil {
 		room.retain(address, previous)
 	} else {
@@ -433,14 +443,19 @@ func (s *workerServer) attachIRCRoomMember(ctx context.Context, room *ircRoom, a
 	return err
 }
 
-func (s *workerServer) fenceIncompleteIRCRoom(room *ircRoom, address string) {
+func (s *workerServer) fenceIncompleteIRCRoom(room *ircRoom, address string, kind IRCRoomLossKind) {
+	report := room.claimLossReport(IRCRoomLoss{Kind: kind})
 	room.cutStreams()
 	room.stop()
 	fence, cancel := context.WithTimeout(s.teamContext, ircControlWait)
 	defer cancel()
-	_ = s.team.RoomIRC.Fence(fence, s.scope.Host, IRCWireRequest{
+	err := s.team.RoomIRC.Fence(fence, s.scope.Host, IRCWireRequest{
 		Version: 2, Host: s.scope.Host.WorkerHost(), Operation: IRCRoomAttach, Member: address, Generation: room.generation,
 	})
+	if report {
+		// Avoid holding the caller's mutation slot while writing diagnostics.
+		go room.logLoss(err == nil, false)
+	}
 }
 
 // The room's existing authority watch also observes peer stream loss. One
