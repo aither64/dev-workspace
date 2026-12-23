@@ -76,7 +76,8 @@ func (s *Server) serveSnajpagentPlanTransfer(w http.ResponseWriter, r *http.Requ
 		// winner witness as New. No preparation or worker action is attached.
 		confirmed, _, err := s.handoffManagedNewLocked(ctx, transition, body.ClientUserMessageID,
 			record.Snapshot.Input, s.snajpagentWebRuntime(), managedNewHandoffOptions{
-				checkRead: currentRead, confirm: true, discovery: &managedNewDiscovery{receipt: saved},
+				checkRead: currentRead, confirm: true,
+				discovery: &managedNewDiscovery{receipt: saved, packageRoot: record.Managed.Package},
 			})
 		return confirmed, err
 	}
