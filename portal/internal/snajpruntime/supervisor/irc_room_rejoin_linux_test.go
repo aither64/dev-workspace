@@ -6,12 +6,16 @@ import (
 	"context"
 	"encoding/binary"
 	"errors"
+	"fmt"
 	"io"
 	"net"
 	"os"
 	"os/exec"
+	"path/filepath"
 	"runtime"
+	"strconv"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -23,7 +27,8 @@ func TestRunningIRCRoomHoldsDroppedPeerWithoutLosingRoom(t *testing.T) {
 	for _, mode := range []string{"before allocation", "before first offer", "after exact host acceptance",
 		"after both accepts", "after host activation", "after both activations",
 		"unread host offer", "unread client offer", "unread host activation", "unread client activation",
-		"ordered lifecycle release", "revoked with unread offer", "shared contact receipt", "wrong late reply", "uncertain reply", "watch invalidated", "watch invalidated during idle observation"} {
+		"ordered lifecycle release", "revoked with unread offer", "shared contact receipt", "wrong late reply", "uncertain reply",
+		"watch invalidated", "watch invalidated during idle observation", "canceled at idle check", "busy after idle precheck"} {
 		t.Run(mode, func(t *testing.T) {
 			ctx, stop := context.WithTimeout(t.Context(), 5*time.Second)
 			defer stop()
@@ -85,12 +90,19 @@ func TestRunningIRCRoomHoldsDroppedPeerWithoutLosingRoom(t *testing.T) {
 				}
 			})
 
+			idleChecks := 0
 			checkIdle := func(ctx context.Context, owner IRCRoomOwner) error {
 				if owner.Ref.Member != "implementer0" || owner.Owner != member.owner {
 					t.Fatal("proved idle at a different seat")
 				}
-				if mode == "watch invalidated during idle observation" {
-					watchErr = ErrIdentity
+				idleChecks++
+				switch {
+				case mode == "watch invalidated during idle observation" && idleChecks == 2:
+					watchErr = ErrIdentity // the host already accepted its OFFER
+				case mode == "canceled at idle check":
+					cancelAttempt()
+				case mode == "busy after idle precheck" && idleChecks == 2:
+					return ErrIdentity
 				}
 				return ctx.Err()
 			}
@@ -153,6 +165,22 @@ func TestRunningIRCRoomHoldsDroppedPeerWithoutLosingRoom(t *testing.T) {
 			}
 			if err := s.attachIRCRoomMember(attempt, room, "implementer0", admission(), checkIdle); err == nil {
 				t.Fatal("incomplete replacement reported attached")
+			}
+			if mode == "canceled at idle check" {
+				if room.pairs["implementer0"] != old || !room.live() || fences != 0 || lead.transfer != 0 {
+					t.Fatal("canceled precheck offered a host transfer or discarded the retry witness")
+				}
+				rejoinTestNoPacket(t, leadPeer)
+				rejoinTestNoPacket(t, memberPeer)
+				return
+			}
+			if mode == "busy after idle precheck" {
+				if room.heldPeer != "implementer0" || !room.live() || fences != 0 || lead.transfer != 1 {
+					t.Fatal("busy client after precheck did not retain the exact accepted host transfer")
+				}
+				rejoinTestNoPacket(t, memberPeer)
+				// Exercise the exact host RELEASE below.
+				denied = 4
 			}
 			if mode == "uncertain reply" || strings.HasPrefix(mode, "watch invalidated") {
 				if room.live() || sibling.streamsLive() || fences != 1 {
@@ -319,6 +347,11 @@ func rejoinTestAcknowledgeActivate(ctx context.Context, lead *ircWriter, peer *n
 
 func rejoinTestStartClient(t *testing.T, ctx context.Context, writer *ircWriter, peer *net.UnixConn) func() {
 	t.Helper()
+	return rejoinTestStartClientWithView(t, ctx, writer, peer, "")
+}
+
+func rejoinTestStartClientWithView(t *testing.T, ctx context.Context, writer *ircWriter, peer *net.UnixConn, directory string) func() {
+	t.Helper()
 	file, err := peer.File()
 	if err != nil {
 		t.Fatal(err)
@@ -328,6 +361,17 @@ func rejoinTestStartClient(t *testing.T, ctx context.Context, writer *ircWriter,
 	child.Env = append(os.Environ(), "SNAJPAGENT_TEST_IRC_REJOIN_CLIENT=1")
 	child.ExtraFiles = []*os.File{file}
 	child.Stdout, child.Stderr = os.Stdout, os.Stderr
+	var ready io.Reader
+	if directory != "" {
+		child.Stdout = nil
+		child.Env = append(child.Env, "SNAJPAGENT_TEST_IRC_REJOIN_VIEW="+directory,
+			"SNAJPAGENT_TEST_IRC_REJOIN_SESSION="+writer.owner.SessionID,
+			"SNAJPAGENT_TEST_IRC_REJOIN_INSTANCE="+writer.owner.InstanceID)
+		ready, err = child.StdoutPipe()
+		if err != nil {
+			t.Fatal(err)
+		}
+	}
 	if err := child.Start(); err != nil {
 		t.Fatal(err)
 	}
@@ -340,6 +384,22 @@ func rejoinTestStartClient(t *testing.T, ctx context.Context, writer *ircWriter,
 			_ = child.Wait()
 		}
 	})
+	if directory != "" {
+		var signal [1]byte
+		if _, err := io.ReadFull(ready, signal[:]); err != nil || signal[0] != 'R' {
+			t.Fatalf("rejoin view did not arm: %v", err)
+		}
+		go func() { _, _ = io.Copy(os.Stdout, ready) }()
+		stat, err := os.ReadFile(fmt.Sprintf("/proc/%d/stat", writer.owner.PID))
+		if err != nil {
+			t.Fatal(err)
+		}
+		fields := strings.Fields(string(stat)[strings.LastIndex(string(stat), ") ")+2:])
+		writer.owner.StartTicks, err = strconv.ParseUint(fields[19], 10, 64)
+		if err != nil {
+			t.Fatal(err)
+		}
+	}
 	control := writer.channel
 	return func() {
 		_ = control.Close()
@@ -365,30 +425,46 @@ func TestIRCRoomRejoinClient(t *testing.T) {
 	defer peer.Close()
 	ctx, stop := context.WithTimeout(t.Context(), 5*time.Second)
 	defer stop()
-	var offer ircFrame
+	if directory := os.Getenv("SNAJPAGENT_TEST_IRC_REJOIN_VIEW"); directory != "" {
+		rejoinTestServeView(t, directory)
+	}
+	type acceptedOffer struct {
+		frame     ircFrame
+		activated bool
+	}
+	offers := map[uint64]acceptedOffer{}
+	var last uint64
 	for {
 		frame, rights, eof := rejoinTestReceiveFrame(t, ctx, peer)
 		if eof {
 			return
 		}
+		transfer := binary.LittleEndian.Uint64(frame[67:75])
 		switch frame[1] {
 		case ircOffer:
-			if offer != (ircFrame{}) {
+			if transfer <= last || frame[2] == 1 && len(offers) != 0 {
 				t.Fatal("offered replacement without settling the prior transfer")
 			}
-			offer = frame
+			last = transfer
+			offers[transfer] = acceptedOffer{frame: frame}
 			frame = rejoinTestAcceptOffer(t, frame, rights)
 		case ircActivate, ircRelease:
-			want := offer
+			offer, exists := offers[transfer]
+			want := offer.frame
 			want[1] = frame[1]
-			if offer == (ircFrame{}) || frame != want {
+			if !exists || frame != want {
 				t.Fatal("command did not match the previously accepted transfer")
 			}
 			if frame[1] == ircActivate {
+				if offer.activated {
+					t.Fatal("activated a transfer twice")
+				}
+				offer.activated = true
+				offers[transfer] = offer
 				frame[1] = ircActivated
 			} else {
 				frame[1] = ircReleased
-				offer = ircFrame{}
+				delete(offers, transfer)
 			}
 		default:
 			t.Fatal("unexpected command on the replacement control")
@@ -397,6 +473,79 @@ func TestIRCRoomRejoinClient(t *testing.T) {
 			t.Fatal(err)
 		}
 	}
+}
+
+func rejoinTestServeView(t *testing.T, directory string) {
+	t.Helper()
+	lock, err := os.OpenFile(filepath.Join(directory, "lock"), os.O_CREATE|os.O_RDWR, 0600)
+	if err != nil {
+		t.Fatal(err)
+	}
+	writer := unix.Flock_t{Type: unix.F_WRLCK, Whence: io.SeekStart}
+	if err := unix.FcntlFlock(lock.Fd(), unix.F_SETLK, &writer); err != nil {
+		_ = lock.Close()
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = lock.Close() })
+	path := filepath.Join(directory, "view.sock")
+	listener, err := net.ListenUnix("unix", &net.UnixAddr{Name: path, Net: "unix"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Chmod(path, 0600); err != nil {
+		_ = listener.Close()
+		t.Fatal(err)
+	}
+	frame := func(body string) []byte {
+		p := make([]byte, 24+len(body))
+		copy(p, "SV\x01\x01")
+		binary.LittleEndian.PutUint32(p[4:], uint32(16+len(body)))
+		binary.LittleEndian.PutUint64(p[16:], uint64(len(body)))
+		copy(p[24:], body)
+		return p
+	}
+	done := make(chan struct{})
+	t.Cleanup(func() { _ = listener.Close(); <-done })
+	go func() {
+		defer close(done)
+		for {
+			conn, err := listener.AcceptUnix()
+			if err != nil {
+				if !errors.Is(err, net.ErrClosed) {
+					t.Error(err)
+				}
+				return
+			}
+			_ = conn.SetDeadline(time.Now().Add(time.Second))
+			hello := frame(`{"type":"hello","version":1}`)
+			request := make([]byte, len(hello))
+			_, err = io.ReadFull(conn, request)
+			if err == nil && string(request) != string(hello) {
+				err = errors.New("expected passive hello on rejoin view")
+			}
+			if err == nil {
+				_, busyErr := os.Stat(filepath.Join(directory, "busy"))
+				if busyErr != nil && !errors.Is(busyErr, os.ErrNotExist) {
+					t.Error(busyErr)
+				}
+				active := busyErr == nil
+				capabilities := frame(fmt.Sprintf(`{"type":"capabilities","version":1,"session":%q,"instance":%q,"features":["observe","control"]}`,
+					os.Getenv("SNAJPAGENT_TEST_IRC_REJOIN_SESSION"), os.Getenv("SNAJPAGENT_TEST_IRC_REJOIN_INSTANCE")))
+				turn := "null"
+				if active {
+					turn = `"1234567890abcdef1234567890abcdef"`
+				}
+				state := frame(fmt.Sprintf(`{"type":"state","state":{"seq":4,"end":128,"schema":4,"sha256":%q,"active":%t,"active_turn_id":%s,"provider":"fixture","model":"none","effort":"low","service_tier":""}}`,
+					strings.Repeat("a", 64), active, turn))
+				_, err = conn.Write(append(capabilities, state...))
+			}
+			_ = conn.Close()
+			if err != nil {
+				t.Error(err)
+			}
+		}
+	}()
+	_, _ = os.Stdout.WriteString("R")
 }
 
 func rejoinTestNoPacket(t *testing.T, conn *net.UnixConn) {
@@ -412,6 +561,199 @@ func rejoinTestNoPacket(t *testing.T, conn *net.UnixConn) {
 		return true
 	}); err != nil || !errors.Is(readErr, unix.EAGAIN) {
 		t.Fatalf("unoffered client received a packet or lost control: %v %v", err, readErr)
+	}
+}
+
+func TestIRCRoomWatchRejoinsPastBusyPeer(t *testing.T) {
+	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+	defer cancel()
+	var host Observation
+	if err := host.identifyProcess(); err != nil || host.ControlGroup == "/" {
+		t.Skipf("requires an existing non-root cgroup v2: %q, %v", host.ControlGroup, err)
+	}
+	executable, err := os.Executable()
+	if err != nil {
+		t.Fatal(err)
+	}
+	// Keep the socket paths short even on builders with a long TMPDIR.
+	instance, err := os.MkdirTemp("/tmp", "irc-rejoin-")
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = os.RemoveAll(instance) })
+	lead, leadPeer := rejoinTestWriter(t, int32(os.Getpid()), "a")
+	t.Cleanup(rejoinTestStartClient(t, context.WithoutCancel(ctx), lead, leadPeer))
+	first, firstPeer := rejoinTestWriter(t, 0, "b")
+	second, secondPeer := rejoinTestWriter(t, 0, "c")
+	sibling, siblingPeer := rejoinTestWriter(t, int32(os.Getpid()), "d")
+	const firstSeat, secondSeat, siblingSeat = "implementer0", "implementer1", "implementer2"
+	writers := map[string]*ircWriter{"lead": lead, firstSeat: first, secondSeat: second, siblingSeat: sibling}
+	views := map[string]string{}
+	for _, seat := range []struct {
+		name string
+		peer *net.UnixConn
+	}{{firstSeat, firstPeer}, {secondSeat, secondPeer}} {
+		writer := writers[seat.name]
+		directory := filepath.Join(instance, "members", seat.name, "dotdir", "sessions", writer.owner.SessionID)
+		if err := os.MkdirAll(directory, 0700); err != nil {
+			t.Fatal(err)
+		}
+		views[seat.name] = directory
+		writer.owner.BootID = host.BootID
+		join := rejoinTestStartClientWithView(t, context.WithoutCancel(ctx), writer, seat.peer, directory)
+		t.Cleanup(join)
+	}
+	busy := filepath.Join(views[firstSeat], "busy")
+	if err := os.WriteFile(busy, nil, 0600); err != nil {
+		t.Fatal(err)
+	}
+	// Establish that both STATE paths are authenticated before driving the watch.
+	s := &workerServer{teamContext: ctx, ircWriters: writers, scope: WorkerScope{
+		Host: host, InstanceDirectory: instance, Executable: executable,
+	}}
+	grant := IRCRoomGrant{Endpoint: "team/aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"}
+	for _, address := range []string{"lead", firstSeat, secondSeat, siblingSeat} {
+		ref := WorkerRequestRef{Member: address}
+		witness := workerOutcomeWitness{ref: ref, receipt: WorkerReceipt{State: WorkerReady, Owner: writers[address].owner}}
+		if address == "lead" {
+			s.managedReady.Store(&witness)
+		} else {
+			s.memberOutcomes.Store(address, witness)
+		}
+		grant.Owners = append(grant.Owners, IRCRoomOwner{Ref: ref, Owner: witness.receipt.Owner})
+	}
+	if err := s.proveIRCRoomRejoinIdle(ctx, grant.Owners[1]); !errors.Is(err, ErrIdentity) {
+		t.Fatalf("busy STATE did not refuse idle proof: %v", err)
+	}
+	if err := s.proveIRCRoomRejoinIdle(ctx, grant.Owners[2]); err != nil {
+		t.Fatalf("untouched idle STATE did not attest: %v", err)
+	}
+
+	var admissionHeld, withdrawn atomic.Bool
+	sample := make(chan chan bool)
+	fenced, watcherDone := make(chan struct{}), make(chan struct{})
+	authority := IRCRoomAuthority{
+		Admit: func(ctx context.Context, _ Observation, _ IRCWireRequest, admit func(IRCRoomGrant) error) error {
+			if admissionHeld.Load() || withdrawn.Load() {
+				return ErrIdentity
+			}
+			return admit(grant)
+		},
+		Watch: func(ctx context.Context, _ Observation, _ IRCWireRequest, checkWriters func() bool, arm func(func() error), _ func(error)) error {
+			defer close(watcherDone)
+			arm(func() error {
+				if withdrawn.Load() {
+					return ErrIdentity
+				}
+				return nil
+			})
+			for {
+				select {
+				case ready := <-sample:
+					if withdrawn.Load() {
+						ready <- false
+						return &IRCRoomLoss{Kind: IRCRoomWatchAuthority}
+					}
+					ready <- checkWriters()
+				case <-ctx.Done():
+					return ctx.Err()
+				}
+			}
+		},
+		Fence: func(context.Context, Observation, IRCWireRequest) error {
+			close(fenced)
+			return ErrIdentity // Recovery owns any subsequent retirement.
+		},
+	}
+	s.team = &TeamAuthority{RoomIRC: authority}
+	request := IRCWireRequest{Version: 2, Host: host.WorkerHost(), Generation: strings.Repeat("a", 32)}
+	room := s.startIRCRoom(ctx, request, grant, authority)
+	if room == nil {
+		t.Fatal("Room watch did not arm")
+	}
+	defer func() { room.stop(); <-watcherDone }()
+	s.ircRoom = room
+	room.running, room.hostAttached = true, true
+	for _, address := range []string{firstSeat, secondSeat} {
+		room.retain(address, &ircPair{writers: [2]*ircWriter{lead, writers[address]}, cut: true,
+			streams: [2][2]int{{-1, -1}, {-1, -1}}, releaseIssued: [2]bool{true, true},
+			releaseProved: [2]bool{true, true}})
+	}
+	healthy := &ircPair{streams: [2][2]int{{-1, -1}, {-1, -1}}}
+	for i := range healthy.streams {
+		healthy.streams[i], err = unix.Socketpair(unix.AF_UNIX, unix.SOCK_STREAM|unix.SOCK_CLOEXEC, 0)
+		if err != nil {
+			t.Fatal(err)
+		}
+	}
+	room.retain(siblingSeat, healthy)
+	t.Cleanup(func() {
+		for _, pair := range room.pairs {
+			pair.shutdownStreams()
+		}
+	})
+	tick := func() bool {
+		t.Helper()
+		ready := make(chan bool, 1)
+		select {
+		case sample <- ready:
+		case <-ctx.Done():
+			t.Fatal(ctx.Err())
+		}
+		select {
+		case alive := <-ready:
+			waitFor(t, func() bool { return !room.recovering.Load() })
+			return alive
+		case <-ctx.Done():
+			t.Fatal(ctx.Err())
+			return false
+		}
+	}
+	if !tick() || !tick() {
+		t.Fatal("watch cut the Room during a busy peer hold")
+	}
+	if !room.pairs[secondSeat].streamsLive() {
+		t.Fatalf("idle second peer starved behind the busy first peer (host transfers: %d)", lead.transfer)
+	}
+	if room.pairs[firstSeat].streamsLive() || lead.transfer != 1 || first.transfer != 0 || second.transfer != 1 {
+		t.Fatal("busy first peer received an offer or idle peer did not rejoin exactly once")
+	}
+	if err := os.Remove(busy); err != nil {
+		t.Fatal(err)
+	}
+	admissionHeld.Store(true)
+	if !tick() || room.pairs[firstSeat].streamsLive() || lead.transfer != 1 {
+		t.Fatal("denied authorization changed a peer transfer")
+	}
+	admissionHeld.Store(false)
+	if !tick() || !room.pairs[firstSeat].streamsLive() || first.transfer != 1 || lead.transfer != 2 {
+		t.Fatal("first peer did not rejoin once it became idle")
+	}
+	for role := range 2 {
+		pair := room.pairs[secondSeat]
+		if err := unix.Shutdown(pair.streams[role][1], unix.SHUT_RDWR); err != nil {
+			t.Fatal(err)
+		}
+		if !tick() || room.pairs[secondSeat] == pair || !room.pairs[secondSeat].streamsLive() ||
+			second.transfer != uint64(role+2) || lead.transfer != uint64(role+3) {
+			t.Fatalf("repeated loss at role %d did not use a fresh transfer", role)
+		}
+	}
+	if room.pairs[siblingSeat] != healthy || !healthy.streamsLive() || !room.hostAttached || room.generation != request.Generation {
+		t.Fatal("rejoin changed the shared core, generation or healthy sibling")
+	}
+	rejoinTestNoPacket(t, siblingPeer)
+	withdrawn.Store(true)
+	if tick() {
+		t.Fatal("watch admitted a withdrawn grant")
+	}
+	select {
+	case <-fenced:
+		if room.live() || healthy.streamsLive() || lead.transfer != 4 {
+			t.Fatal("withdrawal left streams live or offered a replacement")
+		}
+	case <-ctx.Done():
+		t.Fatal("withdrawal did not fence the Room")
 	}
 }
 
