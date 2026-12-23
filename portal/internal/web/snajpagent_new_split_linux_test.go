@@ -1463,3 +1463,45 @@ func TestInstalledPairedNewMountedHandoffRequiresStore(t *testing.T) {
 		t.Fatal("missing store repeated discovery or caused an effect")
 	}
 }
+
+func TestPairedNewWebRejectsWriterChange(t *testing.T) {
+	f := newPairedNewSplitFixture(t, GatewayTurnsWrite, 2)
+	s, ctx := f.server, t.Context()
+	pair := func(app string) *SnajpagentPairedWriter {
+		return &SnajpagentPairedWriter{
+			PackageRoot: app, Check: func(ctx context.Context) error { return ctx.Err() },
+			Fresh: func(ctx context.Context) (func(), error) { return func() {}, ctx.Err() },
+		}
+	}
+	installed := s.config.SnajpagentNew
+	old := pair(t.TempDir())
+	installed.PairedWriter = old
+	discovery := &managedNewDiscovery{}
+	runtime := s.snajpagentWebRuntime()
+	attempt := func() (sessionPreparation, *snajpagentProvisionGrant, error) {
+		transition, unlock, err := s.acquireSnajpagentCreationTransition(ctx)
+		if err != nil {
+			return sessionPreparation{}, nil, err
+		}
+		defer unlock()
+		return s.handoffManagedNewLocked(ctx, transition, managedTestRequestID, managedNewFixtureInput("managed"), runtime, managedNewHandoffOptions{
+			checkRead: runtime.retainedPolicy, confirm: true, discovery: discovery,
+		})
+	}
+	if _, grant, err := attempt(); !errors.Is(err, errManagedNewNeedsDiscovery) || grant != nil || discovery.packageRoot != old.PackageRoot {
+		t.Fatalf("first discovery decision = %v", err)
+	}
+	if err := s.discoverManagedNewModels(ctx, discovery, runtime); err != nil {
+		t.Fatal(err)
+	}
+	installed.PairedWriter = pair(t.TempDir())
+	if _, grant, err := attempt(); !errors.Is(err, sessionlaunch.ErrConflict) || grant != nil {
+		t.Fatalf("app drift with unchanged provider accepted: %v", err)
+	}
+	if _, err := s.readManagedPreparation(managedTestRequestID); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("app drift left a reservation: %v", err)
+	}
+	if f.calls(t) != 1 || f.opens.Load() != 0 || f.roots.Load() != 0 {
+		t.Fatal("app drift contacted discovery again or began provisioning")
+	}
+}
