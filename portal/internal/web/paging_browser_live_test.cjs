@@ -6741,6 +6741,412 @@ async function checkProtectedReadSteps(page, baseURL, slug) {
   assert.deepEqual(errors, []);
 }
 
+async function checkProtectedRoomReconnect(page, baseURL, slug) {
+  const scope = "e".repeat(64), teamScope = "b".repeat(64), identity = "b".repeat(64);
+  const generation = n => ["", "c", "d", "e", "f"][n].repeat(32);
+  const stream = n => `[data-transcript-entry-key^="team-irc:${String(n).repeat(32)}:"]`;
+  const ownerKey = "d".repeat(64), fileKey = `workspace-portal.protected-uploads.${ownerKey}`;
+  const originalKey = `workspace-portal.protected-direct.${ownerKey}`;
+  const original = JSON.stringify({id: "903abb39-5c30-46a1-9c38-1436b03adaf1", message: "Original unknown", selection: "a".repeat(64), attachmentIds: []});
+  const fixture = (epoch, phase) => ({epoch, phase, continuity: "7".repeat(64), generation: generation(epoch),
+    previous: epoch > 1 ? generation(epoch - 1) : ""});
+  const signedReads = [], messagePosts = [], errors = [], uploads = new Map(), writes = [];
+  const localFile = Promise.withResolvers();
+  const heldLanding = Promise.withResolvers(), heldNewest = Promise.withResolvers();
+  let waitForLanding = false, waitForNewest = false, newestHeld = false;
+  let landing = fixture(1, "ready"), live = 1, sequence = 130, landings = 0, historyStatus = 200;
+  let failRoom = false, landingStatus = 200, heldUploadArrived = false;
+  await page.addInitScript(({originalKey, original}) => {
+    sessionStorage.setItem(originalKey, original);
+    // Hold a real signed response at the browser fetch boundary. Deliver it
+    // even if the request was canceled and Chromium is now offline.
+    const fetch = window.fetch.bind(window);
+    window.fetch = async (path, options) => {
+      if (window.deliverLateRoom && String(path).endsWith("/team") &&
+          JSON.parse(options?.body || "{}").action === "irc-read") {
+        window.deliverLateRoom = false;
+        const response = await fetch(path, {...options, signal: undefined});
+        if (!response.ok) throw new Error("Expected the old signed Room page");
+        const body = await response.json();
+        response.json = async () => body;
+        await new Promise(resolve => { window.releaseLateRoom = resolve; });
+        return response;
+      }
+      return fetch(path, options);
+    };
+  }, {originalKey, original});
+  await page.clock.install();
+  page.setDefaultTimeout(5000);
+  page.on("pageerror", error => errors.push(error.message));
+  await page.route(url => url.pathname === `/${slug}/`, async route => {
+    const current = landing;
+    if (!route.request().isNavigationRequest()) {
+      landings++;
+      if (waitForLanding) await heldLanding.promise;
+    }
+    if (landingStatus !== 200) return route.fulfill({status: landingStatus, json: {}});
+    const response = await route.fetch();
+    let body = await response.text();
+    assert.ok(body.includes(`content="${identity}" data-scope="${scope}"`));
+    const capability = ` data-room-continuity="${current.continuity}" data-room-epoch="${current.epoch}"` +
+      ` data-room-generation="${current.generation}" data-room-phase="${current.phase}"` +
+      (current.previous ? ` data-room-previous-generation="${current.previous}"` : "");
+    body = body.replace('id="team"', `id="team"${capability}`)
+      .replace(/ data-team-irc="[0-9a-f]{32}" data-team-irc-automatic/, current.phase === "ready" ?
+        ` data-team-irc="${current.generation}" data-team-irc-automatic` : "");
+    if (current.epoch !== 1 || current.phase !== "ready") {
+      body = body.replace(`content="${identity}" data-scope="${scope}"`, `content="${"8".repeat(64)}" data-scope="${scope}"`);
+    }
+    await route.fulfill({response, body}).catch(() => {});
+  });
+  const turn = "1".repeat(32);
+  const history = {threadId: "2".repeat(32), status: "idle", entries: [
+    {itemId: `${turn}/0`, kind: "agentMessage", text: "Independent conversation", turnId: turn, turnStatus: "completed"},
+  ], hasOlder: false, olderCursor: null};
+  await page.route("**/thread/page", route => {
+    assert.equal(route.request().headers()["x-workspace-conversation-scope"], scope);
+    return route.fulfill(historyStatus !== 200 ? {status: historyStatus, json: {}} :
+      {json: history, headers: {"X-Workspace-Send-Frontier": "f".repeat(64)}});
+  });
+  await page.route("**/team-thread?member=implementer0**", route => route.fulfill({json: {
+    member: "implementer0", transcript: {...history, threadId: "a".repeat(64), status: "unknown", entries: [
+      {...history.entries[0], text: "Independent Member conversation"},
+    ]},
+  }}));
+  await page.route("**/team-stats?member=implementer0", route => route.fulfill({json: {
+    threadId: "a".repeat(64), currentState: "idle", observedAtMs: Date.now(),
+  }}));
+  await page.route("**/activity", route => route.fulfill({json: {threadId: history.threadId, currentState: "idle", observedAtMs: Date.now()}}));
+  await page.route("**/queue", route => route.fulfill({json: []}));
+  await page.route("**/communication", route => route.fulfill({json: {candidates: [], grants: [], messages: []}}));
+  await page.route("**/message", route => {
+    messagePosts.push(route.request().postDataJSON());
+    return route.fulfill({status: 503, json: {error: "Unconfirmed"}});
+  });
+  await page.route(url => url.pathname.startsWith(`/uploads/s-${slug}`), async route => {
+    const request = route.request(), method = request.method(), name = new URL(request.url()).pathname.split("/").at(-1);
+    assert.equal(request.headers()["x-workspace-conversation-scope"], scope);
+    if (method === "GET") {
+      return route.fulfill({json: uploads.get(name) || {files: [...uploads.values()], limits: {
+        chunkBytes: 1024, fileBytes: 1024, promptBytes: 4096, files: 4,
+      }}});
+    }
+    writes.push(method);
+    if (method === "POST" && !uploads.has(name)) {
+      const {name, size, clientId} = request.postDataJSON();
+      const id = `00000000-0000-4000-8000-00000000000${uploads.size + 1}`;
+      const record = {id, name, size, clientId, offset: 0, state: "uploading"};
+      uploads.set(id, record);
+      return route.fulfill({status: 201, json: record});
+    }
+    const record = uploads.get(name);
+    assert.ok(record);
+    if (method === "PATCH") {
+      if (record.name === "local.txt") {
+        heldUploadArrived = true;
+        await localFile.promise;
+      }
+      record.offset = record.size;
+    } else {
+      assert.equal(method, "POST");
+      record.state = "ready";
+    }
+    return route.fulfill({json: record}).catch(() => {});
+  });
+  await page.route("**/team", async route => {
+    const request = route.request(), input = request.postDataJSON();
+    assert.equal(request.headers()["x-workspace-team-scope"], teamScope);
+    assert.equal(input.address, "lead");
+    assert.ok(["irc-read", "irc-status"].includes(input.action));
+    const epoch = [1, 2, 3].find(value => generation(value) === input.irc.generation);
+    signedReads.push({epoch, ...input});
+    if (epoch !== live || failRoom) return route.fulfill({status: 409, json: {}});
+    const headers = {...request.headers(), "X-Fixture-IRC-Sequence": String(sequence), "X-Fixture-IRC-Epoch": String(epoch)};
+    if (epoch === 2 && input.action === "irc-read" && waitForNewest) {
+      const response = await route.fetch({headers});
+      assert.equal(response.status(), 200);
+      newestHeld = true;
+      await heldNewest.promise;
+      return route.fulfill({response}).catch(() => {});
+    }
+    return route.continue({headers});
+  });
+  const event = name => page.evaluate(name => window.dispatchEvent(new Event(name)), name);
+  const refresh = async () => { await page.clock.fastForward(350); await event("online"); };
+  const returnToTab = async () => { await event("pagehide"); await event("pageshow"); };
+  const gap = page.locator("#protected-transcript-source");
+  const draft = page.locator("#message-form textarea");
+  const files = page.locator("#message-uploads .codex-attachment");
+  const filter = name => page.locator("#transcript-filters").getByRole("tab", {name, exact: true});
+  const readEpoch = epoch => signedReads.filter(read => read.epoch === epoch && read.action === "irc-read");
+  const older = page.locator("#load-older"), transcript = page.locator("#transcript");
+  const oldRows = page.locator(stream(1));
+  const anchorState = () => page.evaluate(() => {
+    const node = document.getElementById("transcript"), row = window.oldRoomAnchor;
+    const top = node.getBoundingClientRect().top;
+    const first = [...node.querySelectorAll(".message")].find(candidate => candidate.getBoundingClientRect().bottom > top);
+    return {connected: row.isConnected, key: row.dataset.transcriptEntryKey, first: first === row,
+      offset: Math.round(row.getBoundingClientRect().top - top)};
+  });
+  try {
+    await page.goto(`${baseURL}/${slug}/#codex`);
+    await expect(page.getByText("Independent conversation", {exact: true})).toBeVisible();
+    await filter("All").click();
+    await expect(page.locator(stream(1))).toHaveCount(10);
+    // Existing sync can read signed Room on its regular idle pass without
+    // adding an independent landing poll.
+    await refresh();
+    await expect.poll(() => readEpoch(1).length).toBeGreaterThanOrEqual(2);
+    assert.equal(landings, 0);
+
+    const input = page.locator('#message-form input[type="file"]');
+    const file = name => ({name, mimeType: "text/plain", buffer: Buffer.from("Local fixture bytes")});
+    await expect(page.getByRole("button", {name: "Add attachments"})).toBeEnabled();
+    await input.setInputFiles(file("ready.txt"));
+    await expect(files.filter({hasText: "ready.txt"})).toContainText("Ready");
+    await input.setInputFiles(file("local.txt"));
+    await expect.poll(() => heldUploadArrived).toBe(true);
+    await expect(files.filter({hasText: "local.txt"})).toHaveCount(1);
+    await draft.fill("Keep the original draft and files");
+    const storage = () => page.evaluate(({originalKey, fileKey}) => [sessionStorage.getItem(originalKey), localStorage.getItem(fileKey)],
+      {originalKey, fileKey});
+    const before = await storage(), writesBefore = writes.slice();
+    assert.equal(before[0], original);
+    assert.match(before[1], /ready\.txt.*local\.txt/);
+    await page.evaluate(() => {
+      const write = Storage.prototype.setItem;
+      Storage.prototype.setItem = function(key, value) {
+        if (window.failDraftStorage && key.startsWith("workspace-portal.protected-uploads.")) {
+          throw new DOMException("fixture quota", "QuotaExceededError");
+        }
+        return write.call(this, key, value);
+      };
+      window.failDraftStorage = true;
+    });
+
+    await filter("Team").click();
+    await expect(oldRows).toHaveCount(10);
+    for (let count = 20; count <= 120; count += 10) {
+      await older.click();
+      await expect(oldRows).toHaveCount(count);
+    }
+    console.log("Room retention fixture loaded 120 signed rows");
+    const row = oldRows.nth(6); // The former 100-row limit removed this row.
+    const scroll = await row.evaluate(node => {
+      window.oldRoomAnchor = node;
+      const transcript = document.getElementById("transcript");
+      return Math.round(node.getBoundingClientRect().top - transcript.getBoundingClientRect().top + 8);
+    });
+    await transcript.hover({position: {x: 24, y: 30}});
+    await page.mouse.wheel(0, scroll);
+    await expect.poll(async () => (await anchorState()).offset).toBe(-8);
+    const anchor = await anchorState();
+    assert.equal(anchor.first, true);
+    console.log("Room retention fixture established its first visible row with a wheel gesture");
+    const assertParked = async () => {
+      assert.deepEqual(await anchorState(), anchor);
+      await expect(oldRows).toHaveCount(120);
+      await expect(row).toHaveAttribute("inert", "");
+      assert.equal(await row.locator("button").evaluate(button => {
+        button.focus({preventScroll: true});
+        return document.activeElement === button;
+      }), false);
+      await expect(older).toBeHidden();
+      const count = signedReads.length;
+      await older.evaluate(button => button.click());
+      assert.equal(signedReads.length, count);
+    };
+
+    // Stay on the same visible tab through a real browser offline event.
+    // The previously signed page settles before any fresh proof is possible.
+    await page.evaluate(() => { window.deliverLateRoom = true; });
+    sequence = 140;
+    await refresh();
+    await expect.poll(() => page.evaluate(() => Boolean(window.releaseLateRoom))).toBe(true);
+    console.log("Room retention fixture held the old signed callback before going offline");
+    const beforeOffline = {landings, reads: signedReads.length};
+    await page.context().setOffline(true);
+    assert.equal(await page.evaluate(() => navigator.onLine), false);
+    await page.evaluate(() => new Promise(resolve => {
+      window.releaseLateRoom();
+      const {port1, port2} = new MessageChannel();
+      port1.onmessage = () => { port1.close(); port2.close(); resolve(); };
+      port2.postMessage(null);
+    }));
+    await expect(oldRows.filter({hasText: "Shared content 140"})).toHaveCount(0);
+    await assertParked();
+    assert.deepEqual({landings, reads: signedReads.length}, beforeOffline);
+
+    // The ordinary online cycle must get an independent landing first.
+    historyStatus = 503;
+    landing = fixture(2, "joining");
+    live = 2;
+    sequence = 40;
+    waitForLanding = true;
+    const beforeReturn = landings;
+    await page.context().setOffline(false);
+    await expect(gap).toHaveText("The team room is unavailable.");
+    await expect.poll(() => landings).toBeGreaterThan(beforeReturn);
+    await assertParked();
+    assert.equal(readEpoch(2).length, 0);
+    waitForLanding = false;
+    heldLanding.resolve();
+    landing = fixture(2, "ready");
+    waitForNewest = true;
+    await refresh();
+    await expect.poll(() => newestHeld).toBe(true);
+    await assertParked();
+    await expect(oldRows.filter({hasText: "Shared content 140"})).toHaveCount(0);
+    waitForNewest = false;
+    heldNewest.resolve();
+    await expect(page.locator(stream(2))).toHaveCount(10);
+    await expect(oldRows).toHaveCount(120);
+    assert.deepEqual(await anchorState(), anchor);
+    await expect(row).toHaveAttribute("inert", "");
+    await expect(gap).toContainText("missing between connections");
+    assert.equal(readEpoch(2)[0].irc.before, 0);
+    assert.notEqual(readEpoch(2)[0].irc.route, readEpoch(1)[0].irc.route);
+    assert.match(anchor.key, /:1$/);
+    await expect(page.locator(stream(2)).first()).toHaveAttribute("data-transcript-entry-key", /:2$/);
+    historyStatus = 200;
+    await refresh();
+    await expect(older).toBeEnabled();
+    const oldReads = readEpoch(1).length;
+    await older.click();
+    await expect(page.locator(stream(2))).toHaveCount(20);
+    assert.equal(readEpoch(2).at(-1).irc.before, 31);
+    assert.equal(readEpoch(1).length, oldReads);
+    assert.deepEqual(await anchorState(), anchor);
+    await filter("All").click();
+    await expect(draft).toHaveValue("Keep the original draft and files");
+    assert.deepEqual(await storage(), before);
+    assert.deepEqual(writes, writesBefore);
+    assert.equal(messagePosts.filter(body => !body.retry).length, 0);
+    await expect(page.locator('meta[name="protected-conversation-binding"]')).toHaveAttribute("content", identity);
+    await expect(page.locator("#team")).toHaveAttribute("data-room-epoch", "1");
+
+    // A second loss drives existing sync without waiting for visibility.
+    failRoom = true;
+    landing = fixture(2, "closing");
+    await refresh();
+    await expect(gap).toHaveText("The team room is unavailable.");
+    await expect(oldRows).toHaveCount(120);
+    await expect(page.locator(stream(2)).first()).toHaveAttribute("inert", "");
+    landing = fixture(3, "ready");
+    live = 3;
+    failRoom = false;
+    await refresh();
+    await expect(page.locator(stream(3))).toHaveCount(10);
+    assert.equal(readEpoch(3)[0].irc.before, 0);
+    await expect(page.locator(stream(2))).toHaveCount(20);
+    await expect(oldRows).toHaveCount(120);
+    await expect(draft).toHaveValue("Keep the original draft and files");
+    const healthy = landings;
+    await refresh();
+    assert.equal(landings, healthy);
+    assert.deepEqual(await storage(), before);
+
+    const allRoomRows = page.locator('[data-transcript-entry-key^="team-irc:"]');
+    // History transport loss checks the shared landing without a Room return.
+    // A transient landing holds History while Room keeps its current cursor.
+    await filter("Team").click();
+    assert.deepEqual(await anchorState(), anchor);
+    historyStatus = 502;
+    landingStatus = 503;
+    const beforeTransient = landings;
+    await refresh();
+    await expect.poll(() => landings).toBeGreaterThan(beforeTransient);
+    await expect(oldRows).toHaveCount(120);
+    await expect(older).toBeVisible();
+    await expect(older).toBeDisabled();
+    assert.deepEqual(await anchorState(), anchor);
+
+    // The same shared landing now expressly denies access. Neither an
+    // independent Room reproof nor a visibility event preceded that denial.
+    landingStatus = 403;
+    const beforeDenial = landings;
+    await refresh();
+    await expect.poll(() => landings).toBeGreaterThan(beforeDenial);
+    await expect(allRoomRows).toHaveCount(0);
+    await expect(older).toBeHidden();
+    assert.equal((await anchorState()).connected, false);
+    await expect(draft).toHaveValue("Keep the original draft and files");
+    console.log("Shared landing denial dropped both Room windows after a transient History transport hold");
+    historyStatus = landingStatus = 200;
+    await filter("All").click();
+    await refresh();
+    await expect(page.locator(stream(3))).toHaveCount(10);
+
+    // A denial on the independent Room proof leaves authorized History.
+    landingStatus = 403;
+    await returnToTab();
+    await expect(allRoomRows).toHaveCount(0);
+    await expect(page.getByText("Independent conversation", {exact: true})).toBeVisible();
+    await expect(draft).toHaveValue("Keep the original draft and files");
+    landingStatus = 200;
+    await refresh();
+    await expect(page.locator(stream(3))).toHaveCount(10);
+
+    // A crossed predecessor or a skipped epoch never opens a signed read.
+    for (const invalid of [{...fixture(4, "ready"), previous: generation(1)},
+      {...fixture(4, "ready"), epoch: 5, previous: generation(3)}]) {
+      landing = invalid;
+      const readCount = signedReads.length;
+      await returnToTab();
+      await expect(allRoomRows).toHaveCount(0);
+      assert.equal(signedReads.length, readCount);
+      landing = fixture(3, "ready");
+      await refresh();
+      await expect(page.locator(stream(3))).toHaveCount(10);
+    }
+
+    // Proof is seat-local, while the original editor is still the same DOM.
+    const picker = page.locator("#codex-member");
+    await picker.selectOption("implementer0");
+    await expect(page.getByText("Independent Member conversation", {exact: true})).toBeVisible();
+    await expect(page.locator(stream(3))).toHaveCount(10);
+    await picker.selectOption("lead");
+    await expect(draft).toHaveValue("Keep the original draft and files");
+    await refresh();
+    await expect(page.locator(stream(3))).toHaveCount(10);
+
+    assert.equal(messagePosts.filter(body => !body.retry).length, 0);
+    assert.deepEqual(errors, []);
+  } finally {
+    await page.evaluate(() => window.releaseLateRoom?.());
+    await page.context().setOffline(false);
+    localFile.resolve();
+    heldLanding.resolve();
+    heldNewest.resolve();
+  }
+  // In a fresh synthetic document the capable epoch is present even though
+  // the original active Room attributes are absent.
+  landing = fixture(2, "closing");
+  await page.reload();
+  const mounted = page.locator("#team");
+  await expect(mounted).toHaveAttribute("data-room-phase", "closing");
+  await expect(mounted).not.toHaveAttribute("data-team-irc-automatic", "");
+  await expect(page.getByText("Independent conversation", {exact: true})).toBeVisible();
+  const readsBeforeClosed = signedReads.length;
+  await filter("All").click();
+  await expect(gap).toHaveText("The team room is unavailable.");
+  assert.equal(signedReads.length, readsBeforeClosed);
+  landing = fixture(3, "ready");
+  await refresh();
+  await expect(page.locator(stream(3))).toHaveCount(10);
+  assert.equal(signedReads.slice(readsBeforeClosed).find(read => read.action === "irc-read").irc.before, 0);
+  landing = fixture(3, "withdrawn");
+  const beforeWithdrawal = landings;
+  await returnToTab();
+  await expect.poll(() => landings).toBeGreaterThan(beforeWithdrawal);
+  await expect(page.locator(stream(3))).toHaveCount(0);
+  const withdrawals = landings;
+  await refresh();
+  assert.equal(landings, withdrawals);
+  assert.deepEqual(errors, []);
+  console.log("Mounted P43 Room reconnect preserved draft and original unknown through two signed epochs");
+}
+
 async function checkProtectedTabRetention(page, baseURL, slug, scenario) {
   const memberReturn = scenario === "tabs-member-return-hold";
   const coldHistoryHold = scenario === "tabs-history-hold" || memberReturn;
@@ -10011,6 +10417,12 @@ async function checkReadOnlyDelivery(page, baseURL, slug, attempt) {
     if (protectedSlug && process.argv[4] === "read-steps") {
       const page = await browser.newPage({ignoreHTTPSErrors: true});
       await checkProtectedReadSteps(page, baseURL, protectedSlug);
+      return;
+    }
+    if (protectedSlug && process.argv[4] === "tabs-room-reconnect") {
+      const page = await browser.newPage({ignoreHTTPSErrors: true});
+      try { await checkProtectedRoomReconnect(page, baseURL, protectedSlug); }
+      finally { await page.unrouteAll({behavior: "ignoreErrors"}); await page.close(); }
       return;
     }
     if (protectedSlug && ["tabs", "tabs-history-hold", "tabs-member-return-hold", "tabs-earlier-history-hold", "tabs-seat-return"].includes(process.argv[4])) {
