@@ -30,6 +30,7 @@ type SnajpagentRecoveryContinueInputs struct {
 	StoppedSHA256, ReservationSHA256, HolderSHA256 string
 	BorrowGeneration                               uint64
 	SourceApp, TargetApp                           string
+	HeldIntervalReader                             string
 	Predecessor                                    hostcontroller.InvocationRef
 	Check                                          func(context.Context) error
 	BindObservation                                func(context.Context, supervisor.Observation) error
@@ -42,6 +43,7 @@ func OpenSnajpagentRecoveryContinue(ctx context.Context, inputs SnajpagentRecove
 	scope := inputs.Config.Scope
 	if !scope.valid() || inputs.Host == nil || inputs.Attempt == nil || inputs.Check == nil ||
 		inputs.BindObservation == nil || !messageDigestPattern.MatchString(inputs.StoppedSHA256) ||
+		!filepath.IsAbs(inputs.HeldIntervalReader) || filepath.Clean(inputs.HeldIntervalReader) != inputs.HeldIntervalReader ||
 		inputs.SourceApp == inputs.TargetApp || inputs.TargetApp != inputs.Config.PackageRoot ||
 		sessionlaunch.RecoveryOperationID(inputs.Operation, inputs.TargetSHA256) != inputs.OperationID ||
 		inputs.Check(ctx) != nil {
@@ -73,6 +75,15 @@ func OpenSnajpagentRecoveryContinue(ctx context.Context, inputs SnajpagentRecove
 	if err != nil {
 		return zero, err
 	}
+	plan, err := ReadSnajpagentRecoveryInstalledPlan(inputs.Attempt, scope, inputs.StoppedSHA256)
+	if err != nil {
+		return zero, err
+	}
+	raw, err := readRecoveryProof(inputs.Attempt, "stopped.json", inputs.StoppedSHA256)
+	var capsule snajpagentStoppedRecovery
+	if err != nil || decodeCreationJSON(raw, &capsule) != nil {
+		return zero, sessionlaunch.ErrHeld
+	}
 	var (
 		source       snajpagentRecoverySource
 		progress     sessionlaunch.ManagedResumeProgress
@@ -83,7 +94,7 @@ func OpenSnajpagentRecoveryContinue(ctx context.Context, inputs SnajpagentRecove
 			return zero, sessionlaunch.ErrHeld
 		}
 		source, err = readSnajpagentLinkedRecoverySource(ctx, scope, link)
-		if err != nil || source.Source.Predecessor != inputs.Predecessor || source.Source.SourceApp != inputs.SourceApp ||
+		if err != nil || !source.matchesStopped(capsule) || source.Source.Predecessor != inputs.Predecessor || source.Source.SourceApp != inputs.SourceApp ||
 			source.Source.TargetApp != inputs.TargetApp || source.ReceiptSHA256 != a.proof.ExpectedReceiptSHA256 {
 			return zero, sessionlaunch.ErrHeld
 		}
@@ -98,20 +109,15 @@ func OpenSnajpagentRecoveryContinue(ctx context.Context, inputs SnajpagentRecove
 		if err != nil || !found {
 			return zero, sessionlaunch.ErrHeld
 		}
-		plan, err := ReadSnajpagentRecoveryInstalledPlan(inputs.Attempt, scope, inputs.StoppedSHA256)
-		if err != nil {
-			return zero, err
-		}
-		raw, err := readRecoveryProof(inputs.Attempt, "stopped.json", inputs.StoppedSHA256)
-		var capsule snajpagentStoppedRecovery
-		if err != nil || decodeCreationJSON(raw, &capsule) != nil || !source.matchesStopped(capsule) {
-			return zero, sessionlaunch.ErrHeld
-		}
-		readRetained, err = readSnajpagentRetainedRecoveryLaunches(ctx, inputs.Attempt, capsule, plan.BackupParts, prior, source.Source.Cut, a.check)
-		if err != nil {
-			return zero, err
-		}
 	} else if err := stopped(ctx); err != nil {
+		return zero, err
+	}
+	if plan.NewAuthoritySHA256 != "" {
+		readRetained, err = readSnajpagentOriginalRecoveryLaunches(ctx, inputs.Attempt, capsule, plan.BackupParts, prior.Spec.InstanceDirectory, a.check)
+	} else if saved {
+		readRetained, err = readSnajpagentRetainedRecoveryLaunches(ctx, inputs.Attempt, capsule, plan.BackupParts, prior, source.Source.Cut, a.check)
+	}
+	if err != nil {
 		return zero, err
 	}
 	seats, closing, err := readSnajpagentOriginalRecoveryCohort(ctx, a, inputs.Config.RoomRecoveryAuthDirectory, readRetained)
@@ -241,7 +247,7 @@ func OpenSnajpagentRecoveryContinue(ctx context.Context, inputs SnajpagentRecove
 		return zero, sessionlaunch.ErrHeld
 	}
 
-	bindSnajpagentHeldRoom(&run, inputs.Config, a.teams, predecessor, inputs.Host, func(room teamruntime.SnajpagentIRCRoom) {
+	bindSnajpagentHeldRoom(&run, inputs.Config, a.teams, predecessor, inputs.Host, inputs.HeldIntervalReader, func(room teamruntime.SnajpagentIRCRoom) {
 		allowedRoom = room
 	})
 	return run, run.Check(ctx)

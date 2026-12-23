@@ -6,7 +6,9 @@ import (
 	"os"
 	"path/filepath"
 	"reflect"
+	"strings"
 
+	"github.com/aither64/dev-workspace/portal/internal/snajpruntime/history"
 	"github.com/aither64/dev-workspace/portal/internal/snajpruntime/ownerlaunch"
 	"github.com/aither64/dev-workspace/portal/internal/snajpruntime/recoveryfinish"
 	"github.com/aither64/dev-workspace/portal/internal/snajpruntime/sessionlaunch"
@@ -94,7 +96,7 @@ func verifySnajpagentRecoveryFinish(ctx context.Context, open SnajpagentRecovery
 func prepareSnajpagentRecoveryRoomEpoch(ctx context.Context, config SnajpagentTeamConfig, store *teamruntime.Store,
 	roster teamruntime.SnajpagentRoster, revoked teamruntime.SnajpagentIRCRoom, grant supervisor.IRCRoomGrant,
 	source snajpagentRecoverySource, resume sessionlaunch.ManagedResumeRecord, lead sessionlaunch.LeadCustody,
-	check func(context.Context) error,
+	reader string, check func(context.Context) error,
 ) (teamruntime.SnajpagentRoster, error) {
 	var zero teamruntime.SnajpagentRoster
 	if check == nil || config.CheckRoomRecoveryPackage == nil || len(grant.Owners) != len(lead.Members)+1 ||
@@ -129,8 +131,32 @@ func prepareSnajpagentRecoveryRoomEpoch(ctx context.Context, config SnajpagentTe
 		}
 		return zero, sessionlaunch.ErrHeld
 	}
+	if roster.RoomIRC == nil || !reflect.DeepEqual(*roster.RoomIRC, revoked) || revoked.State != "revoked" {
+		return zero, sessionlaunch.ErrHeld
+	}
 	if err := restoreSnajpagentRecoveryGoalPolicy(ctx, config.Scope, source, resume, lead, verify, config.CheckGoalPolicy); err != nil {
 		return zero, err
+	}
+	link := *resume.Request.Recovery
+	for _, owner := range grant.Owners {
+		address := owner.Ref.Member
+		policy := planDigest(strings.Join([]string{"p43-held-v1", link.OperationID, source.Source.TargetSHA256,
+			source.Source.StoppedSHA256, source.ReceiptSHA256, address}, "\x00"))
+		if err := checkSnajpagentHeldInterval(ctx, config.Scope, source, link, resume, lead, address, check,
+			func(ctx context.Context, proof snajpagentRecoveryInterval) error {
+				admission := history.ProtectedIntervalAdmission{
+					Conversation: proof.Conversation, Pin: proof.Pin, Owner: proof.Owner, Reader: reader,
+					Policy: policy, Check: proof.Recheck, InitialSeq: proof.Initial.Sequence, InitialID: proof.Initial.RequestID,
+					Operation: proof.Recovery.Operation, Predecessor: proof.Recovery.Predecessor, ConfigSHA256: proof.Recovery.ConfigSHA256,
+					Cut: history.Watermark(proof.Recovery.Cut), Boundary: history.Watermark(proof.Recovery.Boundary),
+				}
+				if proof.Startup != nil {
+					admission.Startup = *proof.Startup
+				}
+				return history.VerifyHeldProtectedInterval(ctx, admission)
+			}); err != nil {
+			return zero, err
+		}
 	}
 	if _, err := publishSnajpagentRecoveryRoom(ctx, roster, revoked, next, verify, store.WriteInitialSnajpagentIRCRoomRecovery); err != nil {
 		return zero, err
@@ -353,11 +379,11 @@ func RunSnajpagentRecoveryContinue(ctx context.Context, run SnajpagentRecoveryCo
 		})
 }
 
-// PrepareSnajpagentHeldRoomEpoch is the room publication step for the bound
+// prepareSnajpagentHeldRoomEpoch is the room publication step for the bound
 // synchronous driver. The caller retains independent custody and all pins.
-func PrepareSnajpagentHeldRoomEpoch(ctx context.Context, config SnajpagentTeamConfig, roster teamruntime.SnajpagentRoster,
+func prepareSnajpagentHeldRoomEpoch(ctx context.Context, config SnajpagentTeamConfig, roster teamruntime.SnajpagentRoster,
 	revoked teamruntime.SnajpagentIRCRoom, grant supervisor.IRCRoomGrant, resume sessionlaunch.ManagedResumeRecord,
-	lead sessionlaunch.LeadCustody, check func(context.Context) error,
+	lead sessionlaunch.LeadCustody, reader string, check func(context.Context) error,
 ) (teamruntime.SnajpagentRoster, error) {
 	var zero teamruntime.SnajpagentRoster
 	if check == nil || resume.Request.Recovery == nil || check(ctx) != nil {
@@ -381,5 +407,5 @@ func PrepareSnajpagentHeldRoomEpoch(ctx context.Context, config SnajpagentTeamCo
 	if err != nil || !reflect.DeepEqual(current, roster) {
 		return zero, sessionlaunch.ErrHeld
 	}
-	return prepareSnajpagentRecoveryRoomEpoch(ctx, config, store, roster, revoked, grant, source, resume, lead, check)
+	return prepareSnajpagentRecoveryRoomEpoch(ctx, config, store, roster, revoked, grant, source, resume, lead, reader, check)
 }

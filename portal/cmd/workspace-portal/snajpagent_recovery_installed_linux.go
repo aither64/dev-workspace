@@ -97,8 +97,13 @@ func openInstalledSnajpagentRecoveryContinue(ctx context.Context, authority snaj
 	if err := check(ctx); err != nil {
 		return zero, err
 	}
-	if err := checkInstalledSnajpagentRecoveryPolicy(authority, selected, stopped.SourceApp, stopped.TargetApp); err != nil {
+	marker, err := checkInstalledSnajpagentRecoveryPolicy(authority, selected, stopped.SourceApp, stopped.TargetApp)
+	if err != nil {
 		return zero, err
+	}
+	reader, err := selected.openRecoveryIntervalReader(ctx, stopped.TargetApp, selected.recoveryWriter)
+	if err != nil || reader != marker.Reader {
+		return zero, sessionlaunch.ErrHeld
 	}
 	host, err := openInstalledSnajpagentRecoveryHost(authority, selected.updateHost, check)
 	if err != nil {
@@ -124,7 +129,7 @@ func openInstalledSnajpagentRecoveryContinue(ctx context.Context, authority snaj
 		Operation: stopped.Operation, OperationID: borrow.pins.operation, TargetSHA256: stopped.TargetSHA256,
 		StoppedSHA256: borrow.pins.stopped, ReservationSHA256: borrow.pins.reservation, HolderSHA256: borrow.pins.holder,
 		BorrowGeneration: borrow.generation, SourceApp: stopped.SourceApp, TargetApp: stopped.TargetApp,
-		Predecessor: stopped.Predecessor, Check: check,
+		Predecessor: stopped.Predecessor, Check: check, HeldIntervalReader: reader,
 		BindObservation: func(ctx context.Context, observed supervisor.Observation) error {
 			_, err := borrow.bindObservation(ctx, observed)
 			return err
@@ -167,22 +172,22 @@ func readSnajpagentRecoveryPair(app string) (snajpagentRecoveryPair, error) {
 // The stopped receipt still binds one actual predecessor for this attempt.
 func checkInstalledSnajpagentRecoveryPolicy(authority snajpagentNewAuthority, selected *portalServingSelection,
 	source, target string,
-) error {
+) (snajpagentRecoveryPair, error) {
 	helper := selected.updateHost
 	if !snajpagentStoreProgram(helper, "workspace-snajpagent-update-host") || helper == authority.HostHelper ||
 		target != selected.recoveryPackage {
-		return sessionlaunch.ErrHeld
+		return snajpagentRecoveryPair{}, sessionlaunch.ErrHeld
 	}
 	if err := checkPortalServingReader(helper, authority.HostHelper); err != nil {
-		return err
+		return snajpagentRecoveryPair{}, err
 	}
 	marker, err := readSnajpagentRecoveryPair(target)
 	if err != nil {
-		return err
+		return snajpagentRecoveryPair{}, err
 	}
 	sources, err := checkSnajpagentRecoverySources(selected, source, target, marker)
 	if err != nil {
-		return err
+		return snajpagentRecoveryPair{}, err
 	}
 	for _, writer := range []struct{ root, path, digest string }{
 		{sources[0], selected.savedPrimaryWriter, originalHWriterSHA256},
@@ -192,15 +197,18 @@ func checkInstalledSnajpagentRecoveryPolicy(authority snajpagentNewAuthority, se
 		native, err := snajpagentReadNative(writer.root)
 		if err != nil || native != writer.path || checkPortalServingReader(marker.Reader, native) != nil ||
 			writer.digest != "" && snajpagentDirectWriterDigest(native) != writer.digest {
-			return sessionlaunch.ErrHeld
+			return snajpagentRecoveryPair{}, sessionlaunch.ErrHeld
 		}
 	}
 	policyPath := filepath.Join(filepath.Dir(filepath.Dir(helper)), "share", "dev-workspace", "snajpagent-update-policy.json")
 	policy, err := readSnajpagentAuthorityFile(policyPath, 0)
 	if err != nil {
-		return sessionlaunch.ErrHeld
+		return snajpagentRecoveryPair{}, sessionlaunch.ErrHeld
 	}
-	return checkSnajpagentHostUpdatePolicy(policy, authority, target, sources)
+	if err := checkSnajpagentHostUpdatePolicy(policy, authority, target, sources); err != nil {
+		return snajpagentRecoveryPair{}, err
+	}
+	return marker, nil
 }
 
 func checkSnajpagentRecoverySources(selected *portalServingSelection, source, target string, marker snajpagentRecoveryPair) ([]string, error) {

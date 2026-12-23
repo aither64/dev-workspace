@@ -60,3 +60,26 @@ func TestSnajpagentRecoveryOrderedSourcePolicy(t *testing.T) {
 		})
 	}
 }
+
+func TestSnajpagentRecoveryOriginalAuthorityBytes(t *testing.T) {
+	wire := []byte("{\"schema\":3,\"workspace_name\":\"fixture\",\"workspace_root\":\"/work/fixture\"," +
+		"\"gateway_provider\":\"test-gateway\",\"gateway_turns\":\"write\",\"goal_policy\":true," +
+		"\"owner_uid\":1000,\"owner_home\":\"/home/fixture\",\"state_root\":\"/state/native\"," +
+		"\"host_helper\":\"" + fixtureSnajpagentHostHelper + "\",\"nix_store\":\"" + fixtureSnajpagentNixStore + "\"}")
+	authority, err := decodeSnajpagentNewAuthority(wire)
+	if err != nil {
+		t.Fatal(err)
+	}
+	digest := snajpagentRecoverySHA(wire)
+	if err := checkSnajpagentRecoveryOriginalAuthority(wire, digest, authority); err != nil {
+		t.Fatal(err)
+	}
+	changed := append(append([]byte(nil), wire...), '\n')
+	if err := checkSnajpagentRecoveryOriginalAuthority(changed, digest, authority); err == nil {
+		t.Fatal("admitted changed installed bytes with otherwise equal rights")
+	}
+	authority.GoalPolicy = false
+	if err := checkSnajpagentRecoveryOriginalAuthority(wire, digest, authority); err == nil {
+		t.Fatal("admitted a different current authority")
+	}
+}

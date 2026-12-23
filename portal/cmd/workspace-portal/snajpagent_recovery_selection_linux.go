@@ -51,17 +51,60 @@ func selectInstalledSnajpagentRecovery(ctx context.Context, authority snajpagent
 		selected.executable != executable || selected.recoveryPackage != plan.Pair.TargetApp || selected.updateHost != plan.Pair.UpdateHost {
 		return nil, sessionlaunch.ErrHeld
 	}
+	if plan.PlanSHA256 == "" {
+		options.servingLinksHome = authority.OwnerHome
+		if err := bindPortalServingLinks(options, selected); err != nil {
+			return nil, err
+		}
+		checkServing := selected.check
+		selected.check = func() error {
+			if err := checkServing(); err != nil {
+				return err
+			}
+			data, err := readSnajpagentAuthorityFile(snajpagentNewAuthorityPath, 0)
+			if err != nil {
+				return err
+			}
+			return checkSnajpagentRecoveryOriginalAuthority(data, plan.NewAuthoritySHA256, authority)
+		}
+	} else if err := bindInstalledSnajpagentStockSelection(ctx, authority, paths, options, selected, scope,
+		borrow.reservation.Attempt, own == executable, plan.Mask); err != nil {
+		return nil, err
+	}
+	if err := checkInstalledSnajpagentRecoveryPair(ctx, authority, paths, options, selected, scope, plan.Pair); err != nil {
+		return nil, err
+	}
+	if _, err := checkInstalledSnajpagentRecoveryPolicy(authority, selected, plan.Pair.SourceApp, plan.Pair.TargetApp); err != nil {
+		return nil, err
+	}
+	return selected, nil
+}
+
+func checkSnajpagentRecoveryOriginalAuthority(data []byte, digest string, want snajpagentNewAuthority) error {
+	if !snajpagentArchiveID.MatchString(digest) || snajpagentRecoverySHA(data) != digest {
+		return sessionlaunch.ErrHeld
+	}
+	current, err := decodeSnajpagentNewAuthority(data)
+	if err != nil || current != want {
+		return sessionlaunch.ErrHeld
+	}
+	return nil
+}
+
+func bindInstalledSnajpagentStockSelection(ctx context.Context, authority snajpagentNewAuthority, paths snajpagentTeamPaths,
+	options serveOptions, selected *portalServingSelection, scope portalweb.SnajpagentReceiptScope, attempt string,
+	isViewer bool, mask portalweb.SnajpagentRecoveryStockMask,
+) error {
 	profile, err := readCommunicationProfileIdentity(paths.HostProfile)
 	if err != nil {
-		return nil, err
+		return err
 	}
 	unit := "workspace-portal@" + scope.WorkspaceName + ".service"
 	link := filepath.Join(authority.OwnerHome, ".config", "systemd", "user", unit)
 	prior := filepath.Join(selected.packageRoot, "share", "dev-workspace", "portal-serving", unit)
-	if plan.Mask.PriorAlias != prior {
-		return nil, sessionlaunch.ErrHeld
+	if mask.PriorAlias != prior {
+		return sessionlaunch.ErrHeld
 	}
-	attempt := borrow.reservation.Attempt
 	selected.check = func() error {
 		ctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 25*time.Second)
 		defer cancel()
@@ -72,7 +115,7 @@ func selectInstalledSnajpagentRecovery(ctx context.Context, authority snajpagent
 		if err := checkPortalServingSelection(paths.HostProfile, profile, options.packageRoot, link, prior); err == nil {
 			// Restored links can serve the target only through ordinary
 			// terminal verification. The command itself needs the held mask.
-			if own == executable {
+			if isViewer {
 				return sessionlaunch.ErrHeld
 			}
 			if _, err := os.Lstat(filepath.Join(filepath.Dir(attempt), "released.json")); err != nil {
@@ -90,15 +133,9 @@ func selectInstalledSnajpagentRecovery(ctx context.Context, authority snajpagent
 		if err != nil || runtimeErr != nil || currentProfile != profile || runtime != options.packageRoot {
 			return sessionlaunch.ErrHeld
 		}
-		return checkInstalledStockRecoveryMask(ctx, scope, attempt, link, plan.Mask)
+		return checkInstalledStockRecoveryMask(ctx, scope, attempt, link, mask)
 	}
-	if err := checkInstalledSnajpagentRecoveryPair(ctx, authority, paths, options, selected, scope, plan.Pair); err != nil {
-		return nil, err
-	}
-	if err := checkInstalledSnajpagentRecoveryPolicy(authority, selected, plan.Pair.SourceApp, plan.Pair.TargetApp); err != nil {
-		return nil, err
-	}
-	return selected, nil
+	return nil
 }
 
 func checkInstalledStockRecoveryMask(ctx context.Context, scope portalweb.SnajpagentReceiptScope, attempt, link string,

@@ -19,7 +19,7 @@ import (
 // custody to select the first epoch. The runtime lock stays with the holder.
 func bindSnajpagentHeldRoom(run *SnajpagentRecoveryContinueRun, config SnajpagentTeamConfig,
 	teams *teamruntime.Store, predecessor teamruntime.SnajpagentRoster, host *hostcontroller.Controller,
-	admitSuccessor func(teamruntime.SnajpagentIRCRoom),
+	reader string, admitSuccessor func(teamruntime.SnajpagentIRCRoom),
 ) {
 	var (
 		successor sessionlaunch.LeadCustody
@@ -54,7 +54,7 @@ func bindSnajpagentHeldRoom(run *SnajpagentRecoveryContinueRun, config Snajpagen
 		}
 		planned.Generation = teamruntime.SnajpagentIRCRoomEpochGeneration(current.RootCreationID, planned.SupervisorSHA256, 1)
 		admitSuccessor(planned)
-		installed, err = PrepareSnajpagentHeldRoomEpoch(ctx, config, current, *predecessor.RoomIRC, grant, arm, lead, check)
+		installed, err = prepareSnajpagentHeldRoomEpoch(ctx, config, current, *predecessor.RoomIRC, grant, arm, lead, reader, check)
 		if err != nil {
 			return err
 		}

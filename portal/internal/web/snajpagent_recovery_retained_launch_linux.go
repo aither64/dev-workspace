@@ -10,6 +10,7 @@ import (
 	"io"
 	"os"
 	"path/filepath"
+	"strings"
 
 	"github.com/aither64/dev-workspace/portal/internal/snajpruntime/sessionlaunch"
 	"golang.org/x/sys/unix"
@@ -45,6 +46,29 @@ func readSnajpagentRetainedRecoveryLaunches(ctx context.Context, attempt *os.Fil
 	if len(names) != len(expected) {
 		return nil, sessionlaunch.ErrHeld
 	}
+	return readSnajpagentRecoveryLaunchArchive(ctx, attempt, record, names, check)
+}
+
+// Original selections contain precisely the three retained leaves per seat.
+// The retained decoder requests each name using the independently read Ready ID.
+func readSnajpagentOriginalRecoveryLaunches(ctx context.Context, attempt *os.File, record snajpagentStoppedRecovery,
+	names map[string]string, instance string, check func(context.Context) error,
+) (func(string, int64) ([]byte, error), error) {
+	if check == nil || check(ctx) != nil || len(names) != 3*len(record.Seats) {
+		return nil, sessionlaunch.ErrHeld
+	}
+	for name, logical := range names {
+		if !filepath.IsLocal(name) || filepath.Clean(name) != name || !strings.HasPrefix(name, "members/") ||
+			logical != filepath.Join(instance, name) {
+			return nil, sessionlaunch.ErrHeld
+		}
+	}
+	return readSnajpagentRecoveryLaunchArchive(ctx, attempt, record, names, check)
+}
+
+func readSnajpagentRecoveryLaunchArchive(ctx context.Context, attempt *os.File, record snajpagentStoppedRecovery,
+	names map[string]string, check func(context.Context) error,
+) (func(string, int64) ([]byte, error), error) {
 	backup, err := openRetainedSnajpagentFile(attempt, "backup")
 	if err != nil {
 		return nil, err
