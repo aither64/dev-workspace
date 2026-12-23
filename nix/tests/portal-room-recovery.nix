@@ -1,5 +1,5 @@
 # Evaluation of the package interfaces with symbolic outputs. No builds.
-{ lib, measured ? { } }:
+{ lib, measured ? { }, workerRoots ? null }:
 let
   fake = name: revision:
     rec {
@@ -29,6 +29,9 @@ let
   };
   fixtureH = fake "fixture-h" null // {
     outPath = "/nix/store/w162mib3pki9ipmm7hq1sfdi1n08r74s-dev-workspace-0.2.0";
+  };
+  liveD = fake "live-d" null // {
+    outPath = "/nix/store/sqjaycdfiwr8wkwcmh3wabs4kjqw21j6-dev-workspace-0.2.0";
   };
   digest = c: lib.concatStrings (lib.replicate 64 c);
   proof = {
@@ -60,7 +63,7 @@ let
     coreutils = fake "coreutils" null;
     git = fake "git" null;
     gh = fake "gh" null;
-    jq = fake "jq" null;
+    jq = if workerRoots == null then fake "jq" null else workerRoots.jq;
     makeWrapper = fake "wrapper" null;
     nodejs = fake "node" null;
     nix = fake "nix" null;
@@ -115,14 +118,28 @@ let
   };
   pairMarker = "snajpagent-recovery-pair.json";
   ordinaryUpdateMarker = "snajpagent-update.json";
-  emitted = sourcePackage:
-    let tail = lib.splitString "'recovery-pair-content:" (builtins.unsafeDiscardStringContext (pairOwner sourcePackage).postFixup);
+  emitted = candidate:
+    let tail = lib.splitString "'recovery-pair-content:" (builtins.unsafeDiscardStringContext candidate.postFixup);
     in assert builtins.length tail == 2;
       builtins.head (lib.splitString "'" (lib.last tail));
-  liveMarker = emitted liveH;
-  markerFor = sourcePackage: {
+  liveMarker = emitted (pairOwner liveH);
+  priorB = fake "recovery-prior-b" null // lib.optionalAttrs (workerRoots != null) { outPath = workerRoots.priorB; };
+  companion = fake "recovery-companion" null // lib.optionalAttrs (workerRoots != null) { outPath = workerRoots.companion; };
+  rootOptions = {
+    snajpagentRecoveryPriorB = priorB;
+    snajpagentRecoveryCompanion = companion;
+  };
+  workerOwner = owner rootOptions;
+  workerLinks = "libexec/workspace-portal/recovery-";
+  orderedOwner = sourcePackages: owner (rootOptions // {
+    snajpagentRoomRecovery = proof // { inherit sourcePackages; };
+  });
+  dualApp = orderedOwner [ liveH liveD ];
+  dualMarker = emitted dualApp;
+
+  markerFor = sources: {
     schema = 2;
-    sources = [ (toString sourcePackage) ];
+    sources = map toString sources;
     reader = "${passive}/bin/snajpagent";
   };
 in
@@ -159,7 +176,7 @@ assert !(lib.hasInfix pairMarker (owner { }).postFixup);
 assert !(lib.hasInfix pairMarker regular.postFixup) && !(lib.hasInfix pairMarker paired.postFixup);
 assert !(lib.hasInfix ordinaryUpdateMarker (pairOwner liveH).postFixup);
 assert !(lib.hasInfix ''"$out/share/dev-workspace/snajpagent-native-direct.json"'' (pairOwner liveH).postFixup);
-assert builtins.fromJSON liveMarker == markerFor liveH;
+assert builtins.fromJSON liveMarker == markerFor [ liveH ];
 assert lib.hasInfix "install -Dm444 'recovery-pair-content:" (pairOwner liveH).postFixup;
 assert lib.hasInfix ''cmp - "$source_markers/snajpagent-native-direct.json"'' (pairOwner liveH).postFixup;
 assert lib.hasInfix pairMarker (pairOwner liveH).postFixup;
@@ -168,10 +185,37 @@ assert rejected (pairOwner [ liveH fixtureH ]).passthru.roomRecovery;
 assert rejected (pairOwner (toString liveH)).passthru.roomRecovery;
 assert rejected (pairOwner fixtureH).passthru.roomRecovery;
 assert rejected (owner { snajpagentNativeDirectRevision = writer.sourceRevision; }).postFixup;
+assert lib.hasInfix "${workerLinks}prior-b" workerOwner.postFixup;
+assert lib.hasInfix "${workerLinks}companion" workerOwner.postFixup;
+assert !(lib.hasInfix "${workerLinks}prior-b" (owner { }).postFixup);
+assert !(lib.hasInfix "${workerLinks}companion" paired.postFixup);
+assert !(lib.hasInfix "run-selected-portal" workerOwner.postFixup);
+assert rejected (owner { snajpagentRecoveryPriorB = priorB; }).postFixup;
+assert rejected (owner { snajpagentRecoveryCompanion = companion; }).postFixup;
+assert rejected (owner (rootOptions // { snajpagentRecoveryCompanion = priorB; })).postFixup;
+assert rejected (package rootOptions).postFixup;
+assert rejected (owner (rootOptions // { portalServing = basePair; })).postFixup;
+assert builtins.fromJSON dualMarker == markerFor [ liveH liveD ];
+assert lib.hasInfix "${liveH}/bin/snajpagent" dualApp.postFixup;
+assert lib.hasInfix "${liveD}/bin/snajpagent" dualApp.postFixup;
+assert !(lib.hasInfix ordinaryUpdateMarker dualApp.postFixup);
+assert rejected (orderedOwner [ liveD liveH ]).postFixup;
+assert rejected (orderedOwner [ liveH ]).postFixup;
+assert rejected (orderedOwner [ liveD ]).postFixup;
+assert rejected (orderedOwner [ ]).postFixup;
+assert rejected (orderedOwner [ liveH liveH ]).postFixup;
+assert rejected (orderedOwner [ fixtureH liveD ]).postFixup;
+assert rejected (orderedOwner [ liveH basePair.primaryPackage ]).postFixup;
+assert rejected (owner (rootOptions // {
+  snajpagentRoomRecovery = proof // { sourcePackage = liveH; sourcePackages = [ liveH liveD ]; };
+})).postFixup;
+assert rejected (owner { snajpagentRoomRecovery = proof // { sourcePackages = [ liveH liveD ]; }; }).postFixup;
 {
   owner = "qualified marker and exact tuple";
   viewer = "passive interval reader, no owner marker";
   legacy = "no recovery reader or marker";
-  negative = 13;
+  negative = 27;
+  ownerFixup = lib.optionalString (workerRoots != null) workerOwner.postFixup;
   schema2 = liveMarker;
+  schema2HD = dualMarker;
 }

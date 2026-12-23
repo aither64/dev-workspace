@@ -1919,10 +1919,25 @@ module DevWorkspaceHost
       command = communication_report ? 'communication-report' : argv.first
       paired_daybreak = !managed_start && name && codex_daybreak_team_start?(argv) && serving_declaration_present? &&
                         portal_serving_declaration(allow_paired_package: true, allow_own_writer: true, allow_primary_package: true).first.key?('primaryPackage')
-      runtime_package, command_package, scan_child = dispatch_serving_packages(
-        entry, command, managed_lifecycle:, managed_start:, paired_daybreak:,
-        auto_archive_scan: argv.first(2) == %w[auto-archive scan]
-      )
+      auto_archive_scan = argv.first(2) == %w[auto-archive scan]
+      if (recovery = recovery_owner_dispatch(entry))
+        raise Error, SNAJPAGENT_START_SELECTION_ERROR if managed_start
+        raise Error, 'paired managed lifecycle is not selected' if managed_lifecycle
+
+        runtime, prior, companion = recovery
+        if command == 'service' || auto_archive_scan
+          runtime_package = runtime
+          command_package = auto_archive_scan ? runtime : package_root
+          scan_child = companion if auto_archive_scan
+        else
+          exec(serving_cli_target(prior), '--workspace', entry.fetch('name'), *argv)
+          return
+        end
+      else
+        runtime_package, command_package, scan_child = dispatch_serving_packages(
+          entry, command, managed_lifecycle:, managed_start:, paired_daybreak:, auto_archive_scan:
+        )
+      end
       if argv.first == 'coordination'
         if runtime_package != package_root
           exec(File.join(runtime_package, 'bin/dev-session'), '--workspace', entry.fetch('name'), *argv)
@@ -2374,10 +2389,7 @@ module DevWorkspaceHost
       if managed_lifecycle && primary && !previous_root
         raise Error, 'paired managed lifecycle is not selected for this workspace'
       end
-      unless File.symlink?(unit_link) && File.readlink(unit_link) == unit_file &&
-             File.symlink?(serving_cli_link) && File.readlink(serving_cli_link) == serving_cli_target(selected)
-        raise Error, 'paired managed session commands are not selected'
-      end
+      require_portal_serving_command_links!(unit_file, unit_link, selected)
       # Scan keeps A's command package and authorization. Only its final
       # executable is replaced, including when a transition is borrowed.
       return [runtime, runtime, companion] if companion && auto_archive_scan
@@ -2388,6 +2400,52 @@ module DevWorkspaceHost
       # the paired Go helper while the inherited profile stays on A.
       recovered_attach = command == 'attach' && declaration.key?('recoveryPackage')
       [original, (managed_start || paired_daybreak || viewer_command || recovered_attach) ? package_root : (primary || package_root)]
+    end
+
+    def recovery_owner_dispatch(entry)
+      prior_link = File.join(package_root, 'libexec/workspace-portal/recovery-prior-b')
+      marker = File.join(package_root, 'share/dev-workspace/snajpagent-recovery-pair.json')
+      return unless File.symlink?(prior_link) || File.exist?(prior_link) || File.exist?(marker)
+
+      unless File.symlink?(prior_link) && File.file?(marker) && !serving_declaration_present?
+        raise Error, 'recovery owner command binding is unavailable'
+      end
+      prior = File.readlink(prior_link)
+      unless portal_serving_store_path?(prior) && File.realpath(prior) == prior && prior != package_root &&
+             File.executable?(serving_cli_target(prior))
+        raise Error, 'recovery owner prior CLI is unavailable'
+      end
+      declaration, _, unit_file, unit_link = portal_serving_declaration(prior)
+      unless entry.values_at('name', 'root') == declaration.values_at('workspaceName', 'workspaceRoot')
+        raise Error, 'recovery owner workspace does not match the prior serving declaration'
+      end
+      runtime = require_portal_serving_runtime!(declaration)
+      require_portal_serving_command_links!(unit_file, unit_link, prior)
+      companion_link = File.join(package_root, 'libexec/workspace-portal/recovery-companion')
+      companion = File.readlink(companion_link)
+      unless portal_serving_store_path?(companion) && File.realpath(companion) == companion &&
+             ![package_root, runtime, prior].include?(companion)
+        raise Error, 'recovery owner service writer companion is unavailable'
+      end
+      cli = File.join(companion, 'libexec/a-service-writer-cli')
+      binding = File.join(companion, 'libexec/selection.json')
+      selection = parse_strict_json_object(File.binread(binding, 4097), 'service writer selection', 4096)
+      unless File.executable?(cli) && selection == {
+        'runtime' => runtime, 'workspaceName' => entry.fetch('name'), 'workspaceRoot' => entry.fetch('root')
+      }
+        raise Error, 'recovery owner service writer selection changed'
+      end
+
+      [runtime, prior, cli]
+    rescue SystemCallError
+      raise Error, 'recovery owner command binding is unavailable'
+    end
+
+    def require_portal_serving_command_links!(unit_file, unit_link, selected)
+      unless File.symlink?(unit_link) && File.readlink(unit_link) == unit_file &&
+             File.symlink?(serving_cli_link) && File.readlink(serving_cli_link) == serving_cli_target(selected)
+        raise Error, 'paired managed session commands are not selected'
+      end
     end
 
     def guarded_service_companion

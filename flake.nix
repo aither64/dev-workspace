@@ -102,6 +102,8 @@
           snajpagentNativeTeamGoalsRevision ? null,
           snajpagentNativeDirectRevision ? null,
           snajpagentRoomRecovery ? null,
+          snajpagentRecoveryPriorB ? null,
+          snajpagentRecoveryCompanion ? null,
           userNamespace ? "dev-workspaces",
         }:
         let
@@ -161,6 +163,8 @@
             snajpagentNativeTeamGoalsRevision
             snajpagentNativeDirectRevision
             snajpagentRoomRecovery
+            snajpagentRecoveryPriorB
+            snajpagentRecoveryCompanion
             ;
           inherit
             activationEnvironmentAliases
