@@ -500,6 +500,15 @@ the same inventory as its sidebar count. Review details load once the panel
 is visible. Reopening the panel keeps its cards in place while the page
 checks for changes if the list has expired or the count has changed.
 
+In an active session, **Local checkouts** shows which worktrees are on disk.
+The **Repositories** total also includes branches the session keeps after you
+remove a checkout. Expand **Branches without a local checkout** to find them.
+When **Compare** is available, select it to reopen a saved comparison. Check
+the base and head revisions before reviewing changes. A saved comparison can
+predate the latest push.
+
+**Staged changes** and **Unstaged changes** require a local checkout.
+
 Visible repository cards load their histories independently, with at most two
 history requests in progress. Off-screen cards load when they approach the viewport.
 A failed unchanged history waits for **Refresh commits** or changed comparison
@@ -604,7 +613,7 @@ browser memory; the existing per-file preview limits still apply. The browser's
 native Find searches rendered CodeMirror content, which can virtualize lines
 and hide unchanged regions, so it may miss text outside the visible diff.
 
-An active repository card can capture **Staged changes** from HEAD to the index
+A local checkout lets you capture **Staged changes** from HEAD to the index
 and **Unstaged changes** from the index to working files, including non-ignored
 untracked files. If a file changed in both layers, the index version appears
 between them. Capturing changes does not stage or discard files. Snapshot links

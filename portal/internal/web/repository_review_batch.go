@@ -73,7 +73,7 @@ func (s *Server) repositoryReviewBatch(w http.ResponseWriter, r *http.Request, s
 		}
 		scope, err := repositoryReviewScope(summary, registration)
 		if err == nil && operation == "repository-histories" {
-			payload, readErr := s.reviewHistory(r.Context(), summary, registration, scope, "", 0)
+			payload, readErr := s.reviewHistory(r.Context(), summary, registration, scope, "", 0, false)
 			err = readErr
 			if err == nil {
 				payload.Repository = id
