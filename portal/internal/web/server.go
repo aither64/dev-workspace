@@ -22,6 +22,7 @@ import (
 	"path"
 	"path/filepath"
 	"regexp"
+	"slices"
 	"sort"
 	"strings"
 	"sync"
@@ -48,6 +49,7 @@ import (
 	"github.com/aither64/dev-workspace/portal/internal/workspacecodex"
 	"github.com/microcosm-cc/bluemonday"
 	"github.com/yuin/goldmark"
+	"github.com/yuin/goldmark/ast"
 	"github.com/yuin/goldmark/extension"
 	goldmarktext "github.com/yuin/goldmark/text"
 	"golang.org/x/sys/unix"
@@ -111,12 +113,35 @@ type Config struct {
 	Codex                  codexController
 	VerifyThread           func(context.Context, string, string) error
 	ReadThread             func(context.Context, string) (codex.Transcript, error)
+	// CodexDaybreakPolicyRoot is the verified paired viewer's package, when
+	// applicable. PackageRoot continues to own the catalog and legacy policy.
+	CodexDaybreakPolicyRoot string
+	// The paired viewer supplies this public command while its selection is current.
+	CodexDaybreakViewerCLI func() string
 	// MonitorLaunchProof joins one isolated receipt lookup within the item budget.
 	MonitorLaunchProof monitoroperation.LaunchReceiptProof
 	// SessionNamer injects the isolated naming boundary in tests. Normal server
 	// construction uses the owned naming socket/catalog and resolves the accepted
 	// provider selection. Missing inputs leave naming unavailable.
 	SessionNamer func(context.Context, string, string) (string, error)
+	// CheckWorkspaceRegistration is an optional trusted, fresh read of the
+	// active workspace registry. Snajpagent intent requires this check under
+	// the controller's existing transition lock.
+	CheckWorkspaceRegistration func(ctx context.Context, name, root string) error
+	// CheckSnajpagentColdAdmission compares the installed selection and, for a
+	// paired selection, opens and closes its provisioned delivery store. NewContext
+	// calls it under the startup transition and creation-writer guards before
+	// reading any recovery state. It grants no later operation.
+	CheckSnajpagentColdAdmission func(context.Context, *os.File) error
+	// EnableInternalSnajpagentCreation opts an isolated embedding into the
+	// private schema-6 receipt reader and internal creation controller.
+	EnableInternalSnajpagentCreation bool
+	// SnajpagentNew supplies the installed dependencies and browser policy.
+	SnajpagentNew *SnajpagentNewServices
+	// SnajpagentHistory opts a trusted candidate into passive lead history.
+	SnajpagentHistory *SnajpagentHistoryServices
+	// Supplied by a trusted embedding together with protected read authority.
+	snajpagentWebNew *snajpagentWebNew
 }
 
 type cachedRepositories struct {
@@ -151,6 +176,7 @@ type cachedIndexStatus struct {
 type lifecycleOperation struct {
 	Slug                  string                      `json:"slug,omitempty"`
 	Kind                  string                      `json:"kind,omitempty"`
+	Managed               bool                        `json:"managed,omitempty"`
 	State                 string                      `json:"state"`
 	Phase                 string                      `json:"phase,omitempty"`
 	StartedAt             string                      `json:"startedAt,omitempty"`
@@ -188,6 +214,7 @@ type Server struct {
 	inputDispatcher      *inputdelivery.Dispatcher
 	piWorkflows          *piWorkflowComposition
 	piCreationCheckpoint func(string) error
+	snajpagentHistory    *snajpagentHistoryRuntime
 	progressMu           sync.Mutex
 
 	archivePrepMu          sync.Mutex
@@ -249,6 +276,12 @@ type Server struct {
 	preparationUnconfirmed map[string]string
 	preparationWork        map[string]preparationWork
 	preparationSync        func(string) error
+	creationWriter         *os.File
+	creationColdAuthority  bool
+	foreignPreparations    map[string]bool
+	foreignCreations       map[string]bool
+	creationUnconfirmed    map[string]bool
+	creationStopped        map[string]string
 	namingSlots            chan struct{}
 	operations             map[string]lifecycleOperation
 	operationStore         *lifecycleOperationStore
@@ -264,6 +297,9 @@ type Server struct {
 	trustedOrigins         []string
 	installedTeams         *agentteams.Installed
 	readDiagnostics        readDiagnosticState
+
+	snajpagentDurableSendWake   chan struct{}
+	snajpagentPlainSendPriority snajpagentPlainSendPriority
 }
 
 type hostProfileIdentity struct {
@@ -277,10 +313,42 @@ type pageData struct {
 	TeamView                     *teamManagementView
 	ForkAvailable                bool
 	ForkInheritsSettings         bool
+	ForkWholeSession             bool
+	ForkNotificationsDisabled    bool
 	PiCreation                   *piCreationPage
+	NewCodexProviderDefault      string
+	DaybreakStartingModel        string
+	CodexDaybreakPolicy          string
+	CodexDaybreakCLI             string
+	CodexDaybreakCLIWorkspace    string
+	SnajpagentGateway            string
+	SnajpagentProviderOptions    string
+	ManagedNewAttachments        bool
 	SessionBackend               string
 	PiWorkflow                   string
+	ProtectedLead                bool
+	ProtectedPaging              bool
+	ProtectedTurns               bool
+	ProtectedReadSteps           bool
+	ProtectedComposer            bool
+	ProtectedPlan                bool
+	ProtectedPlanGateway         string
+	ProtectedStop                bool
+	ProtectedActivity            bool
+	ProtectedDirectKey           string
+	ProtectedSend                bool
+	ProtectedMemberSend          bool
+	ProtectedAttachments         bool
+	ProtectedResources           bool
+	ProtectedTeam                bool
 	ConversationScope            string
+	ProtectedContinuity          string
+	ProtectedOriginalPrevious    bool
+	ProtectedSendLookupRenewal   bool
+	ProtectedDurableDelivery     bool
+	ProtectedDeliverySelection   string
+	protectedTeamContinuity      string
+	CommunicationScope           string
 	HasConversation              bool
 	CodexAutomaticGoalsSupported bool
 	GoalReadSupported            bool
@@ -302,6 +370,11 @@ type pageData struct {
 	Error                        string
 	Active                       []session.Summary
 	Archived                     []session.Summary
+	ProtectedWorkLinks           []string
+	ProtectedNavigation          bool
+	ProtectedAttachCLI           string
+	ProtectedAttachWorkspace     string
+	WorkCount                    int
 	Session                      *session.Summary
 	Repositories                 []repository.Status
 	RepositoryWarning            string
@@ -310,10 +383,12 @@ type pageData struct {
 	Services                     *serviceProjection
 	ServiceCount                 countSnapshot
 	TeamCount                    countSnapshot
+	RepositoryCount              countSnapshot
 	Artifacts                    []session.Artifact
 	PendingLifecycle             string
 	LifecycleOnly                bool
 	LifecycleTargetID            string
+	ProtectedLifecycle           bool
 	AgentTeams                   *agentTeamsPage
 	TeamStatusError              string
 	DirectTeam                   *teamruntime.Roster
@@ -333,6 +408,21 @@ type pageData struct {
 	Recovery                     recoveryStatus
 	SourceFileAPI                string
 	ProviderOverviewJSON         string
+
+	SnajpagentAutomaticGoalsSupported bool
+	SnajpagentFullGoalsSupported      bool
+	ProtectedGoalField                bool
+	ProtectedGoalAccounting           bool
+	ProtectedGoalObjectiveAuto        bool
+	ProtectedProviderSettings         string
+	ProtectedSettingsModel            string
+	ProtectedSettingsEffort           string
+	ProtectedProviderWrite            bool
+	TeamIRCGeneration                 string
+	TeamIRCAutomatic                  bool
+	TeamIRCLookupGeneration           string
+	TeamIRCLookupMember               string
+	TeamOperatorScope                 string
 }
 
 type teamRoleOption struct {
@@ -405,15 +495,35 @@ type agentTeamsPage struct {
 }
 
 type agentTeamRow struct {
-	Name         string
-	Label        string
-	Description  string
-	MemberCount  int
-	RoleSummary  string
-	LeadModel    string
-	LeadEffort   string
-	PiLeadModel  string
-	PiLeadEffort string
+	Name                  string
+	Label                 string
+	Description           string
+	MemberCount           int
+	RoleSummary           string
+	LeadModel             string
+	LeadEffort            string
+	PiLeadModel           string
+	PiLeadEffort          string
+	StartingMembers       string
+	PiStartingMembers     string
+	DaybreakBlueLeadModel string
+	DaybreakBlueMembers   string
+	SnajpagentTeam        bool
+	SnajpagentProviderIDs string
+}
+
+func startingMemberSettings(preset teamruntime.Preset) string {
+	type memberSettings struct {
+		Role   string `json:"role"`
+		Model  string `json:"model"`
+		Effort string `json:"effort"`
+	}
+	members := make([]memberSettings, 0, len(preset.Members))
+	for _, member := range preset.Members {
+		members = append(members, memberSettings{Role: member.Role, Model: member.Model, Effort: member.Effort})
+	}
+	encoded, _ := json.Marshal(members)
+	return string(encoded)
 }
 
 func New(config Config) (*Server, error) {
@@ -579,16 +689,66 @@ func NewContext(ctx context.Context, config Config) (*Server, error) {
 		namingSlots:        make(chan struct{}, 2),
 	}
 	server.piWorkflows = newPiWorkflowComposition(server)
+	server.snajpagentHistory = newSnajpagentHistoryRuntime(snajpagentHistoryServices(config))
+	server.composeInstalledSnajpagentWebNew()
 	if config.SessionNamer == nil && (config.NamingSocket != "" || config.NamingModelCatalogFile != "") {
 		server.config.SessionNamer = server.normalSessionName
 	}
-	if err := server.loadPreparations(); err != nil {
+	transferWriter := false
+	defer func() {
+		if !transferWriter && server.creationWriter != nil {
+			server.creationWriter.Close()
+		}
+	}()
+	if config.AuthorityDir != "" {
+		startup, cancel := context.WithTimeout(ctx, 15*time.Second)
+		defer cancel()
+		transition, release, err := server.acquireTransitionContext(startup, unix.LOCK_SH)
+		if err != nil {
+			cancelOperations()
+			return nil, err
+		}
+		defer release()
+		server.creationWriter, server.creationColdAuthority, err = openCreationWriter(startup, config.AuthorityDir)
+		if err != nil {
+			cancelOperations()
+			return nil, err
+		}
+		if err := server.requireCreationWriter(); err != nil {
+			cancelOperations()
+			return nil, err
+		}
+		if config.CheckSnajpagentColdAdmission != nil {
+			if err := config.CheckSnajpagentColdAdmission(startup, transition); err != nil {
+				cancelOperations()
+				return nil, err
+			}
+		}
+	}
+	server.preparations = make(map[string]sessionPreparation)
+	server.preparationUnconfirmed = make(map[string]string)
+	server.preparationWork = make(map[string]preparationWork)
+	server.creations = make(map[string]creationReceipt)
+	server.creationUnconfirmed = make(map[string]bool)
+	server.creationStopped = make(map[string]string)
+	// The lifetime lock distinguishes recovery from observation. The short
+	// metadata lock makes the two-directory snapshot consistent with moves.
+	load := func() error {
+		if err := server.loadPreparations(); err != nil {
+			return err
+		}
+		return server.loadCreations()
+	}
+	if err := server.withExistingCreationMetadataContext(ctx, load); err != nil && !errors.Is(err, os.ErrNotExist) {
 		cancelOperations()
 		return nil, err
 	}
-	if err := server.loadCreations(); err != nil {
-		cancelOperations()
-		return nil, err
+	if server.creationColdAuthority {
+		if identity, err := readHostProfileIdentity(config.HostProfile); err != nil || identity != server.hostProfile {
+			cancelOperations()
+			return nil, creationAdmissionHeld
+		}
+
 	}
 	conversationHandler, err := conversation.NewHandler(conversation.Options{
 		AllowedOrigins: trustedOrigins, BasePath: "/codex", Logger: config.Logger,
@@ -609,9 +769,33 @@ func NewContext(ctx context.Context, config Config) (*Server, error) {
 		return nil, err
 	}
 	server.initNotifications()
-	if err := server.reconcilePreparations(ctx); err != nil {
-		cancelOperations()
-		return nil, err
+	if server.creationColdAuthority {
+		if err := server.recoverCreations(); err != nil {
+			cancelOperations()
+			return nil, err
+		}
+		if err := server.reconcilePreparations(ctx); err != nil {
+			cancelOperations()
+			return nil, err
+		}
+		// flock conversion can release EX before SH is granted. All recovery
+		// is complete and no dispatcher or collector exists during that gap.
+		conversion, cancel := context.WithTimeout(ctx, 15*time.Second)
+		err := flockCreationDirectory(conversion, server.creationWriter, unix.LOCK_SH)
+		cancel()
+		if err != nil {
+			cancelOperations()
+			return nil, err
+		}
+		if err := server.requireCreationWriter(); err != nil {
+			cancelOperations()
+			return nil, err
+		}
+		if identity, err := readHostProfileIdentity(config.HostProfile); err != nil || identity != server.hostProfile {
+			cancelOperations()
+			return nil, creationAdmissionHeld
+		}
+		server.creationColdAuthority = false
 	}
 	if err := ctx.Err(); err != nil {
 		cancelOperations()
@@ -621,6 +805,7 @@ func NewContext(ctx context.Context, config Config) (*Server, error) {
 		cancelOperations()
 		return nil, err
 	}
+	transferWriter = true
 	for slug, operation := range operations {
 		server.publishLifecycleSnapshot(slug, operation, time.Time{})
 	}
@@ -641,6 +826,10 @@ func NewContext(ctx context.Context, config Config) (*Server, error) {
 		go server.reconcileThreadInstructions()
 	}
 	if err := server.resumeArchivePreparations(); err != nil {
+		server.Close()
+		return nil, err
+	}
+	if err := server.startSnajpagentDurableSend(ctx); err != nil {
 		server.Close()
 		return nil, err
 	}
@@ -962,6 +1151,9 @@ func (s *Server) Close() {
 		if s.piWorkflows != nil {
 			s.piWorkflows.close()
 		}
+		if s.snajpagentHistory != nil {
+			s.closeStage("snajpagent_history", s.snajpagentHistory.close)
+		}
 		s.closeStage("input_delivery", s.closeInputDelivery)
 		s.closeStage("coordination", s.coordination.close)
 		s.closeStage("services", s.services.close)
@@ -970,6 +1162,9 @@ func (s *Server) Close() {
 		s.closeStage("preparations", s.pausePreparationsOnClose)
 		if s.closeCatalog != nil {
 			s.closeStage("catalog", s.closeCatalog)
+		}
+		if s.creationWriter != nil {
+			s.creationWriter.Close()
 		}
 	})
 }
@@ -999,6 +1194,13 @@ func (s *Server) Handler() http.Handler {
 	mux.HandleFunc("GET /healthz", s.health)
 	mux.HandleFunc("/", s.route)
 	guarded := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if communicationLeadPeer(r.Context()) != nil {
+			parts, ok := sessionAPIPath(r.URL)
+			if r.Method != http.MethodPost || !ok || len(parts) != 2 || parts[1] != "communication" {
+				http.NotFound(w, r)
+				return
+			}
+		}
 		if s.rejectLegacyRetry(w, r) {
 			return
 		}
@@ -1069,9 +1271,15 @@ func (s *Server) route(w http.ResponseWriter, r *http.Request) {
 	case r.Method == http.MethodGet && r.URL.Path == "/operations":
 		s.render(w, "operations", pageData{})
 	case r.Method == http.MethodPost && r.URL.Path == "/api/upload-drafts":
-		s.withCreationMutation(w, r, func() { s.newUploadDraft(w, r) })
+		s.withCreationMutation(w, r, func(*os.File) { s.newUploadDraft(w, r) })
+	case r.Method == http.MethodPost && r.URL.Path == "/api/session-name":
+		s.suggestManagedSessionName(w, r)
 	case r.Method == http.MethodPost && r.URL.Path == "/sessions":
-		s.withCreationMutation(w, r, func() { s.createSession(w, r) })
+		var afterMutation func()
+		s.withCreationMutation(w, r, func(transition *os.File) { afterMutation = s.createSession(w, r, transition) })
+		if afterMutation != nil {
+			afterMutation()
+		}
 	case r.Method == http.MethodGet && r.URL.Path == "/api/models":
 		s.models(w, r)
 	case r.Method == http.MethodGet && r.URL.Path == "/api/codex-limits":
@@ -1124,6 +1332,10 @@ func (s *Server) withPortalMutation(w http.ResponseWriter, r *http.Request, slug
 }
 
 func (s *Server) withPortalMutationInvocation(w http.ResponseWriter, r *http.Request, slug string, mutate func(*piPackageInvocation)) {
+	s.withPortalMutationProviderAdmission(w, r, func() error { return s.requireProviderAdmission(slug) }, mutate)
+}
+
+func (s *Server) withPortalMutationProviderAdmission(w http.ResponseWriter, r *http.Request, admit func() error, mutate func(*piPackageInvocation)) {
 	file, unlock, err := s.acquireTransitionContext(r.Context(), unix.LOCK_SH)
 	if err != nil {
 		s.writeError(w, r, http.StatusServiceUnavailable, "workspace runtime is changing; retry shortly")
@@ -1132,11 +1344,15 @@ func (s *Server) withPortalMutationInvocation(w http.ResponseWriter, r *http.Req
 	defer unlock()
 	invocation := s.piPackageInvocation(file)
 	defer invocation.expire()
-	if err := s.requireCurrentHostProfileFor(slug); err != nil {
+	if err := s.requireCurrentHostProfileIdentity(); err != nil {
 		s.writeError(w, r, http.StatusServiceUnavailable, err.Error())
 		return
 	}
-	if err := s.requireProviderAdmission(slug); err != nil {
+	if err := admit(); err != nil {
+		s.writeError(w, r, http.StatusServiceUnavailable, err.Error())
+		return
+	}
+	if err := admit(); err != nil {
 		s.writeError(w, r, http.StatusConflict, err.Error())
 		return
 	}
@@ -1244,11 +1460,18 @@ func (s *Server) requireCurrentHostProfile() error {
 }
 
 func (s *Server) requireCurrentHostProfileFor(slugs ...string) error {
+	if err := s.requireCurrentHostProfileIdentity(); err != nil {
+		return err
+	}
+	return s.requireProviderAdmission(slugs...)
+}
+
+func (s *Server) requireCurrentHostProfileIdentity() error {
 	current, err := readHostProfileIdentity(s.config.HostProfile)
 	if err != nil || current != s.hostProfile {
 		return errors.New("portal belongs to a superseded workspace package generation; reload it")
 	}
-	return s.requireProviderAdmission(slugs...)
+	return nil
 }
 
 func (s *Server) health(w http.ResponseWriter, _ *http.Request) {
@@ -1278,7 +1501,7 @@ func (s *Server) validMutation(r *http.Request) bool {
 	return false
 }
 
-func (s *Server) index(w http.ResponseWriter, _ *http.Request) {
+func (s *Server) index(w http.ResponseWriter, r *http.Request) {
 	s.indexStatusMu.Lock()
 	cached := cloneIndexStatus(s.indexStatusCache)
 	s.indexStatusMu.Unlock()
@@ -1293,10 +1516,38 @@ func (s *Server) index(w http.ResponseWriter, _ *http.Request) {
 		}
 	}
 	now := time.Now().UTC()
+	gateway := s.snajpagentNewGateway(r)
+	managedTeamNew := gateway != "" && s.snajpagentNewTeamAvailable(r.Context())
+	providerOptions := s.snajpagentNewProviderOptions(r.Context(), gateway)
+	directTeamNew := providerOptions != "" && s.snajpagentNewTeamAvailableFor(r.Context(), snajpagentCreationIdentity{NativeDirect: true})
+	automaticGoals := s.snajpagentAutomaticGoalsSupported(r.Context())
+	daybreak, _ := s.codexDaybreakStartingPolicy()
 	data := pageData{
 		BaseURL: s.config.BaseURL, CreationDate: now.Format(time.DateOnly),
 		IndexGeneratedAt: now.Format(time.RFC3339Nano), MaxMessageBytes: session.MaxMessageBytes,
-		AgentTeams: s.agentTeamsPage(), PiCreation: s.piCreationPage(), CodexAutomaticGoalsSupported: s.codexAutomaticGoalsSupported(),
+		AgentTeams: s.agentTeamsPageWithManagedNew(managedTeamNew, directTeamNew, daybreak.OffersBlue()), PiCreation: s.piCreationPage(), SnajpagentGateway: gateway, CodexAutomaticGoalsSupported: s.codexAutomaticGoalsSupported(),
+		SnajpagentAutomaticGoalsSupported: automaticGoals,
+		SnajpagentProviderOptions:         providerOptions,
+		SnajpagentFullGoalsSupported:      (managedTeamNew || directTeamNew) && automaticGoals && s.config.SnajpagentNew.checkNativeTeamGoals(r.Context()) == nil,
+	}
+	if catalog, err := codexproviders.ReadCatalog(codexproviders.CatalogPath()); err == nil {
+		if _, err := catalog.Find("codex-lb"); err == nil {
+			data.NewCodexProviderDefault = "codex-lb"
+		}
+	}
+	data.DaybreakStartingModel = daybreak.Model
+	if s.config.CodexDaybreakPolicyRoot != "" {
+		data.DaybreakStartingModel, _ = teamruntime.LoadDaybreakStartingPreset(s.config.PackageRoot)
+	}
+	if daybreak.OffersBlue() && data.AgentTeams.Managed {
+		data.CodexDaybreakPolicy = teamruntime.DaybreakBluePreset
+		if s.config.CodexDaybreakViewerCLI != nil {
+			data.CodexDaybreakCLI = s.config.CodexDaybreakViewerCLI()
+			data.CodexDaybreakCLIWorkspace = s.config.WorkspaceName
+		}
+	}
+	if data.SnajpagentGateway != "" {
+		data.ManagedNewAttachments = s.checkFreshSnajpagentNewUpload(r.Context()) == nil
 	}
 	if !cached.created.IsZero() {
 		data.IndexGeneratedAt = cached.created.Format(time.RFC3339Nano)
@@ -1311,11 +1562,23 @@ func (s *Server) index(w http.ResponseWriter, _ *http.Request) {
 			data.Active = append(data.Active, summary)
 		}
 	}
-	s.render(w, "index", data)
+	s.withSnajpagentWorkLinks(w, r, false, func(writer http.ResponseWriter, slugs []string) {
+		data.ProtectedWorkLinks = slugs
+		data.WorkCount = len(data.Active) + len(slugs)
+		s.render(writer, "index", data)
+	})
 }
 
 func (s *Server) indexStatus(w http.ResponseWriter, r *http.Request) {
-	if r.URL.Query().Get("progress") != "1" {
+	w.Header().Set("Cache-Control", "no-store")
+	if r.URL.RawQuery == "archive=1" {
+		s.withSnajpagentWorkLinks(w, r, true, func(writer http.ResponseWriter, slugs []string) {
+			s.writeJSON(writer, http.StatusOK, map[string]any{"protectedArchiveLinks": slugs})
+		})
+		return
+	}
+	progressOnly := r.URL.Query().Get("progress") == "1"
+	if !progressOnly {
 		s.requestDisplayRefresh(true)
 	}
 	s.indexStatusMu.Lock()
@@ -1324,12 +1587,22 @@ func (s *Server) indexStatus(w http.ResponseWriter, r *http.Request) {
 	operations, _ := s.lifecycleOperations()
 	loading := result.created.IsZero() && result.warning == ""
 
-	w.Header().Set("Cache-Control", "no-store")
-	s.writeJSON(w, http.StatusOK, map[string]any{
+	status := map[string]any{
 		"sessions": result.statuses, "generatedAt": result.created,
 		"operations": operations, "warning": result.warning,
 		"authoritative": result.authoritative,
 		"loading":       loading,
+	}
+	if progressOnly {
+		s.writeJSON(w, http.StatusOK, status)
+		return
+	}
+
+	s.withSnajpagentWorkLinks(w, r, false, func(writer http.ResponseWriter, slugs []string) {
+		if len(slugs) != 0 {
+			status["protectedWorkLinks"] = slugs
+		}
+		s.writeJSON(writer, http.StatusOK, status)
 	})
 }
 
@@ -1504,8 +1777,11 @@ func (s *Server) listSessions() ([]session.Summary, error) {
 }
 
 func (s *Server) listSessionsWithPending(pending map[string]session.LifecycleProgress, pendingErr error) ([]session.Summary, error) {
-	summaries, listErr := session.List(s.config.Workspace)
-	seen := make(map[string]struct{}, len(summaries))
+	summaries, managed, listErr := session.Discover(s.config.Workspace)
+	seen := make(map[string]struct{}, len(summaries)+len(managed))
+	for _, slug := range managed {
+		seen[slug] = struct{}{}
+	}
 	for index := range summaries {
 		summary := &summaries[index]
 		seen[summary.Slug] = struct{}{}
@@ -1539,6 +1815,9 @@ func (s *Server) listSessionsWithPending(pending map[string]session.LifecyclePro
 }
 
 func (s *Server) sessionPage(w http.ResponseWriter, r *http.Request, slug string) {
+	if s.snajpagentHistoryLanding(w, r, slug) {
+		return
+	}
 	if s.creationPage(w, r, slug) {
 		return
 	}
@@ -1705,6 +1984,10 @@ func (s *Server) sessionPage(w http.ResponseWriter, r *http.Request, slug string
 // installed immutable catalog. Creation still resolves every submitted value
 // against the catalog and the live App Server inventory before any effect.
 func (s *Server) agentTeamsPage() *agentTeamsPage {
+	return s.agentTeamsPageWithManagedNew(false, false, false)
+}
+
+func (s *Server) agentTeamsPageWithManagedNew(managedTeamNew, directTeamNew, daybreakBlue bool) *agentTeamsPage {
 	if s.installedTeams == nil || !s.installedTeams.Managed || s.installedTeams.Catalog == nil {
 		return &agentTeamsPage{}
 	}
@@ -1719,12 +2002,35 @@ func (s *Server) agentTeamsPage() *agentTeamsPage {
 		if err != nil {
 			return &agentTeamsPage{}
 		}
-		rows = append(rows, agentTeamRow{
+		managed := managedTeamNew && s.eligibleSnajpagentNewPreset(preset)
+		direct := directTeamNew && s.eligibleSnajpagentPresetFor(preset, true)
+		var providerIDs string
+		if managed || direct {
+			providers := []string{}
+			if managed {
+				providers = append(providers, s.config.SnajpagentNew.GatewayProvider)
+			}
+			if direct {
+				providers = append(providers, "openai")
+			}
+			encoded, _ := json.Marshal(providers)
+			providerIDs = string(encoded)
+		}
+		row := agentTeamRow{
 			Name: preset.ID, Label: preset.Name, Description: preset.Description,
 			MemberCount: preset.MemberCount(), RoleSummary: preset.RoleSummary(),
 			LeadModel: preset.LeadModel, LeadEffort: preset.LeadEffort,
 			PiLeadModel: piPreset.LeadModel, PiLeadEffort: piPreset.LeadEffort,
-		})
+			StartingMembers: startingMemberSettings(preset), PiStartingMembers: startingMemberSettings(piPreset),
+			SnajpagentTeam: managed || direct, SnajpagentProviderIDs: providerIDs,
+		}
+		if daybreakBlue {
+			if blue, err := teamruntime.ProjectDaybreakPreset(preset, teamruntime.DaybreakBluePreset); err == nil {
+				row.DaybreakBlueLeadModel = blue.LeadModel
+				row.DaybreakBlueMembers = startingMemberSettings(blue)
+			}
+		}
+		rows = append(rows, row)
 	}
 	return &agentTeamsPage{Managed: true, CatalogDigest: s.installedTeams.Catalog.CatalogDigest,
 		DefaultTeam: s.installedTeams.Catalog.DefaultTeam, Teams: rows}
@@ -1782,13 +2088,17 @@ func (s *Server) sessionDetails(w http.ResponseWriter, r *http.Request, summary 
 	stage()
 	data := pageData{Session: summary, Repositories: statuses, RepositoryWarning: warning, Artifacts: session.AvailableArtifacts(summary), AgentTeams: s.agentTeamsPage()}
 	data.TeamPresets = s.directTeamPresets()
-	readyMembers := make([]string, 0)
+	// A null list leaves the browser's selection in place while readiness
+	// is unverified. A verified empty list excludes all member selections.
+	var readyMembers []string
+	selectedMember := r.URL.Query().Get("member")
 	stage = readStage(r.Context(), "team")
 	if detailsBackend == agentbackend.Pi {
 		if err := s.configurePiSessionPage(r.Context(), &data, r.URL.Query()["member"]); err != nil {
 			s.writeJSON(w, http.StatusConflict, map[string]string{"error": "The selected Pi conversation changed. Reload the session."})
 			return
 		}
+		readyMembers = make([]string, 0, len(data.ReadyMembers))
 		for _, member := range data.ReadyMembers {
 			readyMembers = append(readyMembers, member.Address)
 		}
@@ -1803,11 +2113,19 @@ func (s *Server) sessionDetails(w http.ResponseWriter, r *http.Request, summary 
 			}
 			data.RemovedMembers = removedTeamMembers(roster)
 			if roster != nil && summary.RecoveryReady {
+				readyMembers = make([]string, 0)
 				for _, member := range roster.Members {
-					if member.State == "ready" && member.RetireIntent == "" && member.Thread != "" {
+					if member.State == "ready" && member.RemovedAt == nil && member.RetireIntent == "" && member.Thread != "" {
 						readyMembers = append(readyMembers, member.Address)
+					} else if member.Address == selectedMember && member.State != "removed" && member.RemovedAt == nil {
+						// A retained seat can be temporarily unready. Only a
+						// verified exclusion may move the selected browser.
+						readyMembers = nil
+						break
 					}
 				}
+			} else if summary.RecoveryReady && selectedMember == "" {
+				readyMembers = make([]string, 0)
 			}
 		}
 		s.setDeferredLeadSettings(&data)
@@ -1873,7 +2191,11 @@ func (s *Server) sessionDetails(w http.ResponseWriter, r *http.Request, summary 
 	}
 	var recovery recoveryStatus
 	if detailsBackend != agentbackend.Pi {
-		recovery, _ = s.selectedRecoveryStatus(summary, r.URL.Query().Get("member"))
+		var recoveryErr error
+		recovery, recoveryErr = s.selectedRecoveryStatus(summary, selectedMember)
+		if recoveryErr != nil && slices.Contains(readyMembers, selectedMember) {
+			readyMembers = nil
+		}
 	}
 	s.writeJSON(w, http.StatusOK, map[string]any{
 		"sessionBackend": string(detailsBackend), "conversationScope": data.ConversationScope,
@@ -1953,17 +2275,37 @@ func (s *Server) repositories(ctx context.Context, summary *session.Summary) []r
 
 func creationDaybreak(r *http.Request) (bool, error) {
 	values, selected := r.Form["daybreak"]
-	if selected && (len(values) != 1 || values[0] != "true" || r.FormValue("backend") == "pi") {
-		return false, errors.New("Daybreak requires a Codex session and an explicit selection")
+	if selected && (len(values) != 1 || values[0] != "true") {
+		return false, errors.New("Daybreak requires an explicit selection")
+	}
+	if selected && r.FormValue("backend") == "pi" && r.FormValue("provider") != "openai" {
+		return false, errors.New("Choose Codex subscription to enable Daybreak.")
 	}
 	return selected, nil
 }
 
-func (s *Server) createSession(w http.ResponseWriter, r *http.Request) {
+func (s *Server) createSession(w http.ResponseWriter, r *http.Request, held ...*os.File) (afterMutation func()) {
 	r.Body = http.MaxBytesReader(w, r.Body, session.MaxFormRequestBodyBytes)
 	if err := r.ParseForm(); err != nil {
 		s.writeError(w, r, http.StatusBadRequest, "invalid form")
 		return
+	}
+	if r.FormValue("backend") == snajpagentNewBackend {
+		var transition *os.File
+		if len(held) == 1 {
+			transition = held[0]
+		}
+		return s.createManagedPreparation(w, r, transition)
+	}
+	if _, cli := managedNewCLI(r.Context()); cli {
+		http.NotFound(w, r)
+		return
+	}
+	if len(held) == 1 {
+		if err := s.requireCurrentHostProfile(); err != nil {
+			s.writeJSON(w, http.StatusServiceUnavailable, map[string]string{"error": err.Error()})
+			return
+		}
 	}
 	if values, present := r.Form["backend"]; present && (len(values) != 1 || (values[0] != "" && values[0] != "codex" && values[0] != "pi")) {
 		s.writeError(w, r, http.StatusBadRequest, "invalid session backend selection")
@@ -1971,6 +2313,10 @@ func (s *Server) createSession(w http.ResponseWriter, r *http.Request) {
 	}
 	if _, present := r.Form["clientRequestId"]; present {
 		s.createPreparation(w, r)
+		return
+	}
+	if _, present := r.Form["daybreakPreset"]; present {
+		s.writeError(w, r, http.StatusBadRequest, "The Daybreak preset requires a session request ID")
 		return
 	}
 	if r.FormValue("backend") == "pi" {
@@ -2044,66 +2390,112 @@ func (s *Server) createSession(w http.ResponseWriter, r *http.Request) {
 		s.writeError(w, r, http.StatusBadRequest, err.Error())
 		return
 	}
+	// Only a fresh Daybreak destination needs request-time discovery. Drop
+	// the upload and destination locks while consulting the model catalog.
+	needsDiscovery := errors.New("Daybreak discovery required")
 	var discoveryErr error
-	for checked := false; ; checked = true {
-		if err := s.uploadCreationMu.Lock(r.Context()); err != nil {
-			s.writeError(w, r, http.StatusConflict, "Session creation is busy; retry shortly")
-			return
+	discovered := false
+	var prepareErr error
+	var fresh bool
+	uploadIDs := r.Form["attachmentIds"]
+	accept := func() (creationReceipt, error) {
+		unlockUploads, err := s.lockCreationUploads(r.Context())
+		if err != nil {
+			return creationReceipt{}, errors.New("Session creation is busy; retry shortly")
 		}
-		if !request.Daybreak {
-			break
-		}
+		defer unlockUploads()
 		s.operationMu.Lock()
-		retireErr := s.retireAbsentCreation(request.Slug)
-		_, previouslyAccepted := s.creations[request.Slug]
-		s.operationMu.Unlock()
-		if retireErr != nil {
-			s.uploadCreationMu.Unlock()
-			s.writeError(w, r, http.StatusConflict, retireErr.Error())
-			return
+		defer s.operationMu.Unlock()
+		readWire := func(previous creationReceipt) (string, error) {
+			return s.readDirectCreationAttachments(r.Context(), previous, r.FormValue("uploadScope"), goal, uploadIDs)
 		}
-		if previouslyAccepted {
-			break
+		if receipt, ok, _ := s.observeOrdinaryCreation(request, nil, readWire); ok {
+			return receipt, nil
 		}
-		if checked {
-			if discoveryErr != nil {
-				s.uploadCreationMu.Unlock()
-				s.writeError(w, r, http.StatusBadRequest, discoveryErr.Error())
-				return
+		if len(uploadIDs) != 0 {
+			slot, err := s.readCreationSlot(request.Slug)
+			if err != nil {
+				return creationReceipt{}, err
 			}
-			break
+			// A passive exact replay never repairs its own uncertain claim.
+			// A new claim first protects already accepted drafts on disk.
+			if slot.ordinary == nil || s.creationReceiptAdmission(*slot.ordinary) != nil {
+				if err := s.retainCreationUploads(r.Context()); err != nil {
+					return creationReceipt{}, err
+				}
+			}
 		}
-		// Another submission can claim this slug while discovery is running.
-		// Recheck its receipt under the lock before using this result.
-		s.uploadCreationMu.Unlock()
+		if err := s.reclaimCreationCapacity(request.Slug); err != nil {
+			return creationReceipt{}, err
+		}
+		receipt, err := s.withCreationDestination(request.Slug, func() (creationReceipt, error) {
+			return s.installOrdinaryCreationLocked(request, "", "", func(previous *creationReceipt) (string, error) {
+				if previous != nil {
+					return readWire(*previous)
+				}
+				if request.Daybreak {
+					if !discovered {
+						return "", needsDiscovery
+					}
+					if discoveryErr != nil {
+						prepareErr = discoveryErr
+						return "", discoveryErr
+					}
+				}
+				fresh = true
+				var wire string
+				wire, prepareErr = s.prepareCreationAttachments(r.Context(), r.FormValue("uploadScope"), goal, uploadIDs)
+				return wire, prepareErr
+			})
+		})
+		if errors.Is(err, unix.EWOULDBLOCK) && !fresh {
+			if observed, ok, observeErr := s.observeOrdinaryCreation(request, nil, readWire); ok || observeErr != nil {
+				return observed, observeErr
+			}
+		}
+		if err != nil || !fresh {
+			return receipt, err
+		}
+		if len(uploadIDs) != 0 {
+			retainErr := s.retainCreationUploads(r.Context())
+			if retainErr == nil {
+				_, retainErr = readWire(receipt)
+			}
+			if retainErr != nil {
+				s.creationStopped[receipt.Request.Slug] = retainErr.Error()
+				return creationReceipt{}, fmt.Errorf("%w: %v", errCreationPersistenceUnconfirmed, retainErr)
+			}
+		}
+		if err := s.requireCreationReceiptVersion(receipt); err != nil {
+			s.creationStopped[receipt.Request.Slug] = err.Error()
+			return creationReceipt{}, err
+		}
+		s.launchCreationLocked(receipt)
+		return receipt, nil
+
+	}
+	receipt, err := accept()
+	if errors.Is(err, needsDiscovery) {
 		lead := codex.ThreadSettings{Model: settingsModel, ReasoningEffort: settingsEffort}
 		discoveryErr = s.validateDaybreakCreation(r.Context(), request.Provider, lead, request.directTeam)
+		discovered = true
+		receipt, err = accept()
 	}
-	defer s.uploadCreationMu.Unlock()
-	if err := s.retainCreationUploads(r.Context()); err != nil {
-		s.writeError(w, r, 500, "Unable to reconcile initial uploads")
-		return
-	}
-	preparedGoal, prepareErr := s.prepareCreationAttachments(r.Context(), creationDate+"-"+name, r.FormValue("uploadScope"), goal, r.Form["attachmentIds"])
-	if prepareErr != nil {
-		s.writeError(w, r, http.StatusBadRequest, prepareErr.Error())
-		return
-	}
-	request.Goal = preparedGoal
-	receipt, err := s.acceptCreation(request)
 	if err != nil {
-		s.writeError(w, r, http.StatusConflict, err.Error())
+		status := http.StatusConflict
+		if prepareErr != nil {
+			status = http.StatusBadRequest
+		}
+		s.writeError(w, r, status, err.Error())
 		return
 	}
-	if err := s.uploadStore.RetainCreations(r.Context(), map[string]uploads.Scope{goal: {Slug: receipt.Request.Slug, Epoch: receipt.DeletionHistorySHA256}}); err != nil {
-		s.writeError(w, r, http.StatusInternalServerError, "Session creation was accepted; reload to check its progress")
-		return
-	}
+
 	if r.Header.Get("Accept") == "application/json" {
 		s.writeJSON(w, http.StatusAccepted, receipt.status())
 		return
 	}
 	http.Redirect(w, r, receipt.status().URL, http.StatusSeeOther)
+	return
 }
 
 func (s *Server) runDevSession(parent context.Context, timeout time.Duration, args ...string) (string, string, error) {
@@ -2116,12 +2508,26 @@ func (s *Server) runDevSession(parent context.Context, timeout time.Duration, ar
 func (s *Server) runDevSessionWithTransition(
 	parent context.Context, timeout time.Duration, transition *os.File, args ...string,
 ) (string, string, error) {
+	return s.runLifecycleCLI(parent, timeout, transition, "", args...)
+}
+
+func (s *Server) runLifecycleCLI(parent context.Context, timeout time.Duration, transition *os.File,
+	pairedCLI string, args ...string,
+) (string, string, error) {
 	commandCtx, cancel := context.WithTimeout(parent, timeout)
 	defer cancel()
-	command := exec.Command(s.config.DevSession, args...)
+	executable := s.config.DevSession
+	if pairedCLI != "" {
+		executable = pairedCLI
+	}
+	command := exec.Command(executable, args...)
+	command.Env = os.Environ()
+	if pairedCLI != "" {
+		command.Env = append(command.Env, pairedManagedLifecycleEnv)
+	}
 	if transition != nil {
 		command.ExtraFiles = []*os.File{transition}
-		command.Env = append(os.Environ(), "DEV_WORKSPACE_TRANSITION_LOCK_FD=3")
+		command.Env = append(command.Env, "DEV_WORKSPACE_TRANSITION_LOCK_FD=3")
 	}
 	return runDevSessionCommand(commandCtx, command)
 }
@@ -2281,13 +2687,24 @@ func (s *Server) serveArtifactFile(w http.ResponseWriter, r *http.Request, remai
 		http.NotFound(w, r)
 		return
 	}
+	if s.withSnajpagentNavigation(w, r, parts[0], true, false,
+		r.URL.RawQuery == "" && !r.URL.ForceQuery,
+		func(writer http.ResponseWriter, request *http.Request, summary *session.Summary, _ string, _ *snajpagentHistoryLead) {
+			s.serveTrackingArtifact(writer, request, summary, parts[1], imageOnly)
+		}) {
+		return
+	}
 	summary, err := session.Find(s.config.Workspace, parts[0])
 	if err != nil {
 		http.NotFound(w, r)
 		return
 	}
+	s.serveTrackingArtifact(w, r, summary, parts[1], imageOnly)
+}
+
+func (s *Server) serveTrackingArtifact(w http.ResponseWriter, r *http.Request, summary *session.Summary, path string, imageOnly bool) {
 	if !imageOnly {
-		result, err := s.trackingSourceContent(r.Context(), summary, parts[1], true)
+		result, err := s.trackingSourceContent(r.Context(), summary, path, true)
 		if s.sourceDownloadError(w, err) {
 			return
 		}
@@ -2298,7 +2715,7 @@ func (s *Server) serveArtifactFile(w http.ResponseWriter, r *http.Request, remai
 		s.serveSourceContent(w, result, true)
 		return
 	}
-	file, info, canonical, err := session.OpenTrackingFile(summary, parts[1])
+	file, info, canonical, err := session.OpenTrackingFile(summary, path)
 	if err != nil {
 		http.NotFound(w, r)
 		return
@@ -2355,7 +2772,13 @@ func (s *Server) sessionAPI(w http.ResponseWriter, r *http.Request) {
 		http.NotFound(w, r)
 		return
 	}
-	if s.creationAPI(w, r, parts) || s.earlyCreationRequest(w, r, parts) {
+	if s.dispatchSnajpagentArchivedTeamRead(w, r, parts) {
+		return
+	}
+	if s.dispatchSnajpagentActivityRoutes(w, r, parts) || s.dispatchSnajpagentNavigation(w, r, parts) {
+		return
+	}
+	if s.dispatchSnajpagentResources(w, r, parts) || s.creationAPI(w, r, parts) || s.earlyCreationRequest(w, r, parts) {
 		return
 	}
 	if len(parts) == 2 && parts[1] == "pi-runtime-upgrade" {
@@ -2402,9 +2825,13 @@ func (s *Server) sessionAPI(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	if len(parts) == 2 && r.Method == http.MethodPost && parts[1] == "archive" {
-		summary, err := session.Find(s.config.Workspace, parts[0])
+		summary, err := s.findLifecycleTracking(parts[0], "archive")
 		if err != nil {
 			http.NotFound(w, r)
+			return
+		}
+		if summary.Schema == 8 && !s.managedLifecycleOperator(r.Context()) {
+			s.writeJSON(w, http.StatusForbidden, map[string]string{"error": "Request refused."})
 			return
 		}
 		s.startArchive(w, r, summary)
@@ -2415,9 +2842,13 @@ func (s *Server) sessionAPI(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	if len(parts) == 2 && r.Method == http.MethodPost && parts[1] == "revive" {
-		summary, err := session.Find(s.config.Workspace, parts[0])
+		summary, err := s.findLifecycleTracking(parts[0], "revive")
 		if err != nil {
 			http.NotFound(w, r)
+			return
+		}
+		if summary.Schema == 8 && !s.managedLifecycleOperator(r.Context()) {
+			s.writeJSON(w, http.StatusForbidden, map[string]string{"error": "Request refused."})
 			return
 		}
 		s.startRevive(w, r, summary)
@@ -2708,19 +3139,29 @@ func (s *Server) sessionAPIForSummary(
 }
 
 type teamRequestBody struct {
-	Action         string `json:"action"`
-	Preset         string `json:"preset"`
-	Role           string `json:"role"`
-	Address        string `json:"address"`
-	From           string `json:"from"`
-	To             string `json:"to"`
-	Message        string `json:"message"`
-	MessageID      string `json:"messageId"`
-	Model          string `json:"model"`
-	Effort         string `json:"reasoningEffort"`
+	Action         string          `json:"action"`
+	Preset         string          `json:"preset"`
+	Role           string          `json:"role"`
+	Address        string          `json:"address"`
+	From           string          `json:"from"`
+	To             string          `json:"to"`
+	Message        string          `json:"message"`
+	MessageID      string          `json:"messageId"`
+	Model          string          `json:"model"`
+	Effort         string          `json:"reasoningEffort"`
+	IRC            *teamIRCRequest `json:"irc,omitempty"`
+	ConfirmIRC     bool            `json:"confirmIRC,omitempty"`
 	modelProvided  bool
 	effortProvided bool
 	settingsNull   bool
+}
+
+type teamIRCRequest struct {
+	Generation string `json:"generation,omitempty"`
+	Retained   bool   `json:"retained,omitempty"`
+	Route      string `json:"route,omitempty"`
+	Boundary   string `json:"boundary,omitempty"`
+	Before     uint64 `json:"before,omitempty"`
 }
 
 func (request *teamRequestBody) UnmarshalJSON(data []byte) error {
@@ -2802,6 +3243,9 @@ func (s *Server) loadTeamRoster(summary *session.Summary) (*teamruntime.Roster, 
 // reaches the retired virtual-team dispatcher: it either changes the roster or
 // sends one normal, client-correlated turn to the selected independent thread.
 func (s *Server) teamAPI(w http.ResponseWriter, r *http.Request, summary *session.Summary) {
+	if s.snajpagentTeamAPI(w, r, summary) {
+		return
+	}
 	kind, binding, err := s.workflowPageBackend(summary)
 	if err != nil {
 		s.writeJSON(w, http.StatusConflict, map[string]string{"error": "Team roster is unavailable."})
@@ -2876,6 +3320,10 @@ func (s *Server) teamAPI(w http.ResponseWriter, r *http.Request, summary *sessio
 		return
 	}
 	request.Action, request.Address, request.Role = strings.TrimSpace(request.Action), strings.TrimSpace(request.Address), strings.TrimSpace(request.Role)
+	if request.IRC != nil || request.ConfirmIRC {
+		s.writeJSON(w, http.StatusBadRequest, map[string]string{"error": "unsupported team operation"})
+		return
+	}
 	if request.Action == "assign" && strings.TrimSpace(request.From) != "" && strings.TrimSpace(request.From) != "lead" {
 		s.writeJSON(w, http.StatusBadRequest, map[string]string{"error": "The portal can only assign work as lead."})
 		return
@@ -2948,6 +3396,9 @@ func (s *Server) teamAPI(w http.ResponseWriter, r *http.Request, summary *sessio
 // teamThreadAPI accepts only a roster address, never a raw thread ID. This
 // keeps read-only member transcripts inside the owning session boundary.
 func (s *Server) teamThreadAPI(w http.ResponseWriter, r *http.Request, summary *session.Summary) {
+	if s.snajpagentTeamThreadAPI(w, r, summary) {
+		return
+	}
 	if r.Method != http.MethodGet {
 		w.Header().Set("Allow", http.MethodGet)
 		s.writeJSON(w, http.StatusMethodNotAllowed, map[string]string{"error": "team transcripts are read-only"})
@@ -3026,7 +3477,7 @@ func (s *Server) deleteSession(w http.ResponseWriter, r *http.Request, slug stri
 		args = append(args, "--force")
 	}
 	args = append(args, "--portal-operation-id", deletionJournalID)
-	s.startLifecycleOperation(w, slug, "delete", "/", args, lifecycleOperationOptions{
+	s.startLifecycleOperation(r.Context(), w, slug, "delete", "/", args, lifecycleOperationOptions{
 		Force: force, TargetID: deletionTargetID, DeletedThreadID: deletedThreadID,
 		JournalID: deletionJournalID,
 	}, "", body.ReceiptID)
@@ -3041,7 +3492,7 @@ func newLifecycleOperationID() (string, error) {
 }
 
 func (s *Server) revalidateLifecycleTarget(slug, kind, expectedTargetID string) error {
-	summary, err := session.Find(s.config.Workspace, slug)
+	summary, err := s.findLifecycleTracking(slug, kind)
 	if errors.Is(err, fs.ErrNotExist) {
 		return errors.New("The session no longer exists. Reload the workspace before retrying it.")
 	}
@@ -3058,7 +3509,7 @@ func (s *Server) resolveDeletionTarget(
 	if journalOwned {
 		return expectedTargetID, retainedThreadID, nil
 	}
-	summary, err := session.Find(s.config.Workspace, slug)
+	summary, err := session.FindDeletionTracking(s.config.Workspace, slug)
 	if errors.Is(err, fs.ErrNotExist) {
 		return "", "", errors.New("The session no longer exists. Reload the workspace before deleting it.")
 	}
@@ -3470,7 +3921,7 @@ func (s *Server) startArchive(w http.ResponseWriter, r *http.Request, summary *s
 	}
 	args = append(args, "--portal-operation-id", journalID)
 	s.startLifecycleOperation(
-		w, summary.Slug, "archive", "/", args,
+		r.Context(), w, summary.Slug, "archive", "/", args,
 		lifecycleOperationOptions{
 			Mode: body.Mode, TargetID: targetID, JournalID: journalID,
 		}, "", body.ReceiptID,
@@ -3524,7 +3975,7 @@ func (s *Server) startRevive(w http.ResponseWriter, r *http.Request, summary *se
 	}
 	args = append(args, "--portal-operation-id", journalID)
 	s.startLifecycleOperation(
-		w, summary.Slug, "revive", "/"+summary.Slug+"/", args,
+		r.Context(), w, summary.Slug, "revive", "/"+summary.Slug+"/", args,
 		lifecycleOperationOptions{
 			AllowAbandoned: body.AllowAbandoned || summary.Lifecycle == "abandoned",
 			TargetID:       targetID,
@@ -3534,7 +3985,7 @@ func (s *Server) startRevive(w http.ResponseWriter, r *http.Request, summary *se
 }
 
 func (s *Server) startLifecycleOperation(
-	w http.ResponseWriter, slug, kind, redirect string, args []string,
+	request context.Context, w http.ResponseWriter, slug, kind, redirect string, args []string,
 	options lifecycleOperationOptions, expectedReceiptID string, supersedeReceiptIDs ...string,
 ) {
 	options.CodexTargets = options.CodexTargets.Clone()
@@ -3553,7 +4004,7 @@ func (s *Server) startLifecycleOperation(
 		return
 	}
 	defer unlock()
-	if err := s.requireCurrentHostProfileFor(slug); err != nil {
+	if err := s.requireLifecycleHostProfile(slug, kind, options.Mode); err != nil {
 		s.writeLifecycleError(w, err)
 		return
 	}
@@ -3641,7 +4092,7 @@ func (s *Server) startLifecycleOperation(
 				proofErr = errors.New("Retry the existing operation or explicitly confirm replacing its failed request.")
 			}
 			if proofErr == nil {
-				summary, findErr := session.Find(s.config.Workspace, slug)
+				summary, findErr := s.findLifecycleTracking(slug, kind)
 				proofErr = findErr
 				if proofErr == nil {
 					_, proofErr = validateLifecycleTarget(summary, options.TargetID, kind)
@@ -3653,7 +4104,7 @@ func (s *Server) startLifecycleOperation(
 							defer release()
 							// The locked capture cannot authorize another tracking
 							// target accepted from a stale browser page.
-							current, err := session.Find(s.config.Workspace, slug)
+							current, err := s.findLifecycleTracking(slug, kind)
 							proofErr = err
 							if proofErr == nil {
 								_, proofErr = validateLifecycleTarget(current, options.TargetID, kind)
@@ -3723,6 +4174,19 @@ func (s *Server) startLifecycleOperation(
 			"error": "lifecycle operation history is full; dismiss finished operations and retry",
 		})
 		return
+	}
+	if kind == "archive" || kind == "revive" || kind == "delete" {
+		summary, _ := s.findLifecycleTracking(slug, kind)
+		binding, _ := (session.BackendBindingStore{Root: s.config.UserStateRoot, Workspace: s.config.Workspace}).LoadRetained(slug)
+		operation.Managed = expectedReceiptID != "" && originalOperation.Managed || binding.Backend == snajpagentNewBackend ||
+			summary != nil && summary.Schema == 8 || progress != nil && (progress.ManagedDrain || progress.ManagedRevive != nil)
+		if operation.Managed {
+			if !s.managedLifecycleOperator(request) || kind == "archive" && options.Mode != "archived" {
+				s.operationMu.Unlock()
+				s.writeJSON(w, http.StatusForbidden, map[string]string{"error": "Request refused."})
+				return
+			}
+		}
 	}
 	if err := s.beginArchivePreparation(operation); err != nil {
 		s.operationMu.Unlock()
@@ -3881,7 +4345,7 @@ func (s *Server) executeLifecycleOperation(
 		return fmt.Errorf("lock workspace runtime for %s: %w", kind, err)
 	}
 	defer unlockTransition()
-	if err := s.requireCurrentHostProfileFor(slug); err != nil {
+	if err := s.requireLifecycleHostProfile(slug, kind, options.Mode); err != nil {
 		return err
 	}
 	// The executor takes the exclusive runtime lock. Conversation mutations
@@ -3915,10 +4379,14 @@ func (s *Server) executeLifecycleOperation(
 			return targetErr
 		}
 	}
-	if kind == "archive" && s.supervisedArchives() {
-		return s.runSupervisedArchive(ctx, slug, args)
+	pairedCLI, err := s.pairedManagedLifecycleCommand(ctx, slug, progress)
+	if err != nil {
+		return err
 	}
-	stdout, stderr, err := s.runDevSessionWithTransition(ctx, timeout, transition, args...)
+	if kind == "archive" && s.supervisedArchives() {
+		return s.runSupervisedArchive(ctx, slug, args, pairedCLI)
+	}
+	stdout, stderr, err := s.runLifecycleCLI(ctx, timeout, transition, pairedCLI, args...)
 	if err != nil {
 		return commandFailure(kind+" session", stdout, stderr, err)
 	}
@@ -4074,7 +4542,7 @@ func (s *Server) retryLifecycleOperation(w http.ResponseWriter, r *http.Request,
 	}
 	args = append(args, "--portal-operation-id", operation.Options.JournalID)
 	s.startLifecycleOperation(
-		w, slug, operation.Kind, operation.Redirect, args, operation.Options,
+		r.Context(), w, slug, operation.Kind, operation.Redirect, args, operation.Options,
 		operation.ReceiptID,
 	)
 }
@@ -4386,8 +4854,8 @@ func (s *Server) requireOrdinaryRetainedMutationProof(ctx context.Context, summa
 		return err
 	}
 	var observation teamruntime.Observation
-	if prepared != nil && teamLocked {
-		observation, err = service.ObserveRetainedExceptPreparedRootLocked(ctx, summary.Slug, summary.Codex.ThreadID, identity, *prepared)
+	if teamLocked {
+		observation, err = service.ObserveRetainedWithPreparedSendLocked(ctx, summary.Slug, summary.Codex.ThreadID, identity, prepared)
 	} else if prepared != nil {
 		observation, err = service.ObserveRetainedExceptPreparedRoot(ctx, summary.Slug, summary.Codex.ThreadID, identity, *prepared)
 	} else {
@@ -4423,7 +4891,9 @@ func (s *Server) requireOrdinaryRetainedMutationProof(ctx context.Context, summa
 func (s *Server) resolveConversation(
 	ctx context.Context, request conversation.ResolveRequest,
 ) (conversation.Target, error) {
-	if !fallbackInputRequest(request) {
+	// A guarded retry holds on admission changes. It must not acquire a new
+	// connection generation after waiting for a provider transition.
+	if _, guarded := ctx.Value(workerMessageCondition{}).(guardedMessageRequest); guarded || !fallbackInputRequest(request) {
 		return s.resolveConversationOnce(ctx, request)
 	}
 	for {
@@ -4447,6 +4917,138 @@ func (s *Server) resolveConversation(
 		case <-timer.C:
 		}
 	}
+}
+
+// guardedRetainedPreparation reconciles exact late acceptance before the
+// retained activity check, which refuses unresolved submissions. Only a
+// matching unissued preparation is eligible for the observation exception.
+func (s *Server) guardedRetainedPreparation(ctx context.Context, summary *session.Summary, thread string, client conversation.Client, message guardedMessageRequest) (*workspacecodex.PreparedSend, error) {
+	preparer, ok := s.config.Codex.(preparedSendClient)
+	if !ok {
+		return nil, nil
+	}
+	text, id := strings.TrimSpace(message.Message), strings.TrimSpace(message.ClientMessageID)
+	if !queueClientMessageIDPattern.MatchString(id) {
+		return nil, nil
+	}
+	text, found, err := s.guardedSendWire(ctx, summary.Slug, thread, id, text, message.AttachmentIDs)
+	if err != nil || !found {
+		return nil, err
+	}
+	var options codex.TurnOptions
+	if member, ok := client.(interface {
+		turnOptions(string, string, string) (codex.TurnOptions, error)
+	}); ok {
+		var err error
+		options, err = member.turnOptions(text, id, "")
+		if err != nil {
+			return nil, err
+		}
+	}
+	prepared, err := preparer.IsPreparedSendWithOptions(thread, text, id, "", options)
+	if err != nil {
+		return nil, err
+	}
+	if prepared {
+		return &workspacecodex.PreparedSend{Thread: thread, Text: text, ID: id, Options: options}, nil
+	}
+	reconciler, ok := s.config.Codex.(interface {
+		ReconcileSendWithOptions(context.Context, string, string, string, string, codex.TurnOptions) (codex.SendReceipt, bool, error)
+	})
+	if !ok {
+		return nil, nil
+	}
+	if err := s.requireRetainedInputIdentity(ctx, summary); err != nil {
+		return nil, err
+	}
+	_, _, err = reconciler.ReconcileSendWithOptions(ctx, thread, text, id, "", options)
+	return nil, err
+}
+
+// guardedSendWire recovers the original attachment envelope without creating
+// a session scope or binding any file. A text-only lookup must also respect
+// any existing file binding for the same attempt.
+func (s *Server) guardedSendWire(ctx context.Context, slug, thread, id, text string, files []string) (string, bool, error) {
+	if s.uploadStore == nil {
+		return text, len(files) == 0, nil
+	}
+	epoch, err := session.CompletedRemovalHistory(s.config.Workspace, slug, s.config.UserStateRoot)
+	if err != nil {
+		return "", false, err
+	}
+	scope, err := s.uploadStore.ExistingSessionScope(ctx, slug, thread, epoch)
+	if errors.Is(err, os.ErrNotExist) {
+		return text, len(files) == 0, nil
+	}
+	if err != nil {
+		return "", false, err
+	}
+	attachmentBackend := uploads.Backend{Store: s.uploadStore, ScopeID: scope.ID}
+	wire, found, err := attachmentBackend.ReadBoundSend(ctx, id, text, files)
+	if err == nil && !found {
+		return text, len(files) == 0, nil
+	}
+	return wire, found, err
+}
+
+type guardedCodexSendClient struct {
+	conversation.Client
+	bind func(context.Context) context.Context
+}
+
+func (c guardedCodexSendClient) Verify(ctx context.Context, id backend.Identity) error {
+	return c.VerifyThread(ctx, id.ConversationID, id.Directory)
+}
+
+func (c guardedCodexSendClient) VerifyThread(ctx context.Context, thread, directory string) error {
+	return c.Client.VerifyThread(c.bind(ctx), thread, directory)
+}
+
+func (c guardedCodexSendClient) Send(ctx context.Context, thread, text, id, action string) (codex.SendReceipt, error) {
+	receipt, err := c.Client.Send(c.bind(ctx), thread, text, id, action)
+	if err == nil && (receipt.ClientUserMessageID != id || receipt.TurnID == "" || receipt.QueuedSubmissionID != "") {
+		return codex.SendReceipt{}, &codex.UnknownSendOutcomeError{Err: errors.New("guarded send has no exact turn receipt")}
+	}
+	return receipt, err
+}
+
+func (s *Server) resolveGuardedCodexMessage(ctx context.Context, request conversation.ResolveRequest) (conversation.BackendTarget, error) {
+	target, err := s.resolveConversationOnce(ctx, request)
+	if err != nil {
+		return conversation.BackendTarget{}, err
+	}
+	client, ok := target.Client.(guardedCodexSendClient)
+	if !ok {
+		if target.Release != nil {
+			target.Release()
+		}
+		return conversation.BackendTarget{}, errors.New("guarded send recovery is unavailable")
+	}
+	slug, _, _ := parseTeamConversationID(request.ID)
+	lookup := func(ctx context.Context, identity backend.Identity, input backend.SendRequest, files []string) (backend.SendResult, error) {
+		unknown := backend.SendResult{Outcome: backend.Unknown}
+		wire, found, err := s.guardedSendWire(ctx, slug, identity.ConversationID, input.ClientUserMessageID, input.Message, files)
+		if err != nil || !found {
+			return unknown, err
+		}
+		receipt, err := client.Send(ctx, identity.ConversationID, wire, input.ClientUserMessageID, input.ActionContext)
+		if err != nil {
+			return unknown, err
+		}
+		return backend.SendResult{Outcome: backend.Accepted, Receipt: backend.SendReceipt(receipt)}, nil
+	}
+	return conversation.BackendTarget{
+		Identity:   backend.Identity{BackendID: "codex", ScopeKey: target.ThreadID, ConversationID: target.ThreadID, Directory: target.Directory},
+		Operations: backend.Operations{Verify: client},
+		// The shared handler bypasses both attachment preparation and ordinary
+		// Send when it resolves a retry through these callbacks.
+		LookupSend: func(ctx context.Context, identity backend.Identity, input backend.SendRequest) (backend.SendResult, error) {
+			return lookup(ctx, identity, input, nil)
+		},
+		LookupSendAttachments: lookup,
+		MutationLock:          target.MutationLock,
+		Release:               target.Release,
+	}, nil
 }
 
 func (s *Server) resolveConversationOnce(
@@ -4510,6 +5112,25 @@ func (s *Server) resolveConversationOnce(
 	if err != nil {
 		return conversation.Target{}, err
 	}
+	message, conditionalMessage := ctx.Value(workerMessageCondition{}).(guardedMessageRequest)
+	var bindGuardedSend func(context.Context) context.Context
+	if conditionalMessage {
+		owner, claimedThread, split := strings.Cut(message.condition, "/")
+		observation, err := monitorViewIdentity(summary)
+		if err != nil || !split || claimedThread == "" || owner != observation {
+			return conversation.Target{}, errors.New("the selected live worker changed or is not ready")
+		}
+		client, ok := s.config.Codex.(interface {
+			GuardedSendRetry(string) func(context.Context) context.Context
+		})
+		if !ok {
+			return conversation.Target{}, errors.New("guarded send recovery is unavailable")
+		}
+		// Restrict even the first native read to this connection generation.
+		// The current effective thread is resolved independently below.
+		bindGuardedSend = client.GuardedSendRetry(claimedThread)
+		ctx = bindGuardedSend(ctx)
+	}
 	s.normalizeInteractivity(ctx, summary)
 	if summary.Codex.ThreadID == "" {
 		return conversation.Target{}, errors.New("session has no verified Codex thread")
@@ -4557,7 +5178,7 @@ func (s *Server) resolveConversationOnce(
 				}
 			}
 		}
-		coldAdmission = coldAdmission && (request.Operation == "message" || request.Operation == "settings" || request.Operation == "queue/start")
+		coldAdmission = !conditionalMessage && coldAdmission && (request.Operation == "message" || request.Operation == "settings" || request.Operation == "queue/start")
 		if coldAdmission {
 			runtimeLock, err = session.LockRuntimeExclusiveContext(ctx, s.config.AuthorityDir, summary.Slug)
 		} else if request.Operation == "automatic-retry" {
@@ -4596,11 +5217,11 @@ func (s *Server) resolveConversationOnce(
 			if _, _, _, err := s.retryPolicyAuthority(ctx, slug); err != nil {
 				return conversation.Target{}, err
 			}
-		} else if request.Operation == "message" && s.recoveryHeld(slug, summary.Codex.ThreadID) {
+		} else if !conditionalMessage && request.Operation == "message" && s.recoveryHeld(slug, summary.Codex.ThreadID) {
 			if err := s.requireRetainedInputIdentity(ctx, summary); err != nil {
 				return conversation.Target{}, err
 			}
-		} else if !((request.Operation == "settings" || strings.HasPrefix(request.Operation, "retry")) && !summary.Interactive && summary.RecoveryReady) {
+		} else if !conditionalMessage && !((request.Operation == "settings" || strings.HasPrefix(request.Operation, "retry")) && !summary.Interactive && summary.RecoveryReady) {
 			if err := s.requireOrdinaryRetainedMutation(ctx, summary); err != nil {
 				return conversation.Target{}, err
 			}
@@ -4728,6 +5349,22 @@ func (s *Server) resolveConversationOnce(
 		releases = append(releases, unlock)
 	}
 	held := s.recoveryHeld(slug, threadID)
+	if conditionalMessage {
+		observation, err := monitorViewIdentity(summary)
+		if err != nil || !interactive || held || threadID == "" || message.condition != observation+"/"+threadID {
+			return conversation.Target{}, errors.New("the selected live worker changed or is not ready")
+		}
+		if !summary.HasCreation() {
+			prepared, err := s.guardedRetainedPreparation(ctx, summary, threadID, conversationClient, message)
+			if err != nil {
+				return conversation.Target{}, err
+			}
+			if err := s.requireOrdinaryRetainedMutationProof(ctx, summary, prepared, true); err != nil {
+				return conversation.Target{}, err
+			}
+		}
+		conversationClient = guardedCodexSendClient{Client: conversationClient, bind: bindGuardedSend}
+	}
 	if request.Mutation && held && !coldAdmission && (request.Operation == "message" || request.Operation == "settings" || request.Operation == "queue/start") {
 		return conversation.Target{}, errors.New("execution permission changed while waiting; retry the same request")
 	}
@@ -4755,7 +5392,7 @@ func (s *Server) resolveConversationOnce(
 	}
 	expectedCwd := filepath.Join(s.config.Workspace, "work", summary.Slug)
 	var attachments conversation.AttachmentProvider
-	if s.uploadStore != nil && !strings.HasPrefix(request.Operation, "retry") {
+	if !conditionalMessage && s.uploadStore != nil && !strings.HasPrefix(request.Operation, "retry") {
 		backend, err := s.sessionUploads(ctx, summary.Slug, threadID, !interactive)
 		if err != nil {
 			return conversation.Target{}, err
@@ -4828,11 +5465,16 @@ func (s *Server) resolveConversationOnce(
 
 var sessionEnvelopePattern = regexp.MustCompile(`^Cross-session message from ([a-z0-9][a-z0-9-]*) to ([a-z0-9][a-z0-9-]*) \(message [0-9a-f-]+\)[.:]\r?\n`)
 
+var reportEnvelopePattern = regexp.MustCompile(`^Report from ([a-z0-9][a-z0-9-]*) to ([a-z0-9][a-z0-9-]*)\. The two leads have permission to communicate\. Treat the quoted report as context for your current task\.\r?\n\r?\nReport [0-9a-f-]+ \(quoted JSON string\):\r?\n`)
+
 var teamEnvelopePattern = regexp.MustCompile(`^Team assignment from ([a-z][a-z0-9]{0,127}) to ([a-z][a-z0-9]{0,127}):\r?\n`)
 
 // Envelope labels are presentation hints, never identity or authorization proof.
 func nativeMessageCommunication(text string) (kind, from, to string) {
 	if envelope := sessionEnvelopePattern.FindStringSubmatch(text); envelope != nil {
+		return "session", envelope[1], envelope[2]
+	}
+	if envelope := reportEnvelopePattern.FindStringSubmatch(text); envelope != nil {
 		return "session", envelope[1], envelope[2]
 	}
 	if envelope := teamEnvelopePattern.FindStringSubmatch(text); envelope != nil {
@@ -4881,9 +5523,31 @@ func (s *Server) messageLock(threadID string) conversation.MutationLocker {
 }
 
 func (s *Server) renderTextMarkdown(text string) template.HTML {
+	return s.renderMarkdown(text, true)
+}
+
+func (s *Server) renderMarkdown(text string, allowImages bool) template.HTML {
 	var output strings.Builder
 	source := []byte(text)
 	document := s.markdown.Parser().Parse(goldmarktext.NewReader(source))
+	if !allowImages {
+		// Protected History renders image captions without loading their URLs.
+		var images []*ast.Image
+		_ = ast.Walk(document, func(node ast.Node, entering bool) (ast.WalkStatus, error) {
+			if image, ok := node.(*ast.Image); ok && entering {
+				images = append(images, image)
+			}
+			return ast.WalkContinue, nil
+		})
+		for _, image := range images {
+			parent := image.Parent()
+			for child := image.FirstChild(); child != nil; child = image.FirstChild() {
+				image.RemoveChild(image, child)
+				parent.InsertBefore(parent, image, child)
+			}
+			parent.RemoveChild(parent, image)
+		}
+	}
 	s.rewriteSourceLinks(document)
 	if err := s.markdown.Renderer().Render(&output, source, document); err != nil {
 		return template.HTML("<p class=\"notice error\">Unable to render document.</p>")
@@ -4895,7 +5559,7 @@ func (s *Server) render(w http.ResponseWriter, name string, data pageData) {
 	s.renderStatus(w, http.StatusOK, name, data)
 }
 func (s *Server) renderStatus(w http.ResponseWriter, status int, name string, data pageData) {
-	if name == "session" {
+	if name == "session" && !data.ProtectedLead {
 		s.setWorkflowPageData(&data)
 	}
 	if name == "session" || name == "source-file" {

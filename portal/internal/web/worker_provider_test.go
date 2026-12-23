@@ -27,6 +27,11 @@ type workerProviderTestCodex struct {
 	actual codex.ThreadSettings
 }
 
+type workerProviderResponse struct{ *httptest.ResponseRecorder }
+
+func (workerProviderResponse) SetWriteDeadline(time.Time) error { return nil }
+func (workerProviderResponse) SetReadDeadline(time.Time) error  { return nil }
+
 func (c *workerProviderTestCodex) ReadThreadSettings(context.Context, string) (codex.ThreadSettings, error) {
 	return c.actual, nil
 }
@@ -38,11 +43,6 @@ func workerProviderFixture(t *testing.T) (*Server, *workerProviderTestCodex, cod
 	providerTestCatalog(t, s, "http://127.0.0.1:1")
 	c := &workerProviderTestCodex{browserContractCodex: &browserContractCodex{}, actual: codex.ThreadSettings{Model: "model-1", ReasoningEffort: "high"}}
 	s.config.Codex = c
-	var err error
-	s.conversation, err = conversation.NewHandler(conversation.Options{BasePath: "/codex", AllowedOrigins: s.trustedOrigins, Shutdown: s.stopping, Resolver: conversation.ResolverFunc(s.resolveConversation)})
-	if err != nil {
-		t.Fatal(err)
-	}
 	p := codexWorkerProvider{server: s, slug: "example", address: "lead", identity: "example"}
 	return s, c, p, backend.Identity{ConversationID: "example"}
 }
@@ -206,13 +206,19 @@ func TestWorkerProviderDispatchDoesNotTakeConversationRuntimeLock(t *testing.T) 
 }
 
 func TestWorkerProviderHTTPHidesNativeIdentityAndRequiresTrustedOrigin(t *testing.T) {
-	s, native, _, _ := workerProviderFixture(t)
+	s, native, provider, id := workerProviderFixture(t)
 	native.actual.Daybreak = "on"
-	for _, path := range []string{"/codex/conversations/example/worker-provider", "/api/sessions/example/worker-provider"} {
-		response := httptest.NewRecorder()
+	const alias = "/api/sessions/example/worker-provider"
+	const canonical = "/codex/conversations/example/worker-provider"
+	var selection backend.WorkerProviderState
+	for _, path := range []string{canonical, alias} {
+		response := workerProviderResponse{httptest.NewRecorder()}
 		s.Handler().ServeHTTP(response, httptest.NewRequest(http.MethodGet, path, nil))
-		var selection backend.WorkerProviderState
-		if response.Code != http.StatusOK || json.Unmarshal(response.Body.Bytes(), &selection) != nil || selection.ProviderID != "pool" || selection.Daybreak != "on" {
+		if response.Code != http.StatusOK || json.Unmarshal(response.Body.Bytes(), &selection) != nil ||
+			selection.ProviderID != "pool" || selection.Daybreak != "on" ||
+			!reflect.DeepEqual(selection.Choices, []backend.ProviderChoice{
+				{ID: "openai", Label: "Subscription"}, {ID: "pool", Label: "Pool"},
+			}) {
 			t.Fatal(response.Code, response.Body.String())
 		}
 		for _, private := range []string{s.config.Workspace, "thread-1", "baseURL", "tokenFile", "app-server.sock"} {
@@ -221,12 +227,80 @@ func TestWorkerProviderHTTPHidesNativeIdentityAndRequiresTrustedOrigin(t *testin
 			}
 		}
 	}
-	response := httptest.NewRecorder()
-	request := httptest.NewRequest(http.MethodPost, "/codex/conversations/example/worker-provider", strings.NewReader(`{}`))
+	response := workerProviderResponse{httptest.NewRecorder()}
+	request := httptest.NewRequest(http.MethodPost, canonical, strings.NewReader(`{}`))
 	request.Header.Set("Origin", "https://foreign.example.test")
 	s.Handler().ServeHTTP(response, request)
 	if response.Code != http.StatusForbidden {
 		t.Fatal("foreign provider change admitted", response.Code)
+	}
+	scoped := httptest.NewRequest(http.MethodGet, canonical, nil)
+	scoped.Header.Set("X-Workspace-Conversation-Scope", strings.Repeat("a", 64))
+	response = workerProviderResponse{httptest.NewRecorder()}
+	s.Handler().ServeHTTP(response, scoped)
+	if response.Code != http.StatusNotFound {
+		t.Fatal("unproved native scope reached the ordinary provider", response.Code)
+	}
+
+	const operationID = "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa"
+	snapshot, err := provider.snapshot(t.Context(), id)
+	if err != nil {
+		t.Fatal(err)
+	}
+	state := snapshot.state
+	state.Receipts = map[string]codexproviders.RequestReceipt{operationID: {
+		Target: "openai", CatalogDigest: snapshot.catalog.Digest, Session: "example", Worker: &snapshot.key,
+		SourceModel: selection.Model, SourceReasoningEffort: selection.ReasoningEffort,
+	}}
+	state.Operation = &codexproviders.Operation{ID: operationID, Target: "openai", CatalogDigest: snapshot.catalog.Digest, Phase: "waiting"}
+	statePath, err := codexproviders.StatePath(s.config.UserStateRoot, s.config.WorkspaceName)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, directory := range []string{filepath.Dir(statePath), filepath.Join(s.config.HostProfile, "bin")} {
+		if err := os.MkdirAll(directory, 0700); err != nil {
+			t.Fatal(err)
+		}
+	}
+	stateJSON, err := json.Marshal(state)
+	if err != nil {
+		t.Fatal(err)
+	}
+	// The production handler must reach the host exactly once for the selected
+	// worker. A local fixture writes the host's waiting receipt.
+	script := "#!/bin/sh\nset -eu\n" +
+		"if [ \"$2\" = models ] && [ \"$4\" = openai ]; then\n" +
+		"  printf '%s\\n' '[{\"model\":\"model-1\",\"supportedReasoningEfforts\":[{\"reasoningEffort\":\"high\"}]}]'\n  exit 0\nfi\n" +
+		"[ \"$2\" = request ] && [ \"$4\" = openai ] && [ \"$5\" = " + operationID + " ] && [ \"$7\" = example ] && [ \"$9\" = lead ] || exit 2\n" +
+		"[ ! -e '" + statePath + "' ]\numask 077\ncat > '" + statePath + "' <<'FIXTURE'\n" + string(stateJSON) + "\nFIXTURE\n"
+	if err := os.WriteFile(filepath.Join(s.config.HostProfile, "bin", "workspace-host"), []byte(script), 0700); err != nil {
+		t.Fatal(err)
+	}
+	read := httptest.NewRecorder()
+	s.Handler().ServeHTTP(read, httptest.NewRequest(http.MethodGet, alias+"/models?providerId=openai", nil))
+	var models []backend.Model
+	if read.Code != http.StatusOK || json.Unmarshal(read.Body.Bytes(), &models) != nil ||
+		len(models) != 1 || models[0].Model != selection.Model {
+		t.Fatalf("provider model read: %d %s", read.Code, read.Body.String())
+	}
+	body := `{"operationId":"` + operationID + `","expectedRevision":"` + selection.Revision + `","providerId":"openai"}`
+	for _, call := range []struct {
+		method, path, body string
+		status             int
+	}{
+		{http.MethodPost, alias, body, http.StatusAccepted},
+		{http.MethodGet, canonical + "/operation?operationId=" + operationID, "", http.StatusOK},
+		{http.MethodPost, canonical, body, http.StatusAccepted},
+	} {
+		response := httptest.NewRecorder()
+		request := httptest.NewRequest(call.method, call.path, strings.NewReader(call.body))
+		request.Header.Set("Origin", s.config.BaseURL)
+		s.Handler().ServeHTTP(response, request)
+		var operation backend.WorkerProviderOperation
+		if response.Code != call.status || json.Unmarshal(response.Body.Bytes(), &operation) != nil ||
+			operation.OperationID != operationID || operation.State != "waiting" || operation.Applied != nil {
+			t.Fatalf("%s %s: %d %s", call.method, call.path, response.Code, response.Body.String())
+		}
 	}
 }
 
@@ -418,5 +492,189 @@ func TestWorkerSettingsConditionFollowsOriginalRoster(t *testing.T) {
 	check("example", observation+"/thread-1", http.StatusNotFound)
 	if !reflect.DeepEqual(client.writes, []string{"thread-1", "replacement-worker"}) {
 		t.Fatal(client.writes)
+	}
+}
+
+type conditionalMessageTestClient struct {
+	*browserContractCodex
+	lookups, sends [][4]string
+	binds          int
+	generation     int
+	queuedReceipt  bool
+}
+
+type conditionalMessageTestGeneration struct{}
+
+func (c *conditionalMessageTestClient) GuardedSendRetry(thread string) func(context.Context) context.Context {
+	c.binds++
+	generation := c.binds
+	return func(ctx context.Context) context.Context {
+		return context.WithValue(ctx, conditionalMessageTestGeneration{}, generation)
+	}
+}
+
+func (c *conditionalMessageTestClient) VerifyThread(ctx context.Context, thread, _ string) error {
+	generation, ok := ctx.Value(conditionalMessageTestGeneration{}).(int)
+	if thread != "root-child" || !ok || generation != c.binds {
+		return errors.New("unexpected effective thread or connection generation")
+	}
+	c.generation = generation
+	return nil
+}
+
+func (c *conditionalMessageTestClient) SendAttempted(_ context.Context, thread, message, id, action string) (bool, error) {
+	c.lookups = append(c.lookups, [4]string{thread, message, id, action})
+	return true, nil
+}
+
+func (c *conditionalMessageTestClient) Send(ctx context.Context, thread, message, id, action string) (codex.SendReceipt, error) {
+	if c.generation == 0 || ctx.Value(conditionalMessageTestGeneration{}) != c.generation {
+		return codex.SendReceipt{}, errors.New("guarded send changed connection generation")
+	}
+	c.sends = append(c.sends, [4]string{thread, message, id, action})
+	if c.queuedReceipt {
+		return codex.SendReceipt{QueuedSubmissionID: "queued-original", ClientUserMessageID: id}, nil
+	}
+	return codex.SendReceipt{TurnID: "turn-1", ClientUserMessageID: id}, nil
+}
+
+func TestWorkerMessageConditionRecoversOnlyCurrentLiveCodexThread(t *testing.T) {
+	s, _, summary, _ := lifecycleBoundCaptureFixture(t)
+	client := &conditionalMessageTestClient{browserContractCodex: &browserContractCodex{}}
+	s.config.Codex = client
+	s.config.VerifyThread = client.VerifyThread
+	observation, err := monitorViewIdentity(summary)
+	if err != nil {
+		t.Fatal(err)
+	}
+	const id = "00000000-0000-4000-8000-000000000003"
+	const original = `{"message":"saved input","clientUserMessageId":"` + id + `"`
+	const retry = original + `,"retry":true}`
+	current := observation + "/root-child"
+	call := func(method, operation, body string, status int, condition ...string) {
+		t.Helper()
+		r := httptest.NewRequest(method, "/codex/conversations/example/"+operation, strings.NewReader(body))
+		r.Header.Set("Origin", s.config.BaseURL)
+		for _, value := range condition {
+			r.Header.Add("X-Workspace-Worker-Condition", value)
+		}
+		w := httptest.NewRecorder()
+		s.Handler().ServeHTTP(w, r)
+		if w.Code != status {
+			t.Fatalf("%s %s: got %d, want %d: %s", method, operation, w.Code, status, w.Body)
+		}
+	}
+
+	call(http.MethodPost, "message", original+`}`, http.StatusPreconditionFailed, current)
+	call(http.MethodPost, "message", original+`,"retry":false}`, http.StatusPreconditionFailed, current)
+	call(http.MethodPost, "message", original+`,"retry":true,"delivery":"steer"}`, http.StatusPreconditionFailed, current)
+	call(http.MethodPost, "message", original+`,"retry":true,"actionContext":"plan"}`, http.StatusPreconditionFailed, current)
+	call(http.MethodPost, "message", retry+` {}`, http.StatusPreconditionFailed, current)
+	call(http.MethodPost, "message", retry, http.StatusPreconditionFailed, current, current)
+	call(http.MethodGet, "message", "", http.StatusPreconditionFailed, current)
+	call(http.MethodPost, "queue", retry, http.StatusPreconditionFailed, current)
+	call(http.MethodPost, "message", retry, http.StatusNotFound, observation+"/thread-1")
+	call(http.MethodPost, "message", retry, http.StatusNotFound, "stale/root-child")
+	s.config.Codex = client.browserContractCodex
+	call(http.MethodPost, "message", retry, http.StatusNotFound, current)
+	s.config.Codex = client
+	if len(client.lookups) != 0 || len(client.sends) != 0 {
+		t.Fatal("an ineligible recovery reached the Codex client")
+	}
+
+	priorBinds := client.binds
+	call(http.MethodPost, "message", retry, http.StatusAccepted, current)
+	if client.binds != priorBinds+1 {
+		t.Fatal("guarded recovery must bind exactly one connection generation")
+	}
+	wantSends := [][4]string{{"root-child", "saved input", id, ""}}
+	if len(client.lookups) != 0 || !reflect.DeepEqual(client.sends, wantSends) {
+		t.Fatalf("guarded recovery changed original input or repeated its preflight: lookups=%v sends=%v", client.lookups, client.sends)
+	}
+
+	// Prepare real fixture uploads so the retry must preserve their order and
+	// the original upload binding before handing the attempt to Codex.
+	ctx := context.Background()
+	s.uploadStore.MinFreeBytes = 0
+	files, err := s.sessionUploads(ctx, "example", "root-child", false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var attachmentIDs []string
+	for _, fixture := range []struct{ id, name string }{
+		{"00000000-0000-4000-8000-000000000010", "first.txt"},
+		{"00000000-0000-4000-8000-000000000011", "second.txt"},
+	} {
+		file, err := files.Create(ctx, conversation.UploadRequest{ClientID: fixture.id, Name: fixture.name})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if _, err := files.Complete(ctx, file.ID); err != nil {
+			t.Fatal(err)
+		}
+		attachmentIDs = append(attachmentIDs, file.ID)
+	}
+	const filesID = "00000000-0000-4000-8000-000000000004"
+	withFiles := func(ids []string) string {
+		body, err := json.Marshal(map[string]any{
+			"message": "saved with files", "clientUserMessageId": filesID, "retry": true, "attachmentIds": ids,
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		return string(body)
+	}
+	call(http.MethodPost, "message", withFiles(attachmentIDs), http.StatusConflict, current)
+	if len(client.sends) != 1 {
+		t.Fatal("receipt lookup reached Codex before the files were bound")
+	}
+	boundWire, err := files.Prepare(ctx, "send", filesID, "saved with files", attachmentIDs)
+	if err != nil {
+		t.Fatal(err)
+	}
+	call(http.MethodPost, "message", withFiles(attachmentIDs), http.StatusAccepted, current)
+	if len(client.sends) != 2 || len(client.lookups) != 0 {
+		t.Fatal("attachment recovery did not reach the original client once")
+	}
+	wire := client.sends[1][1]
+	if wire != boundWire {
+		t.Fatal("receipt lookup did not reuse the original wire prompt")
+	}
+	first, second := strings.Index(wire, "first.txt"), strings.Index(wire, "second.txt")
+	if !strings.HasPrefix(wire, "saved with files") || first < 0 || second <= first {
+		t.Fatalf("attachment recovery changed ordered input: %q", wire)
+	}
+	wantSends = append(wantSends, [4]string{"root-child", wire, filesID, ""})
+	call(http.MethodPost, "message", withFiles([]string{attachmentIDs[1], attachmentIDs[0]}), http.StatusConflict, current)
+
+	client.queuedReceipt = true
+	call(http.MethodPost, "message", retry, http.StatusConflict, current)
+	wantSends = append(wantSends, [4]string{"root-child", "saved input", id, ""})
+
+	if err := s.recoveryStore().Update(ctx, "example", func(record *session.Recovery) error {
+		record.ActiveThreads = []string{}
+		return nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+	call(http.MethodPost, "message", retry, http.StatusNotFound, current)
+	if len(client.lookups) != 0 || !reflect.DeepEqual(client.sends, wantSends) {
+		t.Fatal("execution hold entered cold message recovery")
+	}
+}
+
+func TestWorkerMessageManualRetryRetainsLookup(t *testing.T) {
+	s := newTestServer(t)
+	prepareInteractiveConversation(t, s, "example")
+	client := &browserContractCodex{}
+	s.config.Codex = client
+	const id = "00000000-0000-4000-8000-000000000005"
+	r := httptest.NewRequest(http.MethodPost, "/codex/conversations/example/message", strings.NewReader(
+		`{"message":"saved input","clientUserMessageId":"`+id+`","retry":true}`))
+	r.Header.Set("Origin", s.config.BaseURL)
+	w := httptest.NewRecorder()
+	s.Handler().ServeHTTP(w, r)
+	if w.Code != http.StatusAccepted || client.sendRetryCount != 1 || client.sendCount != 1 || client.messageID != id {
+		t.Fatalf("manual retry: status=%d lookups=%d sends=%d id=%q", w.Code, client.sendRetryCount, client.sendCount, client.messageID)
 	}
 }

@@ -84,7 +84,7 @@ func (s *Server) repositoryReviewBatch(w http.ResponseWriter, r *http.Request, s
 			repo, readErr := s.reviews().reader.Resolve(r.Context(), summary.Slug, registration, summary.Archived)
 			err = readErr
 			if err == nil {
-				state := s.reviews().state(r.Context(), summary.Slug, scope, repo)
+				state := s.reviews().state(r.Context(), summary.Slug, scope, repo, repositoryIncarnation(summary))
 				state["repository"] = id
 				result[index] = state
 				return

@@ -124,7 +124,7 @@ func (s *supervisor) validateInputRuntimeContinuation(ctx context.Context, origi
 	if original.Session != s.ref.Session || s.verifiedInstanceDirectory == "" {
 		return ErrUnavailable
 	}
-	m := Manager{config: Config{UserStateRoot: s.config.UserStateRoot, HostStateRoot: filepath.Dir(filepath.Dir(s.verifiedInstanceDirectory)), AuthDirectory: s.config.AuthDirectory, AccountBindings: s.config.AccountBindings}}
+	m := Manager{config: Config{UserStateRoot: s.config.UserStateRoot, HostStateRoot: filepath.Dir(filepath.Dir(s.verifiedInstanceDirectory)), AuthDirectory: s.config.AuthDirectory, AccountBindings: s.config.AccountBindings, DirectAccountBindings: s.config.AccountBindings}}
 	if m.instance(s.ref) != s.verifiedInstanceDirectory {
 		return ErrScope
 	}

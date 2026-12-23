@@ -7,6 +7,7 @@ import (
 	"os/exec"
 	"path/filepath"
 	"reflect"
+	"slices"
 	"sync"
 
 	"github.com/aither64/dev-workspace/portal/internal/agentbackend"
@@ -77,7 +78,7 @@ type upgradeMember struct {
 }
 
 func sameUpgradeMember(a, b conversationRecord) bool {
-	return a.Conversation == b.Conversation && a.CreationID == b.CreationID && a.Instructions == b.Instructions && a.HistoryRef == b.HistoryRef && a.HistoryFile == b.HistoryFile && a.Persisted == b.Persisted && a.Settings == b.Settings && a.InitialSettings == b.InitialSettings && reflect.DeepEqual(a.ToolPolicy, b.ToolPolicy)
+	return a.Conversation == b.Conversation && a.CreationID == b.CreationID && a.Instructions == b.Instructions && a.HistoryRef == b.HistoryRef && a.HistoryFile == b.HistoryFile && a.Persisted == b.Persisted && a.Settings == b.Settings && a.InitialSettings == b.InitialSettings && slices.Equal(a.SubscriptionRequirements, b.SubscriptionRequirements) && reflect.DeepEqual(a.ToolPolicy, b.ToolPolicy)
 }
 
 func (m *Manager) upgradeMembers(ctx context.Context, request UpgradeRequest, records runtimeRecords) (map[string]agentbackend.ConversationRef, []upgradeMember, error) {
@@ -99,7 +100,7 @@ func (m *Manager) upgradeMembers(ctx context.Context, request UpgradeRequest, re
 		if err := readPrivate(filepath.Join(root, "conversation.json"), &record); err != nil {
 			return nil, nil, err
 		}
-		if validateConversationRecord(record, ref, root) != nil || !bindingAllowed(m.config.AccountBindings, record.Settings) || (!record.Persisted && !teamConflictEmpty(request.teamConflict, record.Conversation)) || record.HistoryFile == "" || (record.Generation != request.ExpectedGeneration && record.Generation != records.Requests[records.CurrentRequestID].Runtime.Generation) {
+		if validateConversationRecord(record, ref, root) != nil || !bindingAllowed(m.startAccountBindings(request.Start), record.Settings) || (!record.Persisted && !teamConflictEmpty(request.teamConflict, record.Conversation)) || record.HistoryFile == "" || (record.Generation != request.ExpectedGeneration && record.Generation != records.Requests[records.CurrentRequestID].Runtime.Generation) {
 			return nil, nil, ErrScope
 		}
 		bound[root] = ref
@@ -227,6 +228,9 @@ func (m *Manager) Upgrade(ctx context.Context, request UpgradeRequest, hooks Upg
 	if hooks.EnsureAttachment == nil || hooks.Publish == nil || !uuidPattern.MatchString(start.RequestID) || !uuidPattern.MatchString(start.ReplacesRequestID) || start.RequestID == start.ReplacesRequestID || !hexPattern.MatchString(request.ExpectedGeneration) || start.BindingRevision == 0 || !storePattern.MatchString(start.AppStorePath) || !filepath.IsAbs(start.ProfilePath) || start.ProfileGeneration == "" {
 		return result, ErrScope
 	}
+	if err := m.checkSubscriptionExecution(start); err != nil {
+		return result, err
+	}
 	if request.RecoverTeamConflict != nil {
 		if request.RetireUnknown != nil || !request.RecoverTeamConflict.Valid() {
 			return result, ErrScope
@@ -265,7 +269,7 @@ func (m *Manager) Upgrade(ctx context.Context, request UpgradeRequest, hooks Upg
 		return result, err
 	}
 	previous, ok := records.Requests[start.ReplacesRequestID]
-	if !ok || previous.Runtime.Generation != request.ExpectedGeneration || previous.Runtime.Session != start.Session || previous.Phase != "starting" {
+	if !ok || previous.Runtime.Generation != request.ExpectedGeneration || previous.Runtime.Session != start.Session || previous.Phase != "starting" || !sameSubscriptionStart(previous.Start, start) {
 		return result, ErrScope
 	}
 	current, reserved := records.Requests[start.RequestID]

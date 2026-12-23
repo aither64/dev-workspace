@@ -98,8 +98,11 @@ func resumePiSuccessorStart(ctx context.Context, config Config, slug, request, e
 		return piruntime.RuntimeStatus{}, piruntime.ErrUnavailable
 	}
 	start, err := runtime.ReadStart(ctx, ref)
-	if err != nil || start.Session != ref || start.RequestID != request || start.ReplacesRequestID == "" || start.BindingRevision != current.Binding.Revision || start.AppStorePath != selected || start.ProfilePath != config.HostProfile || start.ProfileGeneration != piProfileToken(profile) || current.Authority.Generation != expected {
+	if err != nil || start.Session != ref || start.RequestID != request || start.ReplacesRequestID == "" || start.DirectSubscription != current.intent.DirectSubscription() || start.SubscriptionAccountProof != current.intent.ProviderSelection.SubscriptionAccountProof || start.BindingRevision != current.Binding.Revision || start.AppStorePath != selected || start.ProfilePath != config.HostProfile || start.ProfileGeneration != piProfileToken(profile) || current.Authority.Generation != expected {
 		return piruntime.RuntimeStatus{}, errors.Join(piruntime.ErrConflict, err)
+	}
+	if err := s.requirePiSubscriptionAccount(start.DirectSubscription, start.SubscriptionAccountProof); err != nil {
+		return piruntime.RuntimeStatus{}, err
 	}
 	members := make([]agentbackend.ConversationRef, 0, len(current.Binding.Conversations))
 	for _, member := range current.Binding.Conversations {

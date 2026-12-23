@@ -19,19 +19,28 @@ import (
 )
 
 func TestBackendGuardRefusesPiBeforeLegacyNativeAndCreationEffects(t *testing.T) {
+	checkBackendGuardRefusesBeforeLegacyEffects(t, agentbackend.Pi, agentbackend.ErrBindingConflict)
+}
+
+func TestBackendGuardRefusesRetainedSnajpagentBeforeLegacyNativeAndCreationEffects(t *testing.T) {
+	checkBackendGuardRefusesBeforeLegacyEffects(t, "snajpagent", agentbackend.ErrUnsupportedBinding)
+}
+
+func checkBackendGuardRefusesBeforeLegacyEffects(t *testing.T, kind agentbackend.Kind, want error) {
+	t.Helper()
 	s := newTestServer(t)
 	s.config.VerifyThread = func(context.Context, string, string) error {
-		t.Fatal("Pi evidence reached Codex verification")
+		t.Fatal("explicit backend evidence reached Codex verification")
 		return nil
 	}
-	slug := "2026-11-12-pi"
+	slug := "2026-11-12-" + string(kind)
 	digest := sha256.Sum256([]byte(s.config.Workspace))
 	path := filepath.Join(s.config.UserStateRoot, "session-backends", hex.EncodeToString(digest[:]), slug+".json")
 	binding := session.BackendBinding{
-		Schema: 1, Backend: agentbackend.Pi, BackendContract: 1,
+		Schema: 1, Backend: kind, BackendContract: 1,
 		Workspace: s.config.Workspace, Slug: slug, SessionIncarnation: strings.Repeat("a", 64),
 		CreationReceiptID: "original", Revision: 1, State: "ready",
-		Conversations: []session.BackendConversation{{Address: "lead", Incarnation: strings.Repeat("b", 64), State: "ready", NativeID: "native-pi"}},
+		Conversations: []session.BackendConversation{{Address: "lead", Incarnation: strings.Repeat("b", 64), State: "ready", NativeID: "native-lead"}},
 	}
 	data, err := json.Marshal(binding)
 	if err != nil {
@@ -45,8 +54,8 @@ func TestBackendGuardRefusesPiBeforeLegacyNativeAndCreationEffects(t *testing.T)
 	}
 	for _, mutation := range []bool{false, true} {
 		_, err := s.resolveConversation(context.Background(), conversation.ResolveRequest{ID: slug, Mutation: mutation, Operation: "message"})
-		if !errors.Is(err, agentbackend.ErrBindingConflict) {
-			t.Fatalf("Pi routed to legacy resolver: %v", err)
+		if !errors.Is(err, want) {
+			t.Fatalf("binding reached legacy resolver: %v", err)
 		}
 	}
 	var summary session.Summary
@@ -54,10 +63,10 @@ func TestBackendGuardRefusesPiBeforeLegacyNativeAndCreationEffects(t *testing.T)
 	summary.Codex = session.Codex{ThreadID: "forged-codex", SocketPath: s.config.CodexSocket}
 	s.normalizeInteractivity(context.Background(), &summary)
 	if summary.Interactive || summary.RecoveryReady || !summary.ExecutionHeld || summary.Codex.ThreadID != "" {
-		t.Fatalf("Pi granted legacy permission: %#v", summary)
+		t.Fatalf("binding granted legacy permission: %#v", summary)
 	}
 	if s.recoverRuntimeSession(context.Background(), summary, time.Time{}, make(chan struct{}, 1)) {
-		t.Fatal("Pi scheduled Codex recovery")
+		t.Fatal("binding scheduled Codex recovery")
 	}
 	receipt := creationReceipt{Schema: 3, Request: creationRequest{Slug: slug}}
 	for _, check := range []func() error{
@@ -67,13 +76,13 @@ func TestBackendGuardRefusesPiBeforeLegacyNativeAndCreationEffects(t *testing.T)
 		func() error { return s.retireCreation(receipt) },
 		func() error { return s.publishRecovery(context.Background(), slug, "root", "root", "epoch") },
 	} {
-		if err := check(); !errors.Is(err, agentbackend.ErrBindingConflict) {
-			t.Fatalf("Pi reached legacy writer: %v", err)
+		if err := check(); !errors.Is(err, want) {
+			t.Fatalf("binding reached legacy writer: %v", err)
 		}
 	}
 	after, err := os.ReadFile(path)
 	if err != nil || !bytes.Equal(after, data) {
-		t.Fatalf("Pi bytes changed: %v", err)
+		t.Fatalf("binding bytes changed: %v", err)
 	}
 	if _, err := os.Stat(filepath.Join(s.config.Workspace, "work", slug)); !errors.Is(err, os.ErrNotExist) {
 		t.Fatalf("legacy creation changed tracking: %v", err)

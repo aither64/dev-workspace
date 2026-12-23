@@ -62,9 +62,8 @@ func TestNewSessionSettingsBrowser(t *testing.T) {
 
 }
 
-func creationSettingsTestServer(t *testing.T) *Server {
-	server := newTestServer(t)
-	server.installedTeams = &agentteams.Installed{Managed: true, Catalog: &agentteams.Catalog{
+func creationSettingsTestTeams() *agentteams.Installed {
+	return &agentteams.Installed{Managed: true, Catalog: &agentteams.Catalog{
 		CatalogDigest: strings.Repeat("a", 64), DefaultTeam: "lead_reviewed",
 		Teams: map[string]agentteams.Team{
 			"lead_reviewed": {Description: "Lead implements and reviewer reviews.", TeamDigest: strings.Repeat("b", 64), Roles: map[string]agentteams.Role{
@@ -76,6 +75,11 @@ func creationSettingsTestServer(t *testing.T) *Server {
 			}},
 		},
 	}}
+}
+
+func creationSettingsTestServer(t *testing.T) *Server {
+	server := newTestServer(t)
+	server.installedTeams = creationSettingsTestTeams()
 	providerTestCatalog(t, server, "http://127.0.0.1:1")
 	server.config.Codex = &browserContractCodex{}
 	if err := os.MkdirAll(filepath.Join(server.config.HostProfile, "bin"), 0700); err != nil {

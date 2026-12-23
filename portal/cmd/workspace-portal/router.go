@@ -16,6 +16,7 @@ import (
 	"os/signal"
 	"path/filepath"
 	"regexp"
+	"slices"
 	"strings"
 	"syscall"
 	"time"
@@ -53,7 +54,8 @@ func routeWorkspaces(args []string) error {
 	logger := log.New(os.Stderr, "workspace-router: ", log.LstdFlags|log.LUTC)
 	handler := workspaceRouterHandler(*registryPath, *runtimeDir, logger)
 	server := &http.Server{
-		Handler:           handler,
+		Handler:           authenticatedWorkspaceRouter(handler),
+		ConnContext:       nginxOperatorConnection(),
 		ReadHeaderTimeout: 10 * time.Second,
 		IdleTimeout:       90 * time.Second,
 		MaxHeaderBytes:    32 * 1024,
@@ -195,6 +197,102 @@ func loadWorkspaceRegistry(path string) (*workspaceRegistry, error) {
 		}
 	}
 	return &registry, nil
+}
+
+type workspaceRegistrationReader func(context.Context, string, string) error
+
+// workspaceRegistrationCheck pins the host-selected registry path. Each
+// invocation reads the current registry under its caller's transition lock.
+func workspaceRegistrationCheck(path string) workspaceRegistrationReader {
+	return workspaceRegistrationCheckMatching(path, nil)
+}
+
+func workspaceRegistrationCheckMatching(path string, match func(workspaceBinding) bool) workspaceRegistrationReader {
+	if !canonicalAbsolutePath(path) {
+		return nil
+	}
+	return func(ctx context.Context, name, root string) error {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+		if !workspaceNamePattern.MatchString(name) || !canonicalAbsolutePath(root) {
+			return errors.New("invalid workspace registration identity")
+		}
+		registry, err := loadWorkspaceRegistry(path)
+		if err != nil {
+			return fmt.Errorf("read workspace registry: %w", err)
+		}
+		for _, workspace := range registry.Workspaces {
+			if workspace.Name == name && workspace.Root == root && (match == nil || match(workspace)) {
+				return ctx.Err()
+			}
+		}
+		return errors.New("workspace registration no longer matches this portal")
+	}
+}
+
+// workspaceHistoryRegistrationCheck binds the trusted run_portal options to
+// its effective private Unix instance and the current registry audience.
+func workspaceHistoryRegistrationCheck(path string, options serveOptions) workspaceRegistrationReader {
+	instance := workspaceRuntimeInstance(options.workspaceName)
+	if instance == "" || !canonicalAbsolutePath(options.userStateRoot) ||
+		options.transitionLock != filepath.Join(options.userStateRoot, "transition.lock") {
+		return nil
+	}
+	if options.unixSocket != filepath.Join(instance, "portal.sock") ||
+		options.authorityDir != filepath.Join(instance, "authority") ||
+		options.codexSocket != filepath.Join(instance, "app-server.sock") {
+		return nil
+	}
+	hostname, ok := strings.CutPrefix(options.baseURL, "https://")
+	if !ok || !validWorkspaceHostname(hostname) {
+		return nil
+	}
+	aliases := make([]string, 0, len(options.trustedOrigins))
+	for _, origin := range options.trustedOrigins {
+		host, ok := strings.CutPrefix(origin, "https://")
+		if !ok || !validWorkspaceHostname(host) || host == hostname || slices.Contains(aliases, host) {
+			return nil
+		}
+		aliases = append(aliases, host)
+	}
+	slices.Sort(aliases)
+	return workspaceRegistrationCheckMatching(path, func(binding workspaceBinding) bool {
+		if binding.Name != options.workspaceName || binding.Root != options.workspace ||
+			binding.Hostname != hostname || !slices.Equal(slices.Sorted(slices.Values(binding.Aliases)), aliases) {
+			return false
+		}
+		return privateWorkspaceRuntimeDirectory(instance) && privateWorkspaceRuntimeDirectory(options.authorityDir)
+	})
+}
+
+func workspaceRuntimeInstance(name string) string {
+	namespace := os.Getenv("DEV_WORKSPACES_NAMESPACE")
+	if namespace == "" {
+		namespace = "dev-workspaces"
+	}
+	runtime := os.Getenv("DEV_WORKSPACES_RUNTIME_DIR")
+	if runtime == "" {
+		base := os.Getenv("XDG_RUNTIME_DIR")
+		if base == "" {
+			base = fmt.Sprintf("/run/user/%d", os.Geteuid())
+		}
+		runtime = filepath.Join(base, namespace)
+	}
+	if !workspaceNamePattern.MatchString(namespace) || !canonicalAbsolutePath(runtime) || runtime == "/" ||
+		!workspaceNamePattern.MatchString(name) {
+		return ""
+	}
+	return filepath.Join(runtime, name)
+}
+
+func privateWorkspaceRuntimeDirectory(path string) bool {
+	info, err := os.Lstat(path)
+	if err != nil || !info.IsDir() || info.Mode().Perm() != 0o700 {
+		return false
+	}
+	stat, ok := info.Sys().(*syscall.Stat_t)
+	return ok && stat.Uid == uint32(os.Geteuid())
 }
 
 func validWorkspaceHostname(hostname string) bool {

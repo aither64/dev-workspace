@@ -184,6 +184,38 @@ func TestRetainedCurrentRuntimeAggregateIncludesZeroMemberIntentWithoutEffects(t
 	}
 }
 
+func TestRetainedCurrentRuntimeDirectOriginSurvivesStoppedSuccessor(t *testing.T) {
+	m, first, directory := currentRuntimeFixture(t)
+	m.config.DirectAccountBindings = m.config.AccountBindings
+	start := first.Start
+	start.DirectSubscription = true
+	start.SubscriptionAccountProof = strings.Repeat("c", 64)
+	first, err := m.reserveRuntimeRecord(start, first.Runtime.InstanceID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	first.Phase = "starting"
+	replacement := nextStart(first.Start, newUUID())
+	replacement.AppStorePath = "/nix/store/11111111111111111111111111111111-pi-successor"
+	current, err := m.reserveRuntimeRecord(replacement, first.Runtime.InstanceID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	records := runtimeRecords{Schema: 2, Session: first.Runtime.Session, InstanceID: first.Runtime.InstanceID, CurrentRequestID: current.Runtime.RequestID,
+		Requests: map[string]runtimeRecord{first.Runtime.RequestID: first, current.Runtime.RequestID: current}}
+	if err := writePrivate(filepath.Join(directory, "runtime.json"), records); err != nil {
+		t.Fatal(err)
+	}
+	conversations, runtimes, err := InspectRetainedConversationsAndRuntimes(t.Context(), m.config.UserStateRoot, []string{first.Runtime.Session.Workspace})
+	if err != nil || len(conversations) != 0 || len(runtimes) != 1 {
+		t.Fatal(conversations, runtimes, err)
+	}
+	got := runtimes[0]
+	if got.AppStorePath != replacement.AppStorePath || got.DirectOriginPackage != first.Start.AppStorePath {
+		t.Fatal("package preflight lost the original direct reader requirement", got)
+	}
+}
+
 func TestRetainedCurrentRuntimeUsesOwningMissingRecordClassifier(t *testing.T) {
 	for _, artifact := range []string{"absent", "empty", "runtime.lock", "members"} {
 		t.Run(artifact, func(t *testing.T) {

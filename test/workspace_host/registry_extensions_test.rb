@@ -133,7 +133,10 @@ class WorkspaceHostTest < Minitest::Test
         errors = StringIO.new
         host = UnregisterHost.new(env:, out: StringIO.new, err: errors)
         host.define_singleton_method(:package_root) { candidate }
-        host.define_singleton_method(:registration_plans) { |**| [] }
+        host.define_singleton_method(:registration_plan_for) do |_entry, package: package_root|
+          DevWorkspaceHost::RegistrationPlan.new(package_root: package, argv: [], digest: 'a' * 64,
+            policy: 1, required_native_child_threads: 0, states: [])
+        end
         host.define_singleton_method(:reconcile_codex_update) { |**| nil }
         host.define_singleton_method(:configure_user_services) do |**|
           raise DevWorkspaceHost::Error, 'injected configure failure' if failure == 'configure'
@@ -150,7 +153,10 @@ class WorkspaceHostTest < Minitest::Test
             raise DevWorkspaceHost::Error, 'injected partial timer enable failure'
           end
         end
-        assert_equal(1, host.run('workspace-host', ['_activate']))
+        with_inherited_activation_transition(host) do
+          host.send(:write_pending_codex_update, candidate, File.realpath(host.send(:active_codex)), host.send(:registration_plans))
+          assert_equal(1, host.run('workspace-host', ['_activate']))
+        end
         expected_failure = {'install' => 'injected partial install failure', 'configure' => 'injected configure failure',
                             'timer' => 'injected partial timer enable failure'}.fetch(failure)
         assert_includes(errors.string, expected_failure)
@@ -175,6 +181,7 @@ class WorkspaceHostTest < Minitest::Test
       )
       restored = []
       host = UnregisterHost.new(env: host_environment(directory, config:), out: StringIO.new, err: StringIO.new)
+      install_empty_snajpagent_inventory_package(host, directory)
       host.define_singleton_method(:quiesce_sessions) { |*| [:client] }
       host.define_singleton_method(:stop_auto_archive_services) { |*| raise DevWorkspaceHost::Error, 'injected timer stop failure' }
       host.define_singleton_method(:configure_auto_archive_services) { |*| restored << :timer }
@@ -518,7 +525,10 @@ class WorkspaceHostTest < Minitest::Test
         err: StringIO.new
       )
 
-      assert_equal(0, host.run('workspace-host', ['_activate']))
+      with_inherited_activation_transition(host) do
+        host.send(:write_pending_codex_update, candidate, File.realpath(host.send(:active_codex)), host.send(:registration_plans))
+        assert_equal(0, host.run('workspace-host', ['_activate']))
+      end
       assert(host.configured)
       assert_equal(command_source, File.readlink(File.join(directory, 'bin', command)))
       assert_equal(

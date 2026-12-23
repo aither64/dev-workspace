@@ -137,6 +137,12 @@ func runPiRuntimeUpgrade(ctx context.Context, args []string, output io.Writer) e
 }
 
 func privatePiPortalClient(socket string) (*http.Client, func(), error) {
+	return privateWorkspacePortalClient(socket, func(ctx context.Context) (net.Conn, error) {
+		return (&net.Dialer{}).DialContext(ctx, "unix", socket)
+	})
+}
+
+func privateWorkspacePortalClient(socket string, dial func(context.Context) (net.Conn, error)) (*http.Client, func(), error) {
 	if !filepath.IsAbs(socket) || filepath.Clean(socket) != socket {
 		return nil, nil, piruntime.ErrScope
 	}
@@ -149,7 +155,7 @@ func privatePiPortalClient(socket string) (*http.Client, func(), error) {
 		return nil, nil, piruntime.ErrScope
 	}
 	transport := &http.Transport{Proxy: nil, DisableKeepAlives: true, DialContext: func(ctx context.Context, _, _ string) (net.Conn, error) {
-		return (&net.Dialer{}).DialContext(ctx, "unix", socket)
+		return dial(ctx)
 	}}
 	return &http.Client{Transport: transport, Timeout: 2 * time.Minute, CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }}, transport.CloseIdleConnections, nil
 }

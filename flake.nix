@@ -5,8 +5,10 @@
     nixpkgs.url = "github:NixOS/nixpkgs/nixos-26.11";
     llm-agents.url = "github:numtide/llm-agents.nix/92ed3c3ffc6ce4331415c5167b7f84068b9a4d46";
     pi.url = "github:earendil-works/pi/a22b888a58fe55b668cc45b80749ec88d4eb4ddc";
+    # Site composition can override this input with its tested fork revision.
+    snajpagent.url = "github:snajpa/snajpagent/a7c2d628845d19399bb57a7c02f04aa3ab2ee38c";
     codex-web = {
-      url = "github:aither64/codex-web/ce42c501ad6ac5736a17dc2416166840ead115ad";
+      url = "github:aither64/codex-web/387c78c4e1597140886f8c080ebe8d110fcd9f14";
       flake = false;
     };
   };
@@ -17,6 +19,7 @@
       nixpkgs,
       llm-agents,
       pi,
+      snajpagent,
       codex-web,
       ...
     }:
@@ -70,7 +73,12 @@
           ];
         }
       );
-      mkPackage =
+      snajpagentNative = import ./nix/snajpagent-package.nix { inherit snajpagent system; };
+      # The combined generation is pinned with both the Go and browser consumers.
+      codexWebVersion = "v0.0.0-${codex-web.lastModifiedDate}-${builtins.substring 0 12 codex-web.rev}";
+      qualifiedComposer = codex-web.rev == "387c78c4e1597140886f8c080ebe8d110fcd9f14";
+      mkPackageWithSnajpagent =
+        snajpagentPackage:
         {
           activationEnvironmentAliases ? [ ],
           pkgs,
@@ -81,11 +89,60 @@
           machineIdentityConfig ? null,
           integrationConfig ? null,
           piProviderConfig ? null,
+          piDirectProviderConfig ? null,
           piModelConfig ? null,
           providerFallbackConfig ? null,
+          portalServing ? null,
+          snajpagentTerminalAttachRevision ? null,
+          snajpagentCodexEnrollmentRevision ? null,
+          snajpagentManagedNewRevision ? null,
+          snajpagentGatewayTurnsRevision ? null,
+          snajpagentManagedSessionRevision ? null,
+          snajpagentNativeTeamRevision ? null,
+          snajpagentNativeTeamGoalsRevision ? null,
+          snajpagentNativeDirectRevision ? null,
           userNamespace ? "dev-workspaces",
         }:
-        pkgs.callPackage ./nix/workspace-portal.nix {
+        let
+          lockedLinuxNative =
+            feature: revision:
+            if revision == null then
+              null
+            else
+              assert nixpkgs.lib.assertMsg (
+                pkgs.stdenv.hostPlatform.isLinux
+                && builtins.isString revision
+                && builtins.match "[0-9a-f]{40}" revision != null
+                && revision == (snajpagent.rev or null)
+              ) "snajpagent ${feature} requires the exact locked Linux native revision";
+              snajpagentNative;
+          attachPackage = lockedLinuxNative "terminal attach" snajpagentTerminalAttachRevision;
+          nativeLocales = (import snajpagent.inputs.nixpkgs { inherit system; }).glibcLocales;
+          snajpagentTerminalAttach =
+            if attachPackage == null then
+              null
+            else
+              {
+                package = attachPackage;
+                # Use the same locale archive as the native install check.
+                glibcLocales = nativeLocales;
+              };
+          enrollmentPackage = lockedLinuxNative "Codex enrollment" snajpagentCodexEnrollmentRevision;
+          managedNewPackage = lockedLinuxNative "managed New" snajpagentManagedNewRevision;
+          gatewayTurnsPackage = lockedLinuxNative "gateway turns" snajpagentGatewayTurnsRevision;
+        in
+        assert nixpkgs.lib.assertMsg (
+          gatewayTurnsPackage == null || qualifiedComposer
+        ) "snajpagent gateway turns require the qualified codex-web composer revision";
+        pkgs.callPackage (import ./nix/workspace-portal.nix {
+          inherit lockedLinuxNative nativeLocales;
+          verifyComposer = src: version:
+            qualifiedComposer && toString src == toString codex-web && version == codexWebVersion;
+          standaloneAttach = snajpagentTerminalAttach;
+          standaloneEnrollment = enrollmentPackage;
+          standaloneManagedNew = managedNewPackage;
+          standaloneGatewayTurns = gatewayTurnsPackage;
+        }) {
           src = self;
           codex = mkCodexPackage {
             inherit pkgs;
@@ -93,9 +150,16 @@
           };
           codexModelCatalog = "${codex-web}/codex/ephemeral_luna_models_0177.json";
           codexWebSrc = codex-web;
-          codexWebVersion = "v0.0.0-${codex-web.lastModifiedDate}-${builtins.substring 0 12 codex-web.rev}";
+          inherit codexWebVersion;
           piWorker = mkPiWorker pkgs;
-          inherit piRuntimeManifest;
+          inherit
+            piRuntimeManifest
+            snajpagentPackage
+            snajpagentManagedSessionRevision
+            snajpagentNativeTeamRevision
+            snajpagentNativeTeamGoalsRevision
+            snajpagentNativeDirectRevision
+            ;
           inherit
             activationEnvironmentAliases
             extensions
@@ -105,11 +169,14 @@
             machineIdentityConfig
             integrationConfig
             piProviderConfig
+            piDirectProviderConfig
             piModelConfig
             providerFallbackConfig
+            portalServing
             userNamespace
             ;
         };
+      mkPackage = mkPackageWithSnajpagent null;
       runtimeContract = "${self}/portal/internal/session/runtime-contract.json";
       runtimeAuthorityCorpus = "${self}/test/fixtures/runtime-authority-corpus.json";
       devWorkspace = mkPackage { inherit pkgs; };
@@ -122,6 +189,7 @@
           hostPaths
           mkCodexPackage
           mkPackage
+          mkPackageWithSnajpagent
           runtimeAuthorityCorpus
           runtimeContract
           ;
@@ -134,6 +202,7 @@
         workspace-portal = devWorkspace;
         pi-worker = piWorker;
         pi-sdk-source = mkPiSdkSource system;
+        snajpagent = snajpagentNative;
         session-creation-extended = import ./nix/tests/session-creation.nix {
           inherit pkgs self mkPackage;
           extended = true;

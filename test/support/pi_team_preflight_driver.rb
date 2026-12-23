@@ -45,7 +45,7 @@ class WorkspaceHostTest
       authority_path = File.join(authority_dir, input.fetch('slug') + '.json')
       authority = input.fetch('authority')
       File.write(authority_path, JSON.generate(authority), mode: 'w', perm: 0600)
-      host.define_singleton_method(:run_pi_team_preflight) do |_roots|
+      host.define_singleton_method(:run_pi_team_preflight) do |_roots, _target = nil|
         output, error, status = Open3.capture3(ENV.fetch('PI_RECOVERY_INVENTORY_EXECUTABLE'), '-test.run=^TestTeamConflictPackageSelectionInventoryProcess$')
         raise DevWorkspaceHost::Error, error unless status.success?
         output
@@ -86,7 +86,7 @@ class WorkspaceHostTest
       directory = input.fetch('authority')
       host.define_singleton_method(:instance_runtime) { |entry| super(entry).merge(authority: directory) }
       helper = ENV.fetch('P2_TEAM_PORTAL_HELPER')
-      host.define_singleton_method(:run_pi_team_preflight) do |roots|
+      host.define_singleton_method(:run_pi_team_preflight) do |roots, _target = nil|
         output, error, status = Open3.capture3(helper, 'pi-team-preflight', '--state-root', @state, *roots.flat_map { |root| ['--workspace', root] })
         raise DevWorkspaceHost::Error, error unless status.success?
         output
@@ -143,7 +143,7 @@ class WorkspaceHostTest
       environment = prototype.instance_variable_get(:@env).merge('DEV_WORKSPACES_STATE' => input.fetch('state'), 'DEV_WORKSPACES_PROFILE' => input.fetch('profile'))
       host = TransitionHost.new(candidate: target, busy: [], env: environment, out: StringIO.new, err: StringIO.new)
       helper = ENV.fetch('P2_TEAM_PORTAL_HELPER')
-      host.define_singleton_method(:run_pi_team_preflight) do |roots|
+      host.define_singleton_method(:run_pi_team_preflight) do |roots, _target = nil|
         output, error, status = Open3.capture3(helper, 'pi-team-preflight', '--state-root', @state, *roots.flat_map { |root| ['--workspace', root] })
         raise DevWorkspaceHost::Error, error unless status.success?
         output
@@ -308,7 +308,7 @@ class WorkspaceHostTest
       DevWorkspaceHost::RegistrationPlan.new(package_root: package, argv:, digest: 'a' * 64, policy: 1, required_native_child_threads: 0, states: [])
     end
     helper = ENV.fetch('P2_TEAM_PORTAL_HELPER')
-    host.define_singleton_method(:run_pi_team_preflight) do |roots|
+    host.define_singleton_method(:run_pi_team_preflight) do |roots, _target = nil|
       output, error, status = Open3.capture3(helper, 'pi-team-preflight', '--state-root', @state, *roots.flat_map { |root| ['--workspace', root] })
       raise DevWorkspaceHost::Error, error unless status.success?
       output
@@ -454,8 +454,8 @@ class WorkspaceHostTest
         end
         refute(File.exist?(marker), 'predecessor unexpectedly reached the new scanner')
       else
-        host.define_singleton_method(:run_pi_team_preflight) do |roots|
-          DevWorkspaceHost::Host.instance_method(:run_pi_team_preflight).bind_call(self, roots)
+        host.define_singleton_method(:run_pi_team_preflight) do |roots, target = nil|
+          DevWorkspaceHost::Host.instance_method(:run_pi_team_preflight).bind_call(self, roots, target)
         end
         # A retained CURRENT runtime without a binding needs exact terminal
         # lifecycle proof. This fixture has none: prove refusal, then retain the

@@ -642,16 +642,20 @@ func monitorSourceCommand(args []string) error {
 	return waitErr
 }
 
-func monitorLaunchProof(workspace, stateRoot, socket string) monitoroperation.LaunchReceiptProof {
+func monitorLaunchProof(executable, workspace, stateRoot, socket string) monitoroperation.LaunchReceiptProof {
 	return func(ctx context.Context, request monitoroperation.LaunchReceiptRequest) (monitoroperation.LaunchReceiptResult, error) {
 		if request.Workspace != workspace || request.Owner.Socket != socket {
 			return monitoroperation.LaunchReceiptResult{}, errors.New("monitor receipt namespace changed")
 		}
-		executable, err := os.Executable()
-		if err != nil {
-			return monitoroperation.LaunchReceiptResult{}, err
+		helper := executable
+		if helper == "" {
+			var err error
+			helper, err = os.Executable()
+			if err != nil {
+				return monitoroperation.LaunchReceiptResult{}, err
+			}
 		}
-		return monitoroperation.RunLaunchReceiptProofProcess(ctx, executable, []string{"monitor-launch-proof"}, stateRoot, request)
+		return monitoroperation.RunLaunchReceiptProofProcess(ctx, helper, []string{"monitor-launch-proof"}, stateRoot, request)
 	}
 }
 

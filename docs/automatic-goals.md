@@ -176,3 +176,37 @@ An older package must not be selected over an enabled or pending policy. Removin
 a tool or rolling back a package does not revoke retained native instructions,
 stop an active goal or preserve the reconciliation safeguards. Preserve native
 goals, accounting and existing creation/recovery receipts.
+
+## Managed snajpagent leads
+
+Open **Goals** to see each objective and its status. Select an objective to
+view its details and controls. On a compatible managed lead, the dialog opens
+the only active goal when the first page contains the complete list. If the
+only unfinished goal is paused or blocked, it opens that goal instead.
+Select **Next** for more goals.
+Access to goal wording, goal changes and automatic settings is granted
+separately. Editing requires all three permissions and the complete original
+objective from the current goal revision. Usage and time cover the lead's
+work. Goals can share a turn, so their usage totals can overlap. The dialog
+marks usage or time as unknown when the native owner cannot verify it.
+
+Automatic goals start off unless the operator explicitly enables them. The
+portal records the choice under the original managed session identity. It
+confirms the setting with the live writer before permitting work. A pending
+setting leaves Send and goal Resume held. Stop and passive reads remain
+available. Use Retry change to confirm the same choice at an idle boundary.
+Reading settings never enables goals or starts work.
+
+A qualified Fork can copy the verified exchange and its goals. Unfinished
+goals start paused and usage and turn counts start at zero. The child has its
+own automation setting. When you fork a whole session in the portal,
+automatic goals start off in the child. To enable them, open the child’s
+**Settings → Automation** and select **Manage goals automatically**. After a host restart, check
+**Settings → Automation**. If the setting is pending, select **Retry change**
+to confirm it before sending new work.
+
+In a Full team, only the lead can manage the shared goals. Usage and time cover
+only the lead's work. Leave **Manage goals automatically** unchecked to use the
+Goals dialog manually when your permissions allow changes. After Revive, go to
+**Settings → Automation** and select **Retry change** to confirm the saved
+setting before sending new work.

@@ -316,6 +316,21 @@ func (s Store) locked(ctx context.Context, fn func() error) error {
 	return fn()
 }
 
+func (s Store) activeOperationID(data []byte) (string, error) {
+	var pointer struct {
+		Schema      int    `json:"schema"`
+		OperationID string `json:"operationId"`
+		Profile     string `json:"profile"`
+	}
+	if err := decode(data, &pointer); err != nil {
+		return "", err
+	}
+	if (pointer.Schema != Schema && pointer.Schema != 1) || pointer.Profile != s.Profile {
+		return "", errors.New("maintenance pointer identity changed")
+	}
+	return pointer.OperationID, nil
+}
+
 func (s Store) Active() (Operation, error) {
 	data, err := privateRead(filepath.Join(s.directory(), "active.json"))
 	if err != nil {
@@ -336,18 +351,11 @@ func (s Store) Active() (Operation, error) {
 		}
 		return Operation{}, err
 	}
-	var pointer struct {
-		Schema      int    `json:"schema"`
-		OperationID string `json:"operationId"`
-		Profile     string `json:"profile"`
-	}
-	if err = decode(data, &pointer); err != nil {
+	id, err := s.activeOperationID(data)
+	if err != nil {
 		return Operation{}, err
 	}
-	if (pointer.Schema != Schema && pointer.Schema != 1) || pointer.Profile != s.Profile {
-		return Operation{}, errors.New("maintenance pointer identity changed")
-	}
-	o, e := s.loadStatus(pointer.OperationID)
+	o, e := s.loadStatus(id)
 	if errors.Is(e, os.ErrNotExist) {
 		if e == nil && o.Schema != Schema {
 			after, err := privateRead(filepath.Join(s.directory(), "active.json"))
@@ -494,18 +502,10 @@ func (s Store) Identity(id string) (Identity, error) {
 		if err != nil {
 			return Identity{}, err
 		}
-		var p struct {
-			Schema      int    `json:"schema"`
-			OperationID string `json:"operationId"`
-			Profile     string `json:"profile"`
-		}
-		if err = decode(data, &p); err != nil {
+		id, err = s.activeOperationID(data)
+		if err != nil {
 			return Identity{}, err
 		}
-		if (p.Schema != 1 && p.Schema != Schema) || p.Profile != s.Profile {
-			return Identity{}, errors.New("maintenance pointer identity changed")
-		}
-		id = p.OperationID
 	}
 	if !uuid.MatchString(id) {
 		return Identity{}, errors.New("invalid operation identity")

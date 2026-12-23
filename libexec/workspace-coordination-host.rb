@@ -563,6 +563,10 @@ module DevWorkspaceHost
       entry = registry.entries.find { |item| item['root'] == owner['workspace'] && item['name'] == owner['workspaceName'] } || raise(WorkspaceCoordination::Error, 'attempt workspace is not registered')
       engine = coordination_engine(entry)
       prepared = engine.artifact!(options.fetch(:artifact))
+      if activation_transition_contract(prepared.fetch('candidatePackage')) == :compatible &&
+         selected_activation_transition_contract == :pre_fd
+        raise WorkspaceCoordination::Error, first_activation_candidate_instruction
+      end
       @coordination_attempt = options.fetch(:attempt)
       prepared = prepared.merge('coordinationAttempt' => @coordination_attempt)
       admission = require_profile_transition_sessions!(prepared.fetch('candidatePackage'), maintenance_target: prepared.fetch('maintenanceTarget'))

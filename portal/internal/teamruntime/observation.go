@@ -156,13 +156,19 @@ func (service Service) ObserveRetainedExceptPreparedRoot(ctx context.Context, sl
 // the exact root recipient EX through its original input receipt. This is only
 // for explicit cold delivery already admitted under those locks.
 func (service Service) ObserveRetainedExceptPreparedRootLocked(ctx context.Context, slug, rootThreadID, identity string, prepared workspacecodex.PreparedSend) (Observation, error) {
+	return service.ObserveRetainedWithPreparedSendLocked(ctx, slug, rootThreadID, identity, &prepared)
+}
+
+// ObserveRetainedWithPreparedSendLocked checks all subjects with at most one
+// exact prepared exception. The caller owns runtime, Team and recipient locks.
+func (service Service) ObserveRetainedWithPreparedSendLocked(ctx context.Context, slug, rootThreadID, identity string, prepared *workspacecodex.PreparedSend) (Observation, error) {
 	if ctx == nil || !session.ValidSlug(slug) {
 		return Observation{}, errors.New("invalid retained observation admission")
 	}
 	if err := ctx.Err(); err != nil {
 		return Observation{}, err
 	}
-	return service.observeRetained(ctx, slug, rootThreadID, identity, &prepared, true)
+	return service.observeRetained(ctx, slug, rootThreadID, identity, prepared, true)
 }
 
 func (service Service) observeRetained(ctx context.Context, slug, rootThreadID, identity string, prepared *workspacecodex.PreparedSend, teamLocked bool) (Observation, error) {
@@ -245,7 +251,7 @@ func (service Service) observeRetained(ctx context.Context, slug, rootThreadID, 
 			}
 			var observation workspacecodex.ThreadObservation
 			var err error
-			if address == "lead" && prepared != nil {
+			if prepared != nil && (prepared.Thread == "" && address == "lead" || prepared.Thread == thread) {
 				exact, ok := service.Client.(interface {
 					ObserveThreadIdentityExceptPreparedSend(context.Context, string, string, string, workspacecodex.ArchiveState, workspacecodex.PreparedSend) (workspacecodex.ThreadObservation, error)
 				})

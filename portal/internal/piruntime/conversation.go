@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"os"
 	"path/filepath"
 	"slices"
@@ -26,25 +27,27 @@ type conversationRequest struct {
 	Before                 *int
 }
 type conversationRecord struct {
-	Fork                    *ForkOrigin `json:",omitempty"`
-	WorkerTopology          string      `json:",omitempty"`
-	Schema                  int
-	CreationID              string
-	Instructions            string                       `json:",omitempty"`
-	Conversation            agentbackend.ConversationRef `json:",omitzero"`
-	HistoryRef              string                       `json:",omitempty"`
-	HistoryFile, Generation string
-	HeldReason              string
-	Settings                EffectiveSettings
-	PendingSettings         *EffectiveSettings
-	Loaded, Persisted       bool
-	WorkerPID               int
-	WorkerStart             string
-	InitialSettings         EffectiveSettings
-	OwnerKind               string            `json:",omitempty"`
-	Utility                 *UtilityRef       `json:",omitempty"`
-	ToolPolicy              *ToolPolicyState  `json:",omitempty"`
-	PendingToolPolicy       *ToolPolicyTarget `json:",omitempty"`
+	Fork                     *ForkOrigin `json:",omitempty"`
+	WorkerTopology           string      `json:",omitempty"`
+	Schema                   int
+	CreationID               string
+	Instructions             string                       `json:",omitempty"`
+	Conversation             agentbackend.ConversationRef `json:",omitzero"`
+	HistoryRef               string                       `json:",omitempty"`
+	HistoryFile, Generation  string
+	HeldReason               string
+	Settings                 EffectiveSettings
+	PendingSettings          *EffectiveSettings
+	Loaded, Persisted        bool
+	WorkerPID                int
+	WorkerStart              string
+	InitialSettings          EffectiveSettings
+	OwnerKind                string                    `json:",omitempty"`
+	Utility                  *UtilityRef               `json:",omitempty"`
+	ToolPolicy               *ToolPolicyState          `json:",omitempty"`
+	PendingToolPolicy        *ToolPolicyTarget         `json:",omitempty"`
+	SubscriptionRequirements []SubscriptionRequirement `json:",omitempty"`
+	SubscriptionInitRefused  bool                      `json:",omitempty"`
 }
 type conversation struct {
 	mu              sync.Mutex
@@ -101,6 +104,16 @@ func (record *conversationRecord) UnmarshalJSON(data []byte) error {
 	if value.Instructions != "" && ((value.Schema != 2 && value.Schema != 3) || value.OwnerKind != "" || value.Utility != nil) {
 		return ErrScope
 	}
+	if _, present := fields["SubscriptionRequirements"]; present && len(value.SubscriptionRequirements) == 0 {
+		return ErrScope
+	}
+	if _, present := fields["SubscriptionInitRefused"]; present {
+		if !value.SubscriptionInitRefused || value.Schema != 2 || value.Conversation.Member != "lead" ||
+			value.Settings.Subscription == "" || value.Loaded || value.Persisted || value.PendingToolPolicy == nil ||
+			value.ToolPolicy != nil || value.OwnerKind != "" || value.Utility != nil || value.Fork != nil {
+			return ErrScope
+		}
+	}
 	if raw, present := fields["Fork"]; present && (string(raw) == "null" || value.Fork == nil) {
 		return ErrScope
 	}
@@ -120,11 +133,25 @@ func (request *CreateRequest) UnmarshalJSON(data []byte) error {
 	if decodeInstructions(data) != nil || strictDecode(data, &value, recordLimit) != nil {
 		return ErrScope
 	}
+	var fields map[string]json.RawMessage
+	if json.Unmarshal(data, &fields) != nil {
+		return ErrScope
+	}
+	if _, present := fields["SubscriptionRequirements"]; present && len(value.SubscriptionRequirements) == 0 {
+		return ErrScope
+	}
+	if _, present := fields["RetryQualification"]; present && (value.RetryQualification == nil ||
+		!uuidPattern.MatchString(value.RetryQualification.NativeID) || !hexPattern.MatchString(value.RetryQualification.HistoryRef)) {
+		return ErrScope
+	}
 	*request = CreateRequest(value)
 	return nil
 }
 
 func validateSettings(settings EffectiveSettings) error {
+	if !ValidSubscription(settings.Provider, settings.Subscription) {
+		return ErrScope
+	}
 	switch settings.Thinking {
 	case "off", "minimal", "low", "medium", "high", "xhigh", "max":
 	default:
@@ -137,6 +164,28 @@ func validateSettings(settings EffectiveSettings) error {
 		if len(value) > 4096 || !validString(value) {
 			return ErrScope
 		}
+	}
+	return nil
+}
+
+func validateSubscriptionRequirements(member string, settings EffectiveSettings, requirements []SubscriptionRequirement) error {
+	if len(requirements) == 0 {
+		return nil
+	}
+	if member != "lead" || settings.Subscription == "" || len(requirements) > MaxSubscriptionRequirements {
+		return ErrScope
+	}
+	seen := map[SubscriptionRequirement]bool{}
+	for _, requirement := range requirements {
+		target := settings
+		target.Model, target.Thinking = requirement.Model, requirement.Thinking
+		if seen[requirement] || validateSettings(target) != nil {
+			return ErrScope
+		}
+		seen[requirement] = true
+	}
+	if !seen[SubscriptionRequirement{settings.Model, settings.Thinking}] {
+		return ErrScope
 	}
 	return nil
 }
@@ -202,6 +251,13 @@ func validateConversationRecord(record conversationRecord, ref agentbackend.Conv
 	if err := validateSettings(record.Settings); err != nil {
 		return err
 	}
+	if record.Settings.Subscription != record.InitialSettings.Subscription || record.Settings.Subscription != "" &&
+		(record.Settings.AccountRef != record.InitialSettings.AccountRef || record.Settings.Provider != record.InitialSettings.Provider) {
+		return ErrScope
+	}
+	if err := validateSubscriptionRequirements(ref.Member, record.InitialSettings, record.SubscriptionRequirements); err != nil {
+		return err
+	}
 	if record.HistoryFile != "" && (filepath.Dir(record.HistoryFile) != filepath.Join(root, "history") || !filepath.IsAbs(record.HistoryFile)) {
 		return ErrScope
 	}
@@ -215,13 +271,21 @@ func (s *supervisor) create(ctx context.Context, request CreateRequest) (Convers
 	if request.Session != s.ref.Session || !memberPattern.MatchString(request.Member) || !hexPattern.MatchString(request.Incarnation) || !creationPattern.MatchString(request.CreationID) {
 		return ConversationState{}, ErrScope
 	}
-	if !bindingAllowed(s.config.AccountBindings, request.Settings) {
+	if !bindingAllowed(s.config.AccountBindings, request.Settings) || s.config.DirectSubscription != (request.Settings.Subscription != "") || request.Settings.Subscription != "" && (s.directModelsPath == "" || !ValidSubscriptionAccountProof(s.config.SubscriptionAccountProof)) {
 		return ConversationState{}, ErrUnavailable
 	}
 	if err := validateSettings(request.Settings); err != nil {
 		return ConversationState{}, err
 	}
+	if err := validateSubscriptionRequirements(request.Member, request.Settings, request.SubscriptionRequirements); err != nil {
+		return ConversationState{}, err
+	}
 	if request.ToolPolicy != nil && (request.ToolPolicy.Revision != 1 || ValidateToolPolicy(*request.ToolPolicy) != nil) {
+		return ConversationState{}, ErrScope
+	}
+	canRecordRefusal := request.Member == "lead" && request.Settings.Subscription != "" && request.ToolPolicy != nil &&
+		hexPattern.MatchString(s.config.SubscriptionAccountProof)
+	if request.RetryQualification != nil && !canRecordRefusal {
 		return ConversationState{}, ErrScope
 	}
 	freshPolicy := false
@@ -242,17 +306,23 @@ func (s *supervisor) create(ctx context.Context, request CreateRequest) (Convers
 			s.mu.Unlock()
 			return ConversationState{}, ErrConflict
 		}
-		if err := validateInitialToolPolicyReplay(record.Schema, record.ToolPolicy, record.PendingToolPolicy, request.ToolPolicy); err != nil {
-			s.mu.Unlock()
-			return ConversationState{}, err
+		if request.RetryQualification == nil {
+			if err := validateInitialToolPolicyReplay(record.Schema, record.ToolPolicy, record.PendingToolPolicy, request.ToolPolicy); err != nil {
+				s.mu.Unlock()
+				return ConversationState{}, err
+			}
 		}
-		if record.CreationID != request.CreationID || record.Conversation.Session != request.Session || record.Conversation.Member != request.Member || record.Conversation.Incarnation != request.Incarnation || record.InitialSettings != request.Settings || record.Instructions != request.Instructions {
+		if record.CreationID != request.CreationID || record.Conversation.Session != request.Session || record.Conversation.Member != request.Member || record.Conversation.Incarnation != request.Incarnation || record.InitialSettings != request.Settings || record.Instructions != request.Instructions || !slices.Equal(record.SubscriptionRequirements, request.SubscriptionRequirements) {
 			s.mu.Unlock()
 			return ConversationState{}, ErrConflict
 		}
 	} else if errors.Is(err, os.ErrNotExist) {
+		if request.RetryQualification != nil {
+			s.mu.Unlock()
+			return ConversationState{}, ErrHeld
+		}
 		ref := agentbackend.ConversationRef{Session: request.Session, Backend: agentbackend.Pi, Member: request.Member, Incarnation: request.Incarnation, NativeID: newUUID()}
-		record = conversationRecord{Schema: 1, CreationID: request.CreationID, Instructions: request.Instructions, Conversation: ref, HistoryRef: historyReference(ref), Generation: s.ref.Generation, Settings: request.Settings, InitialSettings: request.Settings}
+		record = conversationRecord{Schema: 1, CreationID: request.CreationID, Instructions: request.Instructions, Conversation: ref, HistoryRef: historyReference(ref), Generation: s.ref.Generation, Settings: request.Settings, InitialSettings: request.Settings, SubscriptionRequirements: slices.Clone(request.SubscriptionRequirements)}
 		if request.ToolPolicy != nil {
 			target := *request.ToolPolicy
 			record.Schema, record.PendingToolPolicy = 2, &target
@@ -267,7 +337,67 @@ func (s *supervisor) create(ctx context.Context, request CreateRequest) (Convers
 		return ConversationState{}, err
 	}
 	s.mu.Unlock()
-	return s.loadRetainedPolicy(ctx, agentbackend.ExecutionHandle{Conversation: record.Conversation, Generation: s.ref.Generation}, freshPolicy)
+	c, err := s.member(record.Conversation)
+	if err != nil {
+		return ConversationState{}, err
+	}
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if proof := request.RetryQualification; proof != nil {
+		if err := s.workflowCheck(ctx); err != nil {
+			return ConversationState{}, err
+		}
+		if !c.record.SubscriptionInitRefused || c.record.Loaded || proof.NativeID != c.record.Conversation.NativeID ||
+			proof.HistoryRef != c.record.HistoryRef || !s.emptySubscriptionInit(c, request.ToolPolicy) {
+			return ConversationState{}, ErrHeld
+		}
+		c.record.SubscriptionInitRefused = false
+		if err := c.save(); err != nil {
+			return ConversationState{}, err
+		}
+		freshPolicy = true
+	}
+	state, err := s.loadOwnedPolicy(ctx, c, freshPolicy)
+	if err != errWorkerSubscriptionInitRefused || !canRecordRefusal || !freshPolicy {
+		return retainedState(c, state), err
+	}
+	if !c.record.Loaded || !s.emptySubscriptionInit(c, request.ToolPolicy) || s.workflowCheck(ctx) != nil {
+		return ConversationState{}, ErrHeld
+	}
+	c.record.Loaded = false
+	c.record.SubscriptionInitRefused = true
+	if err := c.save(); err != nil {
+		return ConversationState{}, err
+	}
+	return retainedState(c, ownedConversationState{Generation: s.ref.Generation, State: SubscriptionInitRefusedState, Settings: c.record.Settings}), ErrSubscriptionInitRefused
+}
+
+// Called with the conversation locked. Only the exact initial policy and an
+// empty native mapping can qualify. No receipt or history is removed.
+func (s *supervisor) emptySubscriptionInit(c *conversation, policy *ToolPolicyTarget) bool {
+	record := c.record
+	if record.Generation != s.ref.Generation || record.Fork != nil || record.Persisted || record.HistoryFile != "" ||
+		record.HeldReason != "" || record.PendingSettings != nil || record.Settings != record.InitialSettings ||
+		record.ToolPolicy != nil || record.PendingToolPolicy == nil || !sameToolPolicy(*record.PendingToolPolicy, *policy) ||
+		record.WorkerPID != 0 || record.WorkerStart != "" || record.WorkerTopology != "" || c.worker != nil {
+		return false
+	}
+	c.activeMu.Lock()
+	active := c.activeRef != nil || c.callbackCount != 0 || c.callbackUnknown
+	c.activeMu.Unlock()
+	if active {
+		return false
+	}
+	if _, err := os.Lstat(filepath.Join(c.root, "input-recoveries")); !errors.Is(err, os.ErrNotExist) {
+		return false
+	}
+	for _, directory := range []string{c.receipts.root, filepath.Join(c.root, "history")} {
+		entries, err := os.ReadDir(directory)
+		if err != nil || len(entries) != 0 {
+			return false
+		}
+	}
+	return true
 }
 
 func (s *supervisor) load(ctx context.Context, handle agentbackend.ExecutionHandle) (ConversationState, error) {
@@ -296,10 +426,10 @@ func (s *supervisor) loadOwnedPolicy(ctx context.Context, c *conversation, fresh
 	}
 	identity := c.identity(s.ref.Generation)
 	subject := identity.subject()
-	if !bindingAllowed(s.config.AccountBindings, c.record.Settings) {
+	if !bindingAllowed(s.config.AccountBindings, c.record.Settings) || identity.OwnerKind != "utility" && s.config.DirectSubscription != (c.record.Settings.Subscription != "") {
 		return ownedConversationState{}, ErrUnavailable
 	}
-	if c.record.HeldReason != "" {
+	if c.record.HeldReason != "" || c.record.SubscriptionInitRefused {
 		return ownedConversationState{}, ErrHeld
 	}
 	if c.record.PendingSettings != nil {
@@ -350,6 +480,16 @@ func (s *supervisor) loadOwnedPolicy(ctx context.Context, c *conversation, fresh
 	}
 	config := workerConfig{Instructions: c.record.Instructions, Generation: s.ref.Generation, ToolPolicy: policy, NativeID: identity.nativeID(), Cwd: cwd, AgentDir: filepath.Join(c.root, "agent"), HistoryDir: filepath.Join(c.root, "history"), AuthDirectory: s.config.AuthDirectory, PiPackage: s.metadata.PiPackage, Settings: c.record.Settings, AccountBindings: s.config.AccountBindings}
 	config.ModelsPath = s.modelsPath
+	if c.record.Settings.Subscription != "" {
+		if !s.config.DirectSubscription || s.directModelsPath == "" || !ValidSubscriptionAccountProof(s.config.SubscriptionAccountProof) {
+			return ownedConversationState{}, ErrUnavailable
+		}
+		config.ModelsPath = s.directModelsPath
+		config.SubscriptionAccountProof = s.config.SubscriptionAccountProof
+	}
+	if !c.record.Persisted {
+		config.SubscriptionRequirements = c.record.SubscriptionRequirements
+	}
 	c.hostTools = s.availableHostTools(subject.Kind, policy)
 	config.HostTools = append([]string{}, c.hostTools...)
 	config.CallbackSubject = &subject
@@ -464,6 +604,9 @@ func (s *supervisor) observeInputMetadata(ctx context.Context, c *conversation) 
 	if err := c.worker.Call(ctx, "identity_v1", struct{}{}, &proof); err != nil {
 		return ownedConversationState{}, err
 	}
+	if proof.Subscription != c.record.Settings.Subscription || proof.SubscriptionAccountProof != s.config.SubscriptionAccountProof {
+		return ownedConversationState{}, ErrHeld
+	}
 	return s.applyObservedMetadata(c, conversationMetadata{proof.NativeID, proof.HistoryFile, proof.Model, proof.Provider, proof.Thinking, proof.Persisted, proof.Busy, proof.Held})
 }
 
@@ -482,7 +625,7 @@ func (s *supervisor) applyObservedMetadata(c *conversation, metadata conversatio
 	if metadata.nativeID != c.identity(s.ref.Generation).nativeID() || filepath.Dir(metadata.historyFile) != filepath.Join(c.root, "history") {
 		return ownedConversationState{}, ErrScope
 	}
-	if metadata.model != c.record.Settings.Model || metadata.provider != c.record.Settings.Provider {
+	if metadata.model != c.record.Settings.Model || metadata.provider != c.record.Settings.Provider || c.record.Settings.Subscription != "" && metadata.thinking != c.record.Settings.Thinking {
 		return ownedConversationState{}, ErrScope
 	}
 	c.record.Settings.Thinking = metadata.thinking
@@ -688,6 +831,13 @@ func (s *supervisor) configure(ctx context.Context, handle agentbackend.Executio
 	if err := validateSettings(settings); err != nil {
 		return result, err
 	}
+	if settings.Subscription != c.record.Settings.Subscription || settings.Subscription != "" &&
+		(settings.Provider != c.record.Settings.Provider || settings.AccountRef != c.record.Settings.AccountRef) {
+		return result, fmt.Errorf("Pi subscription mode is bound to the original provider and account: %w", ErrHeld)
+	}
+	if len(c.record.SubscriptionRequirements) != 0 && !c.record.Persisted && settings != c.record.Settings {
+		return result, fmt.Errorf("Pi subscription settings are frozen until the original input is verified: %w", ErrHeld)
+	}
 	c.activeMu.Lock()
 	callbacksHeld := c.callbackUnknown || c.callbackCount != 0
 	c.activeMu.Unlock()
@@ -745,7 +895,9 @@ func (s *supervisor) configure(ctx context.Context, handle agentbackend.Executio
 	switch result.Outcome {
 	case "applied":
 		effectiveExpected := settings
-		effectiveExpected.Thinking = result.Effective.Thinking
+		if settings.Subscription == "" {
+			effectiveExpected.Thinking = result.Effective.Thinking
+		}
 		if result.Requested != settings || result.Effective != effectiveExpected || validateSettings(result.Effective) != nil {
 			holdConversation(c)
 			return SettingsResult{Requested: settings, Effective: c.record.Settings, Outcome: "unknown"}, ErrHeld
@@ -882,7 +1034,13 @@ func (s *supervisor) verifyCreation(ctx context.Context, request conversationReq
 	if request.CreationID != proof.CreationID || request.HistoryRef != proof.HistoryRef || c.worker == nil || c.record.Generation != request.Handle.Generation {
 		return proof, ErrScope
 	}
-	if c.record.Instructions != "" {
+	if c.record.Settings.Subscription != "" {
+		identity, err := s.identityProofLocked(ctx, c)
+		if err != nil || identity.Held {
+			return proof, ErrHeld
+		}
+		proof.InstructionsDigest = identity.InstructionsDigest
+	} else if c.record.Instructions != "" {
 		var snapshot workerSnapshot
 		if err := c.worker.Call(ctx, "snapshot", struct{}{}, &snapshot); err != nil || snapshot.InstructionsDigest != instructionsDigest(c.record.Instructions) {
 			return proof, ErrHeld
@@ -997,6 +1155,15 @@ func (s *supervisor) checkInputAdmission(ctx context.Context, c *conversation) e
 	}
 	if c.worker == nil || c.record.PendingSettings != nil || c.record.PendingToolPolicy != nil {
 		return ErrUnavailable
+	}
+	if c.record.Settings.Subscription != "" {
+		if !ValidSubscriptionAccountProof(s.config.SubscriptionAccountProof) {
+			return ErrHeld
+		}
+		proof, err := s.identityProofLocked(ctx, c)
+		if err != nil || proof.Held {
+			return ErrHeld
+		}
 	}
 	if c.record.ToolPolicy != nil {
 		var proof ToolPolicyProof

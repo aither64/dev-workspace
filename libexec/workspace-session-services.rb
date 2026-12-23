@@ -271,12 +271,23 @@ module WorkspaceSessionServices
       directory = [work_dir(slug), archive_dir(slug)].find { |path| path_exists?(path) }
       if !directory && @service_removal && @service_removal['slug'] == slug
         directory = File.join(@service_removal.fetch('recovery'), @service_removal.fetch('tracking'))
+        if @service_removal['snajpagent']
+          # Schema 8 is admitted only at its original tracking path. On delete
+          # retry the journal proves that the same manifest moved to recovery.
+          validate_removal_recovery!(slug, @service_removal)
+          recheck_snajpagent_removal_tracking!(slug, @service_removal, directory)
+          managed_removal = true
+        end
       end
       raise Error, 'service session tracking is missing' unless directory
       stat = File.lstat(directory)
       raise Error, 'service session tracking is not a plain directory' unless stat.directory? && File.realpath(directory) == directory
-      manifest = load_portal_manifest(File.join(directory, 'portal.yml'), required: true, expected_slug: slug)
-      { 'tracking_identity' => { 'dev' => stat.dev, 'ino' => stat.ino }, 'retained_thread_id' => manifest.dig('codex', 'thread_id') }
+      identity = { 'tracking_identity' => { 'dev' => stat.dev, 'ino' => stat.ino }, 'retained_thread_id' => nil }
+      return identity if managed_removal
+
+      manifest = load_portal_manifest(File.join(directory, 'portal.yml'), required: true, expected_slug: slug,
+                                      passive_snajpagent: true)
+      identity.merge('retained_thread_id' => manifest.dig('codex', 'thread_id'))
     end
 
     def service_command_runner
@@ -327,6 +338,32 @@ module WorkspaceSessionServices
           return session_services(slug).public_status
         end
       end
+      with_service_session_lock(slug) do
+        store = session_services(slug)
+        action == 'run' ? store.run!(**options) : store.stop!(**options)
+      end
+    rescue WorkspaceSessionServices::Error, WorkspaceSessionBackends::Error => error
+      raise DevSession::Error, error.message
+    end
+
+    def with_service_session_lock(slug)
+      selected = WorkspaceSessionBackends.retained_binding(@workspace_state_root, workspace, slug)
+      if selected && selected['backend'] == 'snajpagent'
+        unless selected['state'] == 'ready' && @authority_dir && @communication_invocation
+          raise DevSession::Error, 'managed session service admission is unavailable'
+        end
+        return with_creation_provider_lock(slug) do
+          with_snajpagent_ready_lock(slug, wait_for_readers: true) do
+            unless WorkspaceSessionBackends.retained_binding(@workspace_state_root, workspace, slug) == selected &&
+                   !path_exists?(authority_file(slug))
+              raise DevSession::Error, "session backend changed or conflicts during operation: #{slug}"
+            end
+            reject_conflicting_lifecycle_journal!(slug)
+            yield
+          end
+        end
+      end
+
       with_service_creation_lock(slug) do
         with_ready_session_lock(slug, wait_for_readers: true) do |pi|
           unless pi
@@ -335,12 +372,9 @@ module WorkspaceSessionServices
             manifest = load_portal_manifest(File.join(directory, 'portal.yml'), required: true)
             require_ordinary_manifest_ready!(slug, manifest)
           end
-          store = session_services(slug)
-          action == 'run' ? store.run!(**options) : store.stop!(**options)
+          yield
         end
       end
-    rescue WorkspaceSessionServices::Error => error
-      raise DevSession::Error, error.message
     end
 
     def with_service_creation_lock(slug)
@@ -692,8 +726,10 @@ module WorkspaceSessionServices
       end
       FileUtils.mkdir_p(parent, mode: 0o700)
       raise Error, 'service state directory is a symlink' unless File.realpath(parent) == parent
-      raise Error, 'service state directory has another owner' unless File.stat(parent).uid == Process.euid
-      File.chmod(0o700, parent)
+      stat = File.stat(parent)
+      raise Error, 'service state directory has another owner' unless stat.uid == Process.euid
+      # Reapplying the same mode emits an attribute event on a watched directory.
+      File.chmod(0o700, parent) unless (stat.mode & 0o7777) == 0o700
       missing.reverse_each { |directory| fsync_directory(File.dirname(directory)) }
       file = Tempfile.new(['.session-services-', '.tmp'], parent)
       begin

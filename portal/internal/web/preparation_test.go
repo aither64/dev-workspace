@@ -38,6 +38,151 @@ func preparationTestID(number int) string {
 	return fmt.Sprintf("00000000-0000-4000-8000-%012d", number)
 }
 
+func TestNewCodexDaybreakKeepsProviderChoiceAndChecksStartingMembers(t *testing.T) {
+	server := creationSettingsTestServer(t)
+	defer server.Close()
+	path := codexproviders.CatalogPath()
+	catalog, err := codexproviders.ReadCatalog(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	gateway := catalog.Providers[1]
+	gateway.ID, gateway.Label = "codex-lb", "Gateway"
+	catalog.Providers = append(catalog.Providers, gateway)
+	data, err := json.Marshal(catalog)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err = os.WriteFile(path, data, 0600); err != nil {
+		t.Fatal(err)
+	}
+	index := httptest.NewRecorder()
+	server.Handler().ServeHTTP(index, httptest.NewRequest(http.MethodGet, "/", nil))
+	if index.Code != http.StatusOK || !strings.Contains(index.Body.String(), `data-new-codex-provider-default="codex-lb"`) {
+		t.Fatal("New did not default to the configured codex-lb provider")
+	}
+	const discovery = `#!/bin/sh
+echo '[{"model":"model-lead","supportedReasoningEfforts":[{"reasoningEffort":"xhigh"}],"availableAccessPrograms":{"cyber":["daybreakBlue"]}},{"model":"model-review","supportedReasoningEfforts":[{"reasoningEffort":"xhigh"}],"availableAccessPrograms":{"cyber":["daybreakRed"]}}]'
+`
+	modelsPath := filepath.Join(server.config.HostProfile, "bin", "workspace-host")
+	if err := os.WriteFile(modelsPath, []byte(discovery), 0700); err != nil {
+		t.Fatal(err)
+	}
+	post := func(body string) *httptest.ResponseRecorder {
+		request := httptest.NewRequest(http.MethodPost, "/sessions", strings.NewReader(body))
+		request.Header.Set("Accept", "application/json")
+		request.Header.Set("Content-Type", "application/x-www-form-urlencoded")
+		request.Header.Set("Origin", server.config.BaseURL)
+		reply := httptest.NewRecorder()
+		server.Handler().ServeHTTP(reply, request)
+		return reply
+	}
+	var acceptedBody, acceptedReceipt string
+	for index, provider := range []string{"openai", "codex-lb", "", "pool", "openai"} {
+		id := preparationTestID(index + 1)
+		daybreak := index != 4
+		form := url.Values{
+			"clientRequestId": {id}, "goal": {"Test chosen provider"}, "creation_date": {"2026-12-17"},
+			"team": {"lead_reviewed"}, "catalogDigest": {strings.Repeat("a", 64)},
+			"model": {"model-lead"}, "effort": {"xhigh"},
+		}
+		if provider != "" {
+			form.Set("provider", provider)
+		}
+		if daybreak {
+			form.Set("daybreak", "true")
+		}
+		body := form.Encode()
+		reply, replay := post(body), post(body)
+		var first, second preparationStatus
+		if reply.Code != http.StatusAccepted || replay.Code != http.StatusAccepted ||
+			json.Unmarshal(reply.Body.Bytes(), &first) != nil || json.Unmarshal(replay.Body.Bytes(), &second) != nil ||
+			first.RequestID != id || first.ReceiptID == "" || first.ReceiptID != second.ReceiptID {
+			t.Fatalf("provider %q original %d %s, replay %d %s", provider, reply.Code, reply.Body, replay.Code, replay.Body)
+		}
+		server.operationMu.Lock()
+		saved := server.preparations[id].Snapshot.Input
+		server.operationMu.Unlock()
+		if saved.Provider != provider || saved.Daybreak != daybreak {
+			t.Fatalf("provider %q or Daybreak changed in the accepted request", provider)
+		}
+		if index == 0 {
+			acceptedBody, acceptedReceipt = body, first.ReceiptID
+		}
+	}
+	server.codexLimitsMu.Lock()
+	server.providerModels = nil
+	server.codexLimitsMu.Unlock()
+	if err := os.WriteFile(modelsPath, []byte(strings.Replace(discovery, `"daybreakRed"`, `"standard"`, 1)), 0700); err != nil {
+		t.Fatal(err)
+	}
+	rejectedID := preparationTestID(6)
+	body := "clientRequestId=" + rejectedID + "&goal=Unsupported+starting+member&creation_date=2026-12-17" +
+		"&team=lead_reviewed&catalogDigest=" + strings.Repeat("a", 64) +
+		"&model=model-lead&effort=xhigh&daybreak=true&provider=openai"
+	reply := post(body)
+	if reply.Code != http.StatusConflict || !strings.Contains(reply.Body.String(), "preparation_daybreak_rejected") ||
+		!strings.Contains(reply.Body.String(), rejectedID) || !strings.Contains(reply.Body.String(), "reviewer0") {
+		t.Fatalf("unsupported starting member did not get an actionable refusal: %d %s", reply.Code, reply.Body)
+	}
+	server.operationMu.Lock()
+	_, accepted := server.preparations[rejectedID]
+	server.operationMu.Unlock()
+	if accepted {
+		t.Fatal("unsupported Daybreak request published a preparation")
+	}
+	server.codexLimitsMu.Lock()
+	server.providerModels = nil
+	server.codexLimitsMu.Unlock()
+	if err := os.WriteFile(modelsPath, []byte(strings.Replace(discovery, `"model-review"`, `"other-model"`, 1)), 0700); err != nil {
+		t.Fatal(err)
+	}
+	reply = post(strings.ReplaceAll(body, "daybreak=true&", ""))
+	if reply.Code != http.StatusConflict || !strings.Contains(reply.Body.String(), "preparation_provider_rejected") ||
+		!strings.Contains(reply.Body.String(), rejectedID) || !strings.Contains(reply.Body.String(), "reviewer0") {
+		t.Fatalf("unsupported subscription starting member was not identified: %d %s", reply.Code, reply.Body)
+	}
+
+	const unavailable = `"cyber":["standard"],"daybreakAvailability":"unavailableForModel"`
+	leadUnavailable := strings.Replace(discovery, `"cyber":["daybreakBlue"]`, unavailable, 1)
+	peerUnavailable := strings.Replace(discovery, `"cyber":["daybreakRed"]`, unavailable, 1)
+	for _, test := range []struct {
+		name, catalog, effort, want string
+	}{
+		{"unavailable lead", leadUnavailable, "xhigh", `The selected provider doesn't offer Daybreak for lead's model "model-lead". Turn off Daybreak or choose a model and starting team that support it.`},
+		{"unavailable peer", peerUnavailable, "xhigh", `The selected provider doesn't offer Daybreak for reviewer0's model "model-review". Turn off Daybreak or choose a model and starting team that support it.`},
+		{"enrollment before unavailable peer", strings.Replace(peerUnavailable, `"cyber":["daybreakBlue"]`, `"cyber":["daybreakBlue"],"daybreakAvailability":"enrollmentRequired"`, 1), "xhigh",
+			`lead: the provider does not advertise the selected access program for "model-lead"`},
+		{"missing metadata before unavailable peer", strings.Replace(peerUnavailable, `,"availableAccessPrograms":{"cyber":["daybreakBlue"]}`, "", 1), "xhigh",
+			`lead: the provider does not advertise the selected access program for "model-lead"`},
+		{"invalid effort before unavailable model", leadUnavailable, "high", `lead: reasoning effort "high" is not available for `},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			server.codexLimitsMu.Lock()
+			server.providerModels = nil
+			server.codexLimitsMu.Unlock()
+			if err := os.WriteFile(modelsPath, []byte(test.catalog), 0700); err != nil {
+				t.Fatal(err)
+			}
+			reply := post(strings.Replace(body, "effort=xhigh", "effort="+test.effort, 1))
+			var refusal map[string]string
+			server.operationMu.Lock()
+			_, accepted := server.preparations[rejectedID]
+			server.operationMu.Unlock()
+			if reply.Code != http.StatusConflict || json.Unmarshal(reply.Body.Bytes(), &refusal) != nil ||
+				refusal["requestId"] != rejectedID || refusal["code"] != "preparation_daybreak_rejected" ||
+				refusal["error"] != test.want || accepted {
+				t.Fatalf("Daybreak refusal changed: %d %s", reply.Code, reply.Body)
+			}
+		})
+	}
+	replayed := post(acceptedBody)
+	var status preparationStatus
+	if replayed.Code != http.StatusAccepted || json.Unmarshal(replayed.Body.Bytes(), &status) != nil || status.ReceiptID != acceptedReceipt {
+		t.Fatalf("catalog refusal changed exact accepted replay: %d %s", replayed.Code, replayed.Body)
+	}
+}
+
 func TestSessionPreparationNamingReceivesAcceptedProvider(t *testing.T) {
 	for _, selected := range []string{"", "openai", "pool"} {
 		t.Run("provider="+selected, func(t *testing.T) {
@@ -251,7 +396,12 @@ func TestBoundStartupRetainsSavedPreparationAndCurrentWatchGrant(t *testing.T) {
 	if err := os.WriteFile(statePath, data, 0600); err != nil {
 		t.Fatal(err)
 	}
-	if err := restarted.reconcilePreparations(context.Background()); err == nil || !strings.Contains(err.Error(), "scope is fenced") {
+	restarted.Close()
+	candidate, err := New(restarted.config)
+	if candidate != nil {
+		candidate.Close()
+	}
+	if err == nil || !strings.Contains(err.Error(), "scope is fenced") {
 		t.Fatal("unnamed saved preparation bypassed reservation", err)
 	}
 	after, err := os.ReadFile(restarted.preparationPath(record.RequestID, false))
@@ -539,8 +689,8 @@ func TestSessionPreparationUploadAdmissionIntentRecoveryAndReplay(t *testing.T) 
 	if _, err := backend.Status(context.Background(), file.ID); err != nil {
 		t.Fatal("claimed file was collected", err)
 	}
-	// A plain replay never resolves the current upload catalog, even if it is
-	// temporarily unavailable; the accepted input/digest already identify it.
+	// Positive file-bearing replay requires current custody in addition to
+	// the frozen input digest. A broken catalog keeps replay unconfirmed.
 	catalog := filepath.Join(restarted.uploadStore.Directory, "catalog.json")
 	encoded, err := os.ReadFile(catalog)
 	if err != nil {
@@ -550,11 +700,14 @@ func TestSessionPreparationUploadAdmissionIntentRecoveryAndReplay(t *testing.T) 
 		t.Fatal(err)
 	}
 	replay := postPreparation(t, restarted, id, " raw attachment request ", "", extra)
-	if replay.Code != 202 {
-		t.Fatal("replay read current uploads", replay.Body.String())
+	if replay.Code != http.StatusServiceUnavailable || !strings.Contains(replay.Body.String(), "preparation_persistence_unconfirmed") {
+		t.Fatalf("file-bearing replay acknowledged an unavailable catalog: %d %s", replay.Code, replay.Body.String())
 	}
 	if err := os.WriteFile(catalog, encoded, 0600); err != nil {
 		t.Fatal(err)
+	}
+	if replay := postPreparation(t, restarted, id, " raw attachment request ", "", extra); replay.Code != http.StatusAccepted {
+		t.Fatalf("restored original replay: %d %s", replay.Code, replay.Body.String())
 	}
 }
 
@@ -1011,7 +1164,14 @@ func TestSessionPreparationCapacityReplayAndStrictReader(t *testing.T) {
 		t.Fatal(err)
 	}
 	for number := 2; number <= maxUnfinishedPreparations; number++ {
-		server.preparations[preparationTestID(number)] = fixturePreparation(t, server, number, "paused")
+		value := fixturePreparation(t, server, number, "paused")
+		data, err := json.Marshal(value)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(server.preparationPath(value.RequestID, false), data, 0600); err != nil {
+			t.Fatal(err)
+		}
 	}
 	response := postPreparation(t, server, preparationTestID(600), "new", "", nil)
 	if response.Code != 409 {
@@ -1020,15 +1180,6 @@ func TestSessionPreparationCapacityReplayAndStrictReader(t *testing.T) {
 	replay := postPreparation(t, server, record.RequestID, record.Snapshot.Input.RawPrompt, "", nil)
 	if replay.Code != 202 {
 		t.Fatalf("replay at limit=%d %s", replay.Code, replay.Body.String())
-	}
-	for number := 2; number <= maxPreparationMappings; number++ {
-		mapping := fixturePreparation(t, server, number, "paused")
-		mapping.State = "terminal"
-		server.preparations[mapping.RequestID] = mapping
-	}
-	response = postPreparation(t, server, preparationTestID(10001), "new", "", nil)
-	if response.Code != 409 {
-		t.Fatalf("mapping limit=%d", response.Code)
 	}
 	encoded, _ := json.Marshal(record)
 	for _, corrupt := range [][]byte{append(encoded[:len(encoded)-1], []byte(`,"extra":1}`)...), []byte(strings.Replace(string(encoded), `"inputDigest":"`, `"inputDigest":"f`, 1))} {
@@ -1177,7 +1328,7 @@ func TestSessionPreparationPageHasExplicitIdentityAndEscapedRawPrompt(t *testing
 	for _, expected := range []string{
 		`data-preparation="` + record.RequestID + `"`, `data-receipt-id="` + record.ReceiptID + `"`,
 		`data-accepted-at="` + record.StartedAt + `"`, "&lt;script&gt;", "Second line &amp; last.",
-		`/static/preparation.js?v=9`, `/static/creation.js?v=6`,
+		`/static/preparation.js?v=16`, `/static/creation.js?v=12`,
 	} {
 		if !strings.Contains(body, expected) {
 			t.Errorf("preparation page omits %q", expected)
@@ -1206,7 +1357,7 @@ func TestSessionPreparationIndexMakesOnlyNewSessionNameOptional(t *testing.T) {
 	if prompt < 0 || options < prompt || name < options {
 		t.Fatal("initial request must precede optional settings")
 	}
-	if !strings.Contains(body, `id="new-session-recover"`) || !strings.Contains(body, `/static/preparation.js?v=9`) {
+	if !strings.Contains(body, `id="new-session-recover"`) || !strings.Contains(body, `/static/preparation.js?v=16`) {
 		t.Fatal("index is missing durable-request recovery controls")
 	}
 	if !strings.Contains(body, `href="/" target="_blank" rel="noopener noreferrer"`) || !strings.Contains(body, `Copy saved text`) || !strings.Contains(body, `The original request may still finish.`) {
@@ -1256,7 +1407,7 @@ func TestSessionPreparationGETSnapshotDoesNotAcceptDelayedIntent(t *testing.T) {
 	}
 	// Control the exact GET gap without a callback: confirmation snapshots
 	// absence, then a delayed POST publishes an intent before GET projection.
-	snapshot, err := server.confirmPreparationStatus(context.Background(), id)
+	snapshot, err := server.confirmPreparationStatus(context.Background(), id, "", false)
 	if err != nil || snapshot.exists {
 		t.Fatalf("absent snapshot=%#v %v", snapshot, err)
 	}
@@ -1312,7 +1463,7 @@ func TestSessionPreparationStatusSnapshotKeepsConfirmedRecordAndWork(t *testing.
 			server.operationMu.Lock()
 			server.preparationWork[record.RequestID] = preparationWork{attempt: record.Attempt, dispatched: name != "pending", stopped: name == "stopped"}
 			server.operationMu.Unlock()
-			snapshot, err := server.confirmPreparationStatus(context.Background(), record.RequestID)
+			snapshot, err := server.confirmPreparationStatus(context.Background(), record.RequestID, record.ReceiptID, false)
 			if err != nil || !snapshot.exists {
 				t.Fatalf("confirmed snapshot=%#v %v", snapshot, err)
 			}
@@ -1456,9 +1607,15 @@ func TestSessionPreparationPublishedRetryKeepsAttemptAndLaunch(t *testing.T) {
 		t.Fatalf("retry published=%#v %v calls=%d", published, err, calls.Load())
 	}
 	fault.Store(false)
+	// Without the receipt, draft recovery must retain and replay the saved
+	// POST. The existing progress page sends its exact receipt when polling.
+	assertPreparationUnconfirmed(t, getPreparation(t, server, record.RequestID), record.RequestID)
+	request := httptest.NewRequest(http.MethodGet, "/api/session-creations/"+record.RequestID, nil)
+	request.Header.Set("X-Workspace-Preparation-Receipt", record.ReceiptID)
+	response := httptest.NewRecorder()
+	server.Handler().ServeHTTP(response, request)
 	var status preparationStatus
-	response := getPreparation(t, server, record.RequestID)
-	if json.Unmarshal(response.Body.Bytes(), &status) != nil || response.Code != 200 || status.State != "paused" || status.Attempt != 2 {
+	if json.Unmarshal(response.Body.Bytes(), &status) != nil || response.Code != 200 || status.State != "paused" || status.Attempt != 2 || status.ReceiptID != record.ReceiptID {
 		t.Fatalf("retry offer=%d %s", response.Code, response.Body.String())
 	}
 	if response := retry(1); response.Code != 409 {
@@ -1788,6 +1945,13 @@ func TestPreparationBackendWireIdentity(t *testing.T) {
 	}
 	if inputPreparationDigest(pi) == inputPreparationDigest(legacy) {
 		t.Fatal("Pi and Codex input identities collapsed")
+	}
+	fields.Set("provider", "openai")
+	fields.Set("daybreak", "true")
+	directPi, err := parse(fields)
+	if err != nil || directPi.Provider != "openai" || !directPi.Daybreak ||
+		inputPreparationDigest(directPi) == inputPreparationDigest(pi) {
+		t.Fatalf("Pi direct Daybreak lost parse identity: %v", err)
 	}
 	for _, invalid := range []url.Values{
 		{"daybreak": {"false"}}, {"daybreak": {"true", "true"}}, {"daybreak": {"true"}, "backend": {"pi"}, "piProviderDigest": {strings.Repeat("a", 64)}},

@@ -92,6 +92,36 @@ survives creation retries. Omit it to inherit the workspace default. Existing
 sessions switch providers through the limits dialog; see
 [provider switching](codex-providers.md) for automatic pause/resume and recovery.
 
+### Starting a Snajpagent session
+
+Use `dev-session start NAME --backend snajpagent` to create a session. Enter
+the first request at the prompt or pass `--goal-file FILE`. When running
+without an interactive terminal, use `--goal-file`. The workspace uses its
+default team unless you select a preset with `--team`. Use `--team solo` to
+work alone. The installed provider menu determines which `--provider`,
+`--model`, `--effort`, and `--daybreak` choices are available.
+
+Once the session is ready, the command prints its portal link. Use
+`--no-attach` to stay in your shell. `--json` outputs one result and also
+skips attachment. If the shell finds an older `dev-session`, set
+`portal_package` to the installation directory of the package serving this
+workspace. Select it for this command only.
+
+```sh
+env PATH="$portal_package/bin:$PATH" dev-session --workspace example-workspace \
+  start api-token-rotation --backend snajpagent --team solo \
+  --goal-file request.txt --no-attach
+```
+
+If the command loses the connection, open the progress link first. The portal
+may still be starting the session. To check the same request, use the original
+dated name with `--as-is`, the same `--request-id` and identical options and
+input. You can also supply a version 4 UUID with `--request-id` on the first
+invocation. If creation pauses, use Retry on the progress page when offered.
+For a ready session, use `dev-session attach SLUG --as-is` with the same package.
+
+### Codex session layout
+
 The first window is named `dev` and contains three panes:
 
 - left: login shell with cwd set to the workspace repository root; the helper
@@ -655,6 +685,13 @@ access, model settings and state. Omit `--compact` for full instructions,
 presets and history. Check capacity with the owner before assigning more
 work. A ready member can still be busy.
 
+In a managed Snajpagent Full Team, the running lead can use its command
+tool to run `dev-session team list <session> --as-is --compact` for its
+own session. With or without `--compact`, the lead sees only each member’s
+address, role, purpose, saved access and initialization state. A member
+can be ready and still be busy. Check availability before assigning work
+and use native IRC to see who has joined the team room.
+
 With or without a goal, use `report_to_lead` immediately for blockers,
 conflicts and decisions that require the lead. Always send a concise final
 result, even if the lead is busy. Include what changed, the revision or
@@ -871,6 +908,23 @@ dev-session current
 dev-session url
 ```
 
+Use `dev-session attach SESSION --member ADDRESS` to attach to a ready
+managed snajpagent member. Omit `--member` or use `--member lead` for the
+lead. The selected installed package must be able to verify the retained
+creation and current writer. After a Team resumes, attach waits for the
+published replacement Team. Attach opens the existing conversation in the
+terminal. The portal continues to show the same history and keeps its unsent
+draft. Closing the terminal leaves the conversation available for a later
+attach.
+
+For Team IRC choose the original lead or member when attaching, then use
+that native client's operator query tab. Use `/query` to open a live chat.
+For a saved chat, select the existing query tab and use `/history` to see
+that operator's local copy. Saved queries can be read with a verified
+live owner after withdrawal or a separately authorized Revive. Keep an
+uncertain Send tied to its original receipt. See
+[Team IRC and saved private conversations](workspace-portal.md#team-irc-and-saved-private-conversations).
+
 Session listing reads Pi authority with the Pi reader. Pi sessions show
 `TMUX=none` because they do not use tmux. Worktree registration, comparison capture
 and removal validate the ready Pi session and its original creation evidence
@@ -1067,19 +1121,19 @@ dev-session service list SESSION --as-is --json
 dev-session service stop SESSION --as-is --id RESOURCE_UUID --json
 ```
 
-Ready Codex and Pi sessions, including Pi forks, can start and stop registered
-services. For Pi, the launcher verifies the original completed creation or fork
-record against the current session identity and runtime authority. Missing or
-inconsistent evidence stops the operation before it changes the registry or asks
-systemd to start or stop a unit.
+Ready Codex, Pi and managed Snajpagent sessions can start and stop registered
+services. For Pi and managed Snajpagent, the launcher verifies the retained
+creation or fork against the current session identity and runtime authority.
+If that proof is missing or inconsistent, the launcher leaves the registry
+and service manager untouched.
 
-Registered services run in separate systemd user units. They do not inherit the
-Pi session's private `/tmp`, `/var/tmp` or mount namespace. Keep the working
-directory, executable, configuration, data, sockets and logs in paths visible to
-both the caller and the host user manager, such as a shared workspace directory.
-Use an immutable store executable or a wrapper in that shared directory. Set
-`TMPDIR` explicitly in the wrapper when the service and caller need shared
-temporary files. The launcher does not copy files or translate paths.
+Registered services run in separate systemd user units and resolve host paths.
+Use a private shared directory outside the session's bound `/tmp` and
+`/var/tmp` for the working directory, wrapper, data, logs and socket files.
+Choose a short path for Unix sockets. Use an immutable store executable or a
+wrapper in that directory. Set `TMPDIR` explicitly to the shared path when the
+service and caller need shared temporary files. Keep those files available
+until the service is verified retired.
 
 For service commands, the launcher supplies a missing `XDG_RUNTIME_DIR` as
 `/run/user/<effective-uid>` and a missing `DBUS_SESSION_BUS_ADDRESS` as
@@ -1102,8 +1156,8 @@ conversation while registration history remains; use a separate session for that
 conversation. Existing conversations keep their normal start, resume and revival
 behavior.
 
-To retry safely after a lost response, choose a UUID and pass `--id UUID` to `run`. Retry with the
-same ID, label, working directory and argument array after a lost response. The
+Choose a UUID, pass `--id UUID` to `run` and save the ID, label, working directory
+and argument array. Retry with those exact values after a lost response. The
 launcher reconciles that exact service instead of starting another copy. A
 different request with the same ID refuses; a retired ID cannot be reused. Use
 `list` to recover the ID of an interrupted launch when the caller did not save it.
@@ -1133,6 +1187,18 @@ resource for native calls and verification. Cleanup keeps the lifecycle operatio
 pending if it cannot verify shutdown. Retry its original command as described in
 [archive recovery](session-archive-recovery.md#registered-temporary-service-cleanup).
 Revival retains retirement history and does not restart services.
+
+Before registering a managed Snajpagent service, ensure the installed lifecycle
+helper supports its registry. In a split deployment where the updated helper
+is available through a checked viewer, use that viewer's absolute
+`bin/dev-session` for service commands and any later authorized archive,
+delete or revive.
+
+After the first registered service, use the compatible portal and its adjacent
+dev-session for all managed lifecycle operations, even after the service retires.
+Do not reconnect an older portal. Its Delete action can stop the session before
+it detects the incompatible service registry. Keep the compatible release rooted
+and recover forward. Preserve the registry for recovery.
 
 Existing unregistered services are outside this inventory. The launcher does not
 discover, inspect or adopt them, and their presence adds no archival check. A
@@ -1409,14 +1475,21 @@ dev-session revive 2026-06-06-api-token-rotation --as-is
 `revive` asks for one confirmation, with a stronger warning for an abandoned
 initiative. That confirmation becomes part of the transaction, so a retry
 after tracking has moved does not ask again or consult the obsolete archive
-location. The archive move and terminal tracking must already be committed.
-Revive refuses a conflicting
-active directory, worktree group, live session, dirty tracking transition, or
-ambiguous identity. It atomically moves `archive/<slug>` back to `work/<slug>`,
-changes the lifecycle to `active`, removes `finalized_at` and stale
-`final_head_sha` values, verifies the full restored tracking tree before the
-commit, commits only that transition, and preserves branch, base, repository,
-and Codex identity.
+location.
+
+If the archive commit is pending, `revive` verifies the archive operation and
+the full tracking tree against the local receipt. For archives created with
+synchronous Git tracking, the archive move and terminal tracking must already
+be committed. Sensitive sessions keep tracking local.
+
+Revive refuses a conflicting active directory, worktree group, live session,
+dirty tracking transition or ambiguous identity. It atomically moves
+`archive/<slug>` back to `work/<slug>`, sets the lifecycle to `active`, removes
+`finalized_at` and stale `final_head_sha` values, and verifies the restored
+tracking tree. It preserves branch, base, repository and Codex identity. With
+deferred sync, Revive replaces the pending archive receipt so the next sync
+commits the current tracking files for that session. Synchronous commits cover
+only the tracking transition.
 
 When the archive retains a Codex thread, revive restores and starts that exact
 conversation without forking it or resending the initial request. Explicit
@@ -1516,6 +1589,32 @@ Removing an individual worktree or using bulk cleanup records its last commit
 before cleanup. Archival verifies the project identity and records the last
 commit of every remaining worktree, so archived pages retain trustworthy
 immutable comparison links.
+
+For a managed snajpagent session, use the public `dev-session` from the
+matching workspace package. Worktree add, remove, capture-comparison and
+review-base require a ready session in **Work**. The commands preserve tracking
+and update repository registrations under the session lock. After removing a
+checkout, re-add it using its retained branch and base.
+
+Managed Full workers can use the command on their tool path if their package
+includes the worktree helper. For an operator shell, put the matched package's
+`share/dev-workspace/session-tools` directory first on the workspace shell's
+`PATH`. From outside the workspace, pass `--workspace NAME` before
+`worktree`. An operator shell with an older CLI can also call the matched
+package's public `bin/dev-session` by absolute path.
+
+This command is available from a successor viewer paired with a primary
+and its previous primary. If the Full team still runs an older version,
+run the portal’s public `dev-session` command from the lead’s command tool.
+Set `$viewer` to the exact portal package directory from the deployment
+receipt. Set `$account_home` to the installed owner’s home directory after
+checking it independently. Set `DEV_WORKSPACE_HOST_HOME` for this command
+and leave `HOME` unchanged.
+
+```sh
+DEV_WORKSPACE_HOST_HOME="$account_home" "$viewer/bin/dev-session" --workspace NAME \
+  worktree add SESSION PROJECT --as-is
+```
 
 Before fetching or creating a branch, the helper resolves the repository and
 requires it to be a bare clone directly under the canonical `repos/` root.

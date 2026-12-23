@@ -221,16 +221,47 @@ type Preset struct {
 	Members          []MemberSpec `json:"members"`
 }
 
+// DaybreakWorkerError identifies the first worker that failed validation.
+type DaybreakWorkerError struct {
+	Worker string
+	Model  string
+	Err    error
+}
+
+func (e *DaybreakWorkerError) Error() string { return fmt.Sprintf("%s: %v", e.Worker, e.Err) }
+func (e *DaybreakWorkerError) Unwrap() error { return e.Err }
+
 // ValidateDaybreakWorkers checks the frozen team against a single provider catalog.
 func ValidateDaybreakWorkers(models []codex.Model, lead codex.ThreadSettings, members []MemberSpec) error {
-	lead.Daybreak = "on"
-	if _, err := workspacecodex.ResolveNewThreadSettings(models, lead); err != nil {
-		return fmt.Errorf("lead: %w", err)
+	return validateDaybreakWorkers(models, lead, members, false)
+}
+
+func ValidateDaybreakBlueWorkers(models []codex.Model, lead codex.ThreadSettings, members []MemberSpec) error {
+	return validateDaybreakWorkers(models, lead, members, true)
+}
+
+func validateDaybreakWorkers(models []codex.Model, lead codex.ThreadSettings, members []MemberSpec, blue bool) error {
+	validate := func(address string, settings codex.ThreadSettings) error {
+		settings.Daybreak = "on"
+		if blue && settings.Model == DaybreakBluePreset {
+			return &DaybreakWorkerError{Worker: address, Model: settings.Model, Err: errors.New("select a Codex model")}
+		}
+		_, err := workspacecodex.ResolveNewThreadSettings(models, settings)
+		if err == nil && blue && !advertisesDaybreakBlue(models, settings.Model) {
+			err = fmt.Errorf("Daybreak Blue is unavailable for %q", settings.Model)
+		}
+		if err != nil {
+			return &DaybreakWorkerError{Worker: address, Model: settings.Model, Err: err}
+		}
+		return nil
+	}
+	if err := validate("lead", lead); err != nil {
+		return err
 	}
 	for _, member := range members {
-		settings := codex.ThreadSettings{Model: member.Model, ReasoningEffort: member.Effort, Daybreak: "on"}
-		if _, err := workspacecodex.ResolveNewThreadSettings(models, settings); err != nil {
-			return fmt.Errorf("%s: %w", member.Address, err)
+		settings := codex.ThreadSettings{Model: member.Model, ReasoningEffort: member.Effort}
+		if err := validate(member.Address, settings); err != nil {
+			return err
 		}
 	}
 	return nil
@@ -873,46 +904,97 @@ func (store *Store) withOperationLock(ctx context.Context, slug string, run func
 
 // LockOperation owns roster-changing commands and excludes every delivery/read.
 func (store *Store) LockOperation(ctx context.Context, slug string) (func(), error) {
-	return store.lockOperation(ctx, slug, unix.LOCK_EX)
+	return store.lockOperation(ctx, slug, unix.LOCK_EX, true)
 }
 
 // LockOperationShared preserves roster/binding authority without excluding
 // unrelated conversations. Runtime ownership still fences lifecycle/provider
 // writers; callers serialize native mutations separately by exact recipient.
 func (store *Store) LockOperationShared(ctx context.Context, slug string) (func(), error) {
-	return store.lockOperation(ctx, slug, unix.LOCK_SH)
+	return store.lockOperation(ctx, slug, unix.LOCK_SH, true)
 }
 
-func (store *Store) lockOperation(ctx context.Context, slug string, mode int) (func(), error) {
+// TryLockOperationShared lets an optional read yield to a Team operation.
+func (store *Store) TryLockOperationShared(ctx context.Context, slug string) (func(), error) {
+	return store.lockOperation(ctx, slug, unix.LOCK_SH, false)
+}
+
+func (store *Store) lockOperation(ctx context.Context, slug string, mode int, wait bool) (func(), error) {
 	if ctx == nil || !session.ValidSlug(slug) {
 		return nil, errors.New("invalid team operation")
 	}
 	if err := os.MkdirAll(store.directory, 0o700); err != nil {
 		return nil, err
 	}
-	if err := os.Chmod(store.directory, 0o700); err != nil {
+	if err := store.ensureDirectoryMode(); err != nil {
 		return nil, err
 	}
-	return lockTeamFile(ctx, store.operationLockPath(slug), mode)
+	return acquireTeamFile(ctx, store.operationLockPath(slug), mode, wait, nil)
+}
+
+func (store *Store) ensureDirectoryMode() error {
+	var directory unix.Stat_t
+	if err := unix.Stat(store.directory, &directory); err != nil {
+		return err
+	}
+	// Reapplying the same mode emits an attribute event on the roster's
+	// parent. A Team authorization read must leave an armed IRC watch intact.
+	if directory.Uid == uint32(os.Geteuid()) && directory.Mode&0o7777 == 0o700 {
+		return nil
+	}
+	return os.Chmod(store.directory, 0o700)
 }
 
 // LockConversation serializes CLI and portal mutations for one native target,
 // including same-ID receipt recovery. Acquire after runtime -> team ownership.
 func (store *Store) LockConversation(ctx context.Context, slug, thread string) (func(), error) {
+	return store.LockConversationOnContention(ctx, slug, thread, nil)
+}
+
+// LockConversationOnContention does the normal exclusive acquisition. The
+// callback runs only after a busy flock, in the same context and before retry.
+func (store *Store) LockConversationOnContention(ctx context.Context, slug, thread string, onContention func()) (func(), error) {
+	return store.lockConversation(ctx, slug, thread, unix.LOCK_EX, true, onContention)
+}
+
+// LockConversationShared excludes mutations while independent stopped readers
+// reprove the same destination under their runtime and Team read locks.
+func (store *Store) LockConversationShared(ctx context.Context, slug, thread string) (func(), error) {
+	return store.lockConversation(ctx, slug, thread, unix.LOCK_SH, true, nil)
+}
+
+// TryLockConversationShared lets an optional read yield to an exclusive
+// conversation operation without waiting or using a second lock inode.
+func (store *Store) TryLockConversationShared(ctx context.Context, slug, thread string) (func(), error) {
+	return store.lockConversation(ctx, slug, thread, unix.LOCK_SH, false, nil)
+}
+
+func (store *Store) lockConversation(ctx context.Context, slug, thread string, mode int, wait bool, onContention func()) (func(), error) {
 	if ctx == nil || !session.ValidSlug(slug) || strings.TrimSpace(thread) == "" {
 		return nil, errors.New("invalid team conversation")
 	}
 	digest := sha256.Sum256([]byte(thread))
-	return lockTeamFile(ctx, filepath.Join(store.directory, slug+".conversation-"+hex.EncodeToString(digest[:])+".lock"), unix.LOCK_EX)
+	return acquireTeamFile(ctx, filepath.Join(store.directory, slug+".conversation-"+hex.EncodeToString(digest[:])+".lock"), mode, wait, onContention)
 }
 
 func lockTeamFile(ctx context.Context, path string, mode int) (func(), error) {
+	return acquireTeamFile(ctx, path, mode, true, nil)
+}
+
+func acquireTeamFile(ctx context.Context, path string, mode int, wait bool, onContention func()) (func(), error) {
+	if err := ctx.Err(); !wait && err != nil {
+		return nil, err
+	}
 	lock, err := os.OpenFile(path, os.O_CREATE|os.O_RDWR, 0o600)
 	if err != nil {
 		return nil, err
 	}
-	ticker := time.NewTicker(25 * time.Millisecond)
-	defer ticker.Stop()
+	var tick <-chan time.Time
+	if wait {
+		ticker := time.NewTicker(25 * time.Millisecond)
+		defer ticker.Stop()
+		tick = ticker.C
+	}
 	for {
 		if err := ctx.Err(); err != nil {
 			lock.Close()
@@ -925,15 +1007,18 @@ func lockTeamFile(ctx context.Context, path string, mode int) (func(), error) {
 				_ = lock.Close()
 			}, nil
 		}
-		if err != unix.EWOULDBLOCK && err != unix.EAGAIN {
+		if !wait || err != unix.EWOULDBLOCK && err != unix.EAGAIN {
 			lock.Close()
 			return nil, err
+		}
+		if onContention != nil {
+			onContention()
 		}
 		select {
 		case <-ctx.Done():
 			lock.Close()
 			return nil, ctx.Err()
-		case <-ticker.C:
+		case <-tick:
 		}
 	}
 }
@@ -1137,7 +1222,7 @@ func (store *Store) Update(ctx context.Context, slug, rootThreadID string, creat
 	if err := os.MkdirAll(store.directory, 0o700); err != nil {
 		return nil, fmt.Errorf("create team roster directory: %w", err)
 	}
-	if err := os.Chmod(store.directory, 0o700); err != nil {
+	if err := store.ensureDirectoryMode(); err != nil {
 		return nil, err
 	}
 	lock, err := os.OpenFile(store.lockPath(slug), os.O_CREATE|os.O_RDWR, 0o600)
@@ -3409,10 +3494,7 @@ func (service Service) assignLocked(ctx context.Context, slug, rootThreadID, fro
 			return codex.SendReceipt{}, fmt.Errorf("member %s has no report policy: %w", to, err)
 		}
 	}
-	envelope := fmt.Sprintf("Team assignment from %s to %s:\n\n%s", from, target.Address, strings.TrimSpace(message))
-	if to != "lead" {
-		envelope += "\n\nSend results or blocking questions to lead with report_to_lead. Use a new message_id for each message; reuse it only to retry that message."
-	}
+	envelope := teamAssignmentEnvelope(from, target.Address, message)
 	action := "team:" + slug + ":" + from + ":" + to
 	options, accepted, err := ResolveReadPolicyRetry(ctx, service.Client, service.Store.workspace, slug, targetThread, envelope, messageID, action, codex.TurnOptions{Model: model, ReasoningEffort: effort, ThreadPolicy: policy})
 	if err != nil {
@@ -3444,6 +3526,14 @@ func (service Service) assignLocked(ctx context.Context, slug, rootThreadID, fro
 		}
 	}
 	return service.Client.SendWithOptions(ctx, targetThread, envelope, messageID, action, options)
+}
+
+func teamAssignmentEnvelope(from, to, message string) string {
+	envelope := fmt.Sprintf("Team assignment from %s to %s:\n\n%s", from, to, strings.TrimSpace(message))
+	if to != "lead" {
+		envelope += "\n\nSend results or blocking questions to lead with report_to_lead. Use a new message_id for each message; reuse it only to retry that message."
+	}
+	return envelope
 }
 
 // Saved-only reconciliation owns destination team exclusion and reads only the

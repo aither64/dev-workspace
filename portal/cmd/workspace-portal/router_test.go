@@ -1,6 +1,9 @@
 package main
 
 import (
+	"context"
+	"errors"
+	"fmt"
 	"io"
 	"log"
 	"net"
@@ -10,7 +13,108 @@ import (
 	"path/filepath"
 	"strings"
 	"testing"
+
+	"github.com/aither64/dev-workspace/portal/internal/agentbackend"
+	"github.com/aither64/dev-workspace/portal/internal/session"
+	"golang.org/x/sys/unix"
 )
+
+func TestSnajpagentBindingReservationRechecksRegisteredWorkspace(t *testing.T) {
+	ctx := context.Background()
+	state := t.TempDir()
+	path := filepath.Join(state, "registry.json")
+	transition, err := os.OpenFile(filepath.Join(state, "transition.lock"), os.O_CREATE|os.O_RDWR, 0600)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer transition.Close()
+	if err := unix.Flock(int(transition.Fd()), unix.LOCK_SH|unix.LOCK_NB); err != nil {
+		t.Fatal(err)
+	}
+	authority := filepath.Join(state, "authority")
+	if err := os.Mkdir(authority, 0700); err != nil {
+		t.Fatal(err)
+	}
+	const slug = "identity-proof"
+	creation, err := session.LockCreation(authority, slug)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer creation.Close()
+	runtime, err := session.LockRuntimeExclusive(authority, slug)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer runtime.Close()
+
+	const workspace = "/workspace"
+	store := session.BackendBindingStore{Root: state, Workspace: workspace}
+	binding := session.BackendBinding{
+		Schema: 1, Backend: "snajpagent", BackendContract: 1, Workspace: workspace, Slug: slug,
+		SessionIncarnation: strings.Repeat("a", 64), CreationReceiptID: strings.Repeat("d", 64), Revision: 1, State: "creating",
+		Conversations: []session.BackendConversation{{Address: "lead", Incarnation: strings.Repeat("b", 64), State: "creating"}},
+	}
+	check := workspaceRegistrationCheck(path)
+	admit := func(_ context.Context, expected agentbackend.SessionRef, receiptID string) error {
+		if receiptID != binding.CreationReceiptID {
+			return errors.New("unexpected receipt")
+		}
+		return check(ctx, "fixture", expected.Workspace)
+	}
+	setRegistry := func(entry string) {
+		t.Helper()
+		if err := os.WriteFile(path, []byte(fmt.Sprintf(`{"schema":1,"workspaces":[%s]}`, entry)), 0600); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	setRegistry(`{"name":"fixture","root":"/workspace","hostname":"workspace.example.test"}`)
+	before, err := store.ReserveSnajpagent(ctx, binding, admit)
+	if err != nil {
+		t.Fatal(err)
+	}
+	ready := before.Binding()
+	ready.Revision, ready.State = 2, "ready"
+	ready.Conversations[0].State, ready.Conversations[0].NativeID = "ready", "native-lead"
+	for _, entry := range []string{"", `{"name":"fixture","root":"/other","hostname":"workspace.example.test"}`, `{"name":"other","root":"/workspace","hostname":"workspace.example.test"}`} {
+		setRegistry(entry)
+		if _, err := store.ReserveSnajpagent(ctx, binding, admit); err == nil {
+			t.Fatalf("replayed after registration changed: %v", err)
+		}
+		if _, err := store.CompareAndSwapSnajpagent(ctx, before, ready, admit); err == nil {
+			t.Fatalf("advanced after registration changed: %v", err)
+		}
+	}
+	after, err := store.LoadRetained(slug)
+	if err != nil || after.Revision != 1 || after.State != "creating" || after.Conversations[0].NativeID != "" {
+		t.Fatalf("refused admission changed binding: %#v, %v", after, err)
+	}
+}
+
+func TestWorkspaceRegistrationCheckUsesPinnedPathAndFreshRegistry(t *testing.T) {
+	ctx := context.Background()
+	path := filepath.Join(t.TempDir(), "registry.json")
+	check := workspaceRegistrationCheck(path)
+	if workspaceRegistrationCheck("") != nil || workspaceRegistrationCheck("registry.json") != nil {
+		t.Fatal("enabled a check without a canonical registry path")
+	}
+	if err := check(ctx, "example-workspace", "/workspace"); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("missing registry: %v", err)
+	}
+	writeRegistry(t, path)
+	if err := check(ctx, "example-workspace", "/workspace"); err != nil {
+		t.Fatal(err)
+	}
+	if err := check(ctx, "example-workspace", "/outside/../workspace"); err == nil {
+		t.Fatal("accepted noncanonical requested root")
+	}
+	if err := os.Chmod(path, 0644); err != nil {
+		t.Fatal(err)
+	}
+	if err := check(ctx, "example-workspace", "/workspace"); err == nil {
+		t.Fatal("accepted a registry that no longer has private permissions")
+	}
+}
 
 func TestWorkspaceRouterRoutesCanonicalHostAndRedirectsAlias(t *testing.T) {
 	directory := t.TempDir()

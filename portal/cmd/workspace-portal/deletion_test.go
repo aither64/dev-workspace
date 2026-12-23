@@ -287,11 +287,12 @@ func TestPiDeletionUploadTailUsesRealOwnerAndOriginalRetry(t *testing.T) {
 		t.Fatal(err)
 	}
 	b := add(draft, true)
-	wire, err := b.Prepare(ctx, "initial", "draft-attempt", "goal", []string{files[len(files)-1].id})
+	ids := []string{files[len(files)-1].id}
+	wire, err := b.Prepare(ctx, "initial", uploads.DirectCreationAttempt("goal", ids), "goal", ids)
 	if err != nil {
 		t.Fatal(err)
 	}
-	if err = store.RetainCreations(ctx, map[string]uploads.Scope{wire: {Slug: slug, Epoch: epoch}}); err != nil {
+	if err = store.RetainCreations(ctx, map[string][]uploads.CreationUploadOwner{wire: {{ReceiptID: "fixture-receipt", Slug: slug, Epoch: epoch}}}); err != nil {
 		t.Fatal(err)
 	}
 	binary, _ := os.Executable()
@@ -345,6 +346,142 @@ exit! 0
 			}
 			content.File.Close()
 		}
+	}
+}
+
+func TestSnajpagentDeletionUploadTailUsesRealOwnerAndOriginalRetry(t *testing.T) {
+	ruby, err := exec.LookPath("ruby")
+	if err != nil {
+		t.Fatal("Ruby must come from the repository Nix shell")
+	}
+	binary, err := os.Executable()
+	if err != nil {
+		t.Fatal(err)
+	}
+	repository, err := filepath.Abs("../../..")
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, mode := range []string{"live", "archived", "wrong owner"} {
+		t.Run(mode, func(t *testing.T) {
+			ctx := t.Context()
+			workspace := t.TempDir()
+			stateHome := t.TempDir()
+			state := filepath.Join(stateHome, "dev-workspaces")
+			const slug = "2026-06-06-managed-delete"
+			thread := "snajpagent:" + strings.Repeat("b", 64) + "/" + strings.Repeat("d", 64) + "/" + strings.Repeat("1", 32)
+			epoch, err := session.CompletedRemovalHistory(workspace, slug, state)
+			if err != nil {
+				t.Fatal(err)
+			}
+			store, err := uploads.ForWorkspace(workspace, state)
+			if err != nil {
+				t.Fatal(err)
+			}
+			store.MinFreeBytes = 0
+			type retainedFile struct {
+				backend *uploads.Backend
+				id      string
+				owned   bool
+			}
+			var files []retainedFile
+			add := func(scope uploads.Scope, owned bool) {
+				t.Helper()
+				b := &uploads.Backend{Store: store, ScopeID: scope.ID}
+				file, err := b.Create(ctx, conversation.UploadRequest{ClientID: fmt.Sprintf("%08x-0000-4000-8000-000000000000", len(files)+1), Name: "fixture.txt", Size: 0})
+				if err != nil {
+					t.Fatal(err)
+				}
+				if _, err = b.Complete(ctx, file.ID); err != nil {
+					t.Fatal(err)
+				}
+				files = append(files, retainedFile{b, file.ID, owned})
+			}
+			for _, scope := range []struct {
+				slug, thread, epoch string
+				owned               bool
+			}{
+				{slug, thread, epoch, true},
+				{slug, strings.TrimSuffix(thread, strings.Repeat("1", 32)) + strings.Repeat("5", 32), epoch, false},
+				{slug, thread, "other-epoch", false},
+				{"other-session", thread, epoch, false},
+			} {
+				created, err := store.SessionScope(ctx, scope.slug, scope.thread, scope.epoch)
+				if err != nil {
+					t.Fatal(err)
+				}
+				add(created, scope.owned)
+			}
+			draft, err := store.NewDraft(ctx)
+			if err != nil {
+				t.Fatal(err)
+			}
+			add(draft, true)
+			bound := files[len(files)-1]
+			ids := []string{bound.id}
+			wire, err := bound.backend.Prepare(ctx, "initial", uploads.DirectCreationAttempt("draft", ids), "draft", ids)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if err = store.RetainCreations(ctx, map[string][]uploads.CreationUploadOwner{wire: {{ReceiptID: "fixture-draft", Slug: slug, Epoch: epoch}}}); err != nil {
+				t.Fatal(err)
+			}
+			script := `
+require File.join(ARGV[0], 'test/dev_session/lifecycle_commands_test')
+require File.join(ARGV[0], 'test/dev_session/deletion_lifecycle_test')
+repository, workspace, state_home, command, mode = ARGV
+ARGV.clear
+%w[repos work worktrees].each { |name| FileUtils.mkdir_p(File.join(workspace, name)) }
+fixture = DevSessionTest.new('fixture')
+fixture.define_singleton_method(:with_workspace) { |&run| run.call(workspace) }
+calls = File.join(workspace, 'upload-calls')
+wrapper = File.join(workspace, 'actual-upload-owner.rb')
+File.write(wrapper, <<~RUBY)
+  require 'json'
+  require 'open3'
+  first = !File.exist?(#{calls.dump})
+  File.open(#{calls.dump}, 'a') { |file| file.puts(JSON.generate(ARGV)) }
+  output, status = Open3.capture2e({'DEV_WORKSPACE_TEST_DELETE_COMMAND' => '1'}, #{command.dump},
+    '-test.run=^TestTeamPrepareDeleteCommandProcess$', '--', *ARGV)
+  print output
+  exit status.exitstatus unless status.success?
+  exit 9 if first # Lose the first response after real cleanup completed.
+RUBY
+fixture.assert_managed_delete_retains_selectors(cohort: false, archived: mode == 'archived', resumed: mode == 'archived',
+  kind: mode == 'archived' ? 'fork' : 'new', invalid: mode == 'wrong owner' ? :upload_owner : nil,
+  upload_command: [RbConfig.ruby, wrapper], state_home: state_home)
+exit! 0
+`
+			command := exec.CommandContext(ctx, ruby, "-e", script, repository, workspace, stateHome, binary, mode)
+			if output, err := command.CombinedOutput(); err != nil {
+				t.Fatalf("Ruby/real Go upload removal: %v\n%s", err, output)
+			}
+			calls, err := os.ReadFile(filepath.Join(workspace, "upload-calls"))
+			if mode == "wrong owner" {
+				if !os.IsNotExist(err) {
+					t.Fatalf("unproved owner reached the upload command: %s (%v)", calls, err)
+				}
+			} else {
+				if err != nil {
+					t.Fatal(err)
+				}
+				args := []string{"uploads", "remove-session", "--workspace", workspace, "--user-state-root", state, "--session-slug", slug, "--thread-id", thread}
+				encoded, _ := json.Marshal(args)
+				if string(calls) != string(encoded)+"\n"+string(encoded)+"\n" {
+					t.Fatalf("wrong original upload scope or retry: %s", calls)
+				}
+			}
+			for _, file := range files {
+				content, err := file.backend.Open(ctx, file.id)
+				if err == nil {
+					content.File.Close()
+				}
+				removed := file.owned && mode != "wrong owner"
+				if removed != (err != nil) {
+					t.Fatalf("upload %s removal = %t, want %t (%v)", file.id, err != nil, removed, err)
+				}
+			}
+		})
 	}
 }
 

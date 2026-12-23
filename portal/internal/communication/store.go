@@ -264,12 +264,13 @@ func (s *Store) admit(value *state) error {
 	}
 	if value.Schema == 2 {
 		for _, g := range value.Pi.Grants {
-			if (g.A.Pi != nil || g.B.Pi != nil) && g.RevokedAt == nil {
+			if (g.A.Pi != nil || g.B.Pi != nil || g.nativeContact() || g.FullCodexReport(s.workspace)) && g.RevokedAt == nil {
 				budget += transitionBytes
 			}
 		}
+		grants := fullCodexReportGrants(s.workspace, value.Pi.Grants)
 		for _, m := range value.Pi.Messages {
-			if m.From.Pi == nil && m.To.Pi == nil || m.Status == "delivered" || m.Status == "canceled" {
+			if m.From.Pi == nil && m.To.Pi == nil && grants[m.GrantID].ID == "" || m.Status == "delivered" || m.Status == "canceled" {
 				continue
 			}
 			budget += transitionBytes + maxReceiptBytes
@@ -362,7 +363,15 @@ func (s *Store) withPendingSelection(ctx context.Context, project func([]PiMessa
 			return errors.New("communication scheduling state changed while reading")
 		}
 		pending := []PiMessageRecord{}
-		for _, m := range value.aggregate().Messages {
+		aggregate := value.aggregate()
+		reportGrants := fullCodexReportGrants(s.workspace, aggregate.Grants)
+		for _, m := range aggregate.Messages {
+			if (m.From.Snajpagent != nil || m.To.Snajpagent != nil) && m.SnajpagentDelivery == nil && m.PiDelivery == nil && m.Options == nil && !matchesFullCodexReport(reportGrants[m.GrantID], m) {
+				continue
+			}
+			if m.SnajpagentDelivery != nil && m.SnajpagentDelivery.Outcome == "refused" {
+				continue
+			}
 			if (m.Status == "pending" || m.Status == "held" || m.Status == "submitting") && (m.PiDelivery == nil || m.PiDelivery.Outcome != "accepted" && m.PiDelivery.Outcome != "not_submitted") {
 				pending = append(pending, m)
 			}

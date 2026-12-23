@@ -9,6 +9,7 @@ import (
 	"os"
 	"path/filepath"
 	"regexp"
+	"slices"
 	"sort"
 	"strconv"
 	"strings"
@@ -23,6 +24,8 @@ const (
 	ManifestName    = "portal.yml"
 	manifestMaxSize = 1024 * 1024
 	TrackingMaxSize = 8 * 1024 * 1024
+
+	snajpagentManifestSchema = 8
 )
 
 var slugPattern = regexp.MustCompile(`^[A-Za-z0-9][A-Za-z0-9_-]*$`)
@@ -197,6 +200,30 @@ func (m *Manifest) Validate(expectedSlug string) error {
 	} else if m.Backend != nil {
 		return errors.New("backend tracking requires schema 4")
 	}
+	return m.validateTrackingFields(expectedSlug)
+}
+
+func (m *Manifest) validateSnajpagentTracking(expectedSlug string) error {
+	if m.Schema != snajpagentManifestSchema || m.Repositories == nil || m.Backend == nil ||
+		m.Backend.Kind != snajpagentBindingKind || m.Backend.Contract != 1 ||
+		!sha256Pattern.MatchString(m.Backend.SessionIncarnation) || m.Codex != (Codex{}) ||
+		(m.Creation.State != "creating" && m.Creation.State != "ready") ||
+		m.Creation.InitialGoalAttempted != nil || m.Creation.TrackingOrigin != "" ||
+		m.Creation.TrackingPlanSHA256 != "" || m.Creation.TrackingStateSHA256 != "" {
+		return errors.New("invalid snajpagent tracking projection")
+	}
+	if m.ForkedFrom == "" {
+		if !sha256Pattern.MatchString(m.Creation.GoalSHA256) ||
+			m.Creation.InitialGoalSent != (m.Creation.State == "ready") {
+			return errors.New("invalid snajpagent initial input projection")
+		}
+	} else if m.Creation.GoalSHA256 != "" || m.Creation.InitialGoalSent {
+		return errors.New("invalid snajpagent fork input projection")
+	}
+	return m.validateTrackingFields(expectedSlug)
+}
+
+func (m *Manifest) validateTrackingFields(expectedSlug string) error {
 	if !ValidSlug(m.Slug) {
 		return errors.New("invalid slug")
 	}
@@ -274,8 +301,16 @@ func (m *Manifest) Validate(expectedSlug string) error {
 		if strings.TrimSpace(artifact.Label) == "" {
 			return errors.New("artifact label is empty")
 		}
-		if _, ok := NormalizeArtifactPath(artifact.Path); !ok {
+		clean, ok := NormalizeArtifactPath(artifact.Path)
+		if !ok {
 			return fmt.Errorf("artifact path escapes tracking directory: %q", artifact.Path)
+		}
+		if m.Schema == snajpagentManifestSchema {
+			for _, builtIn := range builtInArtifacts {
+				if clean == builtIn.Path {
+					return fmt.Errorf("artifact path %q is built in", clean)
+				}
+			}
 		}
 	}
 	if m.Schema == 3 {
@@ -285,6 +320,11 @@ func (m *Manifest) Validate(expectedSlug string) error {
 	} else if (m.Schema == 4 || m.Schema == 5) && (m.ArchiveOperationID != "" || m.FinalizedAt != "") {
 		if !sha256Pattern.MatchString(m.ArchiveOperationID) || m.FinalizedAt == "" {
 			return errors.New("invalid Pi archive identity")
+		}
+	} else if m.Schema == snajpagentManifestSchema {
+		if (m.ArchiveOperationID != "" || m.FinalizedAt != "") &&
+			(!sha256Pattern.MatchString(m.ArchiveOperationID) || m.FinalizedAt == "") {
+			return errors.New("invalid snajpagent archive identity")
 		}
 	} else if m.ArchiveOperationID != "" {
 		return errors.New("archive identity requires schema 3")
@@ -297,7 +337,7 @@ func (m *Manifest) Validate(expectedSlug string) error {
 			return fmt.Errorf("invalid finalized_at: %w", err)
 		}
 		for _, repository := range m.Repositories {
-			if repository.FinalHeadSHA == "" && m.Schema != 3 && m.Schema != 4 && m.Schema != 5 {
+			if repository.FinalHeadSHA == "" && m.Schema != 3 && m.Schema != 4 && m.Schema != 5 && m.Schema != snajpagentManifestSchema {
 				return fmt.Errorf("finalized repository %q has no immutable final head", repository.Name)
 			}
 		}
@@ -318,17 +358,69 @@ func validRFC3339(value string) bool {
 	return hourErr == nil && minuteErr == nil && hour < 24 && minute < 60
 }
 
-func List(workspace string) ([]Summary, error) {
+// Discover separates ordinary session summaries from strictly decoded native
+// tracking slugs in the same catalog pass. A discovered slug grants no read,
+// recovery or execution permission.
+func Discover(workspace string) (ordinary []Summary, managedSlugs []string, err error) {
+	values, err := discoverSummaries(workspace)
+	ordinary = values[:0]
+	for _, value := range values {
+		if value.Schema == snajpagentManifestSchema {
+			managedSlugs = append(managedSlugs, value.Slug)
+		} else {
+			ordinary = append(ordinary, value)
+		}
+	}
+	clear(values[len(ordinary):])
+	if len(ordinary) == 0 {
+		ordinary = nil
+	}
+	return ordinary, managedSlugs, err
+}
+
+// DiscoverSnajpagentWork returns only active candidates from ordinary
+// discovery. Callers must acquire current authority before exposing a link.
+func DiscoverSnajpagentWork(workspace string) []string {
+	return DiscoverSnajpagentNavigation(workspace, false)
+}
+
+// DiscoverSnajpagentNavigation selects candidates for just one index section.
+// A terminal archive candidate still needs the exact terminal opener.
+func DiscoverSnajpagentNavigation(workspace string, archived bool) []string {
+	values, _ := discoverSummaries(workspace)
+	var slugs []string
+	for _, value := range values {
+		if value.Schema == snajpagentManifestSchema && value.Archived == archived && value.Terminal == archived {
+			slugs = append(slugs, value.Slug)
+		}
+	}
+	return slugs
+}
+
+func discoverSummaries(workspace string) ([]Summary, error) {
 	if c := activeCatalog(workspace); c != nil {
 		return c.list()
 	}
 	return listUncached(workspace)
 }
 
+func List(workspace string) ([]Summary, error) {
+	ordinary, _, err := Discover(workspace)
+	return ordinary, err
+}
+
 func listUncached(workspace string) ([]Summary, error) {
 	var summaries []Summary
 	var problems []error
 	seen := make(map[string]string)
+	duplicates := make(map[string]bool)
+	record := func(root, slug string) {
+		if previous, ok := seen[slug]; ok {
+			problems = append(problems, fmt.Errorf("duplicate session %q in %s and %s", slug, previous, root))
+			duplicates[slug] = true
+		}
+		seen[slug] = root
+	}
 	for _, root := range []struct {
 		name     string
 		archived bool
@@ -357,31 +449,32 @@ func listUncached(workspace string) ([]Summary, error) {
 			}
 			entryInfo, err := entry.Info()
 			if err != nil {
+				record(root.name, entry.Name())
 				problems = append(problems, fmt.Errorf("inspect %s/%s: %w", root.name, entry.Name(), err))
 				continue
 			}
 			if entryInfo.Mode()&os.ModeSymlink != 0 {
+				record(root.name, entry.Name())
 				problems = append(problems, fmt.Errorf("%s/%s is a symlink", root.name, entry.Name()))
 				continue
 			}
 			if !entryInfo.IsDir() {
 				continue
 			}
-			summary, err := loadSummary(workspace, root.name, entry.Name(), root.archived)
+			summary, err := loadSummaryMode(workspace, root.name, entry.Name(), root.archived, discoverTracking)
 			if errors.Is(err, fs.ErrNotExist) {
 				continue
 			}
+			record(root.name, entry.Name())
 			if err != nil {
 				problems = append(problems, err)
 				continue
 			}
-			if previous, ok := seen[summary.Slug]; ok {
-				problems = append(problems, fmt.Errorf("duplicate session %q in %s and %s", summary.Slug, previous, root.name))
-				continue
-			}
-			seen[summary.Slug] = root.name
 			summaries = append(summaries, *summary)
 		}
+	}
+	if len(duplicates) != 0 {
+		summaries = slices.DeleteFunc(summaries, func(summary Summary) bool { return duplicates[summary.Slug] })
 	}
 	sort.Slice(summaries, func(i, j int) bool {
 		if summaries[i].Archived != summaries[j].Archived {
@@ -396,6 +489,29 @@ func listUncached(workspace string) ([]Summary, error) {
 }
 
 func Find(workspace, slug string) (*Summary, error) {
+	return findTracking(workspace, slug, loadSummary)
+}
+
+// FindDeletionTracking admits schema 8 only for explicit lifecycle target
+// selection. The removal executor still has to prove exact native custody.
+func FindDeletionTracking(workspace, slug string) (*Summary, error) {
+	summary, err := Find(workspace, slug)
+	if errors.Is(err, errSnajpagentTrackingOnly) {
+		return FindSnajpagentTracking(workspace, slug)
+	}
+	return summary, err
+}
+
+// FindSnajpagentTracking reads the exact slug's schema 8 tracking projection.
+// It supplies repository and artifact metadata without granting any native
+// session, lifecycle, or portal capability.
+func FindSnajpagentTracking(workspace, slug string) (*Summary, error) {
+	return findTracking(workspace, slug, func(workspace, root, slug string, archived bool) (*Summary, error) {
+		return loadTrackingSummary(workspace, root, slug, archived, snajpagentTracking)
+	})
+}
+
+func findTracking(workspace, slug string, load func(string, string, string, bool) (*Summary, error)) (*Summary, error) {
 	if !ValidSlug(slug) {
 		return nil, fs.ErrNotExist
 	}
@@ -404,7 +520,7 @@ func Find(workspace, slug string) (*Summary, error) {
 		name     string
 		archived bool
 	}{{"work", false}, {"archive", true}} {
-		summary, err := loadSummary(workspace, root.name, slug, root.archived)
+		summary, err := load(workspace, root.name, slug, root.archived)
 		if errors.Is(err, fs.ErrNotExist) {
 			continue
 		}
@@ -422,16 +538,52 @@ func Find(workspace, slug string) (*Summary, error) {
 	return found, nil
 }
 
+type trackingMode uint8
+
+const (
+	ordinaryTracking trackingMode = iota
+	snajpagentTracking
+	discoverTracking
+)
+
+// ErrIncompleteSnajpagentTracking identifies a validated native manifest
+// whose required tracking companion is missing.
+var ErrIncompleteSnajpagentTracking = errors.New("snajpagent tracking is incomplete")
+
+var errSnajpagentTrackingOnly = errors.New("schema 8 requires the dedicated snajpagent tracking reader")
+
 func loadSummary(workspace, root, slug string, archived bool) (*Summary, error) {
-	if c := activeCatalog(workspace); c != nil {
-		return c.load(root, slug, archived)
-	}
-	return loadSummaryUncached(workspace, root, slug, archived)
+	return loadSummaryMode(workspace, root, slug, archived, ordinaryTracking)
 }
 
-func loadSummaryUncached(workspace, root, slug string, archived bool) (*Summary, error) {
+func loadSummaryMode(workspace, root, slug string, archived bool, mode trackingMode) (*Summary, error) {
+	if c := activeCatalog(workspace); c != nil {
+		return c.load(root, slug, archived, mode)
+	}
+	return loadTrackingSummary(workspace, root, slug, archived, mode)
+}
+
+func missingTrackingCompanion(mode trackingMode, path string, err error) error {
+	if errors.Is(err, fs.ErrNotExist) {
+		// A missing companion is distinct from an absent manifest.
+		switch mode {
+		case snajpagentTracking:
+			return ErrIncompleteSnajpagentTracking
+		case discoverTracking:
+			return fmt.Errorf("required tracking file %s is missing", path)
+		}
+	}
+	return err
+}
+
+func loadTrackingSummary(workspace, root, slug string, archived bool, mode trackingMode) (*Summary, error) {
+	flags := unix.O_RDONLY
+	if mode != ordinaryTracking {
+		// Check file shape after open without waiting for a FIFO writer.
+		flags |= unix.O_NONBLOCK
+	}
 	relative := filepath.Join(root, slug, ManifestName)
-	file, err := openConfined(workspace, relative, unix.O_RDONLY, 0)
+	file, err := openConfined(workspace, relative, flags, 0)
 	if err != nil {
 		return nil, err
 	}
@@ -451,19 +603,25 @@ func loadSummaryUncached(workspace, root, slug string, archived bool) (*Summary,
 		return nil, fmt.Errorf("%s exceeds 1 MiB", relative)
 	}
 	var manifest Manifest
-	if err := decodeManifest(data, &manifest); err != nil {
+	if err := decodeTrackingManifest(data, &manifest, mode); err != nil {
 		return nil, fmt.Errorf("parse %s: %w", relative, err)
 	}
-	if err := manifest.Validate(slug); err != nil {
+	snajpagent := manifest.Schema == snajpagentManifestSchema
+	if snajpagent {
+		err = manifest.validateSnajpagentTracking(slug)
+	} else {
+		err = manifest.Validate(slug)
+	}
+	if err != nil {
 		return nil, fmt.Errorf("validate %s: %w", relative, err)
 	}
-	lifecycle, stateUpdatedAt, err := loadLifecycle(workspace, root, slug)
+	lifecycle, stateUpdatedAt, err := loadTrackingLifecycle(workspace, root, slug, flags)
 	if err != nil {
-		return nil, fmt.Errorf("validate %s/%s/state.md: %w", root, slug, err)
+		return nil, fmt.Errorf("validate %s/%s/state.md: %w", root, slug, missingTrackingCompanion(mode, "state.md", err))
 	}
-	planUpdatedAt, err := trackingModTime(workspace, root, slug, "plan.md")
-	if err != nil && !missingWorkPlan(root, "plan.md", err) {
-		return nil, fmt.Errorf("validate %s/%s/plan.md: %w", root, slug, err)
+	planUpdatedAt, err := trackingModTime(workspace, root, slug, "plan.md", flags)
+	if err != nil && (snajpagent || !missingWorkPlan(root, "plan.md", err)) {
+		return nil, fmt.Errorf("validate %s/%s/plan.md: %w", root, slug, missingTrackingCompanion(mode, "plan.md", err))
 	}
 	terminal := lifecycle == "complete" || lifecycle == "abandoned" || lifecycle == "archived"
 	if archived && (!terminal || manifest.FinalizedAt == "") {
@@ -485,17 +643,26 @@ func loadSummaryUncached(workspace, root, slug string, archived bool) (*Summary,
 			updatedAt = finalizedAt
 		}
 	}
+	if mode == discoverTracking && snajpagent {
+		// The catalog retains only discovery metadata for schema 8. The
+		// owning reader reloads current tracking before exposing any of it.
+		manifest = Manifest{Schema: manifest.Schema, Slug: manifest.Slug}
+	}
 	return &Summary{
 		Manifest: manifest, Archived: archived, Terminal: terminal, Interactive: false,
-		PersistedThread: manifest.Codex.ThreadID != "",
-		Lifecycle:       lifecycle, UpdatedAt: updatedAt, ManifestUpdatedAt: info.ModTime(),
+		PersistedThread: manifest.Codex.ThreadID != "", ExecutionHeld: snajpagent,
+		Lifecycle: lifecycle, UpdatedAt: updatedAt, ManifestUpdatedAt: info.ModTime(),
 		Workspace: workspace, Root: root,
 	}, nil
 }
 
 func loadLifecycle(workspace, root, slug string) (string, time.Time, error) {
+	return loadTrackingLifecycle(workspace, root, slug, unix.O_RDONLY)
+}
+
+func loadTrackingLifecycle(workspace, root, slug string, flags int) (string, time.Time, error) {
 	relative := filepath.Join(root, slug, "state.md")
-	file, err := openConfined(workspace, relative, unix.O_RDONLY, 0)
+	file, err := openConfined(workspace, relative, flags, 0)
 	if err != nil {
 		return "", time.Time{}, err
 	}
@@ -530,8 +697,8 @@ func missingWorkPlan(root, name string, err error) bool {
 	return root == "work" && name == "plan.md" && errors.Is(err, fs.ErrNotExist)
 }
 
-func trackingModTime(workspace, root, slug, name string) (time.Time, error) {
-	file, err := openConfined(workspace, filepath.Join(root, slug, name), unix.O_RDONLY, 0)
+func trackingModTime(workspace, root, slug, name string, flags int) (time.Time, error) {
+	file, err := openConfined(workspace, filepath.Join(root, slug, name), flags, 0)
 	if err != nil {
 		return time.Time{}, err
 	}
@@ -547,6 +714,10 @@ func trackingModTime(workspace, root, slug, name string) (time.Time, error) {
 }
 
 func decodeManifest(data []byte, manifest *Manifest) error {
+	return decodeTrackingManifest(data, manifest, ordinaryTracking)
+}
+
+func decodeTrackingManifest(data []byte, manifest *Manifest, mode trackingMode) error {
 	var document yaml.Node
 	if err := yaml.Unmarshal(data, &document); err != nil {
 		return err
@@ -554,7 +725,7 @@ func decodeManifest(data []byte, manifest *Manifest) error {
 	if len(document.Content) != 1 || document.Content[0].Kind != yaml.MappingNode {
 		return errors.New("manifest must contain one mapping")
 	}
-	if err := validateManifestNode(document.Content[0]); err != nil {
+	if err := validateManifestNode(document.Content[0], mode); err != nil {
 		return err
 	}
 	decoder := yaml.NewDecoder(bytes.NewReader(data))
@@ -573,7 +744,7 @@ func decodeManifest(data []byte, manifest *Manifest) error {
 		"schema", "slug", "forked_from", "codex", "creation", "repositories", "artifacts", "finalized_at", "archive_operation_id", "sensitive", "backend",
 	}, []string{"schema", "slug"})
 	manifest.creationPresent = fields["creation"] != nil
-	manifest.scopeExplicit = fields["repositories"] != nil && (manifest.Schema == 4 || manifest.Schema == 5 || fields["artifacts"] != nil)
+	manifest.scopeExplicit = fields["repositories"] != nil && (manifest.Schema == 4 || manifest.Schema == 5 || manifest.Schema == snajpagentManifestSchema || fields["artifacts"] != nil)
 	return nil
 }
 
@@ -583,7 +754,7 @@ func (m *Manifest) HasCreation() bool {
 	return m.creationPresent || m.Creation != (Creation{})
 }
 
-func validateManifestNode(root *yaml.Node) error {
+func validateManifestNode(root *yaml.Node, mode trackingMode) error {
 	if err := rejectAliasesAndDuplicateKeys(root); err != nil {
 		return err
 	}
@@ -603,7 +774,17 @@ func validateManifestNode(root *yaml.Node) error {
 	if err := fields["schema"].Decode(&schema); err != nil {
 		return err
 	}
-	if schema == 4 || schema == 5 {
+	if mode == snajpagentTracking && schema != snajpagentManifestSchema {
+		return errors.New("schema 8 snajpagent tracking is required")
+	}
+	if schema == snajpagentManifestSchema {
+		if mode == ordinaryTracking {
+			return errSnajpagentTrackingOnly
+		}
+		if err := validateSnajpagentManifestNode(fields); err != nil {
+			return err
+		}
+	} else if schema == 4 || schema == 5 {
 		if err := validatePiManifestNode(root); err != nil {
 			return err
 		}
@@ -743,6 +924,38 @@ func validateManifestNode(root *yaml.Node) error {
 	}
 	if value := fields["finalized_at"]; value != nil && value.Value == "" {
 		return errors.New("finalized_at must not be empty")
+	}
+	return nil
+}
+
+func validateSnajpagentManifestNode(fields map[string]*yaml.Node) error {
+	if fields["backend"] == nil || fields["creation"] == nil || fields["repositories"] == nil || fields["codex"] != nil {
+		return errors.New("schema 8 requires backend, creation, and repository scope and forbids Codex provenance")
+	}
+	if source := fields["forked_from"]; source != nil && source.Value == "" {
+		return errors.New("snajpagent fork source must not be empty")
+	}
+	for _, key := range []string{"archive_operation_id", "finalized_at"} {
+		if node := fields[key]; node != nil && node.Value == "" {
+			return fmt.Errorf("snajpagent %s must not be empty", key)
+		}
+	}
+	backendKeys := []string{"kind", "contract", "session_incarnation"}
+	backend, err := strictMapping(fields["backend"], backendKeys, backendKeys)
+	if err != nil {
+		return fmt.Errorf("snajpagent backend: %w", err)
+	}
+	if scalarTag(backend["kind"], "!!str", "kind") != nil ||
+		scalarTag(backend["contract"], "!!int", "contract") != nil ||
+		scalarTag(backend["session_incarnation"], "!!str", "session_incarnation") != nil {
+		return errors.New("invalid snajpagent backend field type")
+	}
+	creationKeys := []string{"state"}
+	if fields["forked_from"] == nil {
+		creationKeys = append(creationKeys, "goal_sha256", "initial_goal_sent")
+	}
+	if _, err := strictMapping(fields["creation"], creationKeys, creationKeys); err != nil {
+		return fmt.Errorf("snajpagent creation: %w", err)
 	}
 	return nil
 }

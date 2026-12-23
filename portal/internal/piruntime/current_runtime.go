@@ -50,6 +50,8 @@ type TeamConflictRecoveryTransition struct {
 type RetainedRuntimeState struct {
 	TeamConflictRecovery *TeamConflictRecoveryTransition `json:"teamConflictRecovery,omitempty"`
 	AppStorePath         string
+	DirectOriginPackage  string
+	DirectOriginalStart  RuntimeRef
 	Runtime              RuntimeRef
 	Phase                string
 }
@@ -100,12 +102,25 @@ func InspectRetainedCurrentRuntime(ctx context.Context, userStateRoot string, re
 	if !filepath.IsAbs(retained.HostStateRoot) || filepath.Clean(retained.HostStateRoot) != retained.HostStateRoot || !filepath.IsAbs(retained.AuthDirectory) || filepath.Clean(retained.AuthDirectory) != retained.AuthDirectory || validateAccountBindings(retained.AccountBindings) != nil {
 		return RetainedRuntimeState{}, ErrScope
 	}
-	observer := Manager{config: Config{UserStateRoot: userStateRoot, HostStateRoot: retained.HostStateRoot, AuthDirectory: retained.AuthDirectory, AccountBindings: retained.AccountBindings}}
-	current, err := observer.readSavedRuntimeRecord(ctx, ref)
+	observer := Manager{config: Config{UserStateRoot: userStateRoot, HostStateRoot: retained.HostStateRoot, AuthDirectory: retained.AuthDirectory, AccountBindings: retained.AccountBindings, DirectAccountBindings: retained.AccountBindings}}
+	records, err := observer.readSavedRuntimeRecords(ctx, ref)
 	if err != nil {
 		return RetainedRuntimeState{}, err
 	}
-	return RetainedRuntimeState{Runtime: current.Runtime, Phase: current.Phase, AppStorePath: current.Start.AppStorePath}, nil
+	current := records.Requests[records.CurrentRequestID]
+	state := RetainedRuntimeState{Runtime: current.Runtime, Phase: current.Phase, AppStorePath: current.Start.AppStorePath}
+	if current.Start.DirectSubscription {
+		original := current
+		for original.Start.ReplacesRequestID != "" {
+			original = records.Requests[original.Start.ReplacesRequestID]
+		}
+		if original.Start.BindingRevision != 1 {
+			return RetainedRuntimeState{}, ErrScope
+		}
+		state.DirectOriginPackage = original.Start.AppStorePath
+		state.DirectOriginalStart = original.Runtime
+	}
+	return state, nil
 }
 
 func (m *Manager) ReadCurrentRuntime(ctx context.Context, ref agentbackend.SessionRef) (RuntimeRef, error) {
@@ -122,48 +137,53 @@ func (m *Manager) ReadCurrentRuntime(ctx context.Context, ref agentbackend.Sessi
 // Both read ports use the owning current-record decoder and ReadStart's original
 // absence classifier. Neither creates a lock or repairs an ambiguous directory.
 func (m *Manager) readSavedRuntimeRecord(ctx context.Context, ref agentbackend.SessionRef) (runtimeRecord, error) {
+	records, err := m.readSavedRuntimeRecords(ctx, ref)
+	return records.Requests[records.CurrentRequestID], err
+}
+
+func (m *Manager) readSavedRuntimeRecords(ctx context.Context, ref agentbackend.SessionRef) (runtimeRecords, error) {
 	if err := ctx.Err(); err != nil {
-		return runtimeRecord{}, err
+		return runtimeRecords{}, err
 	}
-	record, err := m.record(ref)
+	records, err := m.records(ref)
 	if errors.Is(err, os.ErrNotExist) {
 		directory, scopeErr := stateDirectory(m.config.UserStateRoot, ref)
 		if scopeErr != nil {
-			return runtimeRecord{}, scopeErr
+			return runtimeRecords{}, scopeErr
 		}
 		info, statErr := os.Lstat(directory)
 		if statErr != nil && !errors.Is(statErr, os.ErrNotExist) {
-			return runtimeRecord{}, ErrHeld
+			return runtimeRecords{}, ErrHeld
 		}
 		if statErr == nil {
 			if !info.IsDir() {
-				return runtimeRecord{}, ErrHeld
+				return runtimeRecords{}, ErrHeld
 			}
 			entries, readErr := os.ReadDir(directory)
 			if readErr != nil {
-				return runtimeRecord{}, ErrHeld
+				return runtimeRecords{}, ErrHeld
 			}
 			for _, entry := range entries {
 				// An empty ordinary lock may precede first publication. Every
 				// other artifact means missing runtime.json is ambiguous.
 				if entry.Name() != "runtime.lock" {
-					return runtimeRecord{}, ErrHeld
+					return runtimeRecords{}, ErrHeld
 				}
 				lock, lockErr := os.Lstat(filepath.Join(directory, entry.Name()))
 				if lockErr != nil || !lock.Mode().IsRegular() || lock.Mode().Perm() != 0600 || lock.Size() != 0 {
-					return runtimeRecord{}, ErrHeld
+					return runtimeRecords{}, ErrHeld
 				}
 				owner, ok := lock.Sys().(*syscall.Stat_t)
 				if !ok || owner.Uid != uint32(os.Geteuid()) {
-					return runtimeRecord{}, ErrHeld
+					return runtimeRecords{}, ErrHeld
 				}
 			}
 		}
 	}
 	if err != nil {
-		return runtimeRecord{}, fmt.Errorf("read saved Pi start: %w", err)
+		return runtimeRecords{}, fmt.Errorf("read saved Pi start: %w", err)
 	}
-	return record, nil
+	return records, nil
 }
 
 var _ CurrentRuntimeReader = (*Manager)(nil)

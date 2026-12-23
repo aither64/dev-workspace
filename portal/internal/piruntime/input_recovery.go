@@ -73,7 +73,7 @@ func recoveryRuntimeRecords(root string, session agentbackend.SessionRef) (runti
 		return raw, err
 	}
 	current := raw.Requests[raw.CurrentRequestID]
-	m := Manager{config: Config{UserStateRoot: state, HostStateRoot: current.HostStateRoot, AuthDirectory: current.AuthDirectory, AccountBindings: current.AccountBindings}}
+	m := Manager{config: Config{UserStateRoot: state, HostStateRoot: current.HostStateRoot, AuthDirectory: current.AuthDirectory, AccountBindings: current.AccountBindings, DirectAccountBindings: current.AccountBindings}}
 	return m.records(session)
 }
 func recoveryDescendant(records runtimeRecords, successor RuntimeRef) bool {

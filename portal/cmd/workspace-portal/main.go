@@ -185,6 +185,11 @@ func rootThreadSettings(model, effort, slug, workspace, leadInstructions string)
 
 const version = "0.1.0"
 
+// Only the admitted attach frontend can return this exit status.
+type snajpagentAttachExit int
+
+func (snajpagentAttachExit) Error() string { return "managed snajpagent terminal exited" }
+
 type threadRuntime struct {
 	Slug, Workspace, WorkDir, WorktreesDir, PortalBaseURL, PortalURL  string
 	AuthorityDir, TmuxSocket, CodexCommand, CodexSocket, CodexVersion string
@@ -746,6 +751,10 @@ func acceptedRootFork(ctx context.Context, client *workspacecodex.Client, runtim
 
 func main() {
 	if err := run(os.Args[1:]); err != nil {
+		var terminalExit snajpagentAttachExit
+		if errors.As(err, &terminalExit) {
+			os.Exit(int(terminalExit))
+		}
 		fmt.Fprintln(os.Stderr, "workspace-portal:", err)
 		var transport *codex.TransportError
 		if errors.As(err, &transport) {
@@ -762,6 +771,12 @@ func run(args []string) error {
 	switch args[0] {
 	case "pi-runtime":
 		return handlePiRuntime(args[1:])
+	case "snajpagent-start":
+		return handleSnajpagentStart(args[1:])
+	case "snajpagent-runtime":
+		return handleSnajpagentRuntime(args[1:])
+	case "portal-serving-check":
+		return checkPortalServingPair(args[1:])
 	case "serve":
 		return serve(args[1:])
 	case "coordination-notify":
@@ -847,6 +862,11 @@ func teamPresetCommand(args []string) error {
 	model := flags.String("model", "", "explicit lead Codex model")
 	effort := flags.String("effort", "", "explicit lead reasoning effort")
 	socket := flags.String("socket", "", "Codex App Server Unix socket for lead override validation")
+	var paired serveOptions
+	flags.StringVar(&paired.unixSocket, "paired-daybreak-portal-socket", "", "selected viewer socket")
+	flags.StringVar(&paired.workspaceName, "workspace-name", "", "selected workspace name")
+	flags.StringVar(&paired.hostProfile, "host-profile", "", "selected runtime profile")
+	flags.StringVar(&paired.servingLinksHome, "serving-links-home", "", "installed serving links home")
 	if err := flags.Parse(args); err != nil {
 		return err
 	}
@@ -858,6 +878,10 @@ func teamPresetCommand(args []string) error {
 	}
 	if (*model != "" || *daybreak) && !canonicalAbsolutePath(*socket) {
 		return errors.New("team-preset model validation requires --socket")
+	}
+	pairedDaybreak := paired.unixSocket != "" || paired.workspaceName != "" || paired.hostProfile != "" || paired.servingLinksHome != ""
+	if pairedDaybreak && !*daybreak {
+		return errPairedCodexDaybreak
 	}
 	installed, err := agentteams.LoadInstalled(*packageRoot)
 	if err != nil {
@@ -875,9 +899,53 @@ func teamPresetCommand(args []string) error {
 		defer client.Close()
 		ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
 		defer cancel()
-		models, err := client.ModelsForDirectory(ctx, "", *packageRoot, *provider)
+		policyRoot := *packageRoot
+		var verify func(context.Context) error
+		if pairedDaybreak {
+			paired.workspace, paired.packageRoot = *workspace, *packageRoot
+			root, check, err := bindPairedCodexDaybreak(ctx, paired)
+			if err != nil {
+				return err
+			}
+			policyRoot, verify = root, check
+		}
+		effectiveProvider, models, err := client.ModelsForDirectoryWithProvider(ctx, "", *packageRoot, *provider)
 		if err != nil {
 			return fmt.Errorf("load live Codex models: %w", err)
+		}
+		blue := false
+		if *daybreak && effectiveProvider == "openai" {
+			policy, err := teamruntime.LoadDaybreakStartingPolicy(policyRoot)
+			if err != nil {
+				return err
+			}
+			if pairedDaybreak && !policy.OffersBlue() {
+				return errPairedCodexDaybreak
+			}
+			daybreakModel := policy.Model
+			if policy.OffersBlue() {
+				daybreakModel = teamruntime.DaybreakBluePreset
+			}
+			if daybreakModel != "" {
+				catalog, err := codexproviders.ReadCatalog(codexproviders.CatalogPath())
+				if err != nil {
+					return err
+				}
+				subscription, err := catalog.Find(effectiveProvider)
+				if err != nil {
+					return err
+				}
+				if subscription.Kind == "subscription" {
+					blue = daybreakModel == teamruntime.DaybreakBluePreset
+					preset, err = teamruntime.ProjectDaybreakPreset(preset, daybreakModel)
+					if err != nil {
+						return err
+					}
+				}
+			}
+		}
+		if pairedDaybreak && !blue {
+			return errPairedCodexDaybreak
 		}
 		if *model != "" {
 			settings, err := workspacecodex.ResolveNewThreadSettings(models, codex.ThreadSettings{
@@ -889,9 +957,16 @@ func teamPresetCommand(args []string) error {
 			preset.LeadModel, preset.LeadEffort = settings.Model, settings.ReasoningEffort
 		}
 		if *daybreak {
-			if err := teamruntime.ValidateDaybreakWorkers(models, codex.ThreadSettings{Model: preset.LeadModel, ReasoningEffort: preset.LeadEffort}, preset.Members); err != nil {
+			validate := teamruntime.ValidateDaybreakWorkers
+			if blue {
+				validate = teamruntime.ValidateDaybreakBlueWorkers
+			}
+			if err := validate(models, codex.ThreadSettings{Model: preset.LeadModel, ReasoningEffort: preset.LeadEffort}, preset.Members); err != nil {
 				return err
 			}
+		}
+		if verify != nil && verify(ctx) != nil {
+			return errPairedCodexDaybreak
 		}
 	}
 	if err := preset.ValidateCreationSize(); err != nil {
@@ -908,10 +983,17 @@ type serveOptions struct {
 	packageRoot, workspaceName, registrationMarker           string
 	displayLabel, hostLabel, sshHost                         string
 	hostProfile, transitionLock                              string
+	servingLinksHome                                         string
 	codexSocket, codexVersion                                string
 	gh, tmux                                                 string
 	trustedOrigins                                           trustedOriginValues
+	snajpagentReadAudience                                   workspaceRegistrationReader
 	clusterProviders                                         clusterProviderValues
+	compatibleServing                                        bool
+	durableSnajpagentSend, initializeSnajpagentIntake        bool
+	durableSnajpagentComposer                                bool
+	pairedCommand                                            bool
+	serving                                                  *portalServingSelection
 }
 
 var clusterProviderName = regexp.MustCompile(`^[a-z0-9][a-z0-9-]{0,62}$`)
@@ -967,6 +1049,10 @@ func newServeFlagSet() (*flag.FlagSet, *serveOptions) {
 	flags.StringVar(&options.registrationMarker, "registration-marker", "", "private host registration marker")
 	flags.StringVar(&options.hostProfile, "host-profile", "", "selected workspace host profile")
 	flags.StringVar(&options.transitionLock, "transition-lock", "", "host-wide runtime transition lock")
+	flags.BoolVar(&options.compatibleServing, "compatible-serving", false, "use the installed workspace serving selection")
+	flags.BoolVar(&options.durableSnajpagentSend, "durable-snajpagent-send", false, "enable initialized plain Send intake for the installed paired viewer")
+	flags.BoolVar(&options.durableSnajpagentComposer, "durable-snajpagent-composer", false, "enable lead Steer and Queue intake for a qualified installed pair")
+	flags.BoolVar(&options.initializeSnajpagentIntake, "initialize-snajpagent-intake", false, "initialize the provisioned paired viewer intake and exit")
 	flags.StringVar(&options.codexSocket, "codex-socket", codex.DefaultSocket(), "Codex App Server Unix socket")
 	flags.StringVar(&options.codexVersion, "codex-version", "", "Codex client version used by attached terminal sessions")
 	flags.StringVar(&options.gh, "gh", "gh", "GitHub CLI executable")
@@ -987,6 +1073,17 @@ func configurePortalParallelism() {
 	}
 }
 
+func newServeCodexClient(options *serveOptions, history codex.HistoryReader) *workspacecodex.Client {
+	client := newCodexClientWithHistory(options.codexSocket, options.workspace, history, options.userStateRoot)
+	client.HostProfile = options.hostProfile
+	if options.serving != nil {
+		// The verified serving pair runs a different portal executable.
+		// Codex providers and the saved reader still belong to the selected runtime.
+		client.PackageRoot = options.packageRoot
+	}
+	return client
+}
+
 func serve(args []string) error {
 	configurePortalParallelism()
 	flags, options := newServeFlagSet()
@@ -995,6 +1092,9 @@ func serve(args []string) error {
 	}
 	if flags.NArg() != 0 {
 		return errors.New("serve accepts no positional arguments")
+	}
+	if options.durableSnajpagentComposer && (!options.durableSnajpagentSend || options.initializeSnajpagentIntake) {
+		return errors.New("durable Composer requires durable Send serving without intake initialization")
 	}
 	if options.userStateRoot == "" || options.packageRoot == "" || options.workspaceName == "" || options.registrationMarker == "" {
 		return errors.New("serve requires --user-state-root, --package-root, --workspace-name and --registration-marker")
@@ -1010,10 +1110,124 @@ func serve(args []string) error {
 			return fmt.Errorf("%s must be absolute and canonical", flagName)
 		}
 	}
+	selection, err := openPortalServingSelection(*options, true)
+	if err != nil {
+		return err
+	}
+	options.serving = selection
+	var codexDaybreakPolicyRoot string
+	var codexDaybreakViewerCLI func() string
+	if selection != nil {
+		// In nested pairing, selection.packageRoot may name the incumbent.
+		codexDaybreakPolicyRoot = filepath.Dir(filepath.Dir(selection.executable))
+		if selection.declaredPrimary != "" && selection.freshManagedNew {
+			codexDaybreakViewerCLI = func() string {
+				if selection.check() != nil {
+					return ""
+				}
+				return filepath.Join(codexDaybreakPolicyRoot, "bin", "dev-session")
+			}
+		}
+	}
 	piProviderConfig, piProviderError := loadServePiProviderConfiguration(options.packageRoot)
 	logger := log.New(os.Stderr, "workspace-portal: ", log.LstdFlags|log.LUTC)
 	stopContext, stop := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)
 	defer stop()
+	registryPath := os.Getenv("DEV_WORKSPACES_CONFIG")
+	checkRegistration := workspaceRegistrationCheck(registryPath)
+	options.snajpagentReadAudience = workspaceHistoryRegistrationCheck(registryPath, *options)
+	snajpagentNew, snajpagentColdAdmission, snajpagentNewErr := loadServeSnajpagentNewCold(
+		stopContext, *options, checkRegistration, options.snajpagentReadAudience,
+	)
+	if snajpagentNew != nil && snajpagentNew.CheckHistoryPair != nil {
+		checkRegistration = options.snajpagentReadAudience
+	}
+	if snajpagentNewErr != nil {
+		logger.Print("installed snajpagent New authority is unavailable")
+	}
+	operatorConnection := installedPortalOperatorConnection(*options)
+	if selection := options.serving; selection != nil {
+		if operatorConnection == nil || snajpagentNew == nil || snajpagentNew.CheckHistoryPair == nil {
+			return errPortalServingSelection
+		}
+		checkPair := snajpagentNew.CheckHistoryPair
+		snajpagentNew.CheckHistoryPair = func(ctx context.Context) error {
+			if err := selection.check(); err != nil {
+				return err
+			}
+			return checkPair(ctx)
+		}
+		if selection.reader != "" {
+			snajpagentNew.OpenHistoryReader = selection.openHistoryReader
+			snajpagentNew.SupportsHistoryActivity = selection.supportsHistoryActivity
+			snajpagentNew.SupportsHistoryTimerDue = selection.supportsHistoryTimerDue
+			snajpagentNew.SupportsHistoryEarlier = selection.supportsHistoryEarlier
+			snajpagentNew.SupportsHistoryEarlierFrontier = selection.supportsHistoryEarlierFrontier
+			if selection.supportsHistoryGoalField(selection.pairedReader) || selection.supportsPrimaryHistoryReader(selection.primaryReader) {
+				snajpagentNew.SupportsHistoryGoalField = selection.supportsHistoryGoalField
+			}
+			if selection.supportsHistoryReadSteps(selection.pairedReader) || selection.supportsHistoryReadSteps(selection.primaryReader) {
+				snajpagentNew.SupportsHistoryReadSteps = selection.supportsHistoryReadSteps
+			}
+			if selection.supportsHistorySessionTiming(selection.pairedReader) || selection.supportsHistorySessionTiming(selection.primaryReader) {
+				snajpagentNew.SupportsHistorySessionTiming = selection.supportsHistorySessionTiming
+			}
+			if selection.declaredPrimary != "" || selection.previousPrimary != "" {
+				snajpagentNew.SupportsHistoryTimerWakes = selection.supportsHistoryActivity
+				snajpagentNew.SupportsHistoryNativePlain = selection.supportsHistoryNativePlain
+			}
+		}
+		if selection.freshManagedNew {
+			paired, retained, previous, saved, err := loadServePairedSnajpagentWriters(stopContext, *options, selection)
+			if err != nil {
+				return err
+			}
+			snajpagentNew.PairedWriter = paired
+			snajpagentNew.RetainedPairedWriter = retained
+			snajpagentNew.PreviousPrimaryWriter = previous
+			snajpagentNew.SavedPrimaryWriter = saved
+			snajpagentNew.FailedDirectReaderMode = selection.failedDirectReaderMode
+			attachPackage := filepath.Dir(filepath.Dir(selection.executable))
+			if selection.declaredPrimary != "" {
+				attachPackage = selection.primaryPackage()
+			}
+			snajpagentNew.AttachCLI = filepath.Join(attachPackage, "bin", "dev-session")
+			snajpagentNew.HoldPairedQueue = selection.displayPair()
+			snajpagentNew.PairedLifecycleCLI = selection.pairedLifecycleCLI()
+			if selection.hasSeparatePrimary() {
+				snajpagentNew.CheckReportServing = selection.check
+			}
+		}
+	}
+	if snajpagentNew != nil && operatorConnection != nil {
+		snajpagentNew.CheckOperator = portalweb.RequireWorkspaceOperator
+	}
+	if options.durableSnajpagentSend || options.initializeSnajpagentIntake {
+		if options.durableSnajpagentSend && options.initializeSnajpagentIntake {
+			return errors.New("initialize snajpagent intake separately from serving")
+		}
+		check := func(ctx context.Context) error {
+			return checkSnajpagentIntakeServing(ctx, *options, snajpagentNew, checkRegistration)
+		}
+		if err := check(stopContext); err != nil {
+			return err
+		}
+		if options.initializeSnajpagentIntake {
+			return initializeSnajpagentIntake(stopContext, *options, check)
+		}
+		// Startup opens and verifies the provisioned schema before enabling
+		// the dispatcher. It never invokes the explicit initializer.
+		snajpagentNew.DurableSend = true
+		snajpagentNew.DurableSendComposer = options.durableSnajpagentComposer
+	}
+	installed, catalogErr := agentteams.LoadInstalled(options.packageRoot)
+	var monitorExecutable string
+	if selection != nil {
+		if catalogErr != nil {
+			return catalogErr
+		}
+		monitorExecutable = filepath.Join(options.packageRoot, "bin", "workspace-portal")
+	}
 	naming := startNamingRuntime(options.packageRoot, options.unixSocket, options.workspaceName, options.codexVersion, logger)
 	closeNaming := sync.OnceFunc(func() { closePortalResource(logger, "naming", naming.Close) })
 	defer closeNaming()
@@ -1025,13 +1239,12 @@ func serve(args []string) error {
 	history := codex.NewHistoryPool(options.codexSocket)
 	closeHistory := sync.OnceFunc(func() { closePortalResource(logger, "history", history.Close) })
 	defer closeHistory()
-	codexClient := newCodexClientWithHistory(options.codexSocket, options.workspace, history, options.userStateRoot)
-	codexClient.HostProfile = options.hostProfile
-	if installed, loadErr := agentteams.LoadInstalled(options.packageRoot); loadErr == nil {
-		codexClient.RetryCatalog = installed.Catalog
-	}
+	codexClient := newServeCodexClient(options, history)
 	closeClient := sync.OnceFunc(func() { closePortalResource(logger, "client", codexClient.Close) })
 	defer closeClient()
+	if catalogErr == nil {
+		codexClient.RetryCatalog = installed.Catalog
+	}
 	application, err := portalweb.NewContext(stopContext, portalweb.Config{
 		ObserveActivity:    true,
 		QueueNoticeThreads: os.Getenv("DEV_WORKSPACE_QUEUE_NOTICE_THREADS"),
@@ -1047,11 +1260,17 @@ func serve(args []string) error {
 		PiHostStateRoot: options.piHostStateRoot,
 		RecoverSessions: true,
 		PackageRoot:     options.packageRoot, WorkspaceName: options.workspaceName, RegistrationMarker: options.registrationMarker,
+		CodexDaybreakPolicyRoot: codexDaybreakPolicyRoot, CodexDaybreakViewerCLI: codexDaybreakViewerCLI,
 		CodexSocket: options.codexSocket, CodexVersion: options.codexVersion,
 		NamingSocket: namingSocket, NamingModelCatalogFile: namingCatalog,
 		ClusterProviders: options.clusterProviders,
 		Logger:           logger, Codex: codexClient,
-		MonitorLaunchProof: monitorLaunchProof(options.workspace, options.userStateRoot, options.codexSocket),
+		MonitorLaunchProof: monitorLaunchProof(monitorExecutable, options.workspace, options.userStateRoot, options.codexSocket),
+
+		CheckWorkspaceRegistration:       checkRegistration,
+		CheckSnajpagentColdAdmission:     snajpagentColdAdmission,
+		EnableInternalSnajpagentCreation: snajpagentNew != nil,
+		SnajpagentNew:                    snajpagentNew,
 	})
 	if err != nil {
 		if stopContext.Err() != nil && errors.Is(err, stopContext.Err()) {
@@ -1065,7 +1284,7 @@ func serve(args []string) error {
 		return err
 	}
 	defer listener.Close()
-	return servePortalHTTP(stopContext, application, listener, logger, options.baseURL)
+	return servePortalHTTP(stopContext, application, listener, logger, options.baseURL, operatorConnection)
 }
 
 type portalHTTPApplication interface {
@@ -1081,7 +1300,7 @@ func closePortalResource(logger *log.Logger, phase string, close func()) {
 
 // All HTTP exit paths close application workers before serve's owned-child
 // defer runs. Constructor/listener errors use the same outer defer ordering.
-func servePortalHTTP(stopContext context.Context, application portalHTTPApplication, listener net.Listener, logger *log.Logger, baseURL string) error {
+func servePortalHTTP(stopContext context.Context, application portalHTTPApplication, listener net.Listener, logger *log.Logger, baseURL string, operatorConnection ...func(context.Context, net.Conn) context.Context) error {
 	defer application.Close()
 	// Shutdown waits for handlers but does not cancel their contexts. Ordinary
 	// reads and resolver/subscription setup must stop with this serving lifetime.
@@ -1092,6 +1311,9 @@ func servePortalHTTP(stopContext context.Context, application portalHTTPApplicat
 		Handler: application.Handler(), ReadHeaderTimeout: 10 * time.Second,
 		IdleTimeout: 90 * time.Second, MaxHeaderBytes: 32 * 1024,
 		BaseContext: func(net.Listener) context.Context { return requestContext },
+	}
+	if len(operatorConnection) == 1 {
+		httpServer.ConnContext = operatorConnection[0]
 	}
 	serveDone := make(chan struct{})
 	shutdownDone := make(chan error, 1)
@@ -1225,6 +1447,7 @@ func teamCommand(args []string) error {
 	to := flags.String("to", "", "recipient address")
 	message := flags.String("message", "", "assignment message")
 	messageID := flags.String("message-id", "", "stable assignment retry ID")
+	confirmIRC := flags.Bool("confirm-irc", false, "confirm Team IRC access and work triggers")
 	inputFile := flags.String("input-file", "", "file containing an assignment message")
 	model := flags.String("model", "", "Codex model")
 	effort := flags.String("effort", "", "Codex reasoning effort")
@@ -1250,17 +1473,19 @@ func teamCommand(args []string) error {
 	if !*preparationInput && (*transitionLock != "" || *transitionFD != "" || *profileIdentity != "") {
 		return errors.New("archive preparation input is only valid for team require-archive-identities")
 	}
-	binding, bindingErr := (session.BackendBindingStore{Root: *stateRoot, Workspace: *workspace}).Load(*slug)
-	if bindingErr == nil && binding.Backend == agentbackend.Pi {
-
+	binding, bindingErr := (session.BackendBindingStore{Root: *stateRoot, Workspace: *workspace}).LoadRetained(*slug)
+	if bindingErr == nil && (binding.Backend == agentbackend.Pi || binding.Backend == "snajpagent") {
+		managedIRC := binding.Backend == "snajpagent" && (command == "irc-enable" || command == "irc-disable")
 		unsupported := false
 		flags.Visit(func(value *flag.Flag) {
 			switch value.Name {
 			case "user-state-root", "workspace", "session-slug", "authority-dir", "portal-socket", "portal-origin", "from":
 			case "message-id":
-				unsupported = unsupported || (command != "assign" && command != "add")
+				unsupported = unsupported || (command != "assign" && command != "add" && !managedIRC)
+			case "confirm-irc":
+				unsupported = unsupported || !managedIRC || command != "irc-enable"
 			case "address":
-				unsupported = unsupported || command != "remove"
+				unsupported = unsupported || (command != "remove" && !managedIRC)
 			case "role", "model", "effort":
 				unsupported = unsupported || command != "add"
 			case "to", "message", "input-file":
@@ -1269,7 +1494,7 @@ func teamCommand(args []string) error {
 				unsupported = true
 			}
 		})
-		if unsupported {
+		if unsupported || (managedIRC && command == "irc-enable" && !*confirmIRC) {
 			return piruntime.ErrScope
 		}
 		if *rootThread != "" || *expectedMemberThread != "" || (command != "add" && (*model != "" || *effort != "")) {
@@ -1282,7 +1507,10 @@ func teamCommand(args []string) error {
 			}
 			*message = string(contents)
 		}
-		return runPiTeamCommand(context.Background(), piTeamCommandOptions{StateRoot: *stateRoot, AuthorityDir: *authorityDir, Workspace: *workspace, Slug: *slug, Socket: *portalSocket, Origin: *portalOrigin, Command: command, Address: *address, From: *from, To: *to, Message: *message, MessageID: *messageID, Role: *role, Model: *model, Effort: *effort}, os.Stdout)
+		return runInstalledTeamCommand(context.Background(), binding, piTeamCommandOptions{StateRoot: *stateRoot, AuthorityDir: *authorityDir, Workspace: *workspace, Slug: *slug, Socket: *portalSocket, Origin: *portalOrigin, Command: command, Address: *address, From: *from, To: *to, Message: *message, MessageID: *messageID, Role: *role, Model: *model, Effort: *effort}, os.Stdout)
+	}
+	if *confirmIRC {
+		return piruntime.ErrScope
 	}
 	if bindingErr != nil && !errors.Is(bindingErr, agentbackend.ErrNotBound) {
 		return bindingErr
@@ -2117,6 +2345,15 @@ func piProvidersCommand(args []string) error {
 	}
 	if configuration == nil {
 		return errors.New("Pi provider configuration is missing")
+	}
+	direct, err := piproviders.LoadInstalledDirect(*packageRoot)
+	if err != nil && !errors.Is(err, os.ErrNotExist) {
+		return err
+	}
+	if err == nil {
+		if err = portalweb.ValidatePiProviderConfiguration(direct); err != nil {
+			return err
+		}
 	}
 	fmt.Println("Pi provider configuration is valid")
 	return nil

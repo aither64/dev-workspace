@@ -5,6 +5,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"io"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -37,6 +38,92 @@ func RequireAdmission(root, profile, workspace string) error {
 	for _, s := range o.Services {
 		if s.Workspace == workspace {
 			return errors.New("workspace maintenance is awaiting completion; new work is held")
+		}
+	}
+	return nil
+}
+
+var errWorkAdmissionHeld = errors.New("maintenance availability could not be verified")
+
+// RequireWorkReadAdmission is a bounded check for optional dashboard links.
+// The caller holds transition SH. Older owners and retained records without
+// a current pointer require the full admission used by explicit requests.
+func RequireWorkReadAdmission(ctx context.Context, root, profile string) error {
+	if ctx.Err() != nil || !filepath.IsAbs(root) || !filepath.IsAbs(profile) {
+		return errWorkAdmissionHeld
+	}
+	store := Store{Root: root, Profile: profile}
+	dir := store.directory()
+	info, err := os.Lstat(dir)
+	if errors.Is(err, os.ErrNotExist) {
+		return ctx.Err()
+	}
+	if err != nil || !info.IsDir() {
+		return errWorkAdmissionHeld
+	}
+	startup := filepath.Join(dir, "startup.json")
+	if err := requireRegularWorkRecord(startup); err != nil && !errors.Is(err, os.ErrNotExist) {
+		return errWorkAdmissionHeld
+	}
+	state, err := store.Startup()
+	if err != nil || state.Pending || ctx.Err() != nil {
+		return errWorkAdmissionHeld
+	}
+	active := filepath.Join(dir, "active.json")
+	if err := requireRegularWorkRecord(active); errors.Is(err, os.ErrNotExist) {
+		if err := requireEmptyWorkDirectory(dir); err != nil {
+			return err
+		}
+		return ctx.Err()
+	} else if err != nil {
+		return errWorkAdmissionHeld
+	}
+	data, err := privateRead(active)
+	if err != nil {
+		return errWorkAdmissionHeld
+	}
+	id, err := store.activeOperationID(data)
+	if err != nil || !uuid.MatchString(id) || ctx.Err() != nil {
+		return errWorkAdmissionHeld
+	}
+	path := store.Path(id)
+	info, err = os.Lstat(filepath.Dir(path))
+	if err != nil || !info.IsDir() || requireRegularWorkRecord(path) != nil {
+		return errWorkAdmissionHeld
+	}
+	operation, err := store.Load(id)
+	if err != nil || operation.Schema != Schema || !operation.Terminal() {
+		return errWorkAdmissionHeld
+	}
+	return ctx.Err()
+}
+
+func requireRegularWorkRecord(path string) error {
+	info, err := os.Lstat(path)
+	if err != nil {
+		return err
+	}
+	if !info.Mode().IsRegular() {
+		return errWorkAdmissionHeld
+	}
+	return nil
+}
+
+func requireEmptyWorkDirectory(path string) error {
+	dir, err := os.Open(path)
+	if err != nil {
+		return errWorkAdmissionHeld
+	}
+	defer dir.Close()
+	// These are the only ordinary files in a store without operations.
+	// An extra entry always holds, so there is no need to read past three.
+	entries, err := dir.ReadDir(3)
+	if !errors.Is(err, io.EOF) && err != nil || len(entries) > 2 {
+		return errWorkAdmissionHeld
+	}
+	for _, entry := range entries {
+		if !entry.Type().IsRegular() || (entry.Name() != "operation.lock" && entry.Name() != "startup.json") {
+			return errWorkAdmissionHeld
 		}
 	}
 	return nil

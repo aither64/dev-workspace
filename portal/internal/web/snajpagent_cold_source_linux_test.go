@@ -1,0 +1,196 @@
+//go:build linux
+
+package web
+
+import (
+	"bytes"
+	"context"
+	"errors"
+	"fmt"
+	"log"
+	"os"
+	"path/filepath"
+	"reflect"
+	"testing"
+	"time"
+
+	"github.com/aither64/dev-workspace/portal/internal/codexproviders"
+	"github.com/aither64/dev-workspace/portal/internal/inputdelivery"
+	"github.com/aither64/dev-workspace/portal/internal/session"
+	"github.com/aither64/dev-workspace/portal/internal/snajpruntime/hostcontroller"
+	"github.com/aither64/dev-workspace/portal/internal/snajpruntime/sessionlaunch"
+	"github.com/aither64/dev-workspace/portal/internal/userstate"
+)
+
+func TestSnajpagentColdSourceReopensOnlyExactPrivateBytes(t *testing.T) {
+	f := newArchiveFixture(t)
+	scope := f.audience.receipt
+	record := snajpagentColdSource{Schema: 1, Session: f.request.Creation.Session,
+		ReceiptID: f.admitted.ExpectedReceiptID, ReceiptSHA256: f.admitted.ExpectedReceiptSHA256,
+		DeliveriesSHA256: planDigest("settled fixture deliveries"),
+		Source: sessionlaunch.ManagedColdResumeSource{
+			Host: hostcontroller.ColdObservation{Predecessor: f.lead.Running.InvocationRef,
+				CurrentBootID: "dfc8da99-6c8c-47b6-9ed8-7a8a10b1a670"},
+			Cut: sessionlaunch.ManagedResumeCutProof{BindingRevision: f.lead.Binding.Revision,
+				BindingSHA256: inputdelivery.Digest(f.lead.Binding), OriginSequence: f.lead.Input.Sequence,
+				OriginOperation: f.lead.Input.RequestID,
+				Lead:            sessionlaunch.SealedResumeWriter{Worker: f.worker, Journal: f.stopped, ReadySHA256: inputdelivery.Digest(f.lead)}},
+		}}
+	ctx := t.Context()
+	link, err := publishSnajpagentColdSource(ctx, scope, record)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if repeat, err := publishSnajpagentColdSource(ctx, scope, record); err != nil || repeat != link {
+		t.Fatalf("exact cold source was not idempotent: %v", err)
+	}
+	loaded, err := readSnajpagentColdSource(ctx, scope, link)
+	if err != nil || !reflect.DeepEqual(loaded, record) {
+		t.Fatalf("exact cold source could not be reopened: %v", err)
+	}
+	modified := record
+	modified.DeliveriesSHA256 = planDigest("substituted delivery evidence")
+	if _, err := publishSnajpagentColdSource(ctx, scope, modified); !errors.Is(err, sessionlaunch.ErrHeld) {
+		t.Fatalf("different proof under the same operation: %v", err)
+	}
+	other := scope
+	other.Slug = "2026-12-18-other"
+	if _, err := readSnajpagentColdSource(ctx, other, link); !errors.Is(err, sessionlaunch.ErrHeld) {
+		t.Fatalf("crossed original scope: %v", err)
+	}
+	path := filepath.Join(userstate.WorkspaceDirectory(scope.UserStateRoot, "snajpagent", scope.Workspace), "recovery", link.OperationID+".json")
+	raw, err := os.ReadFile(path)
+	if err != nil || len(raw) == 0 || raw[len(raw)-1] != '\n' || planDigest(string(raw)) != link.SourceSHA256 {
+		t.Fatal("cold link did not cover the exact source including final newline")
+	}
+	raw = append(raw, '\n')
+	if err := os.WriteFile(path, raw, 0600); err != nil {
+		t.Fatal(err)
+	}
+	link.SourceSHA256 = planDigest(string(raw))
+	if _, err := readSnajpagentColdSource(ctx, scope, link); !errors.Is(err, sessionlaunch.ErrHeld) {
+		t.Fatalf("noncanonical cold source was admitted: %v", err)
+	}
+}
+
+func TestSnajpagentColdSourceTrace(t *testing.T) {
+	const prefix = "snajpagent_cold_source stage=inspect_cold class="
+	for _, tc := range []struct {
+		name, stage   string
+		cause, result error
+		want          string
+	}{
+		{"unavailable", "inspect_cold", hostcontroller.ErrUnavailable, sessionlaunch.ErrHeld, prefix + "unavailable elapsed_ms=17\n"},
+		{"typed deadline before masking", "inspect_cold", fmt.Errorf("private-canary: %w", context.DeadlineExceeded), sessionlaunch.ErrHeld, prefix + "deadline elapsed_ms=17\n"},
+		{"opaque failure", "inspect_cold", errors.New("private-canary"), sessionlaunch.ErrHeld, prefix + "held elapsed_ms=17\n"},
+		{"canceled", "inspect_cold", nil, context.Canceled, prefix + "canceled elapsed_ms=17\n"},
+		{"success", "inspect_cold", nil, nil, ""},
+		{"outside source proof", "", nil, sessionlaunch.ErrHeld, ""},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			var out bytes.Buffer
+			trace := snajpagentColdSourceTrace{stage: tc.stage, cause: tc.cause}
+			trace.logFailure(log.New(&out, "", 0), 17*time.Millisecond, tc.result)
+			if out.String() != tc.want {
+				t.Fatal("unexpected fixed cold source diagnostic")
+			}
+			trace.logFailure(nil, 17*time.Millisecond, tc.result)
+		})
+	}
+}
+
+func TestSnajpagentColdRecoverySkipsOriginalSameBoot(t *testing.T) {
+	f := newArchiveFixture(t)
+	s := f.server
+	var diagnostics bytes.Buffer
+	s.config.Logger = log.New(&diagnostics, "", 0)
+	s.config.SnajpagentNew = &SnajpagentNewServices{HostStateRoot: filepath.Dir(filepath.Dir(f.lead.Spec.InstanceDirectory)),
+		HostHelper: "/nix/store/aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa-absent-fixture/bin/workspace-snajpagent-host"}
+	ctx := t.Context()
+	scope := f.audience.receipt
+	a, err := openSnajpagentColdAdmission(ctx, scope, func(ctx context.Context) error { return ctx.Err() })
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := s.continueSnajpagentCold(ctx, nil, a, f.lead.Running.BootID, func() {}); err != nil {
+		t.Fatalf("same boot called the absent cold helper or attempted a transition: %v", err)
+	}
+	if diagnostics.Len() != 0 {
+		t.Fatal("same boot emitted a cold source diagnostic")
+	}
+	path := filepath.Join(userstate.WorkspaceDirectory(scope.UserStateRoot, "snajpagent", scope.Workspace), "recovery")
+	if _, err := os.Lstat(path); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("same boot created a cold recovery source: %v", err)
+	}
+}
+
+func TestSnajpagentColdSweepHoldsExistingProviderReservation(t *testing.T) {
+	f := managedProviderAdmissionFixture(t)
+	s, scope := f.server, f.audience.receipt
+	path, err := codexproviders.StatePath(scope.UserStateRoot, scope.WorkspaceName)
+	if err != nil {
+		t.Fatal(err)
+	}
+	catalog, _, err := s.providerState()
+	if err != nil {
+		t.Fatal(err)
+	}
+	state := codexproviders.State{Schema: 4, Workspace: scope.WorkspaceName, Root: scope.Workspace,
+		Socket: s.config.CodexSocket, Active: "pool", BindingRevision: 1,
+		Bindings: map[string]codexproviders.SessionBinding{}, Workers: map[string]codexproviders.WorkerSelection{},
+		Operation: &codexproviders.Operation{ID: "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa", Target: "openai",
+			CatalogDigest: catalog.Digest, Phase: "applying", Stage: "preparing", Blockers: []string{}}}
+	writeWorkerReaderJSON(t, path, state)
+	if _, _, err := s.providerState(); err != nil {
+		t.Fatal(err)
+	}
+	const boot = "dfc8da99-6c8c-47b6-9ed8-7a8a10b1a670"
+	if s.recoverSnajpagentRuntimeSession(t.Context(), scope.Slug, boot, time.Time{}, make(chan struct{}, 2)) {
+		s.operationWG.Wait()
+		t.Fatal("reserved workspace entered automatic managed recovery")
+	}
+}
+
+func TestSnajpagentColdAdmissionHoldsUnfinishedBrowserLifecycleReceipt(t *testing.T) {
+	f := newArchiveFixture(t)
+	scope := f.audience.receipt
+	ctx := t.Context()
+	store, err := newLifecycleOperationStore(scope.Workspace, scope.UserStateRoot)
+	if err != nil {
+		t.Fatal(err)
+	}
+	check := func(ctx context.Context) error { return ctx.Err() }
+	admission, err := openSnajpagentColdAdmission(ctx, scope, check)
+	if err != nil {
+		t.Fatal(err)
+	}
+	now := time.Now().UTC().Format(time.RFC3339Nano)
+	for _, tc := range []struct {
+		name, slug, kind, state, mode string
+		held                          bool
+	}{
+		{"running archive", scope.Slug, "archive", "running", "archived", true},
+		{"paused delete", scope.Slug, "delete", "paused", "", true},
+		{"failed delete", scope.Slug, "delete", "failed", "", true},
+		{"complete archive", scope.Slug, "archive", "complete", "archived", false},
+		{"running elsewhere", "2026-12-18-other", "archive", "running", "archived", false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			operation := lifecycleOperation{Slug: tc.slug, Kind: tc.kind, Managed: true, State: tc.state,
+				Phase: "starting", StartedAt: now, UpdatedAt: now, Redirect: "/", ReceiptID: planDigest(tc.name),
+				Options: lifecycleOperationOptions{Mode: tc.mode, JournalID: planDigest(tc.name + " journal")}}
+			if err := store.save(map[string]lifecycleOperation{tc.slug: operation}); err != nil {
+				t.Fatal(err)
+			}
+			if pending, err := session.PendingLifecycleProgress(scope.Workspace, scope.Slug); err != nil || pending != nil {
+				t.Fatalf("expected a receipt before any CLI journal: %+v %v", pending, err)
+			}
+			if err := admission.check(t.Context()); (err != nil) != tc.held {
+				t.Fatalf("cold recheck: held=%v, err=%v", tc.held, err)
+			}
+			if _, err := openSnajpagentColdAdmission(t.Context(), scope, check); (err != nil) != tc.held {
+				t.Fatalf("cold open: held=%v, err=%v", tc.held, err)
+			}
+		})
+	}
+}

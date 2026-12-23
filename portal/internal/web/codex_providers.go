@@ -543,6 +543,22 @@ func (s *Server) requireProviderAdmission(slugs ...string) error {
 	return err
 }
 
+// Managed callers have their own authority and use schema-8 tracking only
+// to select the exact target of the workspace provider-state checks.
+func (s *Server) requireSnajpagentProviderAdmission(slug string) error {
+	summary, err := session.FindSnajpagentTracking(s.config.Workspace, slug)
+	if err != nil {
+		return err
+	}
+	if summary.Archived || summary.Terminal || summary.Lifecycle != "active" ||
+		summary.ArchiveOperationID != "" || summary.Creation.State != "ready" {
+		return errors.New("managed provider admission requires active Ready tracking")
+	}
+	observation := providerAdmissionObservation{summaries: map[string]*session.Summary{slug: summary}}
+	_, err = s.observeUnmarkedProviderAdmission(observation, slug)
+	return err
+}
+
 func (s *Server) observeProviderAdmission(slugs ...string) (providerAdmissionObservation, error) {
 	var observation providerAdmissionObservation
 	var marked *session.Summary
@@ -609,6 +625,10 @@ func (s *Server) observeProviderAdmission(slugs ...string) (providerAdmissionObs
 		return observation, nil
 	}
 
+	return s.observeUnmarkedProviderAdmission(observation, slugs...)
+}
+
+func (s *Server) observeUnmarkedProviderAdmission(observation providerAdmissionObservation, slugs ...string) (providerAdmissionObservation, error) {
 	_, state, err := s.providerState()
 	if errors.Is(err, os.ErrNotExist) {
 		// A removed catalog must not hide an existing reservation.
@@ -641,7 +661,7 @@ func (s *Server) observeProviderAdmission(slugs ...string) (providerAdmissionObs
 				if slug == "" {
 					return observation, errors.New("provider admission scope is incomplete")
 				}
-				summary := summaries[slug]
+				summary := observation.summaries[slug]
 				if summary == nil {
 					return observation, errors.New("provider admission scope is unavailable")
 				}

@@ -20,7 +20,11 @@ func policyBytes(c Catalog, source string, v VersionedSelection) []byte {
 	}
 	categories := append([]FailureCategory{}, v.Selection.FallbackOn...)
 	sort.Slice(categories, func(i, j int) bool { return categories[i] < categories[j] })
-	b, _ := json.Marshal([]any{1, c.Digest, source, v.Revision, chain, []uint32{v.Selection.Budget.MaxExtraAttempts, v.Selection.Budget.MaxHops}, categories})
+	fields := []any{1, c.Digest, source, v.Revision, chain, []uint32{v.Selection.Budget.MaxExtraAttempts, v.Selection.Budget.MaxHops}, categories}
+	if v.Selection.Subscription != "" {
+		fields = append(fields, v.Selection.Subscription)
+	}
+	b, _ := json.Marshal(fields)
 	return b
 }
 func Resolve(c Catalog, p Policy, member MemberKey, revision uint64) (Resolved, error) {
@@ -47,7 +51,7 @@ func Resolve(c Catalog, p Policy, member MemberKey, revision uint64) (Resolved, 
 	if _, err := ProjectRuntimeAccounts(c, []Target{t}, piruntime.CanonicalCredentialRef); err != nil {
 		return Resolved{}, err
 	}
-	r := Resolved{Session: p.Session, Member: member, Requested: t, Settings: piruntime.EffectiveSettings{Provider: provider.NativeID, AccountRef: t.AccountRef, Model: t.ModelID, Thinking: t.Thinking, PolicyRevision: digest, Revision: revision}, Chain: s.Chain, Budget: s.Budget, FallbackOn: s.FallbackOn, Source: source, CatalogDigest: c.Digest, PolicyDigest: digest}
+	r := Resolved{Session: p.Session, Member: member, Requested: t, Settings: piruntime.EffectiveSettings{Provider: provider.NativeID, AccountRef: t.AccountRef, Model: t.ModelID, Thinking: t.Thinking, PolicyRevision: digest, Revision: revision, Subscription: s.Subscription}, Chain: s.Chain, Budget: s.Budget, FallbackOn: s.FallbackOn, Source: source, CatalogDigest: c.Digest, PolicyDigest: digest}
 	snapshot := r
 	snapshot.Chain = append([]Target(nil), r.Chain...)
 	snapshot.FallbackOn = append([]FailureCategory(nil), r.FallbackOn...)
