@@ -69,31 +69,36 @@ type readPolicyRetryClient interface {
 // Compacted accepted attempts can only return a proven receipt, never dispatch
 // reconstructed options. New IDs always use the current policy.
 func ResolveReadPolicyRetry(ctx context.Context, client readPolicyRetryClient, workspace, slug, thread, text, id, action string, current codex.TurnOptions) (codex.TurnOptions, *codex.SendReceipt, error) {
+	options, receipt, _, err := resolveReadPolicyRetry(ctx, client, workspace, slug, thread, text, id, action, current)
+	return options, receipt, err
+}
+
+func resolveReadPolicyRetry(ctx context.Context, client readPolicyRetryClient, workspace, slug, thread, text, id, action string, current codex.TurnOptions) (codex.TurnOptions, *codex.SendReceipt, bool, error) {
 	original, found, err := client.OriginalSendOptions(thread, text, id, action)
 	if err == nil {
 		if !found {
-			return current, nil, nil
+			return current, nil, true, nil
 		}
 		if !SameMemberReadPolicy(workspace, slug, original.ThreadPolicy, current.ThreadPolicy) {
-			return codex.TurnOptions{}, nil, errors.New("member policy changed since this message was attempted")
+			return codex.TurnOptions{}, nil, false, errors.New("member policy changed since this message was attempted")
 		}
-		return original, nil, nil
+		return original, nil, false, nil
 	}
 	// The pinned SDK exposes this particular compacted-options condition as
 	// an untyped error, after validating the exact ID/text/action identity.
 	if err.Error() != "original message options are unavailable" {
-		return codex.TurnOptions{}, nil, err
+		return codex.TurnOptions{}, nil, false, err
 	}
 	for _, policy := range readPolicyPredecessors(workspace, slug, current.ThreadPolicy) {
 		candidate := current
 		candidate.ThreadPolicy = policy
 		receipt, accepted, reconcileErr := client.ReconcileSendWithOptions(ctx, thread, text, id, action, candidate)
 		if reconcileErr == nil && accepted {
-			return codex.TurnOptions{}, &receipt, nil
+			return codex.TurnOptions{}, &receipt, false, nil
 		}
 		if reconcileErr != nil && reconcileErr.Error() != "message identity was reused for another action" {
-			return codex.TurnOptions{}, nil, reconcileErr
+			return codex.TurnOptions{}, nil, false, reconcileErr
 		}
 	}
-	return codex.TurnOptions{}, nil, err
+	return codex.TurnOptions{}, nil, false, err
 }
