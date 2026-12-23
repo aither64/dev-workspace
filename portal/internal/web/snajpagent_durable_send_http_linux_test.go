@@ -22,6 +22,7 @@ import (
 	"os"
 	"reflect"
 	"slices"
+	"strconv"
 	"strings"
 	"sync/atomic"
 	"testing"
@@ -570,6 +571,7 @@ func TestSnajpagentDurableSendHTTPFullRestart(t *testing.T) {
 			var logged bytes.Buffer
 			s.config.Logger = log.New(&logged, "", 0)
 			inspectBefore := f.host.hostInspects.Load()
+			var inspectWaits [3]time.Duration
 			entered := make(chan struct{})
 			allowInspectReturn := make(chan struct{})
 			stopSettled := outcome == "same lead Stop settled"
@@ -580,7 +582,12 @@ func TestSnajpagentDurableSendHTTPFullRestart(t *testing.T) {
 			f.host.inspect = func(ctx context.Context, n int32, fresh hostcontroller.HostObservation) (hostcontroller.HostObservation, error) {
 				switch outcome {
 				case "slow owner":
-					return fresh, waitDurableFixtureInspect(ctx)
+					start := time.Now()
+					err := waitDurableFixtureInspect(ctx)
+					if index := n - inspectBefore - 1; index >= 0 && index < int32(len(inspectWaits)) {
+						inspectWaits[index] = time.Since(start)
+					}
+					return fresh, err
 				case "pre-commit deadline":
 					if n-inspectBefore == 2 {
 						<-ctx.Done()
@@ -783,6 +790,9 @@ func TestSnajpagentDurableSendHTTPFullRestart(t *testing.T) {
 						if err != nil || attempt.InputProof.State != "" {
 							return fmt.Errorf("lost frame reply invented a refusal: %v", err)
 						}
+						if marks := requirePlainSendTiming(t, logged.String(), true); marks["native_reply_upper_ms"] != -1 {
+							return errors.New("lost native reply supplied a timing bound")
+						}
 						t.Logf("Stop retained the %dms lock refusal after a complete frame", elapsed)
 						return nil
 					}
@@ -813,6 +823,9 @@ func TestSnajpagentDurableSendHTTPFullRestart(t *testing.T) {
 					}
 					return nil
 				})
+				if !stopAfterFrame {
+					requirePlainSendTiming(t, logged.String(), false)
+				}
 				if !stopPostLink {
 					return
 				}
@@ -866,6 +879,7 @@ func TestSnajpagentDurableSendHTTPFullRestart(t *testing.T) {
 					t.Fatal("worker did not enter the cancellable owner check")
 				}
 				s.Close()
+				requirePlainSendTiming(t, logged.String(), false)
 				f.withStore(t, func(store *inputdelivery.ManagedStore) error {
 					row, err := store.LoadIntake(ctx, key)
 					if err != nil || row.State != inputdelivery.ManagedIntakeQueued || row.Attempt != 0 || f.connects.Load() != 0 {
@@ -901,7 +915,8 @@ func TestSnajpagentDurableSendHTTPFullRestart(t *testing.T) {
 						defer cancel()
 					}
 					if cancelBeforeCallback {
-						hold := &snajpagentDurableHold{stage: "custody", check: "none"}
+						hold := &snajpagentDurableHold{stage: "custody", check: "none",
+							timing: &snajpagentPlainSendTiming{started: time.Now()}}
 						workerCtx, priority := newSnajpagentPlainSendPass(context.WithValue(pass, snajpagentDurableHoldKey{}, hold))
 						defer priority.finish()
 						frameCtx := &cancelBeforeDirectCallback{
@@ -911,7 +926,8 @@ func TestSnajpagentDurableSendHTTPFullRestart(t *testing.T) {
 							func(lead *snajpagentHistoryLead, store *inputdelivery.ManagedStore, current inputdelivery.ManagedIntake) error {
 								return s.advanceSnajpagentDurableSend(frameCtx, lead, store, current)
 							})
-						if !frameCtx.yielded || !errors.Is(err, context.Canceled) || hold.stage != "frame" || afterLookupChecks.Load() != 1 {
+						if !frameCtx.yielded || !errors.Is(err, context.Canceled) || hold.stage != "frame" || afterLookupChecks.Load() != 1 ||
+							hold.timing.line() != "" {
 							return fmt.Errorf("did not cancel after final admission and before the adapter callback: %v, stage %s, checks %d",
 								err, hold.stage, afterLookupChecks.Load())
 						}
@@ -949,6 +965,7 @@ func TestSnajpagentDurableSendHTTPFullRestart(t *testing.T) {
 					}
 					return nil
 				})
+				requirePlainSendTiming(t, logged.String(), false)
 				want := fmt.Sprintf("protected_durable_send_held stage=%s check=%s outcome=%s duration_ms=", hold.stage, hold.check, hold.outcome)
 				if lines := logged.String(); !cancelBeforeCallback && (strings.Count(lines, "protected_durable_send_held") != 1 || !strings.Contains(lines, want) ||
 					strings.Contains(lines, "private fixture") || strings.Contains(lines, directHTTPText) ||
@@ -1062,6 +1079,19 @@ func TestSnajpagentDurableSendHTTPFullRestart(t *testing.T) {
 				return fmt.Errorf("Full job did not reach %s: %w", want, waitCtx.Err())
 			})
 			s.Close()
+			marks := requirePlainSendTiming(t, logged.String(), effects == 1)
+			if effects == 1 {
+				if marks["native_reply_upper_ms"] < 0 {
+					t.Fatal("the retained committed Dispatch reply supplied no timing bound")
+				}
+				for i, wait := range inspectWaits {
+					inspect := marks[fmt.Sprintf("inspect_%d_ms", i+1)]
+					ready := marks[fmt.Sprintf("ready_%d_ms", i+1)]
+					if wait <= 0 || ready-inspect < wait.Milliseconds() {
+						t.Fatalf("Inspect %d marks did not enclose the actual fixture wait", i+1)
+					}
+				}
+			}
 			if !independentProgress {
 				t.Fatal("slow Full worker blocked the independent destination's due pass")
 			}
@@ -1074,6 +1104,52 @@ func TestSnajpagentDurableSendHTTPFullRestart(t *testing.T) {
 			}
 		})
 	}
+}
+
+// The exact field order and canonical numeric values exclude identities and text.
+func requirePlainSendTiming(t *testing.T, log string, want bool) map[string]int64 {
+	t.Helper()
+	const prefix = "protected_durable_send_first_issue"
+	var timing []string
+	for line := range strings.SplitSeq(log, "\n") {
+		if !strings.HasPrefix(line, prefix) {
+			continue
+		}
+		if timing != nil {
+			t.Fatal("one worker emitted more than one timing line")
+		}
+		timing = strings.Split(line, " ")
+	}
+	if (timing != nil) != want {
+		t.Fatalf("worker timing line present = %t, want %t", timing != nil, want)
+	}
+	if !want {
+		return nil
+	}
+	fields := strings.Fields("destination_lock_ms reload_head_ms inspect_1_ms ready_1_ms worker_1_ms owner_verified_1_ms " +
+		"selection_policy_ms enrollment_ms timer_ms controller_ms pre_commit_ms inspect_2_ms ready_2_ms worker_2_ms owner_verified_2_ms " +
+		"issue_commit_ms post_commit_ms inspect_3_ms ready_3_ms worker_3_ms owner_verified_3_ms frame_permitted_ms native_reply_upper_ms")
+	if len(timing) != len(fields)+1 || timing[0] != prefix {
+		t.Fatal("unexpected worker timing fields")
+	}
+	offsets := make(map[string]int64, len(fields))
+	var prior int64
+	for i, field := range fields {
+		key, value, _ := strings.Cut(timing[i+1], "=")
+		ms, err := strconv.ParseInt(value, 10, 64)
+		if key != field || err != nil || strconv.FormatInt(ms, 10) != value {
+			t.Fatalf("worker timing field %d is not the expected numeric metadata", i)
+		}
+		offsets[field] = ms
+		if ms == -1 && (field == "enrollment_ms" || field == "timer_ms" || field == "native_reply_upper_ms") {
+			continue
+		}
+		if ms < prior {
+			t.Fatalf("worker timing field %s is out of order", field)
+		}
+		prior = ms
+	}
+	return offsets
 }
 
 // Encode saved original-owner selection evidence in the native v2 format.
