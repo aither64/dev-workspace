@@ -804,6 +804,14 @@ forwards saved messages in order and continues after a restart if
 automatic delivery is still enabled. To withdraw one message before
 the portal starts forwarding it, choose **Drop message** on that message.
 
+After recovery, a Snajpagent lead with automatic delivery accepts plain text
+through **Send**. If the previous lead still has an unresolved delivery,
+**Send** stays unavailable and your draft stays in the composer.
+
+**Waiting for delivery** means the portal saved your message. **Accepted**
+means the lead recorded it. If the reply to **Send** gets lost, the portal
+checks the original receipt by ID while you still have access.
+
 For actions without automatic delivery and for earlier clients, the tab keeps
 a preview until the message appears in the conversation or the queue. When
 delivery is uncertain, the tab checks the original receipt while the conversation

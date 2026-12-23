@@ -1028,6 +1028,7 @@ type snajpagentHistoryAudience struct {
 	deletionEpoch  string
 	policyRevision string
 	lookupSend     bool
+	recovered      bool
 }
 
 type snajpagentHistoryGrant struct {
@@ -1670,7 +1671,7 @@ func snajpagentLandingContinuity(audience snajpagentHistoryAudience, data *pageD
 		data.GoalReadSupported, data.GoalWriteSupported, data.GoalPolicySupported, data.ProtectedGoalField, data.ProtectedGoalAccounting,
 		data.ForkAvailable, data.ForkWholeSession, data.ForkNotificationsDisabled,
 	}
-	if data.ProtectedDurableDelivery {
+	if data.ProtectedDurableDelivery && !audience.recovered {
 		fields = append(fields, data.ProtectedDurableDelivery)
 	}
 	if data.ProtectedReadSteps {
@@ -2896,6 +2897,7 @@ func (s *Server) openProtectedHistoryLeadFD(ctx context.Context, scope Snajpagen
 		receipt: scope, sensitive: retained.facts.Sensitive, receiptSHA256: retained.facts.ReceiptSHA256,
 		deletionEpoch: retained.facts.DeletionHistorySHA256, policyRevision: policyRevision,
 		lookupSend: !lead.recovered && s.snajpagentProtectedDirect() && custody.Spec.Worker.ManagedNewV1 != "",
+		recovered:  lead.recovered,
 		handle: agentbackend.ExecutionHandle{
 			Conversation: agentbackend.ConversationRef{
 				Session: retained.facts.Creation.Session, Backend: binding.Backend, Member: "lead",

@@ -2855,7 +2855,7 @@
   const deliveryMode = entry => entry.mode ?? "send";
   const deliverySelection = entry => entry.mode === undefined ? entry.selection : entry.offer;
   const createProtectedDeliveryInbox = ({api, access, offerFor, earlierLegacy, endedSteer, canMutate = () => true, online, storage, key, legacyKey, owner, validText, validDraft, draftText, changed,
-    storageFailure, onRefused, onRetired, onSent, deliveryDelay}) => {
+    storageFailure, onRefused, onRetired, onSent, deliveryDelay, freshOnly = false}) => {
     let statuses = new Map(), statusRead = null, statusBinding = null, denied = false, epoch = 0;
     let withdrawalAdmission = null, modes = [], conflictingReceipts = new Set(), omitted = new Set();
     const lookedUp = new Set(), attemptedPendingDrops = new WeakSet();
@@ -2867,7 +2867,8 @@
     const refusalKey = `${key}.refused`, pendingKey = `${key}.pending`, draftKey = `${key}.draft`;
     const validTurn = turn => typeof turn === "string" && /^[0-9a-f]{32}$/.test(turn);
     const validID = id => typeof id === "string" && /^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/.test(id);
-    const validTarget = row => (row.mode === "steer" ? validTurn(row.turn) : row.mode === "queue" && row.turn === undefined) &&
+    const validTarget = row => (row.mode === "steer" ? validTurn(row.turn) :
+      (row.mode === "queue" || freshOnly && row.mode === undefined) && row.turn === undefined) &&
       api.validSelection(row.scope) && Number.isSafeInteger(row.sequence) && row.sequence > 0;
     const validRows = (entries, validRow) => Array.isArray(entries) && entries.length <= limit &&
       entries.every(row => validID(row?.id) && row.message && validText(row.message) === row.message && validRow(row)) &&
@@ -2886,7 +2887,8 @@
     const refusalFile = recordKey => readSaved(recordKey, {entries: []}, value =>
       validRows(value?.entries, row => api.validSelection(row.owner) && (row.scope === undefined || validTarget(row))) &&
       value.entries.some(row => row.owner === value.draft?.owner) && validDraft(value.draft.text));
-    const retained = refusalFile(refusalKey), legacyRefusals = refusalFile(`${legacyKey}.refused`);
+    const retained = refusalFile(refusalKey);
+    const legacyRefusals = legacyKey ? refusalFile(`${legacyKey}.refused`) : {value: {entries: []}};
     const pending = readSaved(pendingKey, {entries: []}, value =>
       validRows(value?.entries, row => row.owner === owner && !row.message.startsWith("/") && validTarget(row) && validDropIntent(row)));
     const draft = readSaved(draftKey, {owner}, validOwnedDraft);
@@ -3028,9 +3030,9 @@
         (!plain || !receipt.fromRead) && (previous && previous.state !== "queued" && receipt.state === "queued" ||
           ["pending", "unknown"].includes(previous?.state) && receipt.state === "dispatching"));
       const row = preserve || receipt === previous ? previous : {...receipt, observed: ++observation};
-      if ((saved || waiting?.mode) && !echoes.has(id)) echoes.set(id, echo(saved || waiting, binding));
+      if ((saved || waiting && (waiting.mode || freshOnly)) && !echoes.has(id)) echoes.set(id, echo(saved || waiting, binding));
       statuses.set(id, row);
-      const persisted = saved || waiting?.mode ? settleText(binding, waiting, saved, row) :
+      const persisted = saved || waiting && (waiting.mode || freshOnly) ? settleText(binding, waiting, saved, row) :
         !waiting || row.state !== "not_sent" || retainRefusal(binding, waiting);
       if (persisted && submitting?.id === id && !(waiting?.dropRequested && row.state === "queued")) submitting.prove();
       return {row, persisted};
@@ -3134,7 +3136,7 @@
         Number.isSafeInteger(entry.generation) && entry.generation > 0 && api.validSelection(deliverySelection(entry)) &&
         (entry.mode === undefined ? entry.offer === undefined : entry.selection === undefined) && validID(entry.id);
     let legacyEntries;
-    try { legacyEntries = readMessageDispatchOrder(storage, legacyKey, "codex", limit, true, validateWaiting).entries; }
+    try { legacyEntries = legacyKey ? readMessageDispatchOrder(storage, legacyKey, "codex", limit, true, validateWaiting).entries : []; }
     catch (_) { legacyEntries = null; }
     const foreign = new Set((legacyEntries || []).filter(entry => entry[protectedWaitingOwner] !== owner).map(entry => entry.id));
     let usingLegacy = Boolean(legacyEntries?.some(entry => entry[protectedWaitingOwner] === owner));
@@ -3178,7 +3180,7 @@
           return;
         }
         const mode = deliveryMode(entry);
-        const first = mode === "send" ? fresh.delete(id) : fresh.has(id);
+        const first = mode === "send" && !freshOnly ? fresh.delete(id) : fresh.has(id);
         let receipt = statuses.get(id), freshEnqueue = false, releaseWaiting = false, withdrawal;
         if (!echoes.has(id)) echoes.set(id, echo(entry, binding));
         const observed = new Promise(prove => { submitting = {id, prove}; });
@@ -3209,7 +3211,7 @@
             const matching = sameSelection(currentBinding, entry);
             freshEnqueue = first && matching;
             if (mode === "send") {
-              if (!currentBinding?.selection || !freshEnqueue && !canWithdraw(currentBinding)) return;
+              if (!currentBinding?.selection || !freshEnqueue && (freshOnly || !canWithdraw(currentBinding))) return;
             } else if (!matching || !first && !entry.deferred) return;
             // Publish uncertainty before a targeted POST. Reload can only
             // recover that ID, even when the previous offer is still visible.
@@ -3396,7 +3398,13 @@
           for (const id of queueHandoffs) if (!statuses.has(id)) queueHandoffs.delete(id);
           observeReceipts(binding, observed);
         }).catch(error => {
-          if (!currentSignal.aborted) failAccess(binding, started, error);
+          if (currentSignal.aborted || !current(binding, started)) return;
+          // A recovered page needs a current enqueue selection. Keep the
+          // receipt binding intact when a collection refresh cannot prove it.
+          const lostSelection = freshOnly && Boolean(binding.admission.selection);
+          if (lostSelection) binding.admission.selection = "";
+          failAccess(binding, started, error);
+          if (lostSelection) changed();
         }).finally(() => {
           if (statusRead === read) statusRead = null;
           scheduleFollow();
@@ -3436,7 +3444,7 @@
             submitting?.id === entry.id ? "submitting" :
             entry.deferred ? "waiting" : fresh.has(entry.id) ? "submitting" : "unconfirmed";
           displayed.push({id: entry.id, state, mode: deliveryMode(entry), requestedMode: deliveryMode(entry), droppable: true, dropping: withdrawals.has(entry.id),
-            message: entry.mode !== undefined || echoes.get(entry.id)?.owner === binding.owner ? entry.message : ""});
+            message: freshOnly || entry.mode !== undefined || echoes.get(entry.id)?.owner === binding.owner ? entry.message : ""});
         }
         for (const row of pendingRows()) {
           if (inInbox(row, binding) && !statuses.has(row.id) && !retainedRows.has(row.id) && !waitingFor(binding, row.id)) {
@@ -3454,14 +3462,14 @@
       canDrop: id => Boolean(dropTarget(selected(), id)),
     };
   };
-  const mountProtectedDirectComposer = ({page, browser, client, assets, key, currentScope, ownsScope = currentScope, getScope = () => page.body?.dataset.conversationScope, canRenew = () => false, hasNewest = () => true, hasFreshNewest = hasNewest, frontier, ordinaryFrontier, composerOffers, consume, refresh, presentPending, holdPreview, historyDisplayOnly = () => false, selectedTarget = () => true, paintLocal = () => false, uploadClient, memberDirect = false, onRetired, deliveryAPI, deliveryAccess, deliveryDraftAccess, onDeliverySent}) => {
+  const mountProtectedDirectComposer = ({page, browser, client, assets, key, currentScope, ownsScope = currentScope, getScope = () => page.body?.dataset.conversationScope, canRenew = () => false, hasNewest = () => true, hasFreshNewest = hasNewest, frontier, ordinaryFrontier, composerOffers, consume, refresh, presentPending, holdPreview, historyDisplayOnly = () => false, selectedTarget = () => true, paintLocal = () => false, uploadClient, memberDirect = false, onRetired, deliveryAPI, deliveryAccess, deliveryDraftAccess, onDeliverySent, durableOnly = false}) => {
     const form = page.getElementById("message-form");
     const textarea = form?.elements.message;
     const send = page.getElementById("message-send");
     const queue = page.getElementById("message-queue");
     const check = page.getElementById("message-check-delivery");
     const notice = page.getElementById("message-submission-status");
-    if ((!client.message && !memberDirect) || !check || !notice || (form && (!textarea || !send))) return null;
+    if ((durableOnly ? !deliveryAPI : !client.message && !memberDirect) || !check || !notice || (form && (!textarea || !send))) return null;
     const maxBytes = Number(textarea?.maxLength ?? check.dataset.maxMessageBytes);
     const storageError = "Browser storage is unavailable; messages cannot be submitted safely.";
     const unknown = "Message delivery could not be confirmed.";
@@ -4055,7 +4063,7 @@
     };
     const canAct = () => !historyDisplayOnly() && currentScope() && ownsScope();
     const canCapture = (current = canAct(), full = outstanding(target) >= limit) =>
-      form && current && !blocked && target.dispatch?.available && !full;
+      !durableOnly && form && current && !blocked && target.dispatch?.available && !full;
     const portalCapture = (text, offer, count) => {
       if (target.key !== leadKey) return null;
       const binding = deliveryAccess?.();
@@ -4231,6 +4239,7 @@
       }
     };
     const execute = async (state, original, retry = false, restoreWaiting, generation = draftGeneration, waiting, lookup) => {
+      if (durableOnly) return;
       const saved = load(state);
       const accepted = saved?.accepted.find(row => row.id === original.id);
       if (!saved || !same(accepted?.original ?? saved.attempts.find(entry => entry.id === original.id), original) ||
@@ -4446,7 +4455,7 @@
         } catch (_) { failStorage(); }
         return;
       }
-      if (!special && (offer?.delivery === "steer" || offer?.delivery === "followUp") && inbox?.holdsComposer()) return;
+      if (durableOnly || !special && (offer?.delivery === "steer" || offer?.delivery === "followUp") && inbox?.holdsComposer()) return;
       if (ids.length && inbox?.holdsComposer()) return;
       if (!canCapture()) return;
       if (!special && (!offer || !text || offer.ordinary && text.startsWith("/") || uploads?.count() ||
@@ -4603,7 +4612,8 @@
           if (offer?.delivery === "steer" ? !freshComposerOffer(offer) : !hasFreshNewest() || !inputReady()) return false;
           return supersededSteer({delivery: "steer", turn: entry.turn}, offer);
         }, canMutate: () => !historyDisplayOnly(), online, storage: inboxStorage, owner,
-        key: `${prefix}.${owner}${order}`, legacyKey: `${prefix}${order}`, changed: () => update(false),
+        key: `${prefix}.${owner}${order}`, legacyKey: durableOnly ? null : `${prefix}${order}`,
+        freshOnly: durableOnly, changed: () => update(false),
         validText: freshText, validDraft: value => typeof value === "string" && value.length <= maxBytes,
         draftText: () => textarea?.value || "", storageFailure: failStorage, onRetired, deliveryDelay,
         onSent: event => { if (inputAnchor(event.id, event.kind)) onDeliverySent?.(); },
@@ -6491,7 +6501,11 @@
     const scopeToken = value => /^[0-9a-f]{64}$/.test(value || "");
     const seatPaint = new Map();
     let returningSeat = false;
-    const deliveryBinding = proof => proof?.dataset.durableDelivery === "2" ?
+    const recoveredDeliveryKey = scopeToken(initialBinding?.dataset.recoveredDeliveryKey) ?
+      initialBinding.dataset.recoveredDeliveryKey : "";
+    const durableOnly = Boolean(recoveredDeliveryKey);
+    const deliveryBinding = proof => proof?.dataset.durableDelivery === "2" &&
+      (proof.dataset.recoveredDeliveryKey || "") === recoveredDeliveryKey ?
       {selection: scopeToken(proof.dataset.deliverySelection) ? proof.dataset.deliverySelection : "", scope: ""} : null;
     let deliveryAdmission = scopeToken(identity) && initialBinding.dataset.scope === scope ? deliveryBinding(initialBinding) : null;
     let deliveryRefresh = null;
@@ -6506,6 +6520,7 @@
     const directKey = body.dataset.protectedDirectKey || "";
     const direct = paging && /^[0-9a-f]{64}$/.test(directKey);
     const composerEnabled = direct && body.dataset.protectedComposer === "true";
+    const composerKey = recoveredDeliveryKey || directKey;
     const entries = page.getElementById("transcript-entries");
     const notice = page.getElementById("conversation-connection");
     const conversationPanel = page.getElementById("codex");
@@ -7632,6 +7647,7 @@
       const paint = changed => paintRows(changed, Boolean(epoch || parkedBinding && returningSeat && historyStale));
       let stepped = false, advanced = false;
       const readRoom = (path, options) => {
+        if (acceptInterval) return request(path, options);
         stepped = readSteps;
         return requestPage(path, options, () => {
           if (!current()) throw new DOMException("", "AbortError");
@@ -8901,19 +8917,20 @@
         }
       },
     });
-    if (direct || memberDirectKeys.size) {
+    if (direct || durableOnly || memberDirectKeys.size) {
       const current = () => !historyStale && !historyLost && (member ?
         activeConversation() && Boolean(member.scope && memberDirectKeys.get(member.address)) :
-        direct && !leadLandingPending && leadConversation());
+        (direct || durableOnly) && !leadLandingPending && leadConversation());
       const selectedTarget = key => requestedMember() === (member?.address ?? "lead") &&
         page.querySelector(bindingMeta)?.content === identity &&
-        (member ? Boolean(member.scope && memberDirectKeys.get(member.address) === key) : !leadLandingRejected && key === directKey);
+        (member ? Boolean(member.scope && memberDirectKeys.get(member.address) === key) : !leadLandingRejected && key === composerKey);
       const verifiedLanding = scopeToken(identity) && scopeToken(scope) && initialBinding.dataset.scope === scope;
       // Local draft retention uses the outgoing mounted owner. A member URL
       // or a hidden page can already be in effect when the selection changes.
       const deliveryDraftAccess = () => deliveryAdmission && !member && !retired && boundScope() &&
         !historyLost && !leadLandingRejected &&
-        page.querySelector(bindingMeta)?.content === identity ?
+        page.querySelector(bindingMeta)?.content === identity &&
+        (page.querySelector(bindingMeta)?.dataset.recoveredDeliveryKey || "") === recoveredDeliveryKey ?
         {owner: identity, scope, selection: deliveryAdmission.selection, admission: deliveryAdmission} : null;
       const deliveryAccess = () => leadConversation() && requestedMember() === "lead" ? deliveryDraftAccess() : null;
       const deliveryClient = (binding, queueSequence = false) => assets.createConversationClient({id: slug, basePath: "/codex",
@@ -9022,7 +9039,7 @@
       queueView = mountProtectedQueue({page, browser, assets, client, currentScope: leadConversation, composer: () => composer,
         canWrite: Boolean(page.getElementById("message-form")), activity: () => activitySnapshot});
       composer = mountProtectedDirectComposer({
-        page, browser, client, assets, key: directKey, currentScope: current, ownsScope: () => !retired && boundScope(),
+        page, browser, client, assets, key: composerKey, durableOnly, currentScope: current, ownsScope: () => !retired && boundScope(),
         getScope: () => member ? member.scope : scope, canRenew: () => !member && sendLookupRenewal,
         uploadClient, memberDirect: memberDirectKeys.size > 0, onRetired: retire,
         hasNewest: () => renderedPage && !historyStale,
@@ -9038,7 +9055,7 @@
       });
     }
     const goalStepMarker = body.dataset.protectedReadSteps === "1";
-    const goalReadSteps = goalStepMarker && scopeToken(identity) && initialBinding.dataset.scope === scope &&
+    const goalReadSteps = !acceptInterval && goalStepMarker && scopeToken(identity) && initialBinding.dataset.scope === scope &&
       initialBinding.dataset.protectedReadSteps === "1";
     const goalStepBindingCurrent = () => (body.dataset.protectedReadSteps === "1") === goalStepMarker;
     new browser.MutationObserver(() => {
@@ -9072,7 +9089,7 @@
       const canWrite = () => currentLeadScope() && goalStrip.dataset.goalWrite === "true";
       const canReadField = () => currentLeadScope() && goalStrip.dataset.goalField === "true";
       const goalField = scopedGoal(goals.goalField);
-      const goalPageWithObjective = goalStrip.dataset.goalObjectiveAuto === "true" &&
+      const goalPageWithObjective = !acceptInterval && goalStrip.dataset.goalObjectiveAuto === "true" &&
         typeof goals.goalPageWithObjective === "function" ? scopedGoal(goals.goalPageWithObjective) : undefined;
       const goalPageWithDetails = goalReadSteps && goalStrip.dataset.goalObjectiveAuto === "true" &&
         typeof goals.goalPageWithDetails === "function" ? scopedGoal(goals.goalPageWithDetails) : undefined;
@@ -9201,12 +9218,12 @@
       latestFailed = false;
       deliveryAdmission = null;
       sendLookupRenewal = false;
-      leadLandingPending = !member && direct && scopeToken(identity) && typeof fetchResponse === "function";
+      leadLandingPending = !member && (direct || durableOnly) && scopeToken(identity) && typeof fetchResponse === "function";
       if (leadLandingPending) handoffAdmitted = false;
       memberFrontier = "";
       const memberKey = member?.scope && memberDirectKeys.get(address);
       conversationPanel?.toggleAttribute("data-protected-member-composer", Boolean(memberKey));
-      composer?.selectTarget(member ? memberKey || "" : directKey, member ? memberClient(member) : client);
+      composer?.selectTarget(member ? memberKey || "" : composerKey, member ? memberClient(member) : client);
       if (memberSelect) memberSelect.value = address;
       conversationPanel?.toggleAttribute("data-protected-member", Boolean(member));
       const hideFork = Boolean(member && (!wholeFork || !member.scope));

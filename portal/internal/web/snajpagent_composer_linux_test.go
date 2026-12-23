@@ -258,7 +258,7 @@ func TestProtectedComposerBrowser(t *testing.T) {
 		"durable-composer-active", "durable-composer-discovery-order", "durable-composer-discovery-reload",
 		"durable-composer-discovery-ended", "durable-composer-discovery-deferred-ended",
 		"durable-composer-discovery-deferred-idle", "durable-composer-discovery-posted-ended",
-		"durable-composer-earlier-history",
+		"durable-composer-earlier-history", "durable-composer-recovered-send",
 		"durable-composer-passive-activity", "durable-composer-passive-retry", "durable-composer-history-denial",
 		"public-v1", "tool-details", "ordinary-recovery", "renewable-fifo", "automatic-send", "member",
 		"member-irc", "irc-lookup", "member-direct", "member-caption", "tabs", "tabs-history-hold", "tabs-member-return-hold", "tabs-seat-return", "tabs-earlier-history-hold", "tabs-room-clock", "tabs-room-reconnect", "read-steps", "whole-fork", "peer-status",
@@ -437,6 +437,15 @@ func testProtectedComposerBrowser(t *testing.T, scenario string) {
 					data.TeamIRCGeneration = ""
 				}
 			}
+			if scenario == "durable-composer-recovered-send" {
+				data.ProtectedDirectKey = ""
+				data.ProtectedComposer, data.ProtectedSend = false, false
+				data.ProtectedRecoveryInterval = true
+				data.ProtectedRecoveredDeliveryKey = strings.Repeat("9", 64)
+				data.ProtectedReadSteps = true
+				data.GoalReadSupported, data.ProtectedGoalField, data.ProtectedGoalObjectiveAuto = true, true, true
+				data.TeamIRCAutomatic, data.TeamIRCGeneration = true, strings.Repeat("c", 32)
+			}
 			if scenario == "durable-composer-earlier-history" {
 				data.GoalReadSupported, data.GoalWriteSupported = true, true
 				data.ProtectedGoalField, data.ProtectedGoalAccounting = true, true
@@ -449,7 +458,8 @@ func testProtectedComposerBrowser(t *testing.T, scenario string) {
 			f.server.render(w, "session", data)
 			return
 		}
-		if (roomTabs || scenario == "member-irc") && r.URL.Path == "/api/sessions/"+f.audience.receipt.Slug+"/team" {
+		if (roomTabs || scenario == "member-irc" || scenario == "durable-composer-recovered-send") &&
+			r.URL.Path == "/api/sessions/"+f.audience.receipt.Slug+"/team" {
 			serveTeamRoomBrowserPage(f, w, r, scenario == "tabs-room-reconnect")
 			return
 		}
