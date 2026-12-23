@@ -257,9 +257,10 @@ func (s *Server) handoffManagedNewLocked(ctx context.Context, transition *os.Fil
 		}
 		defer destination.Close()
 	}
+	var confirmSavedN bool
 	if options.accept != nil && !active {
 		defer func() {
-			if resultErr != nil {
+			if resultErr != nil || confirmSavedN {
 				return
 			}
 			// A confirmed handoff belongs to the server even when the
@@ -329,12 +330,13 @@ func (s *Server) handoffManagedNewLocked(ctx context.Context, transition *os.Fil
 	if err != nil {
 		return zero, nil, err
 	}
-	if cli && (record.Snapshot.Input.Plan != nil || len(record.Snapshot.Input.Attachments) != 0 ||
-		peer.check(ctx, record.Managed.Package) != nil) {
-		return zero, nil, sessionlaunch.ErrHeld
-	}
-	if record.Slug != slug || record.InputDigest != digest || record.Managed.HostStateRoot != state {
+	if record.Slug != slug || record.InputDigest != digest || record.Managed.HostStateRoot != state ||
+		options.discovery != nil && options.discovery.receipt.ReceiptID != "" && options.discovery.packageRoot != record.Managed.Package {
 		return zero, nil, sessionlaunch.ErrConflict
+	}
+	confirmSavedN = cli && options.checkRead != nil && options.confirm && options.retryID == "" && s.isSavedNManagedNewHandoff(record)
+	if cli && s.checkManagedNewCLIReceipt(ctx, peer, record, confirmSavedN) != nil {
+		return zero, nil, sessionlaunch.ErrHeld
 	}
 	if err := s.requireSnajpagentWriter(ctx, record.Managed.Package); err != nil {
 		return zero, nil, err
@@ -348,7 +350,7 @@ func (s *Server) handoffManagedNewLocked(ctx context.Context, transition *os.Fil
 	if (confirming && record.State != "handed_off") || (active && record.Attempt != work.attempt) {
 		return zero, nil, sessionlaunch.ErrHeld
 	}
-	if !confirming {
+	if !confirming && !confirmSavedN {
 		s.preparations[id] = record
 	}
 	receipt := record.managedReceipt()
@@ -364,16 +366,19 @@ func (s *Server) handoffManagedNewLocked(ctx context.Context, transition *os.Fil
 		}
 		return options.checkRead(ctx, transition)
 	}
-	if confirmCLI {
-		// The worker owns initialization. Confirm its publication without
-		// inspecting mutable launch progress or returning a provisioning grant.
+	confirmCLIReceipt := func() (sessionPreparation, *snajpagentProvisionGrant, error) {
 		if err := confirmPublication(); err != nil {
 			return zero, nil, err
 		}
-		if err := peer.check(ctx, record.Managed.Package); err != nil {
+		if err := s.checkManagedNewCLIReceipt(ctx, peer, record, confirmSavedN); err != nil {
 			return zero, nil, err
 		}
 		return record, nil, nil
+	}
+	if confirmCLI && (!confirmSavedN || winner != nil) {
+		// The worker owns initialization. Confirm its publication without
+		// inspecting mutable launch progress or returning a provisioning grant.
+		return confirmCLIReceipt()
 	}
 	var expected *sessionPreparation
 	if record.State != "handed_off" {
@@ -391,6 +396,11 @@ func (s *Server) handoffManagedNewLocked(ctx context.Context, transition *os.Fil
 			return record, nil, sessionlaunch.ErrHeld
 		}
 		return s.resumeManagedFileReservation(ctx, transition, record, runtime)
+	}
+	if confirmSavedN {
+		// This confirmation owns destination exclusion and proved occupancy.
+		// The saved writer never receives a new provisioning grant.
+		return confirmCLIReceipt()
 	}
 	if err := s.checkManagedNewReceipt(record); err != nil {
 		// A future recovery operation may prove the first receipt absent and
@@ -722,7 +732,7 @@ func (s *Server) publishManagedNewLocked(ctx context.Context, transition *os.Fil
 		if discovery.err != nil {
 			return zero, nil, discovery.err
 		}
-		if cli && discovery.packageRoot != record.Managed.Package || discovery.config != config || discovery.receipt.DeletionHistorySHA256 != receipt.DeletionHistorySHA256 ||
+		if discovery.packageRoot != record.Managed.Package || discovery.config != config || discovery.receipt.DeletionHistorySHA256 != receipt.DeletionHistorySHA256 ||
 			discovery.receipt.Request.PreparationDigest != receipt.Request.PreparationDigest ||
 			discovery.receipt.Snajpagent.NativeDirect != receipt.Snajpagent.NativeDirect ||
 			discovery.receipt.Snajpagent.PrimaryDaybreak != receipt.Snajpagent.PrimaryDaybreak ||
