@@ -70,7 +70,7 @@ func (record snajpagentStoppedRecovery) matches(want snajpagentRecoverySelection
 		record.Predecessor != want.Predecessor || want.Boot == "" || want.Boot != record.Predecessor.BootID ||
 		record.SourceApp != want.Source || record.TargetApp != want.Target || record.SourceApp == record.TargetApp ||
 		!snajpagentAppStorePath.MatchString(record.SourceApp) || !snajpagentAppStorePath.MatchString(record.TargetApp) ||
-		len(record.Seats) != 9 || len(want.Seats) != len(record.Seats) {
+		!sessionlaunch.ValidRecoveryMemberCount(len(want.Seats)-1) || len(want.Seats) != len(record.Seats) {
 		return false
 	}
 	sessions, instances, addresses := map[string]bool{}, map[string]bool{}, map[string]bool{}

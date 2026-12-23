@@ -89,6 +89,7 @@ func (s *Server) snajpagentTeamConfig(slug string) SnajpagentTeamConfig {
 				return errors.Join(s.requireSnajpagentWriter(ctx, app), installed.CheckAuthority(ctx), installed.CheckTeam(ctx))
 			})
 		},
+		CheckReleasedRecovery: installed.CheckReleasedRecovery,
 		Check: func(ctx context.Context, transition *os.File, write bool) error {
 			if err := s.checkSnajpagentHistoryAuthority(ctx, transition, false); err != nil {
 				return err

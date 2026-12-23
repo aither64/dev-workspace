@@ -313,6 +313,11 @@ func (c *Controller) resolveResumeChain(ctx context.Context, original continuati
 		if err != nil || step.Source.cut != nil && !step.Source.cut.matches(r.Request, prefix, cut, originSequence, originOperation) {
 			return zero, empty, nil, ErrConflict
 		}
+		if step.Source.recovery != nil && c.VerifyRecovery != nil {
+			if err := c.VerifyRecovery(ctx, *step.Source.recovery, *r); err != nil {
+				return zero, empty, nil, err
+			}
+		}
 		current := &writer.Intervals[len(writer.Intervals)-1]
 		if current.Incoming != nil && (!sameJournal(current.Incoming.JournalSnapshot, cut.JournalSnapshot) ||
 			current.Incoming.Lock != cut.Lock || !advancesJournal(current.Incoming.JournalSnapshot, cut.JournalSnapshot)) {
@@ -375,6 +380,43 @@ func (c *Controller) ReadWriterContinuity(ctx context.Context, current LeadCusto
 		return proof.Seal(archive.Lead.Journal)
 	}
 	return proof, nil
+}
+
+type RecoveryLaunchPackages struct {
+	Link                 ManagedRecoveryResumeLink
+	SourceApp, TargetApp string
+}
+
+// ReadRecoveryLaunchPackages verifies the ownership chain for a package
+// selector. Its result has no transcript or action authority.
+func (c *Controller) ReadRecoveryLaunchPackages(ctx context.Context, current LeadCustody, archive *ManagedResumeArchive,
+) (string, []RecoveryLaunchPackages, error) {
+	r, err := c.loadOriginalForCustody(current)
+	if err != nil {
+		return "", nil, err
+	}
+	last := r.Resume
+	if archive != nil {
+		last = archive.Completed
+	}
+	lead, interval, transfers, err := c.resolveResumeChain(ctx, *r, current.Binding, last)
+	if err != nil || !reflect.DeepEqual(lead, current) || archive != nil && !ManagedResumeCutProof(*archive).matchesLead(lead, interval) {
+		return "", nil, ErrHeld
+	}
+	var recovered []RecoveryLaunchPackages
+	for _, step := range transfers {
+		if step.Source.recovery == nil {
+			continue
+		}
+		if c.VerifyRecovery == nil || step.Resume.Request.Recovery == nil {
+			return "", nil, ErrHeld
+		}
+		source := step.Source.recovery
+		recovered = append(recovered, RecoveryLaunchPackages{
+			Link: *step.Resume.Request.Recovery, SourceApp: source.SourceApp, TargetApp: source.TargetApp,
+		})
+	}
+	return r.Spec.Descriptor.AppStorePath, recovered, ctx.Err()
 }
 
 func (c *Controller) loadOriginalForCustody(current LeadCustody) (*continuation, error) {

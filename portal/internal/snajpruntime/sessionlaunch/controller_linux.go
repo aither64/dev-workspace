@@ -82,6 +82,9 @@ type Controller struct {
 	ResumeArchive  ResumeArchiveReader
 	ResumeCold     ResumeColdReader
 	ResumeRecovery ResumeRecoveryReader
+	// VerifyRecovery joins a resolved recovery arm to independently retained
+	// handback evidence. Held transfer callers prove their separate custody.
+	VerifyRecovery func(context.Context, ManagedRecoveryResumeSource, ManagedResumeRecord) error
 
 	retiredContinuation string
 

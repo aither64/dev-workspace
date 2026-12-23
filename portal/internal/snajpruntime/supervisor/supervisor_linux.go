@@ -347,7 +347,8 @@ func servePeer(ctx context.Context, conn *net.UnixConn, data []byte, worker *wor
 	defer conn.Close()
 	stopClose := context.AfterFunc(ctx, func() { _ = conn.Close() })
 	defer stopClose()
-	if !sameUID(conn) || conn.SetDeadline(started.Add(observeTimeout)) != nil {
+	peer := sameUIDPeer(conn)
+	if peer == nil || conn.SetDeadline(started.Add(observeTimeout)) != nil {
 		return
 	}
 	var first [WorkerWireLimit]byte
@@ -397,6 +398,7 @@ func servePeer(ctx context.Context, conn *net.UnixConn, data []byte, worker *wor
 	if _, err := reader.ReadByte(); err != io.EOF {
 		return
 	}
+	ctx = context.WithValue(ctx, recoveryRequestPeerKey{}, *peer)
 	var reply any
 	var request WorkerWireRequest
 	if len(fds) == 0 && decodeWorkerJSON(input, WorkerWireLimit, &request) == nil && request.valid() {
@@ -459,17 +461,19 @@ func (r leadStartFrameReader) Read(data []byte) (int, error) {
 	return n, nil
 }
 
-func sameUID(conn *net.UnixConn) bool {
+func sameUIDPeer(conn *net.UnixConn) *syscall.Ucred {
 	raw, err := conn.SyscallConn()
 	if err != nil {
-		return false
+		return nil
 	}
-	allowed := false
+	var caller *syscall.Ucred
 	if err := raw.Control(func(fd uintptr) {
 		peer, err := syscall.GetsockoptUcred(int(fd), syscall.SOL_SOCKET, syscall.SO_PEERCRED)
-		allowed = err == nil && peer.Pid > 0 && peer.Uid == uint32(os.Geteuid())
+		if err == nil && peer.Pid > 0 && peer.Uid == uint32(os.Geteuid()) {
+			caller = peer
+		}
 	}); err != nil {
-		return false
+		return nil
 	}
-	return allowed
+	return caller
 }

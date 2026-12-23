@@ -64,6 +64,9 @@ type SnajpagentNewServices struct {
 	// Only the independently qualified Room selection may set this port.
 	// False takes the strict legacy path. An error holds the landing.
 	checkRoomLandingPair func(context.Context, session.BackendBinding) (bool, error)
+	// CheckReleasedRecovery admits the scope of one completed recovery arm
+	// through the terminal handback proof. Each caller still checks its rights.
+	CheckReleasedRecovery SnajpagentReleasedRecoveryCheck
 	// OpenHistoryReader qualifies a passive display helper for the proved writer.
 	// A nil callback keeps the original reader and grants no live display mode.
 	OpenHistoryReader func(context.Context, string) (string, error)

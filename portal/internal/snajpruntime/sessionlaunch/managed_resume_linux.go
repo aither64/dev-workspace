@@ -99,7 +99,7 @@ func (r ManagedResumeSpec) validateShape(original Spec) error {
 		r.Cold != nil && (r.Archive != nil || !r.Cold.Valid() || r.Cold.OperationID != r.OperationID) ||
 		recovering && (r.Archive != nil || r.Cold != nil || !r.Recovery.Valid() ||
 			r.Recovery.OperationID != r.OperationID || !hex32.MatchString(projection.RecoveryOperation) ||
-			r.memberCount() != 8 || !old.Worker.FixedPrimarySelection || !absolute(d.AppStorePath)) ||
+			!ValidRecoveryMemberCount(r.memberCount()) || !old.Worker.FixedPrimarySelection || !absolute(d.AppStorePath)) ||
 		!recovering && projection.RecoveryOperation != "" ||
 		recovering != (d.AppStorePath != projection.Predecessor.Host.Descriptor.AppStorePath) ||
 		!uuid.MatchString(d.RequestID) || d.RequestID == d.ReplacesRequestID ||
@@ -293,20 +293,25 @@ func (c *Controller) inspectManagedResume(ctx context.Context, predecessor LeadC
 		checkResumeRequest(request, record.Spec, predecessor, source) != nil {
 		return zero, false, ErrConflict
 	}
-	progress := ManagedResumeProgress{Request: request, Phase: record.Resume.Phase}
-	if record.Resume.Worker != nil {
-		progress.Supervisor, progress.Worker = *record.Resume.Supervisor, *record.Resume.Worker
+	return record.Resume.Progress(), true, nil
+}
+
+// Progress projects the persisted arm without granting any native authority.
+func (r ManagedResumeRecord) Progress() ManagedResumeProgress {
+	progress := ManagedResumeProgress{Request: r.Request, Phase: r.Phase}
+	if r.Worker != nil && r.Supervisor != nil {
+		progress.Supervisor, progress.Worker = *r.Supervisor, *r.Worker
 	}
-	if record.Resume.Owner != nil {
-		progress.Owner = *record.Resume.Owner
+	if r.Owner != nil {
+		progress.Owner = *r.Owner
 	}
-	for _, issued := range record.Resume.Members {
+	for _, issued := range r.Members {
 		progress.Members = append(progress.Members, issued.Worker)
 		if issued.Ready != nil {
 			progress.MemberReady = append(progress.MemberReady, *issued.Ready)
 		}
 	}
-	return progress, true, nil
+	return progress
 }
 
 // ResumeManaged stages or passively reconciles one exact archived successor.

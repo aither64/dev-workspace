@@ -196,7 +196,7 @@ func trySnajpagentColdRoom(ctx context.Context, config SnajpagentTeamConfig, hos
 			return err
 		}
 		successor, completed, err := openSnajpagentLeadCustodyWithResume(ctx, scope, a.original.Binding, a.admit, false,
-			a.verifyTeam, snajpagentColdReceiptSupported, snajpagentForkPeerStartup{})
+			a.verifyTeam, snajpagentColdReceiptSupported, snajpagentForkPeerStartup{}, config.CheckReleasedRecovery)
 		if err != nil || completed == nil || successor.Supervisor != host {
 			return sessionlaunch.ErrHeld
 		}
