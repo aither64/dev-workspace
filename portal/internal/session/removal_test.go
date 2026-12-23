@@ -4,17 +4,217 @@ import (
 	"context"
 	"crypto/sha256"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"github.com/aither64/dev-workspace/portal/internal/agentbackend"
 	"github.com/aither64/dev-workspace/portal/internal/piruntime"
+	"github.com/aither64/dev-workspace/portal/internal/snajpruntime/ownerlaunch"
+	"github.com/aither64/dev-workspace/portal/internal/snajpruntime/sessionview"
 	"github.com/aither64/dev-workspace/portal/internal/userstate"
+	"maps"
 	"os"
 	"os/exec"
 	"path/filepath"
 	"strings"
+	"syscall"
 	"testing"
 	"time"
 )
+
+func TestInspectRemovedPreparationRequiresOriginalOwner(t *testing.T) {
+	for _, variant := range []string{"pending", "changed-target", "changed-epoch", "changed-manifest", "live-successor", "residual-journal", "completed",
+		"neighboring-terminal", "neighboring-malformed", "neighboring-conflicting", "neighboring-prepared",
+		"before-rename", "before-rename-marker-ahead", "before-rename-missing-journal", "before-rename-changed-inode",
+		"before-rename-moved-phase", "before-rename-removed-claim", "before-rename-duplicate-tracking", "before-rename-malformed",
+		"first-marker", "first-marker-empty", "first-marker-advanced", "first-marker-changed-target", "first-marker-conflicting",
+		"first-marker-case-state", "first-marker-case-schema", "first-marker-case-targets", "first-marker-extra"} {
+		t.Run(variant, func(t *testing.T) {
+			workspace, stateRoot, slug := t.TempDir(), t.TempDir(), "example"
+			neighboring := strings.HasPrefix(variant, "neighboring-")
+			first := strings.HasPrefix(variant, "first-marker")
+			live := first || strings.HasPrefix(variant, "before-rename")
+			if neighboring {
+				slug = "topic"
+			}
+			locks := filepath.Join(workspace, "worktrees", ".locks")
+			root := userstate.WorkspaceDirectory(stateRoot, "removed", workspace)
+			directory := filepath.Join(root, "20261212T154501.123456Z-"+slug+"-177")
+			tracking := filepath.Join(directory, "work")
+			if live {
+				tracking = filepath.Join(workspace, "work", slug)
+			}
+			for _, path := range []string{locks, directory, tracking} {
+				if err := os.MkdirAll(path, 0700); err != nil {
+					t.Fatal(err)
+				}
+			}
+			var stat syscall.Stat_t
+			if err := syscall.Stat(tracking, &stat); err != nil {
+				t.Fatal(err)
+			}
+			original := RemovedPreparationIdentity{ThreadID: "origin-root", GoalSHA256: strings.Repeat("d", 64),
+				TrackingDevice: stat.Dev, TrackingInode: stat.Ino, Epoch: fmt.Sprintf("%x", sha256.Sum256(nil))}
+			if live {
+				original.LiveTracking = "work"
+			}
+			manifest := "schema: 6\nslug: " + slug + "\nrepositories: []\nartifacts: []\ncodex:\n  thread_id: origin-root\n  socket_path: /run/registered/app-server.sock\n  client_version: 0.172.0\n  binding_schema: 3\n  binding_origin_schema: 1\ncreation:\n  state: ready\n  initial_goal_sent: true\n  goal_sha256: " + original.GoalSHA256 + "\n"
+			if variant == "changed-manifest" {
+				manifest = strings.Replace(manifest, "origin-root", "different-root", 1)
+			}
+			if err := os.WriteFile(filepath.Join(tracking, ManifestName), []byte(manifest), 0600); err != nil {
+				t.Fatal(err)
+			}
+			targets := &CodexTargets{Incarnation: strings.Repeat("b", 64), Revision: 5, ThreadID: "current-root", Members: []CodexTargetMember{}}
+			if first {
+				original.CheckPreparedTargets = func(candidate *CodexTargets) error {
+					if !SameCodexTargets(candidate, targets) {
+						return errors.New("test capture changed")
+					}
+					return nil
+				}
+			}
+			now := time.Now().UTC().Format(time.RFC3339Nano)
+			marker := map[string]any{"schema": 1, "slug": slug, "workspace": workspace, "operation_id": strings.Repeat("c", 64),
+				"state": "prepared", "phase": "tracking_committed", "tracking": "work", "recovery": directory,
+				"created_at": now, "force": true, "codex_targets": targets}
+			if live {
+				marker["phase"] = "runtime_retired"
+				if variant == "before-rename-marker-ahead" {
+					marker["phase"] = "worktrees_removed"
+				}
+			}
+			if first {
+				marker["phase"] = "prepared"
+			}
+			if variant != "completed" && !neighboring && !first && variant != "before-rename-missing-journal" {
+				if variant == "changed-target" {
+					marker["codex_targets"] = &CodexTargets{Incarnation: targets.Incarnation, Revision: 5, ThreadID: "different-current-root", Members: []CodexTargetMember{}}
+				}
+				data, _ := json.Marshal(marker)
+				if err := os.WriteFile(filepath.Join(locks, slug+".removal.json"), data, 0600); err != nil {
+					t.Fatal(err)
+				}
+				marker["codex_targets"] = targets
+			}
+			if variant == "completed" || variant == "residual-journal" || neighboring {
+				marker["state"], marker["phase"], marker["removed_at"] = "removed", "removed", now
+			}
+			if variant == "changed-epoch" {
+				original.Epoch = strings.Repeat("e", 64)
+			}
+			if variant == "live-successor" {
+				if err := os.MkdirAll(filepath.Join(workspace, "work", slug), 0700); err != nil {
+					t.Fatal(err)
+				}
+			}
+			switch variant {
+			case "before-rename-marker-ahead":
+				marker["phase"] = "runtime_retired"
+			case "before-rename-changed-inode":
+				original.TrackingInode++
+			case "before-rename-moved-phase":
+				marker["phase"] = "tracking_preserved"
+			case "before-rename-duplicate-tracking":
+				if err := os.Mkdir(filepath.Join(directory, "work"), 0700); err != nil {
+					t.Fatal(err)
+				}
+			case "before-rename-malformed":
+				marker["force"] = "true"
+			case "first-marker-advanced":
+				marker["phase"] = "validated"
+			case "first-marker-changed-target":
+				changed := targets.Clone()
+				changed.Revision++
+				marker["codex_targets"] = changed
+			case "first-marker-case-state":
+				marker["State"] = marker["state"]
+				delete(marker, "state")
+			case "first-marker-case-schema":
+				marker["Schema"] = marker["schema"]
+				delete(marker, "schema")
+			case "first-marker-case-targets":
+				marker["Codex_Targets"] = marker["codex_targets"]
+				delete(marker, "codex_targets")
+			case "first-marker-extra":
+				marker["worktrees_sealed"] = true
+			}
+			data, _ := json.Marshal(marker)
+			if variant != "first-marker-empty" {
+				if err := os.WriteFile(filepath.Join(directory, "recovery.json"), data, 0600); err != nil {
+					t.Fatal(err)
+				}
+			}
+			if variant == "first-marker-conflicting" {
+				other := filepath.Join(root, "20261212T154501.123457Z-"+slug+"-178")
+				if err := os.Mkdir(other, 0700); err != nil {
+					t.Fatal(err)
+				}
+				marker["recovery"], marker["operation_id"] = other, strings.Repeat("e", 64)
+				data, _ := json.Marshal(marker)
+				if err := os.WriteFile(filepath.Join(other, "recovery.json"), data, 0600); err != nil {
+					t.Fatal(err)
+				}
+			}
+			if neighboring {
+				neighbor := filepath.Join(root, "20261212T154501.123457Z-topic-extra-178")
+				if err := os.MkdirAll(filepath.Join(neighbor, "work"), 0700); err != nil {
+					t.Fatal(err)
+				}
+				marker["slug"], marker["operation_id"], marker["recovery"] = "topic-extra", strings.Repeat("d", 64), neighbor
+				if variant == "neighboring-malformed" {
+					delete(marker, "removed_at")
+				}
+				if variant == "neighboring-conflicting" {
+					marker["operation_id"] = strings.Repeat("c", 64)
+				}
+				if variant == "neighboring-prepared" {
+					marker["state"], marker["phase"] = "prepared", "runtime_retired"
+					delete(marker, "removed_at")
+				}
+				data, _ := json.Marshal(marker)
+				if err := os.WriteFile(filepath.Join(neighbor, "recovery.json"), data, 0600); err != nil {
+					t.Fatal(err)
+				}
+				if err := RequireNoPendingRemoval(workspace, slug, stateRoot); (err == nil) != (variant == "neighboring-terminal") {
+					t.Fatalf("removal absence proof: %v", err)
+				}
+			}
+			complete, err := InspectRemovedPreparation(t.Context(), workspace, slug, stateRoot, original, variant == "before-rename-removed-claim")
+			wantComplete := variant == "completed" || variant == "neighboring-terminal"
+			positive := variant == "pending" || variant == "residual-journal" || wantComplete || variant == "before-rename" || variant == "before-rename-marker-ahead" ||
+				variant == "first-marker" || variant == "first-marker-empty"
+			if (err == nil) != positive || complete != wantComplete {
+				t.Fatalf("removal proof: complete=%t, err=%v", complete, err)
+			}
+		})
+	}
+}
+
+func TestPendingRemovalPhasesRequireTheCorrespondingClaim(t *testing.T) {
+	for _, example := range []struct {
+		journal, marker string
+		intact, removed bool
+	}{
+		{"runtime_retired", "runtime_retired", true, false},
+		{"runtime_retired", "tracking_preserved", true, false},
+		{"tracking_preserved", "runtime_retired", true, false},
+		{"tracking_preserved", "tracking_preserved", true, false},
+		{"tracking_preserved", "tracking_committed", true, false},
+		{"tracking_committed", "tracking_committed", true, true},
+		{"tracking_committed", "removed", true, true},
+		{"runtime_retired", "tracking_committed", false, false},
+		{"tracking_preserved", "removed", false, false},
+		{"tracking_committed", "tracking_preserved", false, false},
+		{"thread_retired", "runtime_retired", false, false},
+	} {
+		if got := pendingRemovalPhasesMatch(example.journal, example.marker, false); got != example.intact {
+			t.Errorf("intact claim at %s/%s: %t", example.journal, example.marker, got)
+		}
+		if got := pendingRemovalPhasesMatch(example.journal, example.marker, true); got != example.removed {
+			t.Errorf("removed claim at %s/%s: %t", example.journal, example.marker, got)
+		}
+	}
+}
 
 func TestCompletedRemovalForTargetUsesOneExactRetainedCandidate(t *testing.T) {
 	for _, fault := range []string{"none", "unstarted-null", "legacy-absent", "wrong-root", "wrong-capture", "expected-absent", "capture-absent", "capture-null", "capture-malformed", "mixed-pi", "phase", "time", "operation", "manifest-missing", "manifest-root", "duplicate", "split-candidates", "unrelated-incomplete"} {
@@ -341,7 +541,7 @@ func TestPiLifecycleRetainedScopesAndRemovalEpoch(t *testing.T) {
 	journal := map[string]any{"schema": 5, "workspace": workspace, "slug": p.Binding.Slug, "operation_id": operation, "phase": "prepared", "retained_thread_id": nil, "pi": p}
 	active := filepath.Join(workspace, "worktrees", ".locks", p.Binding.Slug+".archive.json")
 	backendWrite(t, active, backendJSON(t, journal))
-	captures, err := InspectRetainedPiLifecycles(context.Background(), root, workspace)
+	captures, err := InspectRetainedPiLifecycles(context.Background(), root, workspace, nil)
 	if err != nil || len(captures) != 1 {
 		t.Fatal("active capture", captures, err)
 	}
@@ -353,7 +553,7 @@ func TestPiLifecycleRetainedScopesAndRemovalEpoch(t *testing.T) {
 	if err := os.Remove(active); err != nil {
 		t.Fatal(err)
 	}
-	captures, err = InspectRetainedPiLifecycles(context.Background(), root, workspace)
+	captures, err = InspectRetainedPiLifecycles(context.Background(), root, workspace, nil)
 	if err != nil || len(captures) != 1 || captures[0].Terminal == nil {
 		t.Fatal("archived capture", captures, err)
 	}
@@ -376,7 +576,7 @@ func TestPiLifecycleRetainedScopesAndRemovalEpoch(t *testing.T) {
 	}
 	selector := filepath.Join(root, "session-backends", fmt.Sprintf("%x", sha256.Sum256([]byte(workspace))), p.Binding.Slug+".json")
 	backendWrite(t, selector, backendJSON(t, current))
-	captures, err = InspectRetainedPiLifecycles(context.Background(), root, workspace)
+	captures, err = InspectRetainedPiLifecycles(context.Background(), root, workspace, nil)
 	if err != nil || len(captures) != 2 {
 		t.Fatal("retired scopes", captures, err)
 	}
@@ -489,6 +689,346 @@ func TestRequireNoPendingRemovalUsesExistingPrivateCandidateOwner(t *testing.T) 
 				if err != nil || !completed {
 					t.Fatal("compatibility reader changed", completed, err)
 				}
+			}
+		})
+	}
+}
+
+func TestCompletedSnajpagentRemovalBindsOriginalCreation(t *testing.T) {
+	for _, tc := range []struct {
+		name, kind, change string
+		schema             int
+		archived, cold     bool
+	}{
+		{"New legacy archive", "new", "", 1, true, false},
+		{"Plan live removal", "plan", "", 3, false, false},
+		{"Fork seed-only archive", "fork", "", 3, true, false},
+		{"Fork after repeated Resume", "fork", "", 5, false, false},
+		{"New missing issuance", "new", "missing-input", 1, false, false},
+		{"Fork stray issuance", "fork", "stray-input", 5, false, false},
+		{"Fork crossed origin", "fork", "crossed-origin", 3, true, false},
+		{"New changed creation digest", "new", "changed-creation", 1, false, false},
+		{"Fork crossed successor", "fork", "crossed-successor", 5, true, false},
+		{"New after Cold", "new", "", 5, false, true},
+		{"Archived Fork after Cold", "fork", "", 5, true, true},
+		{"Whole Fork live Solo", "whole", "", 3, false, false},
+		{"Whole Fork archived Solo", "whole", "", 3, true, false},
+		{"Whole Fork archived Full", "whole-team", "", 4, true, false},
+		{"Whole Fork linked Full", "whole-team", "", 5, false, false},
+		{"Whole Fork cold Full", "whole-team", "", 5, false, true},
+		{"Whole Fork crossed lead role", "whole", "crossed-role", 3, false, false},
+		{"Whole Fork crossed peer", "whole-team", "crossed-seat", 4, false, false},
+		{"Whole Fork missing roster", "whole-team", "missing-roster", 4, false, false},
+		{"Whole Fork lost Startup", "whole-team", "missing-startup", 4, false, false},
+		{"Whole Fork stranger digest", "whole-team", "crossed-binding", 4, false, false},
+		{"Whole Fork stray issuance", "whole", "stray-input", 3, false, false},
+		{"Whole Fork replayed seed", "whole-team", "replayed-seed", 5, false, true},
+		{"Whole Fork crossed resumed peer", "whole-team", "crossed-peer-ready", 5, false, true},
+		{"Whole Fork crossed cold link", "whole-team", "changed-source", 5, false, true},
+		{"Cold in older schema", "new", "old-schema", 5, false, true},
+		{"Cold without matching completion", "new", "missing-completion", 5, false, true},
+		{"Cold with changed source", "new", "changed-source", 5, false, true},
+		{"Cold with crossed operation", "new", "crossed-operation", 5, false, true},
+		{"Cold with wrong digest", "new", "wrong-digest", 5, false, true},
+		{"Cold with extra key", "new", "extra-key", 5, false, true},
+		{"Cold with Archive link", "new", "both-links", 5, false, true},
+		{"Cold with null Archive link", "new", "null-archive-link", 5, false, true},
+		{"Archive in Cold schema", "new", "cold-schema", 5, false, false},
+		{"Older selector with unmatched Cold", "new", "older-stray-cold", 5, false, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			id := func(value string) string { return strings.Repeat(value, 64) }
+			marker := removalRecoveryMarker{Workspace: t.TempDir(), Slug: "child", Tracking: "work", Recovery: t.TempDir(), OperationID: id("a")}
+			var archive string
+			if tc.archived {
+				marker.Tracking, archive = "archive", id("b")
+			}
+			stateRoot := t.TempDir()
+			marker.Recovery = filepath.Join(userstate.WorkspaceDirectory(stateRoot, "removed", marker.Workspace), "20261220T121101Z-child-9")
+			if err := os.MkdirAll(marker.Recovery, 0700); err != nil {
+				t.Fatal(err)
+			}
+			selectorDir := filepath.Join(marker.Recovery, "snajpagent-selectors")
+			trackingDir := filepath.Join(marker.Recovery, marker.Tracking)
+			for _, dir := range []string{selectorDir, trackingDir} {
+				if err := os.Mkdir(dir, 0o700); err != nil {
+					t.Fatal(err)
+				}
+			}
+			write := func(path string, value any) string {
+				t.Helper()
+				data, err := json.Marshal(value)
+				if err != nil {
+					t.Fatal(err)
+				}
+				if err := os.WriteFile(path, data, 0o600); err != nil {
+					t.Fatal(err)
+				}
+				return fmt.Sprintf("%x", sha256.Sum256(data))
+			}
+			manifest := write(filepath.Join(trackingDir, ManifestName), map[string]any{"slug": marker.Slug})
+			info, err := os.Lstat(trackingDir)
+			if err != nil {
+				t.Fatal(err)
+			}
+			stat := info.Sys().(*syscall.Stat_t)
+			whole := strings.HasPrefix(tc.kind, "whole")
+			full := tc.kind == "whole-team"
+			fork := tc.kind == "fork" || whole
+			origin, seq := strings.Repeat("c", 32), 7
+			owner := map[string]any{"SessionID": strings.Repeat("d", 32), "InstanceID": strings.Repeat("a", 32)}
+			request := map[string]any{"backend": "snajpagent", "kind": tc.kind, "slug": marker.Slug}
+			worker := map[string]any{}
+			continuation := map[string]any{"schema": 1, "owner": owner, "spec": map[string]any{
+				"receipt_id": id("e"), "lead_incarnation": id("f"), "initial_operation_id": origin, "worker": worker,
+			}}
+			receiptSchema := 6
+			identity := map[string]any{"sessionIncarnation": id("d"), "leadIncarnation": id("f")}
+			app := "/nix/store/" + strings.Repeat("s", 32) + "-fork"
+			descriptor := removedForkDescriptor{Workspace: marker.Workspace, Slug: marker.Slug, Incarnation: id("d"), App: app}
+			binding := BackendBinding{Schema: 1, Backend: snajpagentBindingKind, BackendContract: 1, Workspace: marker.Workspace, Slug: marker.Slug,
+				SessionIncarnation: id("d"), CreationReceiptID: id("e"), Revision: 3, State: "ready",
+				Conversations: []BackendConversation{{Address: "lead", Incarnation: id("f"), State: "ready", NativeID: strings.Repeat("d", 32)}}}
+			startup := sessionview.StartupAnchor{Sequence: 1, End: 100, SHA256: id("1"), ContextSHA256: id("2")}
+			var leadRole, peerRole ownerlaunch.ForkRoleRef
+			peerRef := removedForkWorkerRef{Member: "peer0", MemberIncarnation: id("7"), AddID: "peer-add",
+				RequestID: "peer-worker", Digest: id("6")}
+			var peerOwner ownerlaunch.Owner
+			if whole {
+				seq, receiptSchema = 2, 10
+				request["kind"] = "fork"
+				identity["backendContract"] = 1
+				makeRole := func(address, child, source string, rows []ownerlaunch.ForkRoleRow) (ownerlaunch.ForkRoleRef, map[string]any) {
+					t.Helper()
+					seed := ownerlaunch.ForkRoleSeed{Address: address, Child: child, Source: source, Operation: origin, Rows: rows,
+						Watermark: ownerlaunch.ForkWatermark{Sequence: 3, End: 128, SHA256: id("3")}}
+					ref, err := seed.Ref()
+					if err != nil {
+						t.Fatal(err)
+					}
+					return ref, map[string]any{"ref": ref, "seed": seed}
+				}
+				var leadPayload map[string]any
+				leadRole, leadPayload = makeRole("lead", strings.Repeat("d", 32), strings.Repeat("9", 32),
+					[]ownerlaunch.ForkRoleRow{{Role: "assistant", Text: "inherited α <&>"}})
+				roles := []map[string]any{leadPayload}
+				wholeRequest := map[string]any{"sourceSlug": "parent", "destinationApp": app}
+				start := removedForkWorker{Member: "lead", Action: "start", ManagedNew: leadRole.SHA256}
+				if full {
+					var peerPayload map[string]any
+					peerRole, peerPayload = makeRole("peer0", strings.Repeat("1", 32), strings.Repeat("8", 32), []ownerlaunch.ForkRoleRow{})
+					peerOwner = ownerlaunch.Owner{SessionID: peerRole.Child, InstanceID: strings.Repeat("5", 32)}
+					roles = append(roles, peerPayload)
+					wholeRequest["sourceRosterSha256"] = id("9")
+					request["team"] = map[string]any{"addIds": []string{"peer-add"}, "preset": map[string]any{
+						"members": []map[string]any{{"address": "peer0"}}}}
+					identity["ircControlVersion"] = 2
+					start.IRC, start.HostContextSHA = true, id("2")
+					binding.Revision = 5
+					binding.Conversations = append(binding.Conversations, BackendConversation{Address: "peer0", Incarnation: id("7"), State: "ready", NativeID: peerRole.Child})
+				}
+				ref := leadRole
+				if tc.change == "crossed-role" {
+					ref.Child = strings.Repeat("7", 32)
+				}
+				start.ForkRole, _ = json.Marshal(ref)
+				request["wholeFork"], wholeRequest["roles"] = wholeRequest, roles
+				continuation["phase"] = "fork-proved"
+				continuation["spec"].(map[string]any)["descriptor"] = descriptor
+				continuation["spec"].(map[string]any)["worker"] = start
+			} else if fork {
+				seq, receiptSchema = 2, 7
+				seed := map[string]any{"operation": origin, "child": owner["SessionID"]}
+				request["fork"] = map[string]any{"sourceSlug": "parent", "seed": seed}
+				worker["fork"], continuation["phase"] = seed, "fork-proved"
+			} else {
+				request["initialInput"] = map[string]any{"operationId": origin, "text": "original goal"}
+				continuation["phase"] = "input-proved"
+				continuation["input"] = map[string]any{"RequestID": origin, "Status": "committed", "Event": "input_received", "Sequence": seq}
+				if tc.kind == "plan" {
+					request["plan"], receiptSchema = map[string]any{}, 8
+				}
+			}
+			epoch := removalHistoryDigest(nil, "")
+			creation := map[string]any{"schema": receiptSchema, "workspace": marker.Workspace, "receiptId": id("e"),
+				"deletionHistorySha256": epoch,
+				"snajpagent":            identity, "request": request}
+			selector := func(name string, value any) string { return write(filepath.Join(selectorDir, name+".json"), value) }
+			selectors := map[string]string{"creation": selector("creation", creation), "binding": selector("binding", map[string]any{})}
+			if !fork && tc.change != "missing-input" {
+				selectors["input"] = selector("input", map[string]any{})
+			}
+			if tc.change == "stray-input" {
+				selector("input", map[string]any{})
+			}
+			if tc.change == "changed-creation" {
+				selector("creation", map[string]any{"changed": true})
+			}
+			if tc.change == "crossed-origin" {
+				seq++
+			}
+			if tc.archived {
+				selectors["archive"] = selector("archive", map[string]any{})
+			}
+			operation := marker.OperationID
+			if archive != "" {
+				operation = archive
+			}
+			host := map[string]any{"version": 1}
+			workerRef := map[string]any{"member": "lead"}
+			sample := map[string]any{"receipt_id": id("e"), "lead_incarnation": id("f"), "receipt_sha256": selectors["creation"],
+				"initial_request_id": origin, "initial_seq": seq, "owner": owner,
+				"worker": map[string]any{"host": host, "worker": workerRef},
+				"target": map[string]any{"session": map[string]any{"workspace": marker.Workspace, "slug": marker.Slug, "incarnation": id("d")}}}
+			record := map[string]any{"schema": tc.schema, "phase": "drained", "operation_id": operation, "sample": sample}
+			if whole {
+				selectors["binding"] = selector("binding", binding)
+				target := sample["target"].(map[string]any)
+				target["binding_revision"], target["binding_digest"] = binding.Revision, selectors["binding"]
+				if tc.change == "crossed-binding" {
+					target["binding_digest"] = id("0")
+				}
+			}
+			if full {
+				sampledPeer := peerOwner
+				if tc.change == "crossed-seat" {
+					sampledPeer.SessionID = strings.Repeat("7", 32)
+				}
+				anchor := startup
+				if tc.change == "missing-startup" {
+					anchor = sessionview.StartupAnchor{}
+				}
+				roster := map[string]any{"schema": 6, "backend": "snajpagent", "backendContract": 1,
+					"workspace": marker.Workspace, "slug": marker.Slug, "rootCreationId": id("e"), "sessionIncarnation": id("d"),
+					"leadIncarnation": id("f"), "roomIrc": map[string]string{"state": "revoked"}, "members": []map[string]any{{
+						"selection": map[string]string{"address": "peer0"}, "addId": "peer-add", "incarnation": id("7"),
+						"packageRoot": app, "hostContextSha256": startup.ContextSHA256,
+						"ready": map[string]any{"sessionId": peerRole.Child, "startup": startup},
+					}}}
+				raw, err := json.Marshal(roster)
+				if err != nil {
+					t.Fatal(err)
+				}
+				rosterDigest := fmt.Sprintf("%x", sha256.Sum256(raw))
+				if tc.change != "missing-roster" {
+					if err := os.WriteFile(filepath.Join(selectorDir, "roster.json"), append(raw, '\n'), 0600); err != nil {
+						t.Fatal(err)
+					}
+					selectors["roster"] = rosterDigest
+				}
+				record["cohort"] = map[string]any{"roster_sha256": rosterDigest, "room_irc": map[string]any{}, "members": []map[string]any{{
+					"worker":  map[string]any{"worker": peerRef},
+					"startup": anchor, "first_input": sessionview.Receipt{},
+					"sampled": ownerlaunch.JournalSnapshot{Owner: sampledPeer, Sequence: 3, End: 128, SHA256: id("4")},
+				}}}
+			}
+			if tc.schema == 5 {
+				resumeRequest := map[string]any{"operation_id": id("1"), "spec": map[string]any{},
+					"archive": map[string]any{"archive_operation": id("2"), "archive_sha256": id("3")}}
+				completed := map[string]any{"phase": "lead-proved", "owner": owner, "host": host, "running": host,
+					"supervisor": host, "worker": workerRef, "request": resumeRequest}
+				if whole {
+					successor := removedForkWorker{Member: "lead", SessionID: leadRole.Child, Action: "resume", ManagedNew: leadRole.SHA256}
+					successor.IRC = full
+					if tc.change == "replayed-seed" {
+						successor.ForkRole, _ = json.Marshal(leadRole)
+					}
+					resumeRequest["spec"] = map[string]any{"descriptor": descriptor, "worker": successor,
+						"receipt_id": id("e"), "lead_incarnation": id("f"), "initial_operation_id": origin}
+				}
+				if full {
+					peer := removedForkWorker{Member: peerRole.Address, SessionID: peerRole.Child, Action: "resume", IRC: true, Peer: true}
+					resumeRequest["cohort"] = map[string]any{"members": []map[string]any{{
+						"request": peer, "startup": startup, "first_input": sessionview.Receipt{},
+					}}}
+					ready := removedForkWorkerReady{RequestID: peerRef.RequestID, Owner: peerOwner, State: "ready"}
+					if tc.change == "crossed-peer-ready" {
+						ready.Owner.InstanceID = strings.Repeat("6", 32)
+					}
+					completed["phase"], completed["members"] = "ready", []map[string]any{{"worker": peerRef, "ready": ready}}
+				}
+				continuation["schema"], continuation["resume"] = 4, completed
+				if tc.cold {
+					delete(resumeRequest, "archive")
+					cold := map[string]any{"operation_id": id("1"), "source_sha256": id("5")}
+					resumeRequest["cold"] = cold
+					continuation["schema"] = 5
+					switch tc.change {
+					case "old-schema":
+						continuation["schema"] = 4
+					case "missing-completion":
+						delete(continuation, "resume")
+					case "changed-source":
+						selectorResume := maps.Clone(completed)
+						selectorRequest := maps.Clone(resumeRequest)
+						selectorRequest["cold"] = map[string]any{"operation_id": id("1"), "source_sha256": id("6")}
+						selectorResume["request"], continuation["resume"] = selectorRequest, selectorResume
+					case "crossed-operation":
+						cold["operation_id"] = id("6")
+					case "wrong-digest":
+						cold["source_sha256"] = id("A")
+					case "extra-key":
+						cold["extra"] = id("6")
+					case "both-links":
+						resumeRequest["archive"] = map[string]any{"archive_operation": id("2"), "archive_sha256": id("3")}
+					case "null-archive-link":
+						resumeRequest["archive"] = nil
+					}
+				}
+				if tc.change == "crossed-successor" {
+					completed["owner"] = map[string]any{"SessionID": strings.Repeat("1", 32)}
+				}
+				if tc.change == "cold-schema" {
+					continuation["schema"] = 5
+				}
+				if tc.change == "older-stray-cold" {
+					selectorResume := maps.Clone(completed)
+					selectorRequest := maps.Clone(resumeRequest)
+					delete(selectorRequest, "archive")
+					selectorRequest["cold"] = map[string]any{"operation_id": id("1"), "source_sha256": id("5")}
+					selectorResume["request"], continuation["resume"] = selectorRequest, selectorResume
+				}
+				record["completed_resume"] = completed
+			}
+			selectors["continuation"] = selector("continuation", continuation)
+			data, err := json.Marshal(map[string]any{"snajpagent": record, "snajpagent_selectors": selectors,
+				"snajpagent_archive_operation": archive, "snajpagent_tracking": map[string]any{
+					"device": stat.Dev, "inode": stat.Ino, "manifest_sha256": manifest}})
+			if err != nil {
+				t.Fatal(err)
+			}
+			if err := verifyRemovedSnajpagentTracking(marker, data, info, "", nil, nil); (err != nil) != (tc.change != "") {
+				t.Fatalf("completed removal verify = %v", err)
+			}
+			if tc.change != "" {
+				return
+			}
+			var fields map[string]any
+			if err := json.Unmarshal(data, &fields); err != nil {
+				t.Fatal(err)
+			}
+			fields["schema"], fields["workspace"], fields["slug"] = 3, marker.Workspace, marker.Slug
+			fields["tracking"], fields["operation_id"], fields["recovery"] = marker.Tracking, marker.OperationID, marker.Recovery
+			fields["state"], fields["phase"], fields["removed_at"] = "removed", "removed", "2026-12-20T12:11:01Z"
+			proofPath := filepath.Join(marker.Recovery, "recovery.json")
+			write(proofPath, fields)
+			want := SnajpagentRemovalTarget{
+				Session:         agentbackend.SessionRef{Workspace: marker.Workspace, Slug: marker.Slug, Incarnation: id("d")},
+				LeadIncarnation: id("f"), ReceiptID: id("e"), ReceiptSHA256: selectors["creation"], DeletionEpoch: epoch,
+				NativeSession: strings.Repeat("d", 32), OwnerInstance: strings.Repeat("a", 32),
+			}
+			if ok, err := CompletedSnajpagentRemoval(stateRoot, want); err != nil || !ok {
+				t.Fatalf("exact terminal removal was held: %v", err)
+			}
+			crossed := want
+			crossed.OwnerInstance = strings.Repeat("9", 32)
+			if ok, err := CompletedSnajpagentRemoval(stateRoot, crossed); err != nil || ok {
+				t.Fatalf("crossed owner disposition = %t, %v", ok, err)
+			}
+			fields["phase"] = "prepared"
+			write(proofPath, fields)
+			if ok, err := CompletedSnajpagentRemoval(stateRoot, want); err != nil || ok {
+				t.Fatalf("interrupted removal disposition = %t, %v", ok, err)
 			}
 		})
 	}

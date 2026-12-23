@@ -1060,47 +1060,41 @@ class WorkspaceHostTest < Minitest::Test
     end
   end
 
-  def test_public_delete_executes_the_cli_with_its_transition_lock
+  def test_public_lifecycle_and_attach_pass_the_default_registry_to_the_private_cli
     Dir.mktmpdir('workspace-host-test') do |directory|
       root = make_workspace(directory, 'workspace')
-      config = File.join(directory, 'config', 'registry.json')
-      codex = File.join(directory, 'codex')
-      File.write(codex, "#!/bin/sh\necho 'codex-cli 1.2.3'\n")
-      File.chmod(0o755, codex)
-      DevWorkspaceHost::Registry.new(config).register(
+      config = File.join(directory, '.config', 'dev-workspaces', 'registry.json')
+      registry = DevWorkspaceHost::Registry.new(config)
+      registry.register(
         name: 'example-workspace', root:, hostname: 'example-workspace.workspace.example.test',
         aliases: [], replace: false
       )
-      host = CapturingHost.new(
-        env: {
-          'HOME' => directory,
-          'PATH' => ENV.fetch('PATH'),
-          'DEV_WORKSPACES_CONFIG' => config,
-          'DEV_WORKSPACES_STATE' => File.join(directory, 'state'),
-          'DEV_WORKSPACES_RUNTIME_DIR' => File.join(directory, 'runtime'),
-          'DEV_WORKSPACES_SYSTEM_CODEX' => codex
-        },
-        out: StringIO.new,
-        err: StringIO.new
-      )
+      other = make_workspace(directory, 'other')
+      registry.register(name: 'other', root: other, hostname: 'other.workspace.example.test', aliases: [], replace: false)
+      env = host_environment(directory, config:)
+      env.delete('DEV_WORKSPACES_CONFIG')
+      %w[archive revive delete attach].each do |action|
+        host = CapturingHost.new(env:, out: StringIO.new, err: StringIO.new)
+        request = [action, '2026-09-06-test', '--as-is']
 
-      assert_equal(
-        0,
-        host.run(
-          'dev-session',
-          ['--workspace', 'example-workspace', 'delete', '2026-09-06-test', '--as-is']
-        )
-      )
-      environment, command, arguments = host.captured
-      refute(environment.key?('DEV_WORKSPACE_TRANSITION_HELD'))
-      assert_equal('dev-session', File.basename(command))
-      lock_index = arguments.index('--transition-lock')
-      assert_operator(lock_index, :<, arguments.index('--'))
-      assert_equal(File.join(directory, 'state', 'transition.lock'), arguments.fetch(lock_index + 1))
-      assert_equal(
-        ['delete', '2026-09-06-test', '--as-is'],
-        arguments.last(3)
-      )
+        assert_equal(0, host.run('dev-session', ['--workspace', 'example-workspace', *request]))
+        environment, command, arguments = host.captured
+        assert_equal(config, environment.fetch('DEV_WORKSPACES_CONFIG'))
+        assert_equal('example-workspace', environment.fetch('DEV_WORKSPACE_NAME'))
+        assert_equal('dev-session', File.basename(command))
+        assert_equal(root, arguments.fetch(arguments.index('--workspace') + 1))
+        refute(environment.key?('DEV_WORKSPACE_TRANSITION_HELD'))
+        lock_index = arguments.index('--transition-lock')
+        assert_operator(lock_index, :<, arguments.index('--'))
+        assert_equal(File.join(directory, 'state', 'transition.lock'), arguments.fetch(lock_index + 1))
+        assert_equal(request, arguments.last(3))
+      end
+
+      errors = StringIO.new
+      host = CapturingHost.new(env: env.merge('DEV_WORKSPACE_NAME' => 'other'), out: StringIO.new, err: errors)
+      assert_equal(1, host.run('dev-session', ['--workspace', 'example-workspace', 'archive', '2026-09-06-test', '--as-is']))
+      assert_includes(errors.string, '--workspace example-workspace conflicts with session workspace other')
+      assert_nil(host.captured)
     end
   end
 
@@ -1129,7 +1123,7 @@ class WorkspaceHostTest < Minitest::Test
         env: {
           'HOME' => directory,
           'PATH' => ENV.fetch('PATH'),
-          'DEV_WORKSPACES_CONFIG' => config,
+          'DEV_WORKSPACES_CONFIG' => 'config/registry.json',
           'DEV_WORKSPACES_STATE' => state,
           'DEV_WORKSPACES_RUNTIME_DIR' => File.join(directory, 'runtime'),
           'DEV_WORKSPACES_SYSTEM_CODEX' => codex,
@@ -1142,11 +1136,14 @@ class WorkspaceHostTest < Minitest::Test
         err: error_output
       )
 
-      assert_equal(0, host.run(
-        'dev-session',
-        ['--workspace', 'example-workspace', 'delete', '2026-09-06-test', '--as-is']
-      ), error_output.string)
+      Dir.chdir(directory) do
+        assert_equal(0, host.run(
+          'dev-session',
+          ['--workspace', 'example-workspace', 'delete', '2026-09-06-test', '--as-is']
+        ), error_output.string)
+      end
       environment, command, arguments = host.captured
+      assert_equal(config, environment.fetch('DEV_WORKSPACES_CONFIG'))
       assert_equal(owner.fileno.to_s, environment.fetch('DEV_WORKSPACE_TRANSITION_LOCK_FD'))
       assert_equal('example-workspace', environment.fetch('DEV_WORKSPACE_NAME'))
       assert_equal(environment.fetch('DEV_WORKSPACE_CODEX_HOME'), environment.fetch('CODEX_SQLITE_HOME'))

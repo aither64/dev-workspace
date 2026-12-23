@@ -172,7 +172,7 @@ func TestScopedGoalOrdinaryLeadClientUsesSessionAPI(t *testing.T) {
 	moduleDirectory := t.TempDir()
 	// Use the shipped shared module and portal adapter with the ordinary lead's
 	// conversationPath. Component tests that mount a view directly miss this route.
-	for _, name := range []string{"conversation.js", "uploads.js", "sync.js", "refresh.js", "questions.js", "citations.js", "retry.js", "retry_activity.js", "delivery_retry.js", "deliveries.js"} {
+	for _, name := range []string{"conversation.js", "goal-ui.js", "uploads.js", "sync.js", "refresh.js", "questions.js", "citations.js", "retry.js", "retry_activity.js", "delivery_retry.js", "deliveries.js"} {
 		response := httptest.NewRecorder()
 		f.s.Handler().ServeHTTP(response, httptest.NewRequest(http.MethodGet, "/codex/assets/"+name, nil))
 		if response.Code != http.StatusOK {

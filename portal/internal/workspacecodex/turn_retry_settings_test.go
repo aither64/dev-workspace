@@ -54,6 +54,7 @@ type retrySettingsWire struct {
 	retryNextCursor                                                        string
 	historicalThread, historicalRollout, historicalModel, historicalEffort string
 	goalActive                                                             bool
+	loadedSession                                                          string
 }
 
 func newRetrySettingsWire(t *testing.T, member bool, initialMode string) *retrySettingsWire {
@@ -68,7 +69,7 @@ func newRetrySettingsWireWithServer(t *testing.T, member bool, initialMode strin
 func newManagedSettingsWire(t *testing.T, member bool, initialMode string, serve func(*retrySettingsWire, *websocket.Conn) error, daybreak bool, observers ...func(codex.DeliveryEvent)) *retrySettingsWire {
 	t.Helper()
 	workspace := t.TempDir()
-	w := &retrySettingsWire{t: t, thread: "root", turn: "manual", status: "inProgress", loaded: "active", provider: "fixture", model: "old-model", effort: "low", mode: initialMode, failureCode: "serverOverloaded", failureMessage: "synthetic terminal error"}
+	w := &retrySettingsWire{t: t, thread: "root", turn: "manual", status: "inProgress", loaded: "active", provider: "fixture", model: "old-model", effort: "low", mode: initialMode, failureCode: "serverOverloaded", failureMessage: "synthetic terminal error", loadedSession: "fixture-load"}
 	if member {
 		w.thread = "member"
 	}
@@ -230,7 +231,10 @@ func (w *retrySettingsWire) reply(req map[string]any) (any, string, any) {
 		if w.boundary && w.change == "postcheck-error" {
 			return nil, "synthetic postcheck failure", nil
 		}
-		return map[string]any{"thread": map[string]any{"id": w.thread, "cwd": w.cwd, "source": "vscode", "path": w.rollout, "modelProvider": w.provider, "model": w.model, "reasoningEffort": w.effort, "status": map[string]any{"type": w.loaded, "activeFlags": w.noticeFlags}}}, "", nil
+		return map[string]any{"thread": map[string]any{"id": w.thread, "sessionId": w.loadedSession, "cwd": w.cwd, "source": "vscode", "path": w.rollout, "modelProvider": w.provider, "model": w.model, "reasoningEffort": w.effort, "status": map[string]any{"type": w.loaded, "activeFlags": w.noticeFlags}}}, "", nil
+	case "thread/start":
+		return map[string]any{"thread": map[string]any{"id": w.thread, "sessionId": "fixture-load", "cwd": w.cwd},
+			"approvalPolicy": "never", "sandbox": map[string]any{"type": "dangerFullAccess"}}, "", nil
 	case "thread/turns/list":
 		return map[string]any{"data": []any{map[string]any{"id": w.turn, "status": w.status, "error": map[string]any{"codexErrorInfo": w.failureCode, "message": w.failureMessage, "additionalDetails": nil, "misalignment": nil}}}}, "", nil
 	case "thread/resume":

@@ -18,7 +18,7 @@ func (s *supervisor) validateSuccessorStartup(instance string) error {
 	if s.launch.ReplacesRequestID == "" || filepath.Base(instance) != s.ref.InstanceID || filepath.Base(filepath.Dir(instance)) != "instances" || s.handshake.BootID == "" || s.handshake.InvocationID == "" || s.handshake.MainPID != os.Getpid() {
 		return ErrScope
 	}
-	m := Manager{config: Config{UserStateRoot: s.config.UserStateRoot, HostStateRoot: filepath.Dir(filepath.Dir(instance)), AuthDirectory: s.config.AuthDirectory, AccountBindings: s.config.AccountBindings}}
+	m := Manager{config: Config{UserStateRoot: s.config.UserStateRoot, HostStateRoot: filepath.Dir(filepath.Dir(instance)), AuthDirectory: s.config.AuthDirectory, AccountBindings: s.config.AccountBindings, DirectAccountBindings: s.config.AccountBindings}}
 	records, err := m.records(s.ref.Session)
 	if err != nil {
 		return err

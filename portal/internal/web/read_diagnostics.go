@@ -21,6 +21,24 @@ type readTrace struct {
 	stages                       map[string]time.Duration
 	category                     string
 	serviceStage, serviceOutcome string
+	memberOfferStage             string
+}
+
+func readMemberOfferFailure(ctx context.Context, stage string) {
+	trace, _ := ctx.Value(readTraceKey{}).(*readTrace)
+	if trace == nil || errors.Is(ctx.Err(), context.Canceled) {
+		return
+	}
+	switch stage {
+	case "authority", "room", "receipt", "provider", "enrollment", "fresh_state", "budget":
+	default:
+		return
+	}
+	trace.mu.Lock()
+	if trace.memberOfferStage == "" {
+		trace.memberOfferStage = stage
+	}
+	trace.mu.Unlock()
 }
 
 // All labels come from this fixed vocabulary. Never accept paths, identifiers,
@@ -126,6 +144,7 @@ type readDiagnosticState struct {
 	sequence       atomic.Uint64
 	lastLog        atomic.Int64
 	lastServiceLog atomic.Int64
+	lastRoomLog    atomic.Int64
 }
 
 // Service producers can outlive their first HTTP waiter. Record their actual
@@ -192,6 +211,7 @@ func (s *Server) observeReads(next http.Handler) http.Handler {
 		trace.mu.Lock()
 		category := trace.category
 		serviceStage, serviceOutcome := trace.serviceStage, trace.serviceOutcome
+		memberOfferStage := trace.memberOfferStage
 		trace.mu.Unlock()
 		if err := r.Context().Err(); err != nil {
 			category = "canceled"
@@ -205,7 +225,7 @@ func (s *Server) observeReads(next http.Handler) http.Handler {
 				category = "http_error"
 			}
 		}
-		if elapsed < time.Second && category == "ok" {
+		if elapsed < time.Second && category == "ok" && memberOfferStage == "" {
 			return
 		}
 		// At most one bounded record per second for this portal, including storms
@@ -216,6 +236,9 @@ func (s *Server) observeReads(next http.Handler) http.Handler {
 		service := ""
 		if serviceStage != "" {
 			service = fmt.Sprintf(" service_stage=%s service_outcome=%s", serviceStage, serviceOutcome)
+		}
+		if memberOfferStage != "" {
+			service += " member_offer_stage=" + memberOfferStage
 		}
 		s.config.Logger.Printf("portal_read correlation=%s lane=%s status=%d category=%s timing=%q admission=unmeasured native_wait=unmeasured%s",
 			correlation, lane, writer.status, category, trace.timing(), service)

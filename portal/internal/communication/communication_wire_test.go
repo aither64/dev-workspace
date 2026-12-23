@@ -55,8 +55,9 @@ func TestCommunicationWireCloneFieldCoverage(t *testing.T) {
 	cases := map[reflect.Type][]string{
 		reflect.TypeOf(PiCommunicationState{}): {"Grants", "Messages"},
 		reflect.TypeOf(PiGrantRecord{}):        {"A", "B", "RevokedAt"},
-		reflect.TypeOf(PiMessageRecord{}):      {"From", "To", "Options", "Receipt", "PiDelivery"},
-		reflect.TypeOf(EndpointRecord{}):       {"Codex", "Pi"}, reflect.TypeOf(Identity{}): {}, reflect.TypeOf(PiEndpoint{}): {},
+		reflect.TypeOf(PiMessageRecord{}):      {"From", "To", "Options", "Receipt", "PiDelivery", "SnajpagentDelivery"},
+		reflect.TypeOf(EndpointRecord{}):       {"Codex", "Pi", "Snajpagent"}, reflect.TypeOf(Identity{}): {}, reflect.TypeOf(PiEndpoint{}): {},
+		reflect.TypeOf(SnajpagentEndpoint{}): {}, reflect.TypeOf(SnajpagentDelivery{}): {},
 		reflect.TypeOf(codex.TurnOptions{}): {"AdditionalContext", "ThreadPolicy"}, reflect.TypeOf(codex.ThreadPolicy{}): {"MCPServer"}, reflect.TypeOf(codex.ThreadMCPServer{}): {"Args"}, reflect.TypeOf(codex.AdditionalContextEntry{}): {}, reflect.TypeOf(codex.SendReceipt{}): {},
 		reflect.TypeOf(monitoroperation.PiDeliveryRecord{}): {},
 	}

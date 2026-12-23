@@ -122,6 +122,31 @@ control characters or interpolation. It retains
 the declared path. The file cannot contain credentials, headers, OAuth,
 commands or custom providers.
 
+The optional `piDirectProviderConfig` package argument installs a separate
+`share/dev-workspace/pi-direct-providers.json` in the same schema-1 envelope.
+Its single public provider `openai` maps to the built-in `openai-codex` adapter
+and the existing canonical OAuth key `openai-codex`. The catalog default has
+`subscription: standard`, one target, zero fallback budget and an empty failure
+category list. The legacy catalog and its raw digest keep their original bytes.
+
+Supply the built-in direct model section through
+`piModelConfig.providers.openai-codex`, with API `openai-codex-responses`, base
+`https://chatgpt.com/backend-api`, and an explicit `models` list. Installation
+writes that section to `share/dev-workspace/pi-direct-models.json`. The pinned
+Pi SDK supplies GPT-6 Luna and GPT-6 Sol. Other models use the physical
+descriptor keys described below. Keep `maxTokens`
+absent. The pinned SDK supplies its own internal default, and its Codex Responses
+request carries no output-token parameter. A configured descriptor does not
+establish account eligibility. Direct workers compare the current authenticated
+catalog and dispatch with the same resolved OAuth credential.
+
+Explicit direct New stores `standard` or `daybreak` in original policy and
+effective settings. That field participates in policy and submission digests.
+Package-transition checks require a reader for retained explicit provider
+choices and the installed direct companion for retained subscription sessions.
+The original gateway selection and account vector remain readable by their
+existing package.
+
 Model IDs and capabilities come from the installed catalog and pinned native
 built-in model data. An installed catalog must map the endpoint to a provider
 with `native_id: openai` and `runtime_config_ref: builtin`, and a canonical

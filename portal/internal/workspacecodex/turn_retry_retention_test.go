@@ -28,6 +28,8 @@ type retryRetentionWire struct {
 	stopBeforeID      string
 	lastID            string
 	lastText          string
+	lastMethod        string
+	lastParams        map[string]any
 	dropHistory       bool
 	historyDrops      int
 	historyPageSize   int
@@ -141,6 +143,7 @@ func (r *retryRetentionWire) serve(w *retrySettingsWire, conn *websocket.Conn) e
 			id, _ := p["clientUserMessageId"].(string)
 			text := p["input"].([]any)[0].(map[string]any)["text"].(string)
 			r.lastID, r.lastText = id, text
+			r.lastMethod, r.lastParams = method, p
 			if method == "turn/start" {
 				w.turn, w.items = fmt.Sprint("independent-", r.sends), nil
 			} else if p["expectedTurnId"] != w.turn {
@@ -208,6 +211,196 @@ func retryRetentionRestart(t *testing.T, w *retrySettingsWire) {
 	w.client.RecoveryRoot, w.client.RetryPolicyResolver = old.RecoveryRoot, old.RetryPolicyResolver
 	w.mu.Unlock()
 	t.Cleanup(func() { w.client.Close() })
+}
+
+func TestGuardedSendRetryReturnsAcceptedBeforeAdmission(t *testing.T) {
+	for _, acknowledged := range []bool{false, true} {
+		t.Run(fmt.Sprint("acknowledged=", acknowledged), func(t *testing.T) {
+			r := &retryRetentionWire{historyPageSize: 2}
+			w := newRetrySettingsWireWithServer(t, false, "default", r.serve)
+			ctx := context.Background()
+			const text, id, action = "original accepted input", "reconnect-accepted", "original-action"
+			w.mu.Lock()
+			w.items = []any{map[string]any{"turnId": w.turn, "item": map[string]any{"id": "older-item", "type": "agentMessage", "text": "already active"}}}
+			w.mu.Unlock()
+			first, err := w.client.Send(ctx, w.thread, text, id, action)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if acknowledged {
+				ids, err := w.client.AcknowledgeSends(ctx, w.thread, []codex.SendAcknowledgement{{ClientUserMessageID: id, Digest: textHash(text)}})
+				if err != nil || !reflect.DeepEqual(ids, []string{id}) {
+					t.Fatalf("could not acknowledge the original receipt: %v, %v", ids, err)
+				}
+			}
+			retryRetentionRestart(t, w)
+			if acknowledged {
+				if err := w.client.VerifyThread(ctx, w.thread, w.cwd); err != nil {
+					t.Fatal(err)
+				}
+			}
+			w.client.RetryPolicyResolver = func(context.Context, string) (codex.ThreadPolicy, error) {
+				return codex.ThreadPolicy{}, errors.New("fresh dispatch admission is held")
+			}
+			receipt, err := w.client.Send(w.client.GuardedSendRetry(w.thread)(ctx), w.thread, text, id, action)
+			if err != nil || receipt != first || r.count() != 1 {
+				t.Fatalf("retry lost exact accepted receipt: got %+v, want %+v, err %v, native sends %d", receipt, first, err, r.count())
+			}
+		})
+	}
+}
+
+func TestGuardedSendRetryHoldsAbsentAndPrepared(t *testing.T) {
+	for _, test := range []struct {
+		name     string
+		prepared bool
+		steer    bool
+	}{
+		{name: "lost request while idle"},
+		{name: "lost request while active", steer: true},
+		{name: "prepared steer while active", prepared: true, steer: true},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			r := &retryRetentionWire{}
+			w := newRetrySettingsWireWithServer(t, false, "default", r.serve)
+			started, err := w.client.Client.StartThreadWithSettings(context.Background(), w.cwd, nil, codex.ThreadSettings{Policy: w.policy})
+			if err != nil || started != w.thread {
+				t.Fatalf("successful native thread start: %q, %v", started, err)
+			}
+			guard := w.client.GuardedSendRetry(w.thread)
+			ctx := guard(context.Background())
+			const text, id, action = "original saved input", "reconnect-proved", "original-action"
+			options := codex.TurnOptions{AdditionalContext: map[string]codex.AdditionalContextEntry{
+				"application": {Kind: "application", Value: "retained context"},
+			}}
+			if !test.steer {
+				w.mu.Lock()
+				w.status, w.loaded = "completed", "idle"
+				w.mu.Unlock()
+			}
+			if test.prepared {
+				if err := w.client.PrepareSendWithOptions(w.thread, text, id, action, test.steer, options); err != nil {
+					t.Fatal(err)
+				}
+				for _, mismatch := range []struct {
+					text, action string
+					options      codex.TurnOptions
+				}{
+					{"changed input", action, options},
+					{text, "changed action", options},
+					{text, action, codex.TurnOptions{}},
+				} {
+					if _, err := w.client.SendWithOptions(ctx, w.thread, mismatch.text, id, mismatch.action, mismatch.options); err == nil || r.count() != 0 {
+						t.Fatalf("changed identity crossed a prepared claim: err %v, native sends %d", err, r.count())
+					}
+				}
+			}
+			receipt, err := w.client.SendWithOptions(ctx, w.thread, text, id, action, options)
+			var unknown *codex.UnknownSendOutcomeError
+			if !errors.As(err, &unknown) || receipt.TurnID != "" || r.count() != 0 {
+				t.Fatalf("guard issued input without loaded policy proof: %+v, %v, sends %d", receipt, err, r.count())
+			}
+			prepared, err := w.client.IsPreparedSendWithOptions(w.thread, text, id, action, options)
+			if err != nil || prepared != test.prepared {
+				t.Fatalf("guard changed the preparation: prepared=%v, err=%v", prepared, err)
+			}
+		})
+	}
+}
+
+func TestGuardedSendRetryWaitsForOriginalSubmittingReceipt(t *testing.T) {
+	const text, id, action = "original held input", "reconnect-submitting", "original-action"
+	r := &retryRetentionWire{lostID: id}
+	w := newRetrySettingsWireWithServer(t, false, "default", r.serve)
+	for attempt := 0; attempt < 2; attempt++ {
+		ctx := context.Background()
+		if attempt != 0 {
+			ctx = w.client.GuardedSendRetry(w.thread)(ctx)
+		}
+		receipt, err := w.client.Send(ctx, w.thread, text, id, action)
+		var unknown *codex.UnknownSendOutcomeError
+		if !errors.As(err, &unknown) || receipt.TurnID != "" || r.count() != 1 {
+			t.Fatalf("submitting claim repeated or returned a premature receipt: %+v, %v, sends %d", receipt, err, r.count())
+		}
+		if attempt == 0 {
+			retryRetentionRestart(t, w)
+			if err := w.client.VerifyThread(context.Background(), w.thread, w.cwd); err != nil {
+				t.Fatal(err)
+			}
+		}
+	}
+	r.mu.Lock()
+	r.hideHistory = false
+	r.mu.Unlock()
+	ctx := w.client.GuardedSendRetry(w.thread)(context.Background())
+	receipt, err := w.client.Send(ctx, w.thread, text, id, action)
+	if err != nil || receipt.TurnID != "manual" || receipt.ClientUserMessageID != id || !receipt.Steered || r.count() != 1 {
+		t.Fatalf("submitting receipt did not reconcile after native visibility: %+v, %v, sends %d", receipt, err, r.count())
+	}
+}
+
+func TestGuardedSendRetryHoldsWithoutCurrentProof(t *testing.T) {
+	for _, scenario := range []string{"changed thread", "cold", "policy drift", "same socket reloaded", "incomplete history", "previous receipt without native visibility"} {
+		t.Run(scenario, func(t *testing.T) {
+			r := &retryRetentionWire{}
+			w := newRetrySettingsWireWithServer(t, false, "default", r.serve)
+			thread := w.thread
+			const text, id, action = "original held input", "reconnect-held", "original-action"
+			switch scenario {
+			case "changed thread":
+				thread = "new-owner"
+			case "cold":
+				w.mu.Lock()
+				w.loaded = "notLoaded"
+				w.mu.Unlock()
+			case "policy drift":
+				w.mu.Lock()
+				w.boundary, w.change = true, "policy"
+				w.mu.Unlock()
+			case "same socket reloaded":
+				w.mu.Lock()
+				w.loadedSession = "changed native load"
+				w.mu.Unlock()
+			case "incomplete history":
+				r.mu.Lock()
+				r.dropHistory = true
+				r.mu.Unlock()
+			case "previous receipt without native visibility":
+				ctx := context.Background()
+				if _, err := w.client.Send(ctx, thread, text, id, action); err != nil {
+					t.Fatal(err)
+				}
+				if ids, err := w.client.AcknowledgeSends(ctx, thread, []codex.SendAcknowledgement{{ClientUserMessageID: id, Digest: textHash(text)}}); err != nil || len(ids) != 1 {
+					t.Fatalf("could not acknowledge the original receipt: %v, %v", ids, err)
+				}
+				r.mu.Lock()
+				r.hideHistory = true
+				r.mu.Unlock()
+			}
+			previousSends := r.count()
+			w.mu.Lock()
+			previousResumes := w.resumes
+			w.mu.Unlock()
+			ctx := w.client.GuardedSendRetry(thread)(context.Background())
+			if scenario == "incomplete history" {
+				var cancel context.CancelFunc
+				ctx, cancel = context.WithTimeout(ctx, 300*time.Millisecond)
+				defer cancel()
+			}
+			receipt, err := w.client.Send(ctx, w.thread, text, id, action)
+			w.mu.Lock()
+			resumes := w.resumes - previousResumes
+			w.mu.Unlock()
+			var unknown *codex.UnknownSendOutcomeError
+			held := errors.As(err, &unknown)
+			if scenario == "incomplete history" {
+				held = errors.Is(err, context.DeadlineExceeded)
+			}
+			if !held || receipt.TurnID != "" || r.count() != previousSends || resumes != 0 {
+				t.Fatalf("unproved retry crossed activation or submission: %+v, %v, sends %d, resumes %d", receipt, err, r.count(), resumes)
+			}
+		})
+	}
 }
 
 func TestRetryRetentionManagedSteersBeyond64AndExactReplay(t *testing.T) {

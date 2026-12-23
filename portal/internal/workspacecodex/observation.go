@@ -235,6 +235,7 @@ func (c *Client) ObserveThreadIdentity(ctx context.Context, threadID, cwd, proje
 // PreparedSend is an exact request-local delivery identity, never a wildcard
 // observation exception or permission to submit native work.
 type PreparedSend struct {
+	Thread           string
 	Text, ID, Action string
 	Options          codex.TurnOptions
 }

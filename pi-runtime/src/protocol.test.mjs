@@ -1,6 +1,8 @@
 import assert from 'node:assert/strict';
 import { spawn } from 'node:child_process';
+import { createHash } from 'node:crypto';
 import { once } from 'node:events';
+import { createInterface } from 'node:readline';
 import { fileURLToPath } from 'node:url';
 import test from 'node:test';
 import {WorkerSession} from './session.mjs';
@@ -102,6 +104,61 @@ test('production worker version smoke uses no SDK/session/account configuration'
   const result = JSON.parse(stdout.trim());
   assert.equal(result.schema, 1); assert.equal(result.id, 'smoke');
   assert.deepEqual(result.body, { workerProtocol: 2, hostCallbacks: 1, linearLineage: 1 });
+});
+
+test('a direct init denial reports the exact endpoint only after its slot and runtime reference are released', {timeout: 5000}, async () => {
+  const root = mkdtempSync(join(tmpdir(), 'pi-refused-init-'));
+  const protocol = new URL('./protocol.mjs', import.meta.url).href;
+  const provider = 'openai-codex', baseUrl = 'https://chatgpt.com/backend-api', api = 'openai-codex-responses';
+  const model = 'fixture-model';
+  const thinkingLevelMap = {off: null, minimal: null, low: 'low', medium: 'medium', high: 'high', xhigh: 'xhigh', max: 'max'};
+  const modelsPath = join(root, 'models.json');
+  writeFileSync(modelsPath, JSON.stringify({providers: {[provider]: {baseUrl, api, models: [{id: model, name: model,
+    contextWindow: 100000, input: ['text', 'image'], reasoning: true, samplingParams: {parallel_tool_calls: false}, thinkingLevelMap}]}}}));
+  const identity = {Conversation: {Session: {Workspace: root, Slug: 'fixture', Incarnation: 'a'.repeat(64)},
+    Backend: 'pi', Member: 'lead', Incarnation: 'b'.repeat(64), NativeID: 'native-lead'}, Generation: 'c'.repeat(64)};
+  const config = {nativeId: 'native-lead', agentDir: root, authDirectory: root, modelsPath, generation: identity.Generation,
+    callbackSubject: {Kind: 'conversation', Conversation: identity, Utility: null},
+    accountBindings: [{provider, account_ref: 'fixture'}],
+    settings: {Provider: provider, AccountRef: 'fixture', Model: model, Thinking: 'low', Subscription: 'standard'},
+    subscriptionAccountProof: createHash('sha256').update('dev-workspace/pi-subscription-account/v1\0fixture').digest('hex')};
+  const child = spawn(process.execPath, ['--input-type=module', '-e', `
+    import {runWorker} from ${JSON.stringify(protocol)};
+    const claims = Buffer.from(JSON.stringify({'https://api.openai.com/auth': {chatgpt_account_id: 'fixture'}})).toString('base64url');
+    const apiKey = 'fixture.' + claims + '.fixture';
+    globalThis.fetch = async () => Response.json({models: []});
+    let settled = 0;
+    await runWorker({sdk: {ModelRuntime: {create: async () => ({
+      getRegisteredProviderIds: () => [], getProviderAuthStatus: () => ({configured: true, source: 'stored'}),
+      getError: () => undefined, getProvider: () => ({auth: {oauth: {isSubscription: true}}}),
+      getModel: () => ({id: ${JSON.stringify(model)}, provider: ${JSON.stringify(provider)}, api: ${JSON.stringify(api)},
+        baseUrl: ${JSON.stringify(baseUrl)}, reasoning: true, thinkingLevelMap: {low: 'low'}}),
+      getAuth: async () => ({source: 'OAuth', auth: {apiKey}}),
+      settleCredentialWrites: async () => { if (++settled === 3) throw new Error('fixture cleanup failed'); },
+    })}}});
+  `], {env: {PI_OFFLINE: '1'}, stdio: ['pipe', 'pipe', 'pipe']});
+  const closed = once(child, 'close');
+  const lines = createInterface({input: child.stdout})[Symbol.asyncIterator]();
+  const call = async (id, op, body = {}, owner = identity) => {
+    child.stdin.write(`${JSON.stringify({schema: 1, id, op, body, identity: owner})}\n`);
+    return JSON.parse((await lines.next()).value);
+  };
+  try {
+    for (const id of ['first', 'repeat']) {
+      assert.deepEqual(await call(id, 'init', config), {schema: 1, id, identity, error: 'subscription_init_refused'});
+      assert.equal((await call(`${id}-version`, 'version', {}, {})).body.workerProtocol, 2);
+    }
+    assert.deepEqual(await call('cleanup-failed', 'init', config),
+      {schema: 1, id: 'cleanup-failed', identity, error: 'worker operation unresolved'});
+    assert.equal((await call('held-version', 'version', {}, {})).error, 'worker operation unresolved');
+    child.stdin.end();
+    const [exit] = await closed;
+    assert.equal(exit, 0);
+  } finally {
+    child.kill();
+    await closed;
+    rmSync(root, {recursive: true});
+  }
 });
 
 test('shared model runtime keys separate credential stores and frozen model/account inputs', () => {

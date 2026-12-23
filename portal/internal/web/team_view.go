@@ -3,13 +3,16 @@ package web
 import "github.com/aither64/dev-workspace/portal/internal/teamruntime"
 
 type teamMemberView struct {
+	DirectKey                                                                                                       string
+	Role                                                                                                            string
 	Address, State, StateLabel, Thread, URL, Model, Effort, Access, Scope, Generation, SettingsReason, RemoveReason string
-	Stats, CanSettings, CanRemove, CanRetry, DeferredModel                                                          bool
+	Stats, CanSettings, CanRemove, CanRetry, DeferredModel, ProtectedHistory                                        bool
 }
 type teamManagementView struct {
 	Rows, Removed             []teamMemberView
 	CanAdd, CanCreate         bool
 	Description, SettingsHelp string
+	RosterRevision            uint64
 }
 
 func (d pageData) TeamManagement() teamManagementView {

@@ -32,6 +32,8 @@ type PiCreationServices struct {
 	AccountBindings                             []piruntime.AccountBinding
 	UserStateRoot, HostStateRoot, AuthDirectory string
 	providers                                   *piProviderComposition
+	directProviders                             *piProviderComposition
+	directProviderError                         error
 	Catalog                                     piproviders.Catalog
 	Selection                                   func(context.Context, agentbackend.SessionRef, []session.PiReservedConversation, teamruntime.Preset) (piproviders.Policy, error)
 	StartRequest                                func(session.PiCreationIntent, uint64) (piruntime.StartRequest, error)
@@ -86,9 +88,29 @@ func (s *Server) installPiCreationLocked(request creationRequest, receiptID, exp
 	if request.Backend != "pi" || request.Kind != "new" || request.Source != "" || request.SourceThreadID != "" || request.SourceIdentity != "" || request.PlanText != "" || request.PlanTurnID != "" || request.PlanSHA256 != "" || request.DestinationSettings || !session.ValidSlug(request.Slug) {
 		return creationReceipt{}, errors.New("Pi creation requires an explicit new session")
 	}
-	if previous, exists := s.creations[request.Slug]; exists {
-		if previous.Schema == 4 && sameCreationRequest(previous.Request, request) && (receiptID == "" || previous.ReceiptID == receiptID && previous.DeletionHistorySHA256 == expectedEpoch) && previous.DirectTeam != nil && request.directTeam != nil && reflect.DeepEqual(*previous.DirectTeam, *request.directTeam) {
-			return previous, nil
+	expected := s.expectedCreationPreparation(request.Slug, receiptID)
+	replay := func(occupancy creationOccupancyResult) (creationReceipt, bool) {
+		previous := occupancy.OrdinaryReceipt
+		if previous != nil && previous.Schema == 4 && (!occupancy.Reserved || occupancy.State == creationSameReservation) &&
+			sameCreationRequest(previous.Request, request) &&
+			(receiptID == "" || previous.ReceiptID == receiptID && previous.DeletionHistorySHA256 == expectedEpoch) &&
+			previous.DirectTeam != nil && request.directTeam != nil && reflect.DeepEqual(*previous.DirectTeam, *request.directTeam) {
+			return *previous, true
+		}
+		return creationReceipt{}, false
+	}
+	ctx := s.operationContext
+	// An exact retained receipt is observable before checking current Pi
+	// composition or taking ownership for a fresh creation.
+	if slot, err := s.readCreationSlot(request.Slug); err != nil {
+		return creationReceipt{}, err
+	} else if slot.ordinary != nil {
+		occupancy, err := s.readCreationOccupancy(ctx, request.Slug, expected, s.admitOrdinaryCreation)
+		if err != nil {
+			return creationReceipt{}, err
+		}
+		if prior, ok := replay(occupancy); ok {
+			return prior, nil
 		}
 		return creationReceipt{}, agentbackend.ErrBindingConflict
 	}
@@ -104,13 +126,24 @@ func (s *Server) installPiCreationLocked(request creationRequest, receiptID, exp
 	if err := requirePiRoster(*request.directTeam); err != nil {
 		return creationReceipt{}, err
 	}
-	if err := s.requirePiNewPreset(*request.directTeam); err != nil {
+	var daybreakModel string
+	if request.Provider != "" || request.Daybreak {
+		if expected == nil || expected.Snapshot == nil || !sameCreationRequest(preparationCreationRequest(*expected), request) ||
+			!reflect.DeepEqual(expected.Snapshot.Preset, request.directTeam) {
+			return creationReceipt{}, errors.New("Select the Pi provider again in New.")
+		}
+		daybreakModel = expected.Snapshot.Input.DaybreakPreset
+	}
+	if err := s.requirePiNewPreset(*request.directTeam, daybreakModel); err != nil {
 		return creationReceipt{}, err
 	}
 	if err := s.requirePiRoleInstructions(request.directTeam.LeadInstructions); err != nil {
 		return creationReceipt{}, err
 	}
 	if !destinationLocked {
+		if err := s.reclaimCreationCapacity(request.Slug); err != nil {
+			return creationReceipt{}, err
+		}
 		creation, err := session.LockCreation(s.config.AuthorityDir, request.Slug)
 		if err != nil {
 			return creationReceipt{}, err
@@ -122,39 +155,20 @@ func (s *Server) installPiCreationLocked(request creationRequest, receiptID, exp
 		}
 		defer runtime.Close()
 	}
-	if err := s.requireCurrentHostProfile(); err != nil {
-		return creationReceipt{}, err
-	}
-	if err := s.requireCodexSessionBackend(request.Slug); err != nil {
-		return creationReceipt{}, err
-	}
-	for _, preparation := range s.preparations {
-		if preparation.State != "terminal" && preparation.Slug == request.Slug && preparation.ReceiptID != receiptID {
-			return creationReceipt{}, errors.New("session has another accepted owner")
-		}
-	}
-	for _, root := range []string{"work", "archive", "worktrees"} {
-		if _, err := os.Lstat(filepath.Join(s.config.Workspace, root, request.Slug)); err == nil {
-			return creationReceipt{}, errors.New("session name exists")
-		} else if !errors.Is(err, os.ErrNotExist) {
-			return creationReceipt{}, err
-		}
-	}
-	if owner, err := session.PendingLifecycle(s.config.Workspace, request.Slug); err != nil || owner != "" {
-		return creationReceipt{}, errors.New("session has unfinished lifecycle work")
-	}
-	if _, err := os.Lstat(filepath.Join(s.config.AuthorityDir, request.Slug+".json")); !errors.Is(err, os.ErrNotExist) {
-		return creationReceipt{}, errors.New("session has retained runtime authority")
-	}
-	history, err := session.CompletedRemovalHistory(s.config.Workspace, request.Slug, s.config.UserStateRoot)
+	occupancy, err := s.readCreationOccupancy(ctx, request.Slug, expected, s.admitOrdinaryCreation)
 	if err != nil {
 		return creationReceipt{}, err
 	}
-	if receiptID != "" {
-		if !messageDigestPattern.MatchString(receiptID) || history != expectedEpoch {
-			return creationReceipt{}, agentbackend.ErrBindingConflict
-		}
-	} else {
+	if previous, ok := replay(occupancy); ok {
+		return previous, nil
+	}
+	if occupancy.OrdinaryReceipt != nil || (occupancy.State != creationFree && occupancy.State != creationSameReservation) ||
+		(receiptID != "" && (!messageDigestPattern.MatchString(receiptID) || occupancy.Epoch != expectedEpoch ||
+			expected != nil && occupancy.State != creationSameReservation)) {
+		return creationReceipt{}, agentbackend.ErrBindingConflict
+	}
+	history := occupancy.Epoch
+	if receiptID == "" {
 		receiptID, err = piCreationID(32)
 		if err != nil {
 			return creationReceipt{}, err
@@ -173,14 +187,36 @@ func (s *Server) installPiCreationLocked(request creationRequest, receiptID, exp
 		conversations = append(conversations, session.PiReservedConversation{Address: address, Incarnation: memberID})
 	}
 	ref := agentbackend.SessionRef{Workspace: s.config.Workspace, Slug: request.Slug, Incarnation: incarnation}
-	policy, err := s.config.PiCreation.Selection(s.operationContext, ref, conversations, *request.directTeam)
+	services := s.config.PiCreation
+	catalog := services.Catalog
+	selectPolicy := services.Selection
+	var subscriptionAccountProof string
+	if request.Provider != "" || request.Daybreak {
+		composition, err := services.preparationComposition(request.Provider)
+		if err != nil {
+			return creationReceipt{}, err
+		}
+		if err := composition.validateFrozenPreparation(expected.Snapshot); err != nil {
+			return creationReceipt{}, err
+		}
+		subscriptionAccountProof = expected.Snapshot.Pi.SubscriptionAccountProof
+		if err := s.requirePiSubscriptionAccount(request.Provider == "openai", subscriptionAccountProof); err != nil {
+			return creationReceipt{}, err
+		}
+		catalog = composition.configuration.Catalog
+		selectPolicy = func(ctx context.Context, ref agentbackend.SessionRef, reserved []session.PiReservedConversation, preset teamruntime.Preset) (piproviders.Policy, error) {
+			return composition.initialPolicyWithMode(ctx, ref, reserved, preset, piRequestedSubscription(request.Provider, request.Daybreak))
+		}
+	}
+	policy, err := selectPolicy(s.operationContext, ref, conversations, *request.directTeam)
 	if err != nil {
 		return creationReceipt{}, err
 	}
-	selection, err := session.FreezePiCreationSelection(s.config.PiCreation.Catalog, policy, conversations)
+	selection, err := session.FreezePiCreationSelection(catalog, policy, conversations)
 	if err != nil {
 		return creationReceipt{}, err
 	}
+	selection.SubscriptionAccountProof = subscriptionAccountProof
 	initialID, err := newPiInitialInputID()
 	if err != nil {
 		return creationReceipt{}, err
@@ -192,16 +228,13 @@ func (s *Server) installPiCreationLocked(request creationRequest, receiptID, exp
 	if err != nil {
 		return creationReceipt{}, err
 	}
-	if err = intent.Validate(s.config.PiCreation.Catalog); err != nil {
+	if err = s.config.PiCreation.validateIntent(intent); err != nil {
 		return creationReceipt{}, err
 	}
 	if data, err := json.Marshal(intent); err != nil || len(data) > 64<<10 {
 		return creationReceipt{}, errors.New("Pi creation intent exceeds existing journal bounds")
 	}
-	if err := s.retireReadyCreations(1); err != nil {
-		return creationReceipt{}, err
-	}
-	if err := s.saveCreation(receipt); err != nil {
+	if err := s.publishCreation(receipt); err != nil {
 		return creationReceipt{}, err
 	}
 	s.creations[request.Slug] = receipt
@@ -369,7 +402,7 @@ func (s *Server) withPiCreationOwner(ctx context.Context, receipt creationReceip
 	if !s.config.PiCreation.available() {
 		return piruntime.ErrUnavailable
 	}
-	if err = intent.Validate(s.config.PiCreation.Catalog); err != nil {
+	if err = s.config.PiCreation.validateIntent(intent); err != nil {
 		return err
 	}
 	if err = requirePiRoster(*receipt.DirectTeam); err != nil {
@@ -543,7 +576,7 @@ func (s *Server) initializePiCreation(receipt creationReceipt) error {
 	if err != nil {
 		return err
 	}
-	if err := intent.Validate(s.config.PiCreation.Catalog); err != nil {
+	if err := s.config.PiCreation.validateIntent(intent); err != nil {
 		return err
 	}
 	if err = s.preparePiCreation(ctx, transition, receipt); err != nil {
@@ -584,11 +617,15 @@ func (s *Server) initializePiCreation(receipt creationReceipt) error {
 		if !reflect.DeepEqual(journal.PiCreationIntent, intent) {
 			return agentbackend.ErrBindingConflict
 		}
-		if journal.NativeCreateStarted && journal.Native == nil {
+		if journal.NativeCreateStarted && journal.Native == nil && journal.QualificationRefused == nil {
 			return errors.New("Pi native create outcome is Unknown; retained intent cannot create again")
 		}
+		refusal := journal.QualificationRefused
+		if refusal != nil && !receipt.explicitRetry {
+			return piruntime.ErrHeld
+		}
 		var initialPolicy *piruntime.ToolPolicyTarget
-		if !journal.NativeCreateStarted {
+		if !journal.NativeCreateStarted || refusal != nil {
 			initialPolicy, err = s.initialPiWorkflowPolicy(intent, "lead")
 			if err != nil {
 				return err
@@ -602,11 +639,17 @@ func (s *Server) initializePiCreation(receipt creationReceipt) error {
 		if err = intent.ValidateBinding(binding); err != nil {
 			return err
 		}
+		if refusal != nil && !reflect.DeepEqual(binding, intent.Binding()) {
+			return agentbackend.ErrBindingConflict
+		}
+		if err := s.requirePiIntentSubscriptionAccount(intent); err != nil {
+			return err
+		}
 		start, err := s.config.PiCreation.StartRequest(intent, binding.Revision)
 		if err != nil {
 			return err
 		}
-		if start.Session != intent.SessionRef() || start.BindingRevision == 0 || start.BindingRevision > binding.Revision {
+		if start.Session != intent.SessionRef() || start.BindingRevision == 0 || start.BindingRevision > binding.Revision || start.DirectSubscription != intent.DirectSubscription() || start.SubscriptionAccountProof != intent.ProviderSelection.SubscriptionAccountProof {
 			return agentbackend.ErrBindingConflict
 		}
 		if start.AppStorePath != s.config.PackageRoot {
@@ -647,7 +690,12 @@ func (s *Server) initializePiCreation(receipt creationReceipt) error {
 				}
 			}
 		}
-		status, err := s.piCreationRuntimeReadyOwned(ctx, start, journal.NativeGeneration, resume)
+		var status piruntime.RuntimeStatus
+		if refusal != nil {
+			status, err = s.piQualificationRetryRuntime(ctx, start, binding, journal.NativeGeneration)
+		} else {
+			status, err = s.piCreationRuntimeReadyOwned(ctx, start, journal.NativeGeneration, resume)
+		}
 		if err != nil {
 			return err
 		}
@@ -668,25 +716,48 @@ func (s *Server) initializePiCreation(receipt creationReceipt) error {
 			return err
 		}
 		createdHere := false
-		if !journal.NativeCreateStarted {
+		if !journal.NativeCreateStarted || refusal != nil {
+			requirements, err := piSubscriptionRequirements(intent)
+			if err != nil {
+				return err
+			}
 			journal.NativeCreateStarted = true
 			journal.NativeGeneration = handle.Generation
+			journal.QualificationRefused = nil
 			if err = writePiCreationJournal(ctx, journal); err != nil {
 				return err
 			}
 			if err = s.piCreationPoint("native_intent"); err != nil {
 				return err
 			}
-			state, err := s.config.PiCreation.Runtime.Create(ctx, status.Runtime, piruntime.CreateRequest{Session: intent.SessionRef(), Member: "lead", Incarnation: handle.Conversation.Incarnation, CreationID: intent.ReceiptID, Instructions: intent.DirectTeam.LeadInstructions, Settings: intent.ProviderSelection.Members[0].Settings.Effective(), ToolPolicy: initialPolicy})
-			if err != nil {
-				return fmt.Errorf("Pi native create outcome is Unknown: %w", err)
+			request := piruntime.CreateRequest{Session: intent.SessionRef(), Member: "lead", Incarnation: handle.Conversation.Incarnation, CreationID: intent.ReceiptID, Instructions: intent.DirectTeam.LeadInstructions, Settings: intent.ProviderSelection.Members[0].Settings.Effective(), ToolPolicy: initialPolicy, SubscriptionRequirements: requirements}
+			if refusal != nil {
+				request.RetryQualification = &piruntime.QualificationRefusal{NativeID: refusal.NativeID, HistoryRef: refusal.HistoryRef}
 			}
+			state, createErr := s.config.PiCreation.Runtime.Create(ctx, status.Runtime, request)
 			expected := handle.Conversation
 			expected.NativeID = state.Conversation.NativeID
-			if state.Conversation != expected || state.Generation != handle.Generation || (state.State != "idle") || !validCreationOpaqueID(state.HistoryRef, 4096) || !validCreationOpaqueID(state.Conversation.NativeID, 4096) || state.Settings != intent.ProviderSelection.Members[0].Settings.Effective() {
+			native := session.PiCreationNative{NativeID: state.Conversation.NativeID, HistoryRef: state.HistoryRef}
+			matches := state.Conversation == expected && state.Generation == handle.Generation && state.Settings == request.Settings &&
+				(refusal == nil || native == *refusal)
+			if intent.DirectSubscription() && messageDigestPattern.MatchString(start.SubscriptionAccountProof) &&
+				start.SubscriptionAccountProof == intent.ProviderSelection.SubscriptionAccountProof &&
+				createErr == piruntime.ErrSubscriptionInitRefused && ctx.Err() == nil &&
+				matches && state.State == piruntime.SubscriptionInitRefusedState && !state.Persisted &&
+				len(native.NativeID) == 36 && piPublicationOperationID.MatchString(native.NativeID) && messageDigestPattern.MatchString(native.HistoryRef) {
+				journal.QualificationRefused = &native
+				if err = writePiCreationJournal(ctx, journal); err != nil {
+					return err
+				}
+				return errors.New("The Codex subscription does not support a required session setting. When the same account has access, retry this request.")
+			}
+			if createErr != nil {
+				return fmt.Errorf("Pi native create outcome is Unknown: %w", createErr)
+			}
+			if !matches || state.State != "idle" || !validCreationOpaqueID(native.HistoryRef, 4096) || !validCreationOpaqueID(native.NativeID, 4096) {
 				return errors.New("Pi native create result does not prove the reserved identity")
 			}
-			journal.Native = &session.PiCreationNative{NativeID: state.Conversation.NativeID, HistoryRef: state.HistoryRef}
+			journal.Native = &native
 			if err = writePiCreationJournal(ctx, journal); err != nil {
 				return err
 			}
@@ -839,6 +910,41 @@ func (s *Server) initializePiCreation(receipt creationReceipt) error {
 		return s.piCreationPoint("ready_journal")
 	})
 }
+
+// Retry observes the original authority and a live supervisor without repairing
+// a missing runtime.
+func (s *Server) piQualificationRetryRuntime(ctx context.Context, start piruntime.StartRequest, binding session.BackendBinding, generation string) (piruntime.RuntimeStatus, error) {
+	runtime := s.config.PiCreation.Runtime
+	reader, ok := runtime.(interface {
+		piruntime.CurrentRuntimeReader
+		ReadStart(context.Context, agentbackend.SessionRef) (piruntime.StartRequest, error)
+	})
+	if !ok {
+		return piruntime.RuntimeStatus{}, piruntime.ErrHeld
+	}
+	authority, err := session.LoadPiRuntimeAuthority(s.config.AuthorityDir, binding.Slug, binding.Workspace)
+	if err != nil || authority.ValidateBinding(binding) != nil || authority.State != "starting" || authority.Generation != generation {
+		return piruntime.RuntimeStatus{}, piruntime.ErrHeld
+	}
+	saved, err := reader.ReadStart(ctx, start.Session)
+	if err != nil || saved != start {
+		return piruntime.RuntimeStatus{}, piruntime.ErrHeld
+	}
+	ref, err := reader.ReadCurrentRuntime(ctx, start.Session)
+	if err != nil || ref.Session != start.Session || ref.RequestID != start.RequestID || ref.Generation != generation {
+		return piruntime.RuntimeStatus{}, piruntime.ErrHeld
+	}
+	status, err := runtime.Inspect(ctx, ref)
+	if err != nil {
+		return status, err
+	}
+	if status.Runtime != ref || status.Phase != "ready" || status.Observation.Outcome != "running" ||
+		status.Observation.Phase != "running" || status.Observation.StopRequested || status.Observation.ErrorCode != "" || status.Observation.ActiveState == "deactivating" {
+		return status, piruntime.ErrHeld
+	}
+	return status, nil
+}
+
 func piRootAdmission(intent session.PiCreationIntent, journal session.PiCreationJournal, handle agentbackend.ExecutionHandle, goal string) PiMemberAdmission {
 	input := piruntime.SendInput{Message: goal, ActionContext: "initial", Retry: false}
 	settings := intent.ProviderSelection.Members[0].Settings.Effective()

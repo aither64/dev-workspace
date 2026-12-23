@@ -1,0 +1,690 @@
+//go:build linux
+
+package supervisor
+
+import (
+	"context"
+	"net"
+	"path/filepath"
+	"slices"
+	"sync"
+	"sync/atomic"
+	"time"
+
+	"github.com/aither64/dev-workspace/portal/internal/snajpruntime/ownerlaunch"
+	"github.com/aither64/dev-workspace/portal/internal/snajpruntime/sessionview"
+	"golang.org/x/sys/unix"
+)
+
+const (
+	IRCRoomAttach   = "irc-room-attach"
+	IRCRoomRun      = "irc-room-run"
+	IRCRoomStatus   = "irc-room-status"
+	IRCRoomOperator = "irc-room-operator"
+	IRCRoomRelease  = "irc-room-release"
+)
+
+// RoomTimeouts returns the handler and caller limits for a Room exchange.
+// A replacement RUN serially admits every owner before confirming the room.
+func (r IRCWireRequest) RoomTimeouts(host Descriptor) (handler, caller time.Duration) {
+	if r.Version == 2 && r.Operation == IRCRoomRun && host.ReplacesRequestID != "" {
+		return 30 * time.Second, 33 * time.Second
+	}
+	return 15 * time.Second, WorkerWireLaunchWait
+}
+
+type IRCRoomOwner struct {
+	Ref   WorkerRequestRef
+	Owner ownerlaunch.Owner
+}
+
+type IRCRoomGrant struct {
+	Endpoint string
+	Owners   []IRCRoomOwner // lead, then immutable preset order
+}
+
+type IRCRoomAuthority struct {
+	Admit func(context.Context, Observation, IRCWireRequest, func(IRCRoomGrant) error) error
+	Watch func(context.Context, Observation, IRCWireRequest, func() bool, func(func() error)) error
+	Fence func(context.Context, Observation, IRCWireRequest) error
+}
+
+// A room lives only in the supervisor that owns the authenticated writer
+// descriptors. The authority watcher can shut streams down immediately without
+// taking the mutation slot or closing descriptors in use by an offer.
+type ircRoom struct {
+	generation   string
+	grant        IRCRoomGrant
+	stop         context.CancelFunc
+	drain        func() error
+	watch        context.Context
+	pairs        map[string]*ircPair
+	run          map[string]*ircRoomCommand
+	release      ircRoomCommand
+	running      bool
+	hostAttached bool
+	released     bool
+	streamMu     sync.Mutex
+	cut          bool
+	recovering   atomic.Bool
+	heldPeer     string // written under mutation and streamMu, observed by the watch
+}
+
+func (r *ircRoom) cutStreams() {
+	r.streamMu.Lock()
+	defer r.streamMu.Unlock()
+	r.cut = true
+	for _, pair := range r.pairs {
+		pair.cutStreams()
+	}
+}
+
+func (r *ircRoom) retain(address string, pair *ircPair) {
+	r.streamMu.Lock()
+	defer r.streamMu.Unlock()
+	if r.cut {
+		pair.cutStreams()
+	}
+	r.pairs[address] = pair
+}
+
+func (r *ircRoom) live() bool {
+	r.streamMu.Lock()
+	defer r.streamMu.Unlock()
+	return !r.cut && r.watch.Err() == nil
+}
+
+func (r *ircRoom) forget(address string) {
+	r.streamMu.Lock()
+	defer r.streamMu.Unlock()
+	delete(r.pairs, address)
+}
+
+func (r *ircRoom) holdPeer(address string) {
+	r.streamMu.Lock()
+	defer r.streamMu.Unlock()
+	r.heldPeer = address
+}
+
+// Never send a second command over a channel where the first exact reply may
+// still be queued. The command stays owned by the original room and owner.
+type ircRoomCommand struct {
+	issued bool
+	proved bool
+}
+
+func (c *ircRoomCommand) exchange(ctx context.Context, w *ircWriter, side, command, response byte, endpoint string, admit admitIRCEffect) error {
+	if c.proved {
+		return ctx.Err()
+	}
+	if w.pendingRelease != nil || w.pendingRun != nil && w.pendingRun != c ||
+		w.pendingContactRelease != nil || !writerChannelOpen(w.channel) {
+		return ErrIdentity
+	}
+	frame := w.frame(side, command, 0, endpoint)
+	if !c.issued {
+		issue := func() error {
+			c.issued = true
+			w.pendingRun = c
+			return writeWriterPacket(ctx, w.channel, frame[:])
+		}
+		if admit == nil {
+			if err := issue(); err != nil {
+				return err
+			}
+		} else if err := issueIRCEffect(ctx, admit, issue); err != nil {
+			return err
+		}
+	}
+	frame[1] = response
+	if err := readIRCFrame(ctx, w, frame); err != nil {
+		return err
+	}
+	c.proved = true
+	w.pendingRun = nil
+	return nil
+}
+
+func (s *workerServer) handleIRCRoom(ctx context.Context, request IRCWireRequest) IRCWireReply {
+	return s.handleIRCRoomRequest(ctx, request, s.proveIRCRoomJoins)
+}
+
+func (s *workerServer) handleIRCRoomRequest(ctx context.Context, request IRCWireRequest, proveJoins func(context.Context, *ircRoom) (sessionview.ManagedAuthDirectory, error)) IRCWireReply {
+	reply := IRCWireReply{Request: request, Outcome: "held"}
+	if request.Host != s.scope.Host.WorkerHost() || s.team == nil {
+		return reply
+	}
+	authority := s.team.RoomIRC
+	if authority.Admit == nil || authority.Watch == nil || authority.Fence == nil {
+		return reply
+	}
+	generation := s.mutation.Load()
+	if generation%2 != 0 || !s.mutation.CompareAndSwap(generation, generation+1) {
+		return reply
+	}
+	defer s.mutation.Add(1)
+
+	wait, _ := request.RoomTimeouts(s.scope.Host.Descriptor)
+	ctx, cancel := context.WithTimeout(ctx, wait)
+	defer cancel()
+	var grant IRCRoomGrant
+	if err := authority.Admit(ctx, s.scope.Host, request, func(current IRCRoomGrant) error {
+		if !s.matchesIRCRoom(current) {
+			return ErrIdentity
+		}
+		grant = current
+		return nil
+	}); err != nil || len(grant.Owners) < 2 {
+		return reply
+	}
+	room := s.ircRoom
+	if room != nil && (room.generation != request.Generation || !room.matches(grant)) {
+		return reply
+	}
+	if room == nil {
+		if request.Operation != IRCRoomAttach || s.ircPair != nil {
+			return reply
+		}
+		room = s.startIRCRoom(ctx, request, grant, authority)
+		if room == nil {
+			return reply
+		}
+		s.ircRoom = room
+	}
+	if request.Operation == IRCRoomRelease {
+		if s.releaseIRCRoom(ctx, room) == nil {
+			reply.Outcome = "released"
+		}
+		return reply
+	}
+	if !room.live() || room.released {
+		return reply
+	}
+	admit := func(ctx context.Context, issue func() error) error {
+		return authority.Admit(ctx, s.scope.Host, request, func(current IRCRoomGrant) error {
+			if !room.matches(current) || !s.matchesIRCRoom(current) || !room.live() || room.drain() != nil {
+				return ErrIdentity
+			}
+			return issue()
+		})
+	}
+	switch request.Operation {
+	case IRCRoomAttach:
+		if s.attachIRCRoomMember(ctx, room, request.Member, admit, s.proveIRCRoomRejoinIdle) == nil {
+			reply.Outcome = "attached"
+		}
+	case IRCRoomOperator:
+		if !room.running {
+			return reply
+		}
+		_, err := s.proveIRCWriterJoins(ctx, room.grant.Endpoint, room.grant.Owners[0], false)
+		if err == nil &&
+			issueIRCEffect(ctx, admit, ctx.Err) == nil {
+			reply.Outcome = "running"
+		}
+	case IRCRoomRun, IRCRoomStatus:
+		if request.Operation == IRCRoomStatus && !room.running {
+			return reply
+		}
+		directory, err := proveJoins(ctx, room)
+		if err != nil {
+			// JOIN proof is a read. Keep the grant and attached streams so
+			// the same room can retry. Transport and authority loss have
+			// their own release and fencing paths.
+			return reply
+		}
+		if !room.running && s.runIRCRoom(ctx, room, admit, directory) != nil {
+			return reply
+		}
+		if issueIRCEffect(ctx, admit, ctx.Err) == nil {
+			reply.Outcome = "running"
+		}
+	}
+	return reply
+}
+
+func (r *ircRoom) matches(grant IRCRoomGrant) bool {
+	return r.grant.Endpoint == grant.Endpoint && slices.Equal(r.grant.Owners, grant.Owners)
+}
+
+func (s *workerServer) matchesIRCRoom(grant IRCRoomGrant) bool {
+	if len(grant.Owners) < 2 || grant.Owners[0].Ref.Member != "lead" {
+		return false
+	}
+	lead := s.managedReady.Load()
+	leadWriter := s.ircWriters["lead"]
+	if leadWriter == nil {
+		return false
+	}
+	seen := make(map[string]bool, len(grant.Owners))
+	for _, owner := range grant.Owners {
+		address := owner.Ref.Member
+		if seen[address] {
+			return false
+		}
+		seen[address] = true
+		writer := s.ircWriters[address]
+		if writer == nil || writer.version != 2 || writer.owner != owner.Owner ||
+			writer.nativeTeamFallback != leadWriter.nativeTeamFallback ||
+			writer.nativeDirect != leadWriter.nativeDirect || writer.primaryDaybreak != leadWriter.primaryDaybreak {
+			return false
+		}
+		if address == "lead" {
+			if lead == nil || lead.ref != owner.Ref || lead.receipt.State != WorkerReady || lead.receipt.Owner != owner.Owner {
+				return false
+			}
+			continue
+		}
+		value, _ := s.memberOutcomes.Load(address)
+		member, ok := value.(workerOutcomeWitness)
+		if !ok || member.ref != owner.Ref || member.receipt.State != WorkerReady || member.receipt.Owner != owner.Owner {
+			return false
+		}
+	}
+	return true
+}
+
+func (s *workerServer) startIRCRoom(ctx context.Context, request IRCWireRequest, grant IRCRoomGrant, authority IRCRoomAuthority) *ircRoom {
+	watch, stop := context.WithCancel(s.teamContext)
+	room := &ircRoom{generation: request.Generation, grant: grant, stop: stop, watch: watch,
+		pairs: make(map[string]*ircPair), run: make(map[string]*ircRoomCommand)}
+	armed := make(chan func() error, 1)
+	controls := make(map[string]*net.UnixConn, len(grant.Owners))
+	for _, owner := range grant.Owners {
+		address := owner.Ref.Member
+		controls[address] = s.ircWriters[address].channel
+	}
+	checkWriters := func() bool {
+		for _, owner := range grant.Owners {
+			if !writerChannelOpen(controls[owner.Ref.Member]) {
+				return false
+			}
+		}
+		s.reconnectIRCRoomPeer(room, request, controls)
+		return true
+	}
+	go func() {
+		_ = authority.Watch(watch, s.scope.Host, request, checkWriters,
+			func(drain func() error) { armed <- drain })
+		lost := watch.Err() == nil
+		stop()
+		room.cutStreams()
+		if lost {
+			fence, cancel := context.WithTimeout(s.teamContext, ircControlWait)
+			defer cancel()
+			if authority.Fence(fence, s.scope.Host, request) == nil {
+				s.retireIRCRoom(fence, room)
+			}
+		}
+	}()
+	select {
+	case room.drain = <-armed:
+		if room.drain != nil && room.live() {
+			return room
+		}
+	case <-watch.Done():
+	case <-ctx.Done():
+	}
+	stop()
+	return nil
+}
+
+// Authority loss closes streams before trying the mutation slot. If native
+// still owns control, retain an exact release witness for ordinary recovery.
+func (s *workerServer) retireIRCRoom(ctx context.Context, room *ircRoom) {
+	ticker := time.NewTicker(20 * time.Millisecond)
+	defer ticker.Stop()
+	for ctx.Err() == nil {
+		generation := s.mutation.Load()
+		if generation%2 == 0 && s.mutation.CompareAndSwap(generation, generation+1) {
+			defer s.mutation.Add(1)
+			if s.ircRoom == room {
+				_ = s.releaseIRCRoom(ctx, room)
+			}
+			return
+		}
+		select {
+		case <-ctx.Done():
+		case <-ticker.C:
+		}
+	}
+}
+
+func (s *workerServer) attachIRCRoomMember(ctx context.Context, room *ircRoom, address string, admit admitIRCEffect,
+	checkIdle func(context.Context, IRCRoomOwner) error,
+) error {
+	index := slices.IndexFunc(room.grant.Owners[1:], func(owner IRCRoomOwner) bool { return owner.Ref.Member == address })
+	previous := room.pairs[address]
+	if index < 0 || room.running && (previous == nil || room.heldPeer != "" && room.heldPeer != address) {
+		return ErrIdentity
+	}
+	var checkClient func(context.Context) error
+	if previous != nil {
+		if previous.streamsLive() {
+			return issueIRCEffect(ctx, admit, ctx.Err)
+		}
+		if err := issueIRCEffect(ctx, admit, ctx.Err); err != nil {
+			return err
+		}
+		if room.running {
+			if lead := s.ircWriters["lead"]; lead.pendingContactRelease != nil {
+				if err := lead.pendingContactRelease.release(ctx); err != nil {
+					return err
+				}
+			}
+		}
+		if err := previous.releasePair(ctx, room.running); err != nil {
+			if room.running {
+				if previous.releaseInvalid {
+					s.fenceIncompleteIRCRoom(room, address)
+				} else {
+					room.holdPeer(address)
+				}
+			}
+			return err
+		}
+		if room.running {
+			room.holdPeer("")
+			// Keep the released pair as the retry witness until its
+			// replacement has reached a provable transfer boundary.
+			checkClient = func(ctx context.Context) error {
+				if err := checkIdle(ctx, room.grant.Owners[index+1]); err != nil {
+					return err
+				}
+				if !room.live() || room.drain() != nil {
+					return ErrIdentity
+				}
+				return ctx.Err()
+			}
+		} else {
+			room.forget(address)
+		}
+	}
+	var attempted *ircPair
+	admittedInitialAttach := previous == nil && s.scope.Host.Descriptor.ReplacesRequestID != ""
+	_, err := activateIRCPair(ctx, s.ircWriters["lead"], s.ircWriters[address], room.grant.Endpoint, admit, func(pair *ircPair) {
+		attempted = pair
+		room.retain(address, pair)
+	}, checkClient, admittedInitialAttach)
+	if err == nil {
+		room.hostAttached = true
+		return nil
+	}
+	if attempted == nil {
+		return err
+	}
+	if attempted.offered {
+		if attempted.rejoinHeld {
+			// Keep the receipt owner for retirement even if authority
+			// was lost while the replacement was in flight.
+			room.holdPeer(address)
+			if room.live() && room.drain() == nil {
+				return err
+			}
+		}
+		// An interrupted descriptor transfer can retire the host control.
+		// Shut down every link on this endpoint before reporting the hold.
+		s.fenceIncompleteIRCRoom(room, address)
+	} else if checkClient != nil {
+		room.retain(address, previous)
+	} else {
+		room.forget(address)
+	}
+	return err
+}
+
+func (s *workerServer) fenceIncompleteIRCRoom(room *ircRoom, address string) {
+	room.cutStreams()
+	room.stop()
+	fence, cancel := context.WithTimeout(s.teamContext, ircControlWait)
+	defer cancel()
+	_ = s.team.RoomIRC.Fence(fence, s.scope.Host, IRCWireRequest{
+		Version: 2, Host: s.scope.Host.WorkerHost(), Operation: IRCRoomAttach, Member: address, Generation: room.generation,
+	})
+}
+
+// The room's existing authority watch also observes peer stream loss. One
+// bounded attempt can replace an exact old pair, after native release proves
+// it retired. The shared core and the other peers stay connected.
+func (s *workerServer) reconnectIRCRoomPeer(room *ircRoom, request IRCWireRequest, controls map[string]*net.UnixConn) {
+	room.streamMu.Lock()
+	defer room.streamMu.Unlock()
+	if !room.running || room.cut || room.watch.Err() != nil || room.recovering.Load() {
+		return
+	}
+	for _, owner := range room.grant.Owners[1:] {
+		address := owner.Ref.Member
+		if room.heldPeer != "" && room.heldPeer != address {
+			continue
+		}
+		if pair := room.pairs[address]; pair != nil && !pair.streamsLive() && writerChannelOpen(controls[address]) {
+			if !room.recovering.CompareAndSwap(false, true) {
+				return
+			}
+			request.Operation, request.Member = IRCRoomAttach, address
+			go func() {
+				defer room.recovering.Store(false)
+				ctx, cancel := context.WithTimeout(room.watch, 2*ircControlWait)
+				defer cancel()
+				_ = s.handleIRCRoom(ctx, request)
+			}()
+			return
+		}
+	}
+}
+
+func (p *ircPair) streamsLive() bool {
+	p.streamMu.Lock()
+	defer p.streamMu.Unlock()
+	if p.cut {
+		return false
+	}
+	var poll [4]unix.PollFd
+	for role, streams := range p.streams {
+		for side, fd := range streams {
+			if fd < 0 {
+				return false
+			}
+			poll[role*2+side] = unix.PollFd{Fd: int32(fd), Events: unix.POLLRDHUP}
+		}
+	}
+	n, err := pollWriterFDs(poll[:], unix.Poll)
+	return err == nil && n == 0
+}
+
+func (s *workerServer) proveIRCRoomJoins(ctx context.Context, room *ircRoom) (sessionview.ManagedAuthDirectory, error) {
+	var directory sessionview.ManagedAuthDirectory
+	lead := s.ircWriters["lead"]
+	enrolled := !room.running && (lead.nativeTeamFallback || lead.nativeDirect)
+	for _, owner := range room.grant.Owners {
+		if address := owner.Ref.Member; address != "lead" {
+			pair := room.pairs[address]
+			if pair == nil || !pair.streamsLive() {
+				return sessionview.ManagedAuthDirectory{}, ErrIdentity
+			}
+		}
+		current, err := s.proveIRCWriterJoins(ctx, room.grant.Endpoint, owner, !room.running)
+		if err != nil {
+			return sessionview.ManagedAuthDirectory{}, err
+		}
+		if enrolled {
+			if current.Inode == 0 || directory.Inode != 0 && current != directory {
+				return sessionview.ManagedAuthDirectory{}, ErrIdentity
+			}
+			directory = current
+		}
+	}
+	return directory, ctx.Err()
+}
+
+func (s *workerServer) proveIRCWriterJoins(ctx context.Context, endpoint string, owner IRCRoomOwner, wait bool) (sessionview.ManagedAuthDirectory, error) {
+	writer := s.ircWriters[owner.Ref.Member]
+	if writer == nil {
+		return sessionview.ManagedAuthDirectory{}, ErrIdentity
+	}
+	cut := writer.resumeRoomCut
+	dotdir := filepath.Join(s.scope.InstanceDirectory, "members", owner.Ref.Member, "dotdir")
+	ctx, cancel := context.WithTimeout(ctx, ircControlWait)
+	defer cancel()
+	view, peer, err := ownerlaunch.ConnectView(ctx, dotdir, s.scope.Executable, owner.Owner, s.scope.Host.ControlGroup)
+	if err != nil {
+		return sessionview.ManagedAuthDirectory{}, err
+	}
+	defer view.Close()
+	if !view.SupportsPrivateIRC() {
+		return sessionview.ManagedAuthDirectory{}, ErrIdentity
+	}
+	for {
+		state, err := view.NextState(ctx)
+		if err != nil {
+			return sessionview.ManagedAuthDirectory{}, err
+		}
+		var routes []sessionview.IRCObservation
+		if cut != 0 {
+			routes, err = view.ResumedRoomRoutes(ctx, endpoint, cut)
+		} else {
+			routes, err = view.IRCRoutes(ctx, endpoint)
+		}
+		if err != nil {
+			return sessionview.ManagedAuthDirectory{}, err
+		}
+		if joinedIRCRoom(routes, cut != 0) {
+			return state.AuthDirectory, peer(ctx)
+		}
+		if !wait {
+			return sessionview.ManagedAuthDirectory{}, ErrIdentity
+		}
+	}
+}
+
+func (s *workerServer) proveIRCRoomRejoinIdle(ctx context.Context, owner IRCRoomOwner) error {
+	dotdir := filepath.Join(s.scope.InstanceDirectory, "members", owner.Ref.Member, "dotdir")
+	view, peer, err := ownerlaunch.ConnectView(ctx, dotdir, s.scope.Executable, owner.Owner, s.scope.Host.ControlGroup)
+	if err != nil {
+		return err
+	}
+	state, stateErr := view.NextState(ctx)
+	peerErr, closeErr := peer(ctx), view.Close()
+	if stateErr != nil || peerErr != nil || closeErr != nil || state.Active || state.ActiveTurnID != "" {
+		return ErrIdentity
+	}
+	return ctx.Err()
+}
+
+func joinedIRCRoom(routes []sessionview.IRCObservation, samePair bool) bool {
+	var agent, operator sessionview.IRCRoute
+	for _, route := range routes {
+		if route.Route.Room != "#team" || !route.Connected || !route.Joined {
+			continue
+		}
+		switch route.Route.Identity {
+		case "agent":
+			if agent.Room != "" {
+				return false
+			}
+			agent = route.Route
+		case "operator":
+			if operator.Room != "" {
+				return false
+			}
+			operator = route.Route
+		}
+	}
+	return agent.Room != "" && operator.Room != "" &&
+		(!samePair || agent.Connection == operator.Connection && agent.Generation == operator.Generation)
+}
+
+func (s *workerServer) runIRCRoom(ctx context.Context, room *ircRoom, admit admitIRCEffect, directory sessionview.ManagedAuthDirectory) error {
+	lead := s.ircWriters["lead"]
+	if lead.nativeTeamFallback || lead.nativeDirect {
+		roomAdmit := admit
+		admit = func(ctx context.Context, issue func() error) error {
+			return roomAdmit(ctx, func() error {
+				if !ownerlaunch.MatchesManagedAuthDirectory(s.scope.AuthDirectory, directory) || ctx.Err() != nil {
+					return ErrIdentity
+				}
+				return issue()
+			})
+		}
+	}
+	// The lead can only issue work after every peer was released.
+	owners := append(slices.Clone(room.grant.Owners[1:]), room.grant.Owners[0])
+	for _, owner := range owners {
+		address := owner.Ref.Member
+		command := room.run[address]
+		if command == nil {
+			command = &ircRoomCommand{}
+			room.run[address] = command
+		}
+		side := byte(1)
+		if address == "lead" {
+			side = 0
+			for _, pair := range room.pairs {
+				if !pair.streamsLive() {
+					return ErrIdentity
+				}
+			}
+		}
+		step, cancel := context.WithTimeout(ctx, ircControlWait)
+		err := command.exchange(step, s.ircWriters[address], side, ircRun, ircRunning, room.grant.Endpoint, admit)
+		cancel()
+		if err != nil {
+			return err
+		}
+	}
+	room.streamMu.Lock()
+	room.running = true
+	room.streamMu.Unlock()
+	return nil
+}
+
+func (s *workerServer) releaseIRCRoom(ctx context.Context, room *ircRoom) error {
+	room.cutStreams()
+	room.stop()
+	if room.released {
+		return nil
+	}
+	// Lifecycle releases the Team room before fencing the contacts. Clear
+	// only the exact pending receipt on the shared lead lane first.
+	if lead := s.ircWriters["lead"]; lead != nil && lead.pendingContactRelease != nil {
+		if err := lead.pendingContactRelease.release(ctx); err != nil {
+			return err
+		}
+	}
+	for _, owner := range room.grant.Owners {
+		address := owner.Ref.Member
+		command := room.run[address]
+		if command == nil || !command.issued || command.proved {
+			continue
+		}
+		side := byte(1)
+		if address == "lead" {
+			side = 0
+		}
+		if err := command.exchange(ctx, s.ircWriters[address], side, ircRun, ircRunning, room.grant.Endpoint, nil); err != nil {
+			return err
+		}
+	}
+	if address := room.heldPeer; address != "" {
+		if err := room.pairs[address].releasePair(ctx, true); err != nil {
+			return err
+		}
+		room.forget(address)
+		room.holdPeer("")
+	}
+	for _, member := range room.grant.Owners[1:] {
+		if pair := room.pairs[member.Ref.Member]; pair != nil {
+			if err := pair.release(ctx); err != nil {
+				return err
+			}
+			room.forget(member.Ref.Member)
+		}
+	}
+	if room.hostAttached {
+		if err := room.release.exchange(ctx, s.ircWriters["lead"], 0, ircRelease, ircReleased, room.grant.Endpoint, nil); err != nil {
+			return err
+		}
+	}
+	room.released = true
+	return nil
+}

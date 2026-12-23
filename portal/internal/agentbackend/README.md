@@ -274,6 +274,12 @@ The adjacent `session` package owns the read APIs:
   `<UserStateRoot>/session-backends/<full lowercase workspace SHA256>/<slug>.json`.
   The hash covers the canonical workspace's UTF-8 bytes. The durable binding
   selects Pi even when runtime files are absent.
+- `BackendBindingStore.LoadRetained` and Ruby's
+  `WorkspaceSessionBackends.retained_binding` also read explicit
+  `"backend": "snajpagent"` with integer `"backend_contract": 1` from that
+  same schema and path. The stable session and member incarnations, opaque
+  native IDs, revision, and creation receipt ID have the same envelope as
+  Pi. The retained read works after the supervisor or its authority is gone.
 - `LoadPiRuntimeAuthority` reads Pi projection schema 2 from the existing
   `<AuthorityDir>/<slug>.json`. `ValidateBinding` checks the durable tuple and
   revision. A live projection is derived evidence, not the backend selector.
@@ -303,9 +309,9 @@ A creating conversation cannot dispatch, whether its native ID is absent or
 already allocated. No reader advertises creation or execution support.
 
 This reader boundary preserves schema-1 Codex bytes, receipts and recovery.
-It supplies no writer, converter or migration. Pi creation and writes require
-the separate durable package/stale-wrapper fences and creation-receipt ordering;
-schema-2 reader refusal alone cannot prevent an older blind writer overwriting
+Pi creation and writes require the separate durable package/stale-wrapper
+fences and creation-receipt ordering.
+A schema-2 reader refusal alone cannot prevent an older blind writer overwriting
 runtime state. No live profile, lifecycle or native operation is needed to check
 this boundary. Run its disposable fixtures from the repository Nix environment:
 
@@ -313,6 +319,152 @@ this boundary. Run its disposable fixtures from the repository Nix environment:
 nix develop --command go -C portal test -mod=readonly \
   ./internal/agentbackend ./internal/session
 ```
+
+Existing selectors, Pi lifecycle readers, and writers use the Pi-only binding
+decoder. They hold snajpagent records even when the passive reader accepts
+them. The binding's kind, contract, session incarnation and exact creation
+receipt remain fixed across CAS and Add. Predecessors with the shared binding
+guard refuse the explicit kind before Codex creation or attach and during the
+registered workspace's package inventory. No package capability is advertised
+for snajpagent retained recovery at this stage.
+
+The internal snajpagent reservation freezes the original 64-character
+hexadecimal creation receipt ID, the session incarnation and the ordered
+member slots. Replaying that exact reservation returns the current persisted
+binding, including any advancement. Advancing requires the exact snapshot,
+including the binding file's device and inode. A ready member keeps its
+original native ID.
+
+The creation controller owns the existing transition shared lock and the
+destination's creation and runtime exclusive locks for each reservation or
+advance. Its admission callback must recheck the selected package, exact
+registered workspace name and root, original creation receipt and lifecycle
+ownership under those locks, including on cold retry. The store acquires
+only the binding file lock and rewrites only the binding record. Native
+invocation identity, authority and generation stay with the runtime owner.
+The internal reservation has no production creation route at this stage.
+
+The host passes the same registry path it used to select the portal's
+workspace. The portal pins the path and reads the private registry again on
+each creation admission check under the controller's transition lock. The
+exact registered name and canonical root must both match. An embedded portal
+with the existing host authority fields can supply the check through
+`web.Config.CheckWorkspaceRegistration`. When that authority is absent,
+snajpagent creation admission is unavailable.
+
+The internal accepted New receipt uses creation schema 6 and backend contract
+1. It freezes the workspace name and root, final slug and deletion epoch,
+preparation UUID and digest, creation receipt, and lead/session incarnations.
+It also freezes the resolved profile, model, effort and worker config digest,
+host and worker request identities, sensitivity and notification preference.
+The automatic-goal preference is explicit, including when false. It records
+intent for the later goal policy owner.
+
+The initial input binds its browser UUID to a separate native operation ID.
+The receipt keeps a versioned digest of the normalized prompt and ordered
+attachment IDs and a SHA-256 digest of the exact post-render native payload.
+The authorized input owner supplies the rendered bytes at New acceptance
+and verifies the same wire before dispatch. A recovered observation must
+match both IDs, the payload and full native owner and report a committed
+`input_received` event with a positive sequence. The receipt contains no
+native conversation ID. The readiness verifier only looks up the original
+operation. Unknown results hold the session in creation.
+
+An isolated Go embedding can opt into schema 6. The existing private
+creation namespace publishes the accepted receipt atomically without
+replacing a destination owner. Startup validates the stored receipt
+without running or updating it. Explicit continuation reopens the receipt
+and checks registry, package and lifecycle admission under the shared
+transition lock and exclusive destination locks. The public New parser
+and selector remain unchanged. Packages and embeddings without the opt-in
+refuse schema 6. The trusted composition owner still supplies the prepared
+workspace layout and verified application closure, the rendered input and
+its verified native endpoint.
+
+The internal initial-input owner writes one private issuance companion beside
+the accepted receipt before calling ordinary SV/1 Submit. The companion
+retains the exact rendered wire, browser and native IDs, receipt, lead and
+full native owner. The native operation ID is private to this accepted
+attempt. The trusted endpoint resolver verifies the retained owner's process
+identity and socket. The adapter checks the native session and owner instance
+again at hello.
+
+A lost reply, pending result or interruption after issuance permits only
+passive lookup on the original owner. The native ID-only reply provides
+the event, sequence and status. Payload provenance comes from joining it
+to the matching trusted issuance. A replacement owner leaves the original
+outcome unknown. Issuance files stay outside startup and legacy receipt
+enumeration.
+
+The Linux candidate composition takes the exact package selected by the
+portal profile, the installed host-state and helper paths, the authorized
+provider configuration and the original attachment renderer. It checks the
+accepted config and rendered input digests before provisioning. The caller
+provides the existing canonical work directory and a trusted callback for
+the exact request's Nix GC root. The callback may register the root before
+launch and only verifies it during recovery. The candidate atomically
+publishes the accepted private member configuration and uses the existing
+launch controller to stage the host and lead. The native input endpoint is
+derived from that instance, the lead dotdir and the retained native session.
+The default Linux verifier checks the original detached writer and socket
+before the adapter opens the input exchange. The public New workflow still
+needs an owner for renderer and GC registration wiring.
+
+The tracked internal New entry prepares the ordinary work and worktree
+layout through the selected package's private tracking writer before host
+launch. The portal retains the transition and both exclusive destination
+locks through the child, which checks the exact accepted receipt and
+current profile. Sensitive preparation verifies the existing Git exclusions
+and publishes the sensitivity marker before writing tracking. A marker or
+partial directory without the matching tracking projection holds the
+attempt for recovery.
+
+Only the original committed input, retained immutable issuance and exact
+ready binding permit the writer to advance schema 8. The tracking goal
+hash covers the normalized accepted text, including empty attachment-only
+text. Rendered input retains its separate digest. A retry after ready
+binding publication reads the durable proof and preserves plan, state,
+repositories and artifacts without contacting the native owner.
+
+When you choose Codex subscription in New, the portal reads the protected
+selection menu in `/etc/dev-workspaces/snajpagent-direct.json`. The app and
+native executable require the direct package marker. The original managed
+receipt and each launch bind the fixed provider, exact role model and effort,
+and the optional explicit primary Daybreak consent. The frozen INI orders the
+gateway first for isolated Full private IRC replies and the subscription
+second. The lead and team members use the subscription for shared work.
+Only isolated private IRC replies use the gateway.
+The existing gateway menu still controls gateway-first starts.
+
+Fresh direct creation checks the installed companion and the pinned local
+enrollment. The native worker checks the subscription catalog for its actual
+account before inference and verifies the selected access program when
+Daybreak is enabled. The portal naming utility uses the chosen public
+provider through its own private invocation. Create owns the enrollment
+check and the request reservation. Any accepted attempt
+continues under its original request and receipt.
+
+Before enabling snajpagent creation, the owning lifecycle and
+supervisor paths must verify exact receipt and runtime ownership. Package
+transitions need a target capability for preserving those records and a
+compatible recovery package. Keep retained snajpagent state discoverable
+through archive and removal recovery. The existing inventory uses the current
+workspace registry. Under the exclusive package-transition lock, unregister
+checks the exact workspace's shared bindings before quiescing its sessions. A
+snajpagent binding holds registration even when the runtime is stopped.
+Unreadable or invalid binding evidence holds registration until it can be
+reconciled. Valid Pi bindings continue through the existing unregister checks.
+
+Full Team archives bind the optional `native_team_fallback` cohort field to the
+accepted creation receipt and the retained worker launches. In this mode a
+prepared shutdown receipt with `DirectCovered=false` and no auth revision
+certifies a sealed typed prefix for stopped History and lifecycle retirement.
+The lead retains its input origin and a startup peer retains its startup
+anchor, including a peer with zero turns. Revive requires covered receipts
+with one identical revision across the cohort, and each native replacement
+checks that revision before appending. The stopped reader uses the original
+qualified executable and sealed masked receipts. Old archives omit the cohort
+field and keep their original proof requirements.
 
 The host/CLI guard continuation reads the same durable binding namespace through
 `libexec/workspace-session-backends.rb`. Legacy writers, lifecycle commands and

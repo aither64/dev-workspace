@@ -813,7 +813,7 @@ func TestRetryIdleReusesScopedAdmissionReads(t *testing.T) {
 				for _, name := range []string{"manifest", "catalog", "binding", "authority", "roster"} {
 					want := 1
 					if name == "catalog" || name == "binding" {
-						want = 3 // Host/creation guards plus strict scoped admission.
+						want = 2 // Host profile guard and strict scoped admission; no creation receipt.
 					}
 					if counts[name] != want {
 						t.Errorf("pass %d: %s opened %d times, want %d", pass, name, counts[name], want)

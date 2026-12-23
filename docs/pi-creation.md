@@ -16,8 +16,7 @@ The portal loads optional `share/dev-workspace/pi-providers.json` once from its
 admitted application package. The schema-1 object contains `catalog` and an
 explicit `default` selection. The catalog digest covers the exact nested JSON
 bytes. A missing file disables Pi; malformed content produces a Pi configuration
-refusal while Codex remains usable. There is no alternate catalog path or inferred
-provider default.
+refusal while Codex remains usable. The package declares the default explicitly.
 
 Production selection requires `RuntimeConfigRef: builtin`, available catalog
 routes and canonical credential/account mappings for the complete selected
@@ -33,15 +32,55 @@ Creation freezes the complete validated policy and reserved member settings.
 Recovery uses that retained selection and catalog digest rather than current
 package defaults. Retained fallback intent does not enable automatic redispatch.
 
+### Codex subscription
+
+New Pi sessions default to `codex-lb` when the workspace offers it. Choose
+**Codex subscription** to use the account enrolled in the workspace’s Pi auth
+store. Daybreak starts unchecked. Turn it on to require Daybreak for the lead
+and starting members. Before sending the first request, Pi checks each role’s
+model and reasoning effort. If Pi confirms the account lacks access during
+initialization, it keeps the original request without sending the first input.
+Keep the original Pi supervisor running. Once the same account has access to
+all the selected settings, retry creation from the request's status page. If
+the supervisor stops or the account cannot get access, the unfinished request
+can block workspace package changes indefinitely.
+
+Where the workspace offers the Daybreak preset, it starts each role on
+GPT-6-Sol and keeps its usual reasoning effort. Changes to the model and effort
+in Options apply only to the lead.
+
+The direct provider uses its own installed catalog and the canonical
+`openai-codex` OAuth slot. The accepted request binds that catalog and the
+chosen subscription mode to every reserved role. The lead worker verifies the
+distinct starting model and effort pairs in one authenticated catalog read.
+Other workers still start on demand and verify their own settings when they
+dispatch. Direct subscription has no fallback. An accepted request keeps its
+original provider, mode and input identity on recovery. Members added later
+use standard subscription on the same Pi account. Pi holds Fork before
+reservation when the source used this subscription option.
+
+Pi keeps the original subscription account for the life of the session.
+Refreshing that account keeps the session usable. If you sign in with a
+different account, Pi holds new work until you sign back in to the original
+account. Once the session has reached Ready, you can still read retained
+history, stop the session, or archive it.
+
+The private preparation and original runtime records keep an account proof
+derived from the enrollment's account identity. They contain no account ID,
+token, or token hash. Each worker verifies the proof against the credential it
+uses for subscription requests. If a direct record lacks this proof, Pi still
+allows passive inspection, Stop and Archive.
+
 Package installation can check the same catalog and production-default rules:
 
 ```sh
 workspace-portal pi-providers validate --package-root /nix/store/…-dev-workspace
 ```
 
-The command returns nonzero for missing or invalid configuration. It reads the
-fixed configuration file without constructing a runtime, inspecting auth or
-host-launcher state, or calling a model. A successful check grants no native capability.
+The command returns nonzero for missing or invalid gateway configuration or
+invalid installed direct configuration. It reads the fixed configuration files
+without constructing a runtime, inspecting auth or host-launcher state, or
+calling a model. A successful check grants no native capability.
 Serving constructs the real runtime Manager with explicit user-state, host-state
 and auth paths and the frozen account map. It uses the installed host helper and
 Unix transport, without launching a worker during construction. Missing roots or
@@ -131,11 +170,16 @@ The creation owner publishes durable state in this order:
 
 A crash before native-create intent can resume preparation under the same
 receipt. Loss after that intent can leave native creation Unknown. A lost native
-result or missing input receipt cannot cause another create or Send. Unknown and
-terminal NotSubmitted input stay held. Recovery preserves all original IDs and
-settings; it does not reopen missing native history, send a synthetic bootstrap,
-replace the initial input ID or choose another backend. Package recovery keeps
-the existing forward-only selection rule.
+result or missing input receipt cannot cause another create or Send. A recorded
+subscription refusal before dispatch permits an explicit retry of initialization
+on the original native mapping. The runtime checks that mapping again and proves
+its input and history are still empty. Retry requires the original running
+supervisor and matching refusal records. Force-delete requires a recorded first
+input, so it cannot clear this refusal. Preserve the records for recovery.
+Unknown and terminal NotSubmitted inputs stay held. Recovery preserves all
+original IDs and settings; it does not reopen missing native history, send a
+synthetic bootstrap, replace the initial input ID or choose another backend.
+Package recovery keeps the existing forward-only selection rule.
 
 Go holds transition SH across each internal Ruby tracking child and releases its
 creation/runtime ownership first. The child acquires creation then runtime EX,
@@ -195,6 +239,14 @@ journals and candidate-entry preflight. The actual retained journal therefore
 remains a downgrade fence after receipt-cache retirement. A metadata flag cannot
 make an old parser understand Pi authority. Legacy writers and lifecycle paths
 refuse Pi records before changing their bytes or invoking Codex.
+
+Before a package switch, the target must support the saved Pi subscription
+provider, account reference, routes, models and reasoning levels. The check
+includes pending preparations and stopped sessions. An unstarted preparation
+needs the exact saved provider settings. Any retained subscription record
+requires a target that enforces the saved account binding. If an earlier
+session has no saved binding, its History, Stop and Archive remain available
+through a compatible package.
 
 Retained team records also require the target's complete `piTeamRecords` map:
 

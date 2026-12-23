@@ -88,7 +88,14 @@ func (a *piAdmittedConversation) settingsCatalog(ctx context.Context, current pi
 	if err != nil || start.Session != a.handle.Conversation.Session {
 		return nil, nil, "", errors.Join(piruntime.ErrUnavailable, err)
 	}
-	frozen, err := piproviders.LoadInstalled(start.AppStorePath)
+	direct := current.Subscription != ""
+	if direct {
+		p, err = a.server.config.PiCreation.preparationComposition("openai")
+		if err != nil || !start.DirectSubscription {
+			return nil, nil, "", errors.Join(piruntime.ErrHeld, err)
+		}
+	}
+	frozen, err := loadPiInstalledCatalog(start.AppStorePath, direct)
 	if err != nil {
 		return nil, nil, "", err
 	}
@@ -164,6 +171,9 @@ func (a *piAdmittedConversation) Update(ctx context.Context, id backend.Identity
 		if current.Model == *input.Model && current.Thinking == *input.ReasoningEffort {
 			result = piEffectiveSettings(current)
 			return nil
+		}
+		if err := a.server.requirePiIntentSubscriptionAccount(grant.current.intent); err != nil {
+			return err
 		}
 		if current.Revision == 0 || current.Revision == math.MaxUint64 {
 			return piruntime.ErrHeld
@@ -243,10 +253,10 @@ func (a *piAdmittedConversation) Update(ctx context.Context, id backend.Identity
 				}
 			}
 		}
-		if err != nil || resolved.Settings.Provider != current.Provider || resolved.Settings.AccountRef != current.AccountRef {
+		if err != nil || resolved.Settings.Provider != current.Provider || resolved.Settings.AccountRef != current.AccountRef || resolved.Settings.Subscription != current.Subscription {
 			return errors.Join(piproviders.ErrStalePolicy, err)
 		}
-		selection := piproviders.Selection{Chain: append([]piproviders.Target{}, resolved.Chain...), Budget: resolved.Budget, FallbackOn: append([]piproviders.FailureCategory{}, resolved.FallbackOn...)}
+		selection := piproviders.Selection{Chain: append([]piproviders.Target{}, resolved.Chain...), Budget: resolved.Budget, Subscription: resolved.Settings.Subscription, FallbackOn: append([]piproviders.FailureCategory{}, resolved.FallbackOn...)}
 		selection.Chain[0] = target
 		next, err := piproviders.WithOverride(policy, key, &selection)
 		if err != nil || p.validatePolicy(next) != nil || requirePiSupportedTargets(p.configuration.Catalog, selection.Chain, accounts) != nil {

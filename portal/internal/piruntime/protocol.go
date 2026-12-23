@@ -250,6 +250,20 @@ func exactJSONFields(value any, typ reflect.Type) error {
 		}
 		collect(typ)
 		for key, item := range object {
+			if typ == reflect.TypeOf(EffectiveSettings{}) && key == "Subscription" && item != "standard" && item != "daybreak" {
+				return ErrScope
+			}
+			if (typ == reflect.TypeOf(StartRequest{}) && key == "DirectSubscription" ||
+				typ == reflect.TypeOf(runtimeConfig{}) && key == "direct_subscription") && item != true {
+				return ErrScope
+			}
+			if typ == reflect.TypeOf(StartRequest{}) && key == "SubscriptionAccountProof" ||
+				typ == reflect.TypeOf(runtimeConfig{}) && key == "subscription_account_proof" {
+				proof, ok := item.(string)
+				if !ok || !ValidSubscriptionAccountProof(proof) {
+					return ErrScope
+				}
+			}
 			field, ok := fields[key]
 			if !ok {
 				return ErrScope

@@ -14,6 +14,29 @@ import (
 	"time"
 )
 
+func TestReadDiagnosticsReportsFirstMemberOfferStage(t *testing.T) {
+	s := newTestServer(t)
+	var logs bytes.Buffer
+	s.config.Logger = log.New(&logs, "", 0)
+	handler := s.observeReads(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		readMemberOfferFailure(r.Context(), "private-canary")
+		readMemberOfferFailure(r.Context(), "enrollment")
+		readMemberOfferFailure(r.Context(), "budget")
+		w.WriteHeader(http.StatusOK)
+	}))
+	for range 3 {
+		response := httptest.NewRecorder()
+		handler.ServeHTTP(response, httptest.NewRequest(http.MethodGet, "/api/sessions/private-canary/team-stats?member=private-canary", nil))
+		if response.Code != http.StatusOK || strings.Contains(response.Header().Get("Server-Timing"), "enrollment") {
+			t.Fatal("offer diagnostics altered the response")
+		}
+	}
+	if text := logs.String(); strings.Count(text, "member_offer_stage=enrollment") != 1 ||
+		strings.Contains(text, "private-canary") || strings.Contains(text, "member_offer_stage=budget") {
+		t.Fatal("offer diagnosis did not keep one bounded first stage")
+	}
+}
+
 func TestReadDiagnosticsMeasureStagesAndBoundPrivateOutput(t *testing.T) {
 	s := newTestServer(t)
 	var logs bytes.Buffer

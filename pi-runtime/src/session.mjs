@@ -10,6 +10,7 @@ import { assertAccountBinding, checkModelsFile, assertStoredAccount } from './ac
 import { parseRecord } from './framing.mjs';
 import { captureFork, initializeFork, verifyFork } from './fork.mjs';
 import { WorkerActivity } from './activity.mjs';
+import { assertSubscriptionModel, prepareSubscription, subscriptionMode, subscriptionProvider, subscriptionAPI, subscriptionBase } from './subscription.mjs';
 
 // Display snapshots omit image payloads; native history and input proofs keep
 // their original objects and bytes. Only copy messages that contain images.
@@ -34,7 +35,7 @@ function allowedInputAncestor(entry, witnessedUsers) {
 
 // Trusted init supplies only the fixed admitted package file. Validate it before
 // creating native state, including on subsequent account checks; never fall back.
-function checkInstalledModels(path) {
+function checkInstalledModels(path, direct) {
   try {
     if (typeof path !== 'string' || !isAbsolute(path) || normalize(path) !== path) throw new Error();
     const info = lstatSync(path);
@@ -44,13 +45,14 @@ function checkInstalledModels(path) {
     const config = parseRecord(new TextDecoder('utf-8', {fatal: true}).decode(bytes), ['providers'], 65536);
     const keys = (value, expected) => value && !Array.isArray(value) && typeof value === 'object'
       && Object.keys(value).sort().join(',') === expected;
-    if (!keys(config, 'providers') || !keys(config.providers, 'openai')
-      || !(keys(config.providers.openai, 'api,baseUrl')
-        || keys(config.providers.openai, 'api,baseUrl,modelOverrides')
-        || keys(config.providers.openai, 'api,baseUrl,models')
-        || keys(config.providers.openai, 'api,baseUrl,modelOverrides,models'))) throw new Error();
-    if (Object.hasOwn(config.providers.openai, 'modelOverrides')) {
-      const overrides = config.providers.openai.modelOverrides;
+    const providerID = direct ? subscriptionProvider : 'openai';
+    if (!keys(config, 'providers') || !keys(config.providers, providerID)) throw new Error();
+    const provider = config.providers[providerID];
+    if (direct ? !keys(provider, 'api,baseUrl,models')
+      : !(keys(provider, 'api,baseUrl') || keys(provider, 'api,baseUrl,modelOverrides')
+        || keys(provider, 'api,baseUrl,models') || keys(provider, 'api,baseUrl,modelOverrides,models'))) throw new Error();
+    if (Object.hasOwn(provider, 'modelOverrides')) {
+      const overrides = provider.modelOverrides;
       if (!overrides || typeof overrides !== 'object' || Array.isArray(overrides)
         || Object.keys(overrides).length < 1 || Object.keys(overrides).length > 16) throw new Error();
       for (const [name, override] of Object.entries(overrides)) {
@@ -59,13 +61,13 @@ function checkInstalledModels(path) {
           || typeof override.samplingParams.parallel_tool_calls !== 'boolean') throw new Error();
       }
     }
-    if (Object.hasOwn(config.providers.openai, 'models')) {
-      const models = config.providers.openai.models, ids = new Set();
+    if (Object.hasOwn(provider, 'models')) {
+      const models = provider.models, ids = new Set();
       if (!Array.isArray(models) || models.length < 1 || models.length > 16) throw new Error();
       for (const model of models) {
         if (!keys(model, 'contextWindow,id,input,name,reasoning,samplingParams,thinkingLevelMap')
           || typeof model.id !== 'string' || !/^[A-Za-z0-9][A-Za-z0-9._/-]{0,254}$/.test(model.id)
-          || ids.has(model.id) || Object.hasOwn(config.providers.openai.modelOverrides ?? {}, model.id)
+          || ids.has(model.id) || Object.hasOwn(provider.modelOverrides ?? {}, model.id)
           || typeof model.name !== 'string' || !model.name.trim()
           || !Number.isSafeInteger(model.contextWindow) || model.contextWindow <= 0 || model.contextWindow > 2000000
           || model.reasoning !== true || !Array.isArray(model.input) || model.input.length !== 2
@@ -77,7 +79,11 @@ function checkInstalledModels(path) {
         ids.add(model.id);
       }
     }
-    const {baseUrl, api} = config.providers.openai;
+    const {baseUrl, api} = provider;
+    if (direct) {
+      if (baseUrl !== subscriptionBase || api !== subscriptionAPI) throw new Error();
+      return;
+    }
     if (typeof baseUrl !== 'string' || /[\p{Cc}\s?#$`{}\\]/u.test(baseUrl) || api !== 'openai-responses') throw new Error();
     const url = new URL(baseUrl);
     if (!/^https?:\/\//.test(baseUrl) || !url.hostname || url.username || url.password
@@ -161,7 +167,8 @@ export class WorkerSession {
     return {version: 1, nativeId: this.manager.getSessionId(), historyFile,
       persisted: existsSync(historyFile), busy: !!this.pending || !!this.inputs.size || this.session.isStreaming || !!this.hostBridge?.pending.size,
       held: this.held, model: this.session.model?.id, provider: this.session.model?.provider,
-      thinking: this.session.thinkingLevel, instructionsDigest, inputDelivery: 1};
+      thinking: this.session.thinkingLevel, instructionsDigest, inputDelivery: 1,
+      ...(this.subscription ? {subscription: this.subscription, subscriptionAccountProof: this.subscriptionAccountProof} : {})};
   }
   snapshot({ before } = {}) {
     const instructionsDigest = this.checkInstructions();
@@ -378,9 +385,15 @@ export class WorkerSession {
     if (requested.Revision === current.Revision) return result(isDeepStrictEqual(requested, current) ? 'applied' : 'rejected');
     if (!['off', 'minimal', 'low', 'medium', 'high', 'xhigh', 'max'].includes(requested.Thinking)) return result('rejected');
     if (requested.Revision !== current.Revision + 1 || ((requested.Provider !== current.Provider) !== (requested.AccountRef !== current.AccountRef))) return result('rejected');
-    try { this.checkAccount(current); this.checkAccount(requested); } catch { return result('rejected'); }
+    try {
+      if (subscriptionMode(current) !== subscriptionMode(requested)) return result('rejected');
+      this.checkAccount(current); this.checkAccount(requested);
+    } catch { return result('rejected'); }
     const model = this.runtime.getModel(requested.Provider, requested.Model);
     if (!model) return result('rejected');
+    try {
+      if (this.subscription) assertSubscriptionModel(model, requested.Model, requested.Thinking);
+    } catch { return result('rejected'); }
     try {
       await this.session.setModel(model, { persist: false });
       this.session.setThinkingLevel(requested.Thinking, { persist: false });
@@ -412,8 +425,10 @@ export async function createSession(sdk, config, options = {}, trustedBinding = 
   }
   assertAccountBinding(config.accountBindings, config.settings);
   const installedModels = Object.hasOwn(config, 'modelsPath');
+  const direct = subscriptionMode(config.settings);
+  if (direct && !installedModels) throw new Error('installed native model configuration unavailable');
   const modelsPath = installedModels ? config.modelsPath : join(config.agentDir, 'models.json');
-  const checkModels = () => installedModels ? checkInstalledModels(modelsPath) : checkModelsFile(modelsPath);
+  const checkModels = () => installedModels ? checkInstalledModels(modelsPath, direct) : checkModelsFile(modelsPath);
   if (installedModels || !options.modelRuntime) checkModels();
   const createRuntime = () => sdk.ModelRuntime.create({
     authPath: join(config.authDirectory, 'auth.json'), modelsPath,
@@ -421,8 +436,13 @@ export async function createSession(sdk, config, options = {}, trustedBinding = 
   });
   const modelRuntime = options.modelRuntime ?? await (options.acquireModelRuntime ? options.acquireModelRuntime(createRuntime) : createRuntime());
   if (!options.modelRuntime) assertStoredAccount(modelRuntime, config.settings.Provider);
+  const subscription = await prepareSubscription(modelRuntime, config.settings, config.subscriptionRequirements,
+    config.subscriptionAccountProof);
   const settings = sdk.SettingsManager.create(config.agentDir, config.agentDir);
   settings.setRetryEnabled(false);
+  // The SDK cache warmer reuses per-request options. Direct subscription
+  // qualifies every request and never leaves those options with a background task.
+  if (subscription) settings.getCacheWarmingMode = () => 'off';
   let worker;
   const toolPolicy = config.toolPolicy ? createToolPolicy(config.toolPolicy, {changed: () => worker?.notifyWorkflow()}) : null;
   if (toolPolicy && (typeof config.generation !== 'string' || !/^[0-9a-f]{64}$/.test(config.generation))) throw new Error('tool policy generation unavailable');
@@ -456,6 +476,12 @@ export async function createSession(sdk, config, options = {}, trustedBinding = 
     modelRuntime, model, thinkingLevel: config.settings.Thinking,
     sessionManager: manager, settingsManager: settings, resourceLoader,
     ...(options.sessionOptions ?? {}), ...(toolPolicy ? { tools: [...config.toolPolicy.RegisteredCeiling] } : {}) });
+  if (subscription) {
+    session.agent.streamFunction = subscription(session.agent.streamFunction, () => {
+      if (!worker || worker.held) throw new Error('Pi subscription dispatch is held');
+      return worker.settings;
+    }, () => { if (worker) { worker.held = true; worker.notifyWorkflow(); } });
+  }
   await session.bindExtensions({});
   if (config.historyFile || config.fork) {
     try {
@@ -497,6 +523,8 @@ export async function createSession(sdk, config, options = {}, trustedBinding = 
     if (!options.modelRuntime) { checkModels(); assertStoredAccount(modelRuntime, requested.Provider); }
   };
   worker.settings = { ...config.settings, Thinking: session.thinkingLevel };
+  worker.subscription = direct;
+  if (direct) worker.subscriptionAccountProof = config.subscriptionAccountProof;
   worker.toolPolicy = toolPolicy; worker.generation = config.generation;
   worker.hostTools = [...(config.hostTools ?? [])];
   if (toolPolicy) {

@@ -64,6 +64,10 @@ func cloneCommunicationEndpoint(value EndpointRecord) EndpointRecord {
 		endpoint := *value.Pi
 		value.Pi = &endpoint
 	}
+	if value.Snajpagent != nil {
+		endpoint := *value.Snajpagent
+		value.Snajpagent = &endpoint
+	}
 	return value
 }
 
@@ -99,6 +103,10 @@ func cloneCommunicationWire(value PiCommunicationState) PiCommunicationState {
 		if m.PiDelivery != nil {
 			delivery := *m.PiDelivery
 			m.PiDelivery = &delivery
+		}
+		if m.SnajpagentDelivery != nil {
+			delivery := *m.SnajpagentDelivery
+			m.SnajpagentDelivery = &delivery
 		}
 	}
 	return copy

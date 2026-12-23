@@ -13,6 +13,104 @@ import (
 	"time"
 )
 
+func TestManagedDrainCohortRetryFencesTheOriginalSample(t *testing.T) {
+	frozen := `{"schema":4,"phase":"quiescing","sample":{"sequence":4},"prepare":{"Owner":{},"RequestID":"lead","Generation":0,"Watermark":{"seq":4}},"cohort":{"roster_sha256":"original","members":[{"sampled":{"seq":3},"prepare":{"Owner":{},"RequestID":"member","Generation":0,"Watermark":{"seq":3}}}]}}`
+	current := `{"schema":4,"phase":"bound","sample":{"sequence":4},"prepare":{"Owner":{},"RequestID":"lead","Generation":1,"Watermark":{"seq":7}},"cohort":{"roster_sha256":"original","final":{"seq":7},"members":[{"sampled":{"seq":3},"prepare":{"Owner":{},"RequestID":"member","Generation":0,"Watermark":{"seq":5}}}]}}`
+	completed := `{ "phase":"ready", "request":{"operation_id":"revive","archive":{"archive_operation":"source","archive_sha256":"original"}}, "owner":{"InstanceID":"resumed"}, "worker":{"RequestID":"resumed-lead"}, "members":[{"worker":{"RequestID":"resumed-member"},"ready":{"InstanceID":"member-successor"}}] }`
+	withResume := func(record, arm string) string {
+		return strings.TrimSuffix(record, "}") + `,"completed_resume":` + arm + "}"
+	}
+	withSchema := func(record, schema string) string {
+		return strings.Replace(record, `"schema":4`, `"schema":`+schema, 1)
+	}
+	for _, trial := range []struct {
+		operation, suffix, fields, phase string
+	}{
+		{"archive", "archive", `"schema":6,"mode":"archived","retained_thread_id":null`, "prepared"},
+		{"delete", "removal", `"schema":3,"force":false,"tracking":"work"`, "thread_retiring"},
+	} {
+		t.Run(trial.operation, func(t *testing.T) {
+			workspace := t.TempDir()
+			const slug = "example"
+			journalID := strings.Repeat("a", 64)
+			path := filepath.Join(workspace, "worktrees", ".locks", slug+"."+trial.suffix+".json")
+			if err := os.MkdirAll(filepath.Dir(path), 0700); err != nil {
+				t.Fatal(err)
+			}
+			write := func(record string) {
+				t.Helper()
+				journal := fmt.Sprintf(`{%s,"workspace":%q,"slug":%q,"operation_id":%q,"phase":%q,"snajpagent":%s}`,
+					trial.fields, workspace, slug, journalID, trial.phase, record)
+				if err := os.WriteFile(path, []byte(journal), 0600); err != nil {
+					t.Fatal(err)
+				}
+			}
+			read := func(record string) string {
+				t.Helper()
+				write(record)
+				progress, err := PendingLifecycleProgress(workspace, slug)
+				if err != nil || progress == nil || !progress.ManagedDrain || progress.Operation != trial.operation ||
+					progress.Phase != trial.phase || progress.JournalID != journalID {
+					t.Fatalf("wrong pending progress: %+v, %v", progress, err)
+				}
+				same, raw, err := ReadManagedDrainProgress(workspace, slug)
+				if err != nil || same == nil || same.Evidence != progress.Evidence || string(raw) != record {
+					t.Fatalf("managed drain did not return the exact current observation: %+v, %v", same, err)
+				}
+				return progress.Evidence
+			}
+			legacy := read(frozen)
+			if got := read(current); got != legacy {
+				t.Fatal("recording the legacy final cut changed retry evidence")
+			}
+			before := read(withResume(withSchema(frozen, "5"), completed))
+			after := withResume(withSchema(current, "5"), completed)
+			if got := read(after); got != before || got == legacy {
+				t.Fatal("recording the resumed final cut lost its retry evidence")
+			}
+			for _, change := range []struct{ field, original, replacement string }{
+				{"sample", `"sequence":4`, `"sequence":3`},
+				{"member cut", `"sampled":{"seq":3}`, `"sampled":{"seq":2}`},
+				{"member request", `"RequestID":"member"`, `"RequestID":"another"`},
+				{"roster", `"roster_sha256":"original"`, `"roster_sha256":"another"`},
+				{"resume link", `"archive_operation":"source"`, `"archive_operation":"another"`},
+				{"resume owner", `"InstanceID":"resumed"`, `"InstanceID":"another"`},
+				{"resume worker", `"RequestID":"resumed-lead"`, `"RequestID":"another"`},
+				{"resume member", `"InstanceID":"member-successor"`, `"InstanceID":"another"`},
+			} {
+				if got := read(strings.Replace(after, change.original, change.replacement, 1)); got == before {
+					t.Fatalf("retry matched changed %s evidence", change.field)
+				}
+			}
+
+			// A completed solo Resume has no cohort or IRC final cut.
+			solo := withResume(strings.SplitN(withSchema(frozen, "5"), `,"cohort":`, 2)[0]+"}",
+				`{"phase":"lead-proved","owner":{"InstanceID":"solo-successor"}}`)
+			solo = strings.Replace(solo, `"phase":"quiescing"`, `"phase":"sampled"`, 1)
+			if before, after := read(solo), read(strings.Replace(solo, `"Generation":0`, `"Generation":1`, 1)); before != after {
+				t.Fatal("the solo projection changed across binding")
+			}
+			for _, bad := range []string{
+				withSchema(frozen, "3"),
+				withSchema(frozen, "5"),
+				withResume(frozen, completed),
+				withResume(withSchema(frozen, "5"), "null"),
+				withResume(withSchema(frozen, "5"), "[]"),
+				withResume(withSchema(frozen, "5"), `"resume"`),
+				strings.Replace(after, `"RequestID":"member"`, `"OtherID":"member"`, 1),
+			} {
+				write(bad)
+				if progress, err := PendingLifecycleProgress(workspace, slug); err == nil || progress != nil {
+					t.Fatalf("pending progress accepted malformed evidence: %+v", progress)
+				}
+				if progress, raw, err := ReadManagedDrainProgress(workspace, slug); err == nil || progress != nil || raw != nil {
+					t.Fatalf("managed drain accepted malformed evidence: %+v", progress)
+				}
+			}
+		})
+	}
+}
+
 func TestLifecycleCodexTargetsStrictShapeAndExactRevisionEvidence(t *testing.T) {
 	good := `{"incarnation":"` + strings.Repeat("a", 64) + `","revision":18446744073709551614,"threadId":"current-root","members":[{"member":"implementer0","originalThreadId":"origin-member","threadId":"current-member"}]}`
 	targets, err := DecodeCodexTargets([]byte(good))
@@ -206,6 +304,93 @@ func TestPendingLifecycleProgressReadsReviveOperationIdentity(t *testing.T) {
 	if progress.Operation != "revive" || progress.Phase != "prepared" ||
 		progress.JournalID != journalID {
 		t.Fatalf("progress = %#v", progress)
+	}
+}
+
+func TestPendingLifecycleProgressBindsManagedReviveArchive(t *testing.T) {
+	workspace := t.TempDir()
+	path := filepath.Join(workspace, "worktrees", ".locks", "example.revive.json")
+	if err := os.MkdirAll(filepath.Dir(path), 0700); err != nil {
+		t.Fatal(err)
+	}
+	archive, digest := strings.Repeat("a", 64), strings.Repeat("b", 64)
+	journal := map[string]any{
+		"schema": 7, "workspace": workspace, "slug": "example", "operation_id": strings.Repeat("c", 64),
+		"phase": "prepared", "lifecycle": "archived", "retained_thread_id": nil,
+		"archive_operation_id": archive, "snajpagent_archive_sha256": digest, "snajpagent_tracking_local": true,
+	}
+	read := func() (*LifecycleProgress, error) {
+		t.Helper()
+		wire, err := json.Marshal(journal)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(path, wire, 0600); err != nil {
+			t.Fatal(err)
+		}
+		return PendingLifecycleProgress(workspace, "example")
+	}
+	before, err := read()
+	if err != nil || before.ManagedRevive == nil ||
+		*before.ManagedRevive != (ManagedReviveOrigin{ArchiveOperation: archive, ArchiveSHA256: digest}) {
+		t.Fatal("managed revive archive proof is missing", err)
+	}
+	journal["phase"] = "runtime_starting"
+	after, err := read()
+	if err != nil || after.Evidence != before.Evidence {
+		t.Fatal("managed revive changed archive proof across phase publication", err)
+	}
+	journal["retained_thread_id"] = "other"
+	if _, err := read(); err == nil {
+		t.Fatal("managed revive admitted a Codex root")
+	}
+	journal["retained_thread_id"] = nil
+	delete(journal, "snajpagent_archive_sha256")
+	if _, err := read(); err == nil {
+		t.Fatal("managed revive admitted a missing archive proof")
+	}
+}
+
+func TestPendingLifecycleProgressKeepsManagedArchiveAcrossDrain(t *testing.T) {
+	workspace := t.TempDir()
+	path := filepath.Join(workspace, "worktrees", ".locks", "example.archive.json")
+	if err := os.MkdirAll(filepath.Dir(path), 0700); err != nil {
+		t.Fatal(err)
+	}
+	prepare := map[string]any{"Generation": 0, "RequestID": strings.Repeat("a", 32)}
+	record := map[string]any{
+		"schema": 2, "phase": "sampled", "prepare": prepare,
+		"sample": map[string]string{"communication_sha256": strings.Repeat("b", 64)},
+	}
+	journal := map[string]any{
+		"schema": 6, "workspace": workspace, "slug": "example", "operation_id": strings.Repeat("c", 64),
+		"phase": "prepared", "mode": "archived", "retained_thread_id": nil, "snajpagent": record,
+	}
+	read := func() string {
+		t.Helper()
+		wire, err := json.Marshal(journal)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(path, wire, 0600); err != nil {
+			t.Fatal(err)
+		}
+		progress, err := PendingLifecycleProgress(workspace, "example")
+		if err != nil {
+			t.Fatal(err)
+		}
+		return progress.Evidence
+	}
+	before := read()
+	prepare["Generation"] = uint64(9007199254740993)
+	record["phase"], record["receipt"], record["drained"] = "drained", map[string]string{}, map[string]string{}
+	journal["phase"] = "tracking_archived"
+	if got := read(); got != before {
+		t.Fatal("proved progress changed the original operation")
+	}
+	prepare["RequestID"] = strings.Repeat("d", 32)
+	if got := read(); got == before {
+		t.Fatal("a replacement managed prepare request matched the original operation")
 	}
 }
 

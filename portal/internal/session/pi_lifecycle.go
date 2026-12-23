@@ -109,7 +109,8 @@ func (p PiLifecycleCapture) Validate(workspace, slug string) error {
 	}
 	if p.Successor != nil {
 		n := p.Successor
-		if n.Session != p.Ref() || n.ReplacesRequestID != p.Runtime.RequestID || n.RequestID == p.Runtime.RequestID || !piInitialInputID.MatchString(n.RequestID) || n.BindingRevision != p.Binding.Revision {
+		if n.Session != p.Ref() || n.ReplacesRequestID != p.Runtime.RequestID || n.RequestID == p.Runtime.RequestID || !piInitialInputID.MatchString(n.RequestID) || n.BindingRevision != p.Binding.Revision || n.DirectSubscription != (p.Members[0].Slot.InitialSettings.Subscription != "") ||
+			n.SubscriptionAccountProof != "" && (!n.DirectSubscription || !piruntime.ValidSubscriptionAccountProof(n.SubscriptionAccountProof)) {
 			return errors.New("invalid Pi lifecycle successor")
 		}
 	}

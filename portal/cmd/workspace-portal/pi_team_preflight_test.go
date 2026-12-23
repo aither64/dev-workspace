@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"maps"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -15,6 +16,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/aither64/codex-web/codex"
 	"github.com/aither64/codex-web/conversation/backend"
 	"github.com/aither64/dev-workspace/portal/internal/agentbackend"
 	"github.com/aither64/dev-workspace/portal/internal/communication"
@@ -50,7 +52,7 @@ func TestPiTeamPreflightRetainsNegativeOnlyPortalIdentitiesWithoutSourceWrites(t
 		t.Fatal("missing durable refusal", err)
 	}
 	before := piTeamFixtureSnapshot(t, s.root)
-	result, err := piTeamSessionPreflight(ctx, s.root, s.workspaces)
+	result, err := piTeamSessionPreflight(ctx, s.root, s.workspaces, nil)
 	if err != nil || !result.Required || len(result.Sessions) != 1 || result.Sessions[0].Source.Kind != "portal_delivery" {
 		t.Fatal(result, err)
 	}
@@ -404,6 +406,147 @@ func TestPiTeamPreflightDirectObserversActualCommandIsReadOnly(t *testing.T) {
 		t.Fatal("failed actual CLI changed records")
 	}
 }
+
+func TestPiTeamPreflightNativeMonitorReceipts(t *testing.T) {
+	const id = "77777777-7777-4777-8777-777777777777"
+	const canceledID = "88888888-8888-4888-8888-888888888888"
+	for _, variant := range []string{"valid", "wrong-launcher", "missing-utility", "lead-as-utility", "missing-receipt", "steered-receipt",
+		"queued-receipt", "source-digest", "source-state", "source-orphan",
+		"source-pi", "source-symlink", "cancel-id", "cancel-suffix", "cancel-foreign",
+		"cancel-mode", "budget", "temporary", "observer-sidecar"} {
+		t.Run(variant, func(t *testing.T) {
+			s, scope := piTeamScannerFixture(t)
+			now := time.Now().UTC()
+			req := monitoroperation.StartRequest{ID: id, Brief: "Retained offline check", Source: monitoroperation.Source{
+				Kind: "local", Argv: []string{"never-executed"}, Cwd: scope.Workspace, InputIdentity: "fixture", Revision: "fixture", InvocationID: id,
+			}}
+			request, err := json.Marshal(req)
+			if err != nil {
+				t.Fatal(err)
+			}
+			launchIdentity, err := json.Marshal([]string{"monitor", id, "launch"})
+			if err != nil {
+				t.Fatal(err)
+			}
+			const packageRoot = "/nix/store/aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa-fixture"
+			const utilityThread = "monitor-utility-thread"
+			messageID := piTeamHash(string(launchIdentity))[:32]
+			shellQuote := func(arg string) string { return "'" + strings.ReplaceAll(arg, "'", "'\\''") + "'" }
+			command := strings.Join([]string{shellQuote(packageRoot + "/bin/workspace-portal"), "'monitor-source'",
+				shellQuote(s.root), shellQuote(scope.Workspace), shellQuote(id)}, " ")
+			op := monitoroperation.Operation{
+				Schema: 1, ID: id, Workspace: scope.Workspace, Source: req.Source, Brief: req.Brief,
+				RequestDigest: piTeamHash(string(request)), CreatedAt: now, Events: []monitoroperation.Event{},
+				Owner: piTeamDirectObserverFixture(scope).Owner,
+				UtilityPolicy: monitoroperation.UtilityPolicy{
+					PackageRoot: packageRoot, CatalogDigest: strings.Repeat("a", 64),
+					NativeName: "watcher", Model: "model", Effort: "low", Instructions: "Read fixture", Sandbox: "read-only",
+					ApprovalPolicy: "never", MaxConcurrent: 1,
+				},
+				Launch: monitoroperation.Launch{
+					State: "terminated", ProjectID: id, ThreadID: utilityThread, CreateAttempted: true, BootstrapAttempted: true,
+					BootstrapMarker: fmt.Sprintf("Internal monitor operation initialization %s for exact utility %s. Bootstrap bookkeeping only. The following verification assignment defines the work to execute.", id, utilityThread),
+					MessageID:       messageID, Envelope: "Invoke this exact launcher once with your command tool:\n" + command + "\n\nRun Source.argv exactly once in Source.cwd through the launcher above.",
+					Options: codex.TurnOptions{Model: "model", ReasoningEffort: "low", ThreadPolicy: codex.ThreadPolicy{
+						DeveloperInstructions: "Read fixture", Sandbox: "read-only", ApprovalPolicy: "never",
+					}},
+					Receipt: &codex.SendReceipt{ClientUserMessageID: messageID, TurnID: "monitor-utility-turn"}, ActivatedEpoch: "epoch",
+					TerminatedAt: &now, Termination: "completed",
+				},
+			}
+			if err := monitoroperation.AddEvent(&op, monitoroperation.ReportRequest{Slot: "terminal", Outcome: "passed", ExitStatus: new(int)}, now); err != nil {
+				t.Fatal(err)
+			}
+			switch variant {
+			case "wrong-launcher":
+				op.Launch.Envelope = strings.Replace(op.Launch.Envelope, "'monitor-source'", "'other-command'", 1)
+			case "missing-utility":
+				op.Launch.ThreadID, op.Launch.BootstrapAttempted = "", false
+			case "lead-as-utility":
+				op.Launch.ThreadID = op.Owner.LeadTarget()
+			case "missing-receipt":
+				op.Launch.Receipt = nil
+			case "steered-receipt":
+				op.Launch.Receipt.Steered = true
+			case "queued-receipt":
+				op.Launch.Receipt.QueuedSubmissionID = "queued-submission"
+			}
+			dir := filepath.Join(s.root, "monitor-operations", piTeamHash(scope.Workspace))
+			path := filepath.Join(dir, id+".json")
+			sourcePath := path + ".source"
+			switch variant {
+			case "source-orphan":
+			case "source-pi":
+				pi := piTeamMonitorFixture(t, scope)
+				piTeamWriteFixture(t, filepath.Join(dir, pi.ID+".json"), pi)
+				sourcePath = filepath.Join(dir, pi.ID+".json.source")
+			default:
+				piTeamWriteFixture(t, path, op)
+			}
+			source := op.RequestDigest + " launched\n"
+			if variant == "source-digest" {
+				source = strings.Repeat("b", 64) + " launched\n"
+			} else if variant == "source-state" {
+				source = op.RequestDigest + " exited\n"
+			}
+			write := func(path, contents string, mode os.FileMode) {
+				t.Helper()
+				if err := os.MkdirAll(filepath.Dir(path), 0700); err != nil {
+					t.Fatal(err)
+				}
+				if err := os.WriteFile(path, []byte(contents), mode); err != nil {
+					t.Fatal(err)
+				}
+			}
+			if variant == "source-symlink" {
+				if err := os.Symlink(path, sourcePath); err != nil {
+					t.Fatal(err)
+				}
+			} else {
+				write(sourcePath, source, 0600)
+			}
+			cancelName := canceledID + ".json.canceled-" + strings.Repeat("a", 64)
+			cancelPath := filepath.Join(dir, cancelName)
+			payload := canceledID + "\n"
+			switch variant {
+			case "cancel-id":
+				payload = id + "\n"
+			case "cancel-suffix":
+				cancelPath += ".backup"
+			case "cancel-foreign":
+				cancelPath = filepath.Join(s.root, "monitor-operations", "orphan", cancelName)
+			case "temporary":
+				cancelPath = filepath.Join(dir, ".operation-123")
+			case "observer-sidecar":
+				cancelPath = filepath.Join(dir, "observers", cancelName)
+			case "budget":
+				s.count = 65534
+			}
+			write(cancelPath, payload, 0600)
+			if variant == "cancel-mode" {
+				if err := os.Chmod(cancelPath, 0644); err != nil {
+					t.Fatal(err)
+				}
+			}
+			before := piTeamFixtureSnapshot(t, s.root)
+			err = s.domains(t.Context())
+			allowed := variant == "valid"
+			if (err == nil) != allowed {
+				t.Fatalf("preflight error = %v, want accepted=%t", err, allowed)
+			}
+			if allowed {
+				result, err := s.result()
+				if err != nil || result.Required || len(result.Sessions) != 0 || s.count != 3 {
+					t.Fatalf("unexpected receipt inventory: %+v, %v", result, err)
+				}
+			}
+			if !reflect.DeepEqual(before, piTeamFixtureSnapshot(t, s.root)) {
+				t.Fatal("monitor inventory changed durable data")
+			}
+		})
+	}
+}
+
 func TestPiTeamPreflightInventoriesAllDomainStoresWithoutBindingOrEffects(t *testing.T) {
 	s, scope := piTeamScannerFixture(t)
 	roster := piTeamRosterFixture(scope)
@@ -745,6 +888,113 @@ func TestPiTeamPreflightCommandMissingStateIsReadOnlyAndArgumentsAreStrict(t *te
 	}
 }
 
+func TestPiTeamPreflightBindsCandidateViewerPolicy(t *testing.T) {
+	s, scope := piTeamScannerFixture(t)
+	runtime, viewer := t.TempDir(), t.TempDir()
+	const marker = "share/dev-workspace/daybreak-starting-preset.json"
+	writePolicy := func(root string, policy string) {
+		t.Helper()
+		path := filepath.Join(root, marker)
+		if err := os.MkdirAll(filepath.Dir(path), 0700); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(path, []byte(policy+"\n"), 0600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	writePolicy(runtime, `{"schema":1,"model":"gpt-6-sol"}`)
+	writePolicy(viewer, `{"schema":2,"model":"gpt-6-sol","codexPolicy":"blue-v2","offerCodex":false}`)
+	args := []string{
+		"--state-root", s.root, "--workspace", scope.Workspace,
+		"--source-package", runtime, "--target-package", runtime,
+		"--paired-workspace-name", "fixture", "--paired-workspace-root", scope.Workspace,
+	}
+
+	// Use the exact paired declaration decoder with synthetic store names.
+	// Only the external executable/immutable-filesystem boundary is supplied.
+	store := func(letter, role string) string { return "/nix/store/" + strings.Repeat(letter, 32) + "-" + role }
+	incumbent, primary, candidate := store("b", "incumbent"), store("c", "primary"), store("d", "viewer")
+	declaredRuntime := store("a", "runtime")
+	ordinary := portalServingDeclaration{Schema: 1, WorkspaceName: "fixture", WorkspaceRoot: scope.Workspace,
+		RuntimeRoot: declaredRuntime, Reader: incumbent + "/bin/snajpagent", FreshManagedNew: true}
+	current, proposed := ordinary, ordinary
+	current.PairedPackage, current.UseOwnWriter, current.Reader = incumbent, true, primary+"/bin/snajpagent"
+	proposed.PairedPackage, proposed.PrimaryPackage, proposed.Reader = incumbent, primary, store("e", "reader")+"/bin/snajpagent"
+	declarations := map[string]portalServingDeclaration{incumbent: ordinary, primary: current, candidate: proposed}
+	calls := 0
+	readPair := func(options serveOptions, allowServeOnly bool) (*portalServingSelection, error) {
+		calls++
+		if allowServeOnly || !options.pairedCommand || options.packageRoot != runtime {
+			t.Fatal("paired preflight did not bind the exact original runtime")
+		}
+		options.packageRoot = declaredRuntime
+		selection, err := readPortalServingPackage(options, candidate+"/bin/workspace-portal", allowServeOnly, func(root string) ([]byte, error) {
+			return json.Marshal(declarations[root])
+		})
+		if err == nil {
+			if selection.declaredPrimary != "" && selection.packageRoot != incumbent {
+				t.Fatal("fixture no longer crosses the incumbent/root seam")
+			}
+			selection.executable = filepath.Join(viewer, "bin", "workspace-portal")
+		}
+		return selection, err
+	}
+	invoke := func(args []string) (string, error) {
+		t.Helper()
+		read, write, err := os.Pipe()
+		if err != nil {
+			t.Fatal(err)
+		}
+		original := os.Stdout
+		os.Stdout = write
+		err = piTeamPreflightWithServingPair(args, readPair)
+		os.Stdout = original
+		write.Close()
+		defer read.Close()
+		data, readErr := io.ReadAll(read)
+		if readErr != nil {
+			t.Fatal(readErr)
+		}
+		return string(data), err
+	}
+	changed := func(index int, value string) []string {
+		result := append([]string(nil), args...)
+		result[index] = value
+		return result
+	}
+	refuse := func(args []string, message string) {
+		t.Helper()
+		if output, err := invoke(args); output != "" || err == nil || !strings.Contains(err.Error(), message) {
+			t.Fatalf("expected refusal %q with no output: %q, %v", message, output, err)
+		}
+	}
+	for _, spec := range [][]string{args[:10], changed(11, t.TempDir()), changed(7, t.TempDir()), changed(9, "")} {
+		refuse(spec, "scoped workspace and one original runtime package")
+	}
+	if calls != 0 {
+		t.Fatal("invalid inventory arguments reached candidate package verification")
+	}
+	refuse(changed(9, "crossed"), "declared candidate viewer")
+	foreign := t.TempDir()
+	refuse(append(changed(11, foreign), "--workspace", foreign), "declared candidate viewer")
+	mismatch := proposed
+	mismatch.RuntimeRoot = store("f", "other-runtime")
+	declarations[candidate] = mismatch
+	refuse(args, "declared candidate viewer")
+	declarations[candidate] = ordinary
+	refuse(args, "declared candidate viewer")
+	declarations[candidate] = proposed
+
+	if output, err := invoke(args); err != nil || output != "{\"schema\":1,\"required\":false,\"sessions\":[]}\n" {
+		t.Fatalf("verified candidate changed the ordinary output: %q, %v", output, err)
+	}
+	writePolicy(viewer, `{"schema":2,"model":"changed","codexPolicy":"blue-v2","offerCodex":false}`)
+	refuse(args, "original Daybreak starting model")
+	if err := piTeamPreflightCommand(args); err == nil || !strings.Contains(err.Error(), "declared candidate viewer") {
+		t.Fatalf("an unpackaged executing reader passed real pair verification: %v", err)
+	}
+}
+
 func TestPiTeamPreflightProcess(t *testing.T) {
 	if os.Getenv("P2_TEAM_PREFLIGHT_PROCESS") != "1" {
 		return
@@ -822,10 +1072,19 @@ func TestPiTeamPreflightArchivedPiThreadlessEnvelope(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	for _, kind := range []string{"threadless", "null-scope", "null-pi", "duplicate-root", "trailing", "missing-drain", "null-other-envelope"} {
+	for _, kind := range []string{"threadless", "direct-missing-origin", "null-scope", "null-pi", "duplicate-root", "trailing", "missing-drain", "null-other-envelope"} {
 		t.Run(kind, func(t *testing.T) {
 			data := append([]byte{}, original...)
+			args := []string{"-test.run=^TestPiTeamPreflightProcess$", "--", "pi-team-preflight", "--state-root", s.root, "--workspace", scope.Workspace}
 			switch kind {
+			case "direct-missing-origin":
+				direct := capture
+				direct.Members = append([]piruntime.LifecycleMember{}, capture.Members...)
+				direct.Members[0].Slot.InitialSettings.Subscription = "standard"
+				wire := maps.Clone(journal)
+				wire["pi"] = direct
+				data, _ = json.Marshal(wire)
+				args = append(args, "--source-package", t.TempDir(), "--target-package", t.TempDir())
 			case "null-other-envelope":
 				data = []byte(strings.Replace(string(data), `"phase":"archived"`, `"phase":null`, 1))
 			case "null-scope":
@@ -845,7 +1104,7 @@ func TestPiTeamPreflightArchivedPiThreadlessEnvelope(t *testing.T) {
 			if err := os.WriteFile(path, data, 0600); err != nil {
 				t.Fatal(err)
 			}
-			command := exec.Command(executable, "-test.run=^TestPiTeamPreflightProcess$", "--", "pi-team-preflight", "--state-root", s.root, "--workspace", scope.Workspace)
+			command := exec.Command(executable, args...)
 			command.Env = append(os.Environ(), "P2_TEAM_PREFLIGHT_PROCESS=1")
 			output, err := command.CombinedOutput()
 			if kind == "threadless" {
@@ -855,6 +1114,10 @@ func TestPiTeamPreflightArchivedPiThreadlessEnvelope(t *testing.T) {
 				var result piTeamPreflight
 				if json.Unmarshal(output, &result) != nil || len(result.Sessions) != 1 || result.Sessions[0].Source.Kind != "lifecycle" || result.Sessions[0].Session != scope {
 					t.Fatal("lost archived scope", string(output))
+				}
+			} else if kind == "direct-missing-origin" {
+				if err == nil || !strings.Contains(string(output), "retained Pi subscription runtime is incompatible") {
+					t.Fatalf("direct archive without original Start: %v: %s", err, output)
 				}
 			} else if err == nil {
 				t.Fatal("ambiguous archived Pi proof admitted", kind)

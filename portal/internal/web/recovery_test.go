@@ -66,10 +66,6 @@ func boundRecoveryFixture(t *testing.T) (*Server, *recoveryTestCodex, *session.S
 		t.Fatal(err)
 	}
 	s.config.CodexSocket = socket
-	s.config.AuthorityDir = filepath.Join(filepath.Dir(socket), "authority")
-	if err := os.MkdirAll(s.config.AuthorityDir, 0700); err != nil {
-		t.Fatal(err)
-	}
 	manifest := fmt.Sprintf("schema: 6\nslug: example\nrepositories: []\ncodex:\n  thread_id: thread-1\n  socket_path: %s\n  client_version: 0.172.0\n  binding_schema: 3\n  binding_origin_schema: 1\ncreation:\n  state: ready\n  initial_goal_sent: true\n", socket)
 	if err := os.WriteFile(filepath.Join(s.config.Workspace, "work", "example", "portal.yml"), []byte(manifest), 0600); err != nil {
 		t.Fatal(err)
@@ -745,13 +741,13 @@ func (c *recoveryTestCodex) UpdateThreadSettings(ctx context.Context, thread str
 
 func recoveryTestServer(t *testing.T) (*Server, *recoveryTestCodex) {
 	t.Helper()
-	s := newTestServer(t)
-	s.config.RecoverSessions = true
 	socketDir, err := os.MkdirTemp("", "recovery-")
 	if err != nil {
 		t.Fatal(err)
 	}
 	t.Cleanup(func() { os.RemoveAll(socketDir) })
+	s := newTestServerWithAuthority(t, nil, filepath.Join(socketDir, "registered", "authority"))
+	s.config.RecoverSessions = true
 	s.config.CodexSocket = filepath.Join(socketDir, "codex.sock")
 	listener, err := net.Listen("unix", s.config.CodexSocket)
 	if err != nil {

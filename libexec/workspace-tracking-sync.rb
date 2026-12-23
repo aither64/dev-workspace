@@ -69,6 +69,8 @@ module DevSession
     end
 
     def local_tracking_journal?(journal)
+      return journal.fetch('snajpagent_tracking_local') if journal['schema'] == 7 && journal.key?('lifecycle')
+
       journal.fetch('schema') >= (journal.key?('lifecycle') ? 5 : 4)
     end
 
@@ -103,11 +105,12 @@ module DevSession
       end
     end
 
-    def locally_archived_tracking?(slug)
+    def locally_archived_tracking?(slug, passive_snajpagent: false)
       receipt = tracking_sync_receipt(slug)
       return false unless receipt && receipt['direction'] == 'archive'
 
-      manifest = load_portal_manifest(File.join(archive_dir(slug), PORTAL_MANIFEST), required: true, expected_slug: slug)
+      manifest = load_portal_manifest(File.join(archive_dir(slug), PORTAL_MANIFEST), required: true, expected_slug: slug,
+                                      passive_snajpagent:)
       return false if manifest['archive_operation_id'] && manifest['archive_operation_id'] != receipt['operation_id']
 
       return true if tracking_tree_matches?(archive_dir(slug), receipt.fetch('target_sha256'))
@@ -132,7 +135,7 @@ module DevSession
         validate_part!(candidate, 'tracking sync slug')
         begin
           with_tracking_sync_deadline do
-            with_tracking_sync_access(candidate) do |saved|
+            with_tracking_sync_access(candidate) do |saved, managed_binding|
               with_creation_lock(candidate) do
                 with_slug_lock(candidate) do
                   receipt = tracking_sync_receipt(candidate)
@@ -142,7 +145,11 @@ module DevSession
 
                   reject_conflicting_lifecycle_journal!(candidate)
                   begin
-                    validate_pi_tracking_sync!(candidate, receipt) if saved
+                    if managed_binding
+                      validate_snajpagent_tracking_sync!(candidate, receipt, managed_binding)
+                    elsif saved
+                      validate_pi_tracking_sync!(candidate, receipt)
+                    end
                     commit_tracking_transition!(candidate, direction: receipt.fetch('direction'), mode: receipt.fetch('mode'))
                     receipt['state'] = 'synced'
                     receipt['error'] = ''
@@ -177,14 +184,50 @@ module DevSession
     def with_tracking_sync_access(slug)
       saved = tracking_sync_receipt(slug)
       return saved if saved && saved['state'] == 'synced'
-      return yield nil unless saved && saved['state'] == 'pending' && pi_lifecycle_selected?(slug)
+      return yield nil unless saved && saved['state'] == 'pending'
 
+      binding = WorkspaceSessionBackends.retained_binding(@workspace_state_root, workspace, slug)
+      return yield nil unless binding || pi_lifecycle_selected?(slug)
+
+      managed_binding = binding if binding&.fetch('backend') == 'snajpagent'
       # The completed transition owns bookkeeping, not a fresh portal lifecycle
       # request. Keep ordinary admission and locks without waiting for access.
       with_lifecycle_access(slug, saved.fetch('direction'), operation_id: saved.fetch('operation_id'), wait: false) do
-        yield saved
+        yield saved, managed_binding
       end
     rescue WorkspaceSessionBackends::Error => e
+      raise Error, e.message
+    end
+
+    def validate_snajpagent_tracking_sync!(slug, receipt, binding)
+      if path_exists?(creation_journal_file(slug)) || pending_removal_metadata(slug)
+        raise Error, 'managed tracking sync requires completed creation and no pending removal'
+      end
+
+      selected = WorkspaceSessionBackends.retained_binding(@workspace_state_root, workspace, slug)
+      identity_keys = %w[backend session_incarnation creation_receipt_id]
+      archive = receipt['direction'] == 'archive'
+      directory, opposite = archive ? [archive_dir(slug), work_dir(slug)] : [work_dir(slug), archive_dir(slug)]
+      manifest = load_portal_manifest(File.join(directory, PORTAL_MANIFEST), required: true,
+                                     expected_slug: slug, passive_snajpagent: true)
+      unless receipt['mode'] == 'archived' && !sensitive_session?(slug) && !path_exists?(opposite) &&
+             selected&.values_at(*identity_keys) == binding.values_at(*identity_keys) &&
+             selected.fetch('conversations').first == binding.fetch('conversations').first &&
+             manifest['schema'] == 8 && manifest.dig('creation', 'state') == 'ready' &&
+             manifest.dig('backend', 'session_incarnation') == selected.fetch('session_incarnation')
+        raise Error, 'managed tracking sync location or session identity changed'
+      end
+
+      lifecycle = validate_tracking_files!(slug, directory:)
+      if archive
+        unless lifecycle == 'archived' && manifest['archive_operation_id'] == receipt['operation_id'] &&
+               manifest['finalized_at'] && locally_archived_tracking?(slug, passive_snajpagent: true)
+          raise Error, 'managed tracking sync archive proof changed'
+        end
+      elsif lifecycle != 'active' || manifest.key?('archive_operation_id') || manifest.key?('finalized_at')
+        raise Error, 'managed tracking sync revival is not active'
+      end
+    rescue WorkspaceSessionBackends::Error, KeyError, SystemCallError => e
       raise Error, e.message
     end
 

@@ -57,9 +57,7 @@ func (f *piSettingsFixture) Configure(_ context.Context, _ agentbackend.Executio
 func piSettingsHTTPFixture(t *testing.T) (*Server, *piSettingsFixture, http.Handler, string, string) {
 	t.Helper()
 	s, receipt, native := newPiCreationFixtureForSlug(t, "2026-11-18-settings-fixture")
-	if err := s.initializePiCreation(receipt); err != nil {
-		t.Fatal(err)
-	}
+	runReadyCreationFixture(t, s, receipt)
 	s.cancelOperations()
 	s.displayRefreshWG.Wait()
 	s.operationWG.Wait()

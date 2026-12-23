@@ -61,6 +61,9 @@ checks the selected package generation, target and lead identity again. Portal
 restart resumes the same preparation and reconciles any accepted repair message
 before sending; it does not create another archive request or repeat that repair.
 
+If the only problem is a conversation identity check, the portal checks again
+without asking the lead to repair it.
+
 A blocker that requires operator action, or three repair turns without progress,
 still needs attention. Review the reported reason and preparation details, resolve the
 blocker, then retry the accepted request. Registered service cleanup has not
@@ -533,6 +536,13 @@ deletion without live tracking or a journal requires one exact retained removal
 candidate to prove the operation, time, original root and optional capture from
 the same retained manifest. Missing or conflicting proof leaves recovery held.
 
+If the portal starts while deletion is in progress, it can defer recovery of a
+session created with attachments. Other sessions remain available. Finish the
+original Delete operation first. If upload collection is still waiting, restart
+the portal with all other portal writers stopped so it can verify the completed
+deletion. Keep the original receipt and recovery files until verification
+succeeds.
+
 The command writes the sidecar before the ordinary journal. An interruption
 between those writes leaves a prepared intent. The matching archive command
 repeats the normal confirmation and preflight, verifies the exact source tracking and sealed
@@ -653,6 +663,167 @@ If interruption leaves only the completed schema-3 cleanup receipt, candidate
 recovery reconstructs its exact final journal identity through the cleanup
 owner, revalidates the saved state and finishes the ordinary receipt cleanup.
 An incomplete receipt without its journal remains a refusal.
+
+## Package changes with retained snajpagent sessions
+
+A workspace can explicitly pair its selected runtime profile with a serving
+package for new managed Snajpagent launches. The selected profile still owns
+the host generation, transition token and workspace registration. The paired
+command checks its installed executable, portal unit and product CLI link.
+Under the existing lifecycle locks it joins the creation receipt, retained
+binding, original host request and registered package root. The retained writer
+package supplies the catalog, native executable and lifecycle capabilities.
+Archive and Delete resume the original operation, and Revive retains that
+writer package across repeated resumes. CLI Attach and worktree commands use
+the same package selection.
+
+Browser Archive keeps its supervised worker and existing operation receipt.
+Ordinary commands use the selected profile. Closing fresh intake leaves a
+valid pair available for retained workers. Keep both package roots and the
+pair in place while any reservation, session, archive or journal needs them.
+A changed profile or pair, missing package root or inconsistent custody holds
+the operation before it can act.
+
+On a paired portal, new files are available for immediate Send by an active,
+fixed-provider managed lead on the qualified paired writer. Closing fresh
+intake preserves that file action for retained leads. Fresh managed New
+keeps attachments unavailable. Existing file recovery and downloads use
+their own grants and the original saved claim.
+
+Delete verifies that the original managed owner has stopped, then moves
+the session’s tracking data and private selectors into removal recovery.
+A retry continues the same removal. The instance, its original package
+root and workspace-wide delivery claims remain available. The workspace
+refuses incompatible package switches and blocks unregistration if it
+cannot verify that removal is safe.
+
+The managed removal record binds Delete to the original tracking directory,
+the native receipt, and the private selectors before shutdown is issued.
+For archived tracking, Delete rechecks the completed archive drain and sealed
+journal. For active tracking, it uses the original closed and idle owner.
+Force permits dirty worktree removal under the ordinary rules. The native
+owner still needs to pass the same shutdown checks.
+
+For a managed session with only the lead, Archive and Delete save the operation,
+then revoke Communication for that lead before stopping the host. Pending
+messages are canceled only if delivery has not been captured. The original
+delivery claims and receipts remain available. If a delivery outcome is
+uncertain, recovery checks the original owner for a receipt. It cannot proceed
+without proof and never resends the message. After Revive, you must approve the
+pair again.
+
+For a managed Full Team, Archive and active Delete fence the room generation
+and require the original supervisor to acknowledge closure of the host and
+each peer link. They then verify and seal the lead and every saved role in
+preset order. An idle peer can have only its authenticated startup and passive
+IRC records. Its protected history can be empty, and its startup proof still
+binds the exact stopped journal and saved role context. An incomplete startup,
+substituted writer, or uncertain closure holds the operation for recovery.
+
+Revive restores that same set of writers and contexts in a held state. The
+matching successor supervisor must join the complete room and acknowledge
+release before Revive completes. Recovery uses the same successor and room
+authority after an interrupted acknowledgment. Work and messages from the old
+room are never replayed.
+
+For sessions started on a Codex subscription, Archive keeps the original
+provider and Daybreak choice. Protected History can still open a verified,
+sealed journal after the original login changes. Revive requires the
+original subscription credential revision and the currently authorized
+provider settings. For a Full team, every stopped worker must have a
+recovery point tied to that same credential revision.
+
+For Full leads with editable model and reasoning settings, the stopped
+journal records the last saved selection. Revive checks the selection history
+against the original provider profile and the stopped journal. If a retained
+session or reservation uses this feature, the candidate package must support
+Full lead selection.
+
+The host checks each registered workspace before package selection and checks
+the selected workspace before unregistering it. Verified absence permits the
+ordinary host checks. Forward recovery with retained sessions requires paired
+read mode, an unchanged maintenance setting, and matching inventory results
+from the selected and candidate packages under the exclusive transition lock.
+
+The running `workspace-host` uses its own `pi-team-preflight` reader. This
+check still reads retained Archive records after Revive. To read managed team
+records larger than 64 KiB before selection, run the verified candidate
+through the supported candidate entry. Passing a target path alone only
+supplies compatibility metadata. A paired portal update leaves the selected
+profile in place. Forward recovery still requires both the selected and
+candidate inventory readers to agree. If either reader refuses a record,
+keep both packages and the journals and resolve the incompatibility before
+switching.
+
+Each retained session needs its completed archive drain, the exact stopped
+journal, and its original app root with the qualified native executable.
+Both packages must use the original app for a retained Team or an archived
+Solo session that started on Codex subscription. Existing Solo archives keep
+their original format. A completed Solo New archive in that format can cross
+a qualified app and native executable change when both package readers prove
+the same stopped inventory. The archive keeps its original shutdown and
+resumability proof. Protected History and explicit archived Delete still
+verify the original stopped journal using the
+original app. Revive requires that app to be selected. Keep the original app
+and its roots. Reselecting the original app requires a fresh forward switch
+and agreement from both inventory readers. An original reader that requires
+native equality will refuse a direct return from a different native.
+
+The inventory verifies the identity and permissions of the portal workspace
+directory and checks each managed entry it reads or expects to be absent.
+Activity and notification updates in that directory can proceed during the
+scan. Older Team writers can reapply the existing permissions to the roster
+directory during the scan. A changed roster directory modification time or
+a change to an inventoried entry still prevents verification.
+
+An interrupted setup can leave untouched tracking templates and an empty
+worktree group, or a valid nonarchived privacy marker and an existing checkout
+without tracking. The inventory leaves these files in place. It can verify
+managed state is absent only when the complete scan finds no competing managed
+or lifecycle evidence for these records. This check grants no session ownership
+or recovery authority.
+
+Unregistration separately verifies completed removal and stopped custody
+for every retained instance. These reads leave the recovery files available.
+Each stopped inventory scan has a finite deadline that covers all of its
+archive and removal proofs. The time needed grows with the retained set.
+An expired scan leaves custody unverified and holds the operation.
+
+A compatible host passes its held exclusive transition lock to the selected
+package. The selected package checks that lock and rescans the inventory.
+While activation waits for services, it keeps the pending Codex target locked.
+If another switch or reconciliation needs that target, retry it after the current
+activation exits. Once the wait ends, the host verifies the selected profile,
+the workspace registrations and the original pending target. It checks the
+inventory again before clearing the target. If this check fails, the selected
+package and the original pending record remain available for forward recovery.
+
+The pending-only timer, resume command and maintenance startup recovery check
+the inventory before acting on a pending target. When a package is selected, the
+host checks every workspace in the proposed registry before saving a
+registration change. Rollback remains unavailable.
+
+The first upgrade from a host that cannot pass this lock requires an exact,
+supported package pair. The candidate must own a synchronous switch with the
+required machine claim, unchanged Codex registration, no Codex restart and no
+maintenance handoff. On eligible pairs the entry is
+`nix run .#workspace-host -- switch --source "$PWD" --from-candidate` from
+the reviewed composed source. A prepared artifact and a queued activation
+do not qualify for this first upgrade.
+
+With `codexAutomaticGoals` enabled, a package change under live-package
+policy 4 requires a Codex restart even when the binary and registration
+arguments stay the same. Crossing the policy 5 boundary in either
+direction also requires a restart. In either case, use a separately
+reviewed upgrade path if the source host cannot pass the transition lock.
+
+When both packages support policy 5, Codex can keep running if the
+binary, launch marker and registration meet the
+[live-update requirements](workspace-updates.md). The first-upgrade
+and lock requirements above still apply.
+
+If selection has already started, retain the selected generation and its
+pending state for forward recovery.
 
 ## Recovering a terminal Pi deletion before a package switch
 

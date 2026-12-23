@@ -234,10 +234,10 @@ func creationGoalDigest(goal string) string {
 }
 
 // Keep acceptance independent of App Server, tmux, Git and cluster discovery.
-func (s *Server) withCreationMutation(w http.ResponseWriter, r *http.Request, mutate func()) {
+func (s *Server) withCreationMutation(w http.ResponseWriter, r *http.Request, mutate func(*os.File)) {
 	ctx, cancel := context.WithTimeout(r.Context(), 200*time.Millisecond)
 	defer cancel()
-	unlock, err := s.lockTransitionContext(ctx)
+	transition, unlock, err := s.acquireTransitionContext(ctx, unix.LOCK_SH)
 	if err != nil {
 		message := "Workspace runtime is temporarily unavailable. Retry shortly."
 		if errors.Is(err, context.DeadlineExceeded) {
@@ -250,6 +250,16 @@ func (s *Server) withCreationMutation(w http.ResponseWriter, r *http.Request, mu
 	var scopes []string
 	if parts, ok := sessionAPIPath(r.URL); ok && len(parts) == 2 && parts[1] == "fork" {
 		scopes = []string{parts[0]}
+	}
+	// These two mixed-backend routes finish provider admission after resolving
+	// the backend. Retained managed reads never inherit a Codex provider gate.
+	if r.URL.Path == "/sessions" || looksLikePreparationPath(r.URL) {
+		if err := s.requireCurrentHostProfileIdentity(); err != nil {
+			s.writeJSON(w, http.StatusServiceUnavailable, map[string]string{"error": err.Error()})
+			return
+		}
+		mutate(transition)
+		return
 	}
 	var admissionErr error
 	if parts, ok := sessionAPIPath(r.URL); ok && len(parts) == 3 && parts[1] == "creation" && parts[2] == "retry" {
@@ -268,7 +278,7 @@ func (s *Server) withCreationMutation(w http.ResponseWriter, r *http.Request, mu
 		s.writeJSON(w, http.StatusServiceUnavailable, map[string]string{"error": admissionErr.Error()})
 		return
 	}
-	mutate()
+	mutate(transition)
 }
 
 func creationDestination(name, date string) (string, error) {
@@ -556,94 +566,211 @@ func (s *Server) acceptCreation(request creationRequest) (creationReceipt, error
 	return s.installCreationLocked(request, "", "", false)
 }
 
-// Exact-owner installation must not retire or adopt an equal-content receipt.
 // Call with operationMu and, for preparations, both destination locks held.
 func (s *Server) installCreationLocked(request creationRequest, receiptID, expectedEpoch string, destinationLocked bool) (creationReceipt, error) {
 	if request.AutomaticGoals != nil && (request.Backend == "pi" || !s.codexAutomaticGoalsSupported()) {
 		return creationReceipt{}, errors.New("automatic goal preparation is unavailable")
 	}
-
 	if request.Backend == "pi" {
 		if request.Kind == "fork" {
 			return s.installPiForkLocked(request)
 		}
 		return s.installPiCreationLocked(request, receiptID, expectedEpoch, destinationLocked)
 	}
+	if !destinationLocked {
+		if receiptID == "" {
+			if observed, ok, _ := s.observeOrdinaryCreation(request, nil, nil); ok {
+				return observed, nil
+			}
+		}
+		if err := s.reclaimCreationCapacity(request.Slug); err != nil {
+			return creationReceipt{}, err
+		}
+		receipt, err := s.withCreationDestination(request.Slug, func() (creationReceipt, error) {
+			return s.installOrdinaryCreationLocked(request, receiptID, expectedEpoch, nil)
+		})
+		if receiptID == "" && errors.Is(err, unix.EWOULDBLOCK) {
+			if observed, ok, observeErr := s.observeOrdinaryCreation(request, nil, nil); ok || observeErr != nil {
+				return observed, observeErr
+			}
+		}
+		return receipt, err
+	}
+	return s.installOrdinaryCreationLocked(request, receiptID, expectedEpoch, nil)
+}
+
+func (s *Server) withCreationDestination(slug string, run func() (creationReceipt, error)) (creationReceipt, error) {
+	creation, err := session.LockCreation(s.config.AuthorityDir, slug)
+	if err != nil {
+		return creationReceipt{}, err
+	}
+	defer creation.Close()
+	runtime, err := session.LockRuntimeExclusive(s.config.AuthorityDir, slug)
+	if err != nil {
+		return creationReceipt{}, err
+	}
+	defer runtime.Close()
+	return run()
+}
+
+func (s *Server) reclaimCreationCapacity(slug string) error {
+	slot, err := s.readCreationSlot(slug)
+	if err != nil || slot.present() {
+		return err // Exact receipt observation must work even at capacity.
+	}
+	// Reclaim only a locally retained, exact receipt under the existing
+	// destination guards. The locked publisher always rechecks disk capacity.
+	return s.retireReadyCreations(1)
+}
+
+func (s *Server) admitOrdinaryCreation(_ context.Context, slug string) error {
+	return s.requireCurrentHostProfileFor(slug)
+}
+
+// The files are authoritative. Cached records only identify a preparation
+// already carried by this caller. The reader reopens and checks that owner.
+func (s *Server) expectedCreationPreparation(slug, receiptID string) *sessionPreparation {
+	if receiptID == "" {
+		return nil
+	}
+	for _, record := range s.preparations {
+		if record.Slug == slug && record.ReceiptID == receiptID && record.State != "terminal" {
+			return &record
+		}
+	}
+	return nil
+}
+
+func ordinaryCreationReplay(request creationRequest, previous creationReceipt) bool {
+	return previous.Schema != 2 && previous.Schema <= 3 && sameCreationRequest(previous.Request, request) &&
+		(previous.Schema != 3 || (request.directTeam != nil && previous.DirectTeam != nil &&
+			reflect.DeepEqual(*previous.DirectTeam, *request.directTeam) &&
+			previous.Model == request.directTeam.LeadModel && previous.Effort == request.directTeam.LeadEffort))
+}
+
+// Accepted observations have their own narrow admission. A CLI start or
+// fork journal can prevent fresh allocation without hiding its exact receipt.
+func (s *Server) creationReceiptAdmission(receipt creationReceipt) error {
+	slug := receipt.Request.Slug
+	if err := session.RequireNoPendingRemoval(s.config.Workspace, slug, s.config.UserStateRoot); err != nil {
+		return err
+	}
+	epoch, err := session.CompletedRemovalHistory(s.config.Workspace, slug, s.config.UserStateRoot)
+	if err != nil || epoch != receipt.DeletionHistorySHA256 {
+		return creationIdentityHeld
+	}
+	if receipt.Request.SourceFork != nil {
+		_, err := s.acceptedForkOperation(receipt)
+		return err
+	}
+	return s.requireCurrentHostProfileFor(slug)
+}
+
+func (s *Server) observeOrdinaryCreation(request creationRequest, expected *sessionPreparation, readWire func(creationReceipt) (string, error)) (creationReceipt, bool, error) {
 	if request.Backend == "codex" {
 		request.Backend = ""
 	}
-	if request.Backend != "" && request.Backend != "codex" {
-		return creationReceipt{}, errors.New("unsupported creation backend")
+	previous, err := s.readConfirmedCreation(request.Slug)
+	if err != nil || previous == nil || previous.Schema > 3 {
+		return creationReceipt{}, false, err
+	}
+	if err := s.requireCodexSessionBackend(request.Slug); err != nil {
+		return creationReceipt{}, false, err
+	}
+	if err := s.creationReceiptAdmission(*previous); err != nil {
+		return creationReceipt{}, false, err
+	}
+	reservation, err := s.readCreationReservation(s.operationContext, request.Slug, expected, nil)
+	if err != nil {
+		return creationReceipt{}, false, err
+	}
+	if expected == nil && reservation != nil || expected != nil &&
+		(reservation == nil || !sameCreationReservation(*reservation, *expected) || !preparationReceiptMatches(*expected, *previous)) {
+		return creationReceipt{}, false, creationIdentityHeld
+	}
+	if readWire != nil {
+		request.Goal, err = readWire(*previous)
+		if err != nil {
+			return creationReceipt{}, false, err
+		}
+	}
+	if !ordinaryCreationReplay(request, *previous) {
+		return creationReceipt{}, false, creationIdentityHeld
+	}
+	if err := s.requireCreationReceiptVersion(*previous); err != nil {
+		return creationReceipt{}, false, err
+	}
+	if err := s.creationReceiptAdmission(*previous); err != nil {
+		return creationReceipt{}, false, err
+	}
+	return s.projectStoppedCreation(*previous), true, nil
+}
+
+func (s *Server) projectStoppedCreation(receipt creationReceipt) creationReceipt {
+	if message := s.creationStopped[receipt.Request.Slug]; message != "" && receipt.State == "running" &&
+		preparationDigest(s.creations[receipt.Request.Slug]) == preparationDigest(receipt) {
+		receipt.State = "paused"
+		receipt.Phase = "Unable to save initialization status. Retry to check the result."
+		receipt.Error = message
+	}
+	return receipt
+}
+
+// prepare supplies the existing direct upload wire. For replay it is
+// observational. It is called only after occupancy and under destination locks.
+func (s *Server) installOrdinaryCreationLocked(request creationRequest, receiptID, expectedEpoch string, prepare func(*creationReceipt) (string, error)) (creationReceipt, error) {
+	if request.Backend == "codex" {
+		request.Backend = ""
+	}
+	if request.Backend != "" || s.closing {
+		return creationReceipt{}, creationAdmissionHeld
 	}
 	if err := s.requireCodexSessionBackend(request.Slug); err != nil {
 		return creationReceipt{}, err
 	}
-	// Acceptance callers retain SH; a compatible SH status child needs no
-	// upgrade and acquires no lower locks already held by this caller.
-	if s.closing {
-		return creationReceipt{}, errors.New("portal is stopping; retry shortly")
-	}
-	if receiptID == "" {
-		if err := s.retireAbsentCreation(request.Slug); err != nil {
-			return creationReceipt{}, err
+	ctx := s.operationContext
+	expected := s.expectedCreationPreparation(request.Slug, receiptID)
+	// Authorized retirement may clear only an exact locally owned, deleted
+	// receipt. Otherwise an exact replay is observational even mid-CLI.
+	if receiptID == "" && s.requireCreationWriter() == nil {
+		if err := s.admitOrdinaryCreation(ctx, request.Slug); err == nil {
+			slot, err := s.readCreationSlot(request.Slug)
+			if err != nil {
+				return creationReceipt{}, err
+			}
+			if prior := slot.ordinary; prior != nil && prior.Schema <= 3 {
+				if err := s.retireAbsentCreationLocked(*prior); err != nil {
+					return creationReceipt{}, err
+				}
+			}
 		}
 	}
-	if previous, ok := s.creations[request.Slug]; ok {
-		if previous.Schema < 1 || previous.Schema > 3 {
-			return creationReceipt{}, errors.New("complete Pi creation validation is unavailable")
-		}
-		same := sameCreationRequest(previous.Request, request) &&
-			previous.Schema != 2 &&
-			(previous.Schema != 3 || (request.directTeam != nil && previous.DirectTeam != nil && reflect.DeepEqual(*previous.DirectTeam, *request.directTeam) &&
-				previous.Model == request.directTeam.LeadModel && previous.Effort == request.directTeam.LeadEffort))
-		if same && (receiptID == "" || (previous.ReceiptID == receiptID && previous.DeletionHistorySHA256 == expectedEpoch && previous.Workspace == s.config.Workspace)) {
-			return previous, nil
-		}
-		return creationReceipt{}, errors.New("this session name belongs to a different creation request")
+	var readWire func(creationReceipt) (string, error)
+	if prepare != nil {
+		readWire = func(previous creationReceipt) (string, error) { return prepare(&previous) }
 	}
-	if !destinationLocked {
-		creationLock, err := session.LockCreation(s.config.AuthorityDir, request.Slug)
-		if err != nil {
-			return creationReceipt{}, err
-		}
-		defer creationLock.Close()
-		lock, err := session.LockRuntimeExclusive(s.config.AuthorityDir, request.Slug)
-		if err != nil {
-			return creationReceipt{}, err
-		}
-		defer lock.Close()
+	if observed, ok, err := s.observeOrdinaryCreation(request, expected, readWire); ok || err != nil {
+		return observed, err
 	}
-	if err := s.requireCodexSessionBackend(request.Slug); err != nil {
+	if err := s.requireCreationWriter(); err != nil {
 		return creationReceipt{}, err
 	}
-	for _, preparation := range s.preparations {
-		if preparation.State != "terminal" && preparation.Slug == request.Slug && preparation.ReceiptID != receiptID {
+	occupancy, err := s.readCreationOccupancy(ctx, request.Slug, expected, s.admitOrdinaryCreation)
+	if err != nil {
+		return creationReceipt{}, err
+	}
+	if occupancy.OrdinaryReceipt != nil {
+		return creationReceipt{}, creationIdentityHeld
+	}
+	if occupancy.State == creationOccupied {
+		if occupancy.Reserved || occupancy.ManagedReceipt != nil {
 			return creationReceipt{}, errors.New("session name belongs to an accepted request")
 		}
+		return creationReceipt{}, errPreparationOccupied
 	}
-	for _, root := range []string{"work", "archive", "worktrees"} {
-		if _, err := os.Lstat(filepath.Join(s.config.Workspace, root, request.Slug)); err == nil {
-			return creationReceipt{}, errors.New("session name already exists")
-		} else if !errors.Is(err, os.ErrNotExist) {
-			return creationReceipt{}, err
-		}
-	}
-	owner, err := session.PendingLifecycle(s.config.Workspace, request.Slug)
-	if err != nil {
-		return creationReceipt{}, err
-	}
-	if owner != "" {
-		return creationReceipt{}, errors.New("session has an unfinished lifecycle operation")
-	}
-	if err := s.retireReadyCreations(1); err != nil {
-		return creationReceipt{}, err
-	}
-	history, err := session.CompletedRemovalHistory(s.config.Workspace, request.Slug, s.config.UserStateRoot)
-	if err != nil {
-		return creationReceipt{}, err
-	}
+	history := occupancy.Epoch
 	if receiptID != "" {
-		if !messageDigestPattern.MatchString(receiptID) || history != expectedEpoch {
+		if occupancy.State != creationSameReservation || history != expectedEpoch {
 			return creationReceipt{}, errors.New("session reservation identity changed")
 		}
 	} else {
@@ -652,6 +779,15 @@ func (s *Server) installCreationLocked(request creationRequest, receiptID, expec
 			return creationReceipt{}, err
 		}
 		receiptID = hex.EncodeToString(id)
+	}
+	if err := s.withCreationMetadata(s.requireCreationCapacityLocked); err != nil {
+		return creationReceipt{}, err
+	}
+	if prepare != nil {
+		request.Goal, err = prepare(nil)
+		if err != nil {
+			return creationReceipt{}, err
+		}
 	}
 	now := time.Now().UTC().Format(time.RFC3339Nano)
 	schema := 1
@@ -672,13 +808,25 @@ func (s *Server) installCreationLocked(request creationRequest, receiptID, expec
 		receipt.DirectTeam = &preset
 		receipt.Model, receipt.Effort = preset.LeadModel, preset.LeadEffort
 	}
-	if err := s.saveCreation(receipt); err != nil {
+	if err := s.publishCreation(receipt); err != nil {
 		return creationReceipt{}, err
 	}
 	s.creations[request.Slug] = receipt
-	s.operationWG.Add(1)
-	go s.runCreation(receipt)
+	if prepare == nil {
+		s.launchCreationLocked(receipt)
+	}
 	return receipt, nil
+}
+
+// Direct form publication defers launch until its upload retention has
+// completed under the admission locks; preparation claims are already bound.
+func (s *Server) launchCreationLocked(receipt creationReceipt) {
+	s.operationWG.Add(1)
+	go func() {
+		s.operationMu.Lock()
+		s.operationMu.Unlock()
+		s.runCreation(receipt)
+	}()
 }
 
 func sameCreationRequest(left, right creationRequest) bool {
@@ -791,29 +939,60 @@ func (s *Server) canonicalCreationConflict(receipt creationReceipt) string {
 func (s *Server) currentCreation(slug string) (creationReceipt, bool) {
 	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
 	defer cancel()
-	_, unlock, admissionErr := s.acquireTransitionContext(ctx, unix.LOCK_SH)
-	if admissionErr == nil {
+	_, unlock, lockErr := s.acquireTransitionContext(ctx, unix.LOCK_SH)
+	if lockErr == nil {
 		defer unlock()
-		s.operationMu.Lock()
-		cached := s.creations[slug]
-		s.operationMu.Unlock()
-		if cached.Request.SourceFork != nil {
-			_, admissionErr = s.acceptedForkOperation(cached)
-		} else {
-			admissionErr = s.requireCurrentHostProfile()
-		}
 	}
 	s.operationMu.Lock()
 	defer s.operationMu.Unlock()
+	slugReceipt, ok := s.creations[slug]
+	if lockErr != nil {
+		if ok && !s.foreignCreations[slug] && !s.creationUnconfirmed[slug] {
+			return s.projectStoppedCreation(slugReceipt), true
+		}
+		return creationReceipt{}, false
+	}
+	readPassive := func() (creationReceipt, bool) {
+		receipt, err := s.readConfirmedCreation(slug)
+		if err != nil || receipt == nil || s.creationReceiptAdmission(*receipt) != nil {
+			return creationReceipt{}, false
+		}
+		return *receipt, true
+	}
+	if !ok || s.closing || s.foreignCreations[slug] || s.requireCreationWriter() != nil {
+		return readPassive()
+	}
+	var admissionErr error
+	if slugReceipt.Request.SourceFork != nil {
+		_, admissionErr = s.acceptedForkOperation(slugReceipt)
+	} else {
+		admissionErr = s.requireCurrentHostProfile()
+	}
+	if s.creationUnconfirmed[slug] {
+		receipt, err := s.readConfirmedCreation(slug)
+		if err != nil || receipt == nil || preparationDigest(*receipt) != preparationDigest(slugReceipt) {
+			return creationReceipt{}, false
+		}
+		delete(s.creationUnconfirmed, slug)
+	}
 	if admissionErr != nil {
-		receipt, ok := s.creations[slug]
-		return receipt, ok
+		return s.projectStoppedCreation(slugReceipt), true
+	}
+	if s.requireCreationReceiptVersion(slugReceipt) != nil {
+		if s.creationStopped[slug] != "" {
+			return s.projectStoppedCreation(slugReceipt), true
+		}
+		return readPassive()
 	}
 	if err := s.retireAbsentCreation(slug); err != nil {
 		s.config.Logger.Printf("retire absent creation %s: %v", slug, err)
 	}
 	receipt, ok := s.creations[slug]
-	if !ok || receipt.State == "running" || receipt.State == "ready" || receipt.State == "conflict" {
+	if !ok {
+		return creationReceipt{}, false
+	}
+	receipt = s.projectStoppedCreation(receipt)
+	if receipt.State == "running" || receipt.State == "ready" || receipt.State == "conflict" {
 		return receipt, ok
 	}
 	if receipt.State == "cancelled" {
@@ -835,8 +1014,11 @@ func (s *Server) currentCreation(slug string) (creationReceipt, bool) {
 	} else {
 		return receipt, true
 	}
-	// Cached reads add no owner query. Only a positively identified durable
-	// reconciliation gets fresh reservation admission and upload binding.
+	// Reconciliation uses the original exact version, including after
+	// an uncertain progress publication.
+	if s.requireCreationReceiptVersion(s.creations[slug]) != nil {
+		return creationReceipt{}, false
+	}
 	if receipt.State == "ready" {
 		if err := s.proveCreation(receipt); err != nil {
 			return s.creations[slug], true
@@ -846,15 +1028,14 @@ func (s *Server) currentCreation(slug string) (creationReceipt, bool) {
 		}
 	}
 	receipt.UpdatedAt = time.Now().UTC().Format(time.RFC3339Nano)
-	if err := s.saveCreation(receipt); err != nil {
-		// Canonical tracking remains usable even when recording the conflict
-		// fails. This in-memory state is reconciled again after a restart.
+	if err := s.replaceCreation(receipt); err != nil {
 		s.config.Logger.Printf("reconcile creation %s: %v", slug, err)
-		if receipt.State != "conflict" {
-			receipt.State = "paused"
-			receipt.Error = err.Error()
+		if errors.Is(err, errCreationPersistenceUnconfirmed) {
+			return creationReceipt{}, false
 		}
+		return s.projectStoppedCreation(s.creations[slug]), true
 	}
+	delete(s.creationStopped, slug)
 	s.creations[slug] = receipt
 	return receipt, true
 }
@@ -882,7 +1063,7 @@ func (s *Server) creationAPI(w http.ResponseWriter, r *http.Request, parts []str
 		return true
 	}
 	if len(parts) == 3 && parts[2] == "retry" && r.Method == http.MethodPost {
-		s.withCreationMutation(w, r, func() { s.retryCreation(w, r, parts[0]) })
+		s.withCreationMutation(w, r, func(*os.File) { s.retryCreation(w, r, parts[0]) })
 		return true
 	}
 	http.NotFound(w, r)
@@ -898,7 +1079,13 @@ func (s *Server) retryCreation(w http.ResponseWriter, r *http.Request, slug stri
 	if !s.decodeJSON(w, r, &body) {
 		return
 	}
-	receipt, status, err := s.retryCreationReceipt(slug, body.ReceiptID, body.Attempt)
+	unlockUploads, err := s.lockCreationUploads(r.Context())
+	if err != nil {
+		s.writeJSON(w, http.StatusConflict, map[string]string{"error": err.Error()})
+		return
+	}
+	defer unlockUploads()
+	receipt, status, err := s.retryCreationReceipt(r.Context(), slug, body.ReceiptID, body.Attempt)
 	if err != nil {
 		s.writeJSON(w, status, map[string]string{"error": err.Error()})
 		return
@@ -906,7 +1093,8 @@ func (s *Server) retryCreation(w http.ResponseWriter, r *http.Request, slug stri
 	s.writeJSON(w, status, receipt.status())
 }
 
-func (s *Server) retryCreationReceipt(slug, receiptID string, attempt int) (creationReceipt, int, error) {
+// Both callers retain upload coordination before entering the receipt retry.
+func (s *Server) retryCreationReceipt(ctx context.Context, slug, receiptID string, attempt int) (creationReceipt, int, error) {
 	receipt, ok := s.currentCreation(slug)
 	if !ok {
 		return creationReceipt{}, http.StatusNotFound, errors.New("session creation was not found")
@@ -918,12 +1106,21 @@ func (s *Server) retryCreationReceipt(slug, receiptID string, attempt int) (crea
 	}
 	s.operationMu.Lock()
 	defer s.operationMu.Unlock()
-	current := s.creations[slug]
+	if s.foreignCreations[slug] || s.requireCreationWriter() != nil {
+		return creationReceipt{}, http.StatusConflict, creationAdmissionHeld
+	}
+	current := s.projectStoppedCreation(s.creations[slug])
 	if receiptID != current.ReceiptID || attempt != current.Attempt || receipt.ReceiptID != current.ReceiptID {
 		return creationReceipt{}, http.StatusConflict, errors.New("Creation status changed. Reload before retrying.")
 	}
 	if current.State == "conflict" || current.State == "cancelled" {
 		return current, http.StatusConflict, nil
+	}
+	if err := s.confirmDirectCreationRetryUploads(ctx, current); err != nil {
+		return creationReceipt{}, http.StatusConflict, err
+	}
+	if err := s.requireCreationReceiptVersion(s.creations[slug]); err != nil {
+		return creationReceipt{}, http.StatusConflict, err
 	}
 	if current.State == "running" || current.State == "ready" {
 		return current, http.StatusAccepted, nil
@@ -936,12 +1133,14 @@ func (s *Server) retryCreationReceipt(slug, receiptID string, attempt int) (crea
 	current.Error = ""
 	current.Phase = "Checking recorded request…"
 	current.UpdatedAt = time.Now().UTC().Format(time.RFC3339Nano)
-	if err := s.saveCreation(current); err != nil {
+	if err := s.replaceCreation(current); err != nil {
 		return creationReceipt{}, http.StatusInternalServerError, err
 	}
+	delete(s.creationStopped, slug)
 	s.creations[slug] = current
-	s.operationWG.Add(1)
-	go s.runCreation(current)
+	retry := current
+	retry.explicitRetry = true
+	s.launchCreationLocked(retry)
 	return current, http.StatusAccepted, nil
 }
 
@@ -970,6 +1169,22 @@ type creationEvidence struct {
 	RemovalEpoch           string                  `json:"removalEpoch,omitempty"`
 }
 
+func (s *Server) readCreationProof(receipt creationReceipt) (creationEvidence, error) {
+	var proof creationEvidence
+	if err := readCreationJSON(s.creationEvidencePath(receipt), &proof); err != nil {
+		return proof, err
+	}
+	if proof.Schema != receipt.Schema || (proof.Schema != 1 && proof.Schema != 2 && proof.Schema != 3) || proof.Workspace != s.config.Workspace || proof.Slug != receipt.Request.Slug ||
+		proof.ReceiptID != receipt.ReceiptID || proof.ThreadID == "" || proof.SourceThreadID != receipt.Request.SourceThreadID || !reflect.DeepEqual(proof.SourceFork, receipt.Request.SourceFork) ||
+		proof.Daybreak != receipt.Request.Daybreak || proof.Model != receipt.Model || proof.Effort != receipt.Effort || !receipt.Validated {
+		return proof, errors.New("creation completion evidence does not match the recorded request")
+	}
+	if receipt.Request.Kind != "fork" && proof.GoalSHA256 != creationGoalDigest(receipt.Goal) {
+		return proof, errors.New("creation completion goal changed")
+	}
+	return proof, nil
+}
+
 func (s *Server) proveCreation(receipt creationReceipt) error {
 	if receipt.Schema == 4 || receipt.Schema == 5 {
 		return s.provePiCreation(receipt)
@@ -980,17 +1195,9 @@ func (s *Server) proveCreation(receipt creationReceipt) error {
 	if err := s.requireCodexSessionBackend(receipt.Request.Slug); err != nil {
 		return err
 	}
-	var proof creationEvidence
-	if err := readCreationJSON(s.creationEvidencePath(receipt), &proof); err != nil {
+	proof, err := s.readCreationProof(receipt)
+	if err != nil {
 		return err
-	}
-	if proof.Schema != receipt.Schema || (proof.Schema != 1 && proof.Schema != 2 && proof.Schema != 3) || proof.Workspace != s.config.Workspace || proof.Slug != receipt.Request.Slug ||
-		proof.ReceiptID != receipt.ReceiptID || proof.ThreadID == "" || proof.SourceThreadID != receipt.Request.SourceThreadID || !reflect.DeepEqual(proof.SourceFork, receipt.Request.SourceFork) ||
-		proof.Daybreak != receipt.Request.Daybreak || proof.Model != receipt.Model || proof.Effort != receipt.Effort || !receipt.Validated {
-		return errors.New("creation completion evidence does not match the recorded request")
-	}
-	if receipt.Request.Kind != "fork" && proof.GoalSHA256 != creationGoalDigest(receipt.Goal) {
-		return errors.New("creation completion goal changed")
 	}
 	summary, err := session.Find(s.config.Workspace, receipt.Request.Slug)
 	if err != nil {
@@ -1100,9 +1307,10 @@ func (s *Server) updateCreation(receipt creationReceipt) error {
 		return errors.New("creation attempt changed")
 	}
 	receipt.UpdatedAt = time.Now().UTC().Format(time.RFC3339Nano)
-	if err := s.saveCreation(receipt); err != nil {
+	if err := s.replaceCreation(receipt); err != nil {
 		return err
 	}
+	delete(s.creationStopped, receipt.Request.Slug)
 	s.creations[receipt.Request.Slug] = receipt
 	return s.compactPreparationsLocked(s.operationContext, receipt)
 }
@@ -1150,7 +1358,7 @@ func (s *Server) creationProgressObserver(receipt creationReceipt) creationprogr
 		// Merge into the current receipt; never replay captured settings or authority.
 		current.Phase = phase
 		current.UpdatedAt = time.Now().UTC().Format(time.RFC3339Nano)
-		if err := s.saveCreation(current); err != nil {
+		if err := s.replaceCreation(current); err != nil {
 			if !warned {
 				s.config.Logger.Printf("save creation progress for %s: %v", receipt.Request.Slug, err)
 				warned = true
@@ -1164,6 +1372,7 @@ func (s *Server) creationProgressObserver(receipt creationReceipt) creationprogr
 func (s *Server) runCreation(receipt creationReceipt) {
 	defer s.operationWG.Done()
 	err := s.initializeCreation(&receipt)
+	receipt.explicitRetry = false
 	if err == nil {
 		receipt.State = "ready"
 		receipt.Phase = "Session is ready."
@@ -1188,10 +1397,7 @@ func (s *Server) runCreation(receipt creationReceipt) {
 		s.operationMu.Lock()
 		current := s.creations[receipt.Request.Slug]
 		if current.ReceiptID == receipt.ReceiptID && current.Attempt == receipt.Attempt {
-			receipt.State = "paused"
-			receipt.Phase = "Unable to save initialization status. Retry to check the result."
-			receipt.Error = err.Error()
-			s.creations[receipt.Request.Slug] = receipt
+			s.creationStopped[receipt.Request.Slug] = err.Error()
 		}
 		s.operationMu.Unlock()
 	}
@@ -1231,6 +1437,10 @@ func (s *Server) initializeCreation(receipt *creationReceipt) error {
 		return s.bindCreationUploads(ctx, *receipt)
 	}
 	request := receipt.Request
+	requiredProvider, err := s.inheritedDaybreakStartingProvider(ctx, *receipt)
+	if err != nil {
+		return err
+	}
 	var unlockSnapshot func()
 	defer func() {
 		if unlockSnapshot != nil {
@@ -1356,7 +1566,10 @@ func (s *Server) initializeCreation(receipt *creationReceipt) error {
 		if request.Kind != "fork" && (receipt.Goal == "" || len(receipt.Goal) > session.MaxMessageBytes) {
 			return errors.New("initial request is too large or empty")
 		}
-		if err := s.validateCreationModels(ctx, *receipt, codex.ThreadSettings{Model: receipt.Model, ReasoningEffort: receipt.Effort}, true); err != nil {
+		if err := s.validateCreationModels(ctx, *receipt, requiredProvider, codex.ThreadSettings{Model: receipt.Model, ReasoningEffort: receipt.Effort}, true); err != nil {
+			return err
+		}
+		if err := s.confirmCreationWorkUploads(ctx, *receipt); err != nil {
 			return err
 		}
 		receipt.Validated = true
@@ -1374,9 +1587,12 @@ func (s *Server) initializeCreation(receipt *creationReceipt) error {
 		allowCapturedDefault := request.Kind == "new" &&
 			request.Model == "" && request.Effort == "" &&
 			receipt.Model == "" && receipt.Effort == ""
-		if err := s.validateCreationModels(ctx, *receipt, codex.ThreadSettings{Model: receipt.Model, ReasoningEffort: receipt.Effort}, allowCapturedDefault); err != nil {
+		if err := s.validateCreationModels(ctx, *receipt, requiredProvider, codex.ThreadSettings{Model: receipt.Model, ReasoningEffort: receipt.Effort}, allowCapturedDefault); err != nil {
 			return err
 		}
+	}
+	if err := s.confirmCreationWorkUploads(ctx, *receipt); err != nil {
+		return err
 	}
 	args := []string{}
 	if request.Kind == "fork" {
@@ -1424,6 +1640,9 @@ func (s *Server) initializeCreation(receipt *creationReceipt) error {
 	}
 	if request.Provider != "" {
 		args = append(args, "--provider", request.Provider)
+	}
+	if requiredProvider != "" {
+		args = append(args, "--require-inherited-provider", requiredProvider)
 	}
 	args = append(args, "--creation-receipt-id", receipt.ReceiptID, "--creation-evidence", s.creationEvidencePath(*receipt))
 	if request.Source != "" {
@@ -1484,6 +1703,9 @@ func (s *Server) earlyCreationRequest(w http.ResponseWriter, r *http.Request, pa
 		return false
 	}
 	if parts[1] == "implement-plan" {
+		if s.snajpagentImplementPlan(w, r, parts[0]) {
+			return true
+		}
 		r.Body = http.MaxBytesReader(w, r.Body, session.MaxFormRequestBodyBytes)
 		var payload json.RawMessage
 		if !s.decodeJSON(w, r, &payload) {
@@ -1501,7 +1723,10 @@ func (s *Server) earlyCreationRequest(w http.ResponseWriter, r *http.Request, pa
 			return false
 		}
 	}
-	s.withCreationMutation(w, r, func() {
+	if parts[1] == "fork" && s.snajpagentForkRequest(w, r, parts[0]) {
+		return true
+	}
+	s.withCreationMutation(w, r, func(*os.File) {
 		if parts[1] == "fork" {
 			source, err := session.Find(s.config.Workspace, parts[0])
 			if err != nil {
@@ -1639,9 +1864,13 @@ func (s *Server) readCreationBinding(receipt creationReceipt) (bool, error) {
 	return true, nil
 }
 
-func (s *Server) validateCreationModels(ctx context.Context, receipt creationReceipt, settings codex.ThreadSettings, allowDefault bool) error {
+func (s *Server) validateCreationModels(ctx context.Context, receipt creationReceipt, requiredProvider string, settings codex.ThreadSettings, allowDefault bool) error {
 	if receipt.Request.Daybreak {
-		return s.validateDaybreakCreation(ctx, receipt.Request.Provider, settings, receipt.DirectTeam)
+		provider := receipt.Request.Provider
+		if requiredProvider != "" {
+			provider = requiredProvider
+		}
+		return s.validateDaybreakCreation(ctx, provider, settings, receipt.DirectTeam)
 	}
 	if receipt.Request.SourceFork != nil {
 		return s.validateAcceptedForkModelSettings(ctx, receipt, settings, allowDefault)
@@ -1650,20 +1879,37 @@ func (s *Server) validateCreationModels(ctx context.Context, receipt creationRec
 }
 
 func (s *Server) validateDaybreakCreation(ctx context.Context, provider string, lead codex.ThreadSettings, preset *teamruntime.Preset) error {
-	models, err := s.daybreakCreationModels(ctx, provider)
+	models, err := s.creationProviderModels(ctx, provider)
 	if err != nil {
 		return err
 	}
 	return validateDaybreakCreationModels(models, lead, preset)
 }
 
-func (s *Server) daybreakCreationModels(ctx context.Context, provider string) ([]codex.Model, error) {
+func (s *Server) creationProviderModels(ctx context.Context, provider string) ([]codex.Model, error) {
 	if s.config.Codex == nil {
 		return nil, errors.New("Codex model catalog is unavailable")
 	}
 	ctx, cancel := context.WithTimeout(ctx, 15*time.Second)
 	defer cancel()
 	return s.modelsForSession(ctx, "", provider)
+}
+
+func validateDirectCreationModels(models []codex.Model, lead codex.ThreadSettings, preset *teamruntime.Preset) error {
+	if preset == nil {
+		return validateModelMembership(models, lead, true)
+	}
+	lead.Model, lead.ReasoningEffort = preset.LeadModel, preset.LeadEffort
+	if _, err := workspacecodex.ResolveNewThreadSettings(models, lead); err != nil {
+		return fmt.Errorf("lead: %w", err)
+	}
+	for _, member := range preset.Members {
+		settings := codex.ThreadSettings{Model: member.Model, ReasoningEffort: member.Effort}
+		if _, err := workspacecodex.ResolveNewThreadSettings(models, settings); err != nil {
+			return fmt.Errorf("%s: %w", member.Address, err)
+		}
+	}
+	return nil
 }
 
 func validateDaybreakCreationModels(models []codex.Model, lead codex.ThreadSettings, preset *teamruntime.Preset) error {

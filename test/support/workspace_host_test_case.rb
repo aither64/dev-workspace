@@ -9,6 +9,23 @@ load File.expand_path('../../libexec/workspace-host', __dir__)
 
 class WorkspaceHostTest < Minitest::Test
 
+  def use_real_snajpagent_selected_activation(host)
+    invoke = DevWorkspaceHost::Host.instance_method(:activate_installed)
+    host.define_singleton_method(:activate_installed) { |command| invoke.bind_call(self, command) }
+    host.define_singleton_method(:system_env!) do |environment, command, *args, pass_fds:|
+      previous_env, transition, lock_mode = @env, @inventory_transition, @inventory_lock_mode
+      raise 'unexpected command' unless File.realpath(command) == File.join(File.realpath(@profile), 'bin/workspace-host') && args == ['_activate']
+      raise 'missing inherited transition lock' unless pass_fds.map { |fd| fd.fileno.to_s } == [environment.fetch('DEV_WORKSPACE_TRANSITION_LOCK_FD')]
+
+      @env = environment
+      @inventory_transition = @inventory_lock_mode = nil
+      activate([])
+    ensure
+      @env = previous_env
+      @inventory_transition, @inventory_lock_mode = transition, lock_mode
+    end
+  end
+
   private
 
   def registry_at(directory)
@@ -30,18 +47,32 @@ class WorkspaceHostTest < Minitest::Test
     command
   end
 
-  def install_source_profile(environment)
+  def install_source_profile(environment, package: nil)
     profile = environment.fetch(
       'DEV_WORKSPACES_PROFILE',
       File.join(environment.fetch('DEV_WORKSPACES_STATE'), 'profile')
     )
     FileUtils.mkdir_p(File.dirname(profile))
-    File.symlink(File.expand_path('../..', __dir__), profile)
-    catalog = source_extension_catalog(File.dirname(profile))
+    File.symlink(package || File.expand_path('../..', __dir__), profile)
+    catalog = package ? File.join(package, 'share/dev-workspace/extensions.json') : source_extension_catalog(File.dirname(profile))
     environment.merge(
       'DEV_WORKSPACES_PROFILE' => profile,
       'DEV_WORKSPACES_EXTENSION_CATALOG' => catalog
     )
+  end
+
+  def with_inherited_activation_transition(host)
+    environment = host.instance_variable_get(:@env)
+    key = 'DEV_WORKSPACE_TRANSITION_LOCK_FD'
+    previous = environment[key]
+    # Keep the transition lock on a separate host, as in selected activation.
+    initiator = DevWorkspaceHost::Host.new(env: environment)
+    initiator.send(:with_transition_lock) do |file|
+      environment[key] = file.fileno.to_s
+      yield
+    ensure
+      previous ? environment[key] = previous : environment.delete(key)
+    end
   end
 
   def source_extension_catalog(directory)
@@ -99,6 +130,10 @@ class WorkspaceHostTest < Minitest::Test
     else
       File.write(portal, <<~SH)
         #!/bin/sh
+        if [ "$1 $2" = "snajpagent-runtime retained-inventory" ]; then
+          printf '%s\n' '{"version":1,"disposition":"absent","phases":[]}'
+          exit 0
+        fi
         [ "$1" = pi-team-preflight ] || exit 1
         printf '%s\n' '{"schema":1,"required":false,"sessions":[]}'
       SH
@@ -108,6 +143,7 @@ class WorkspaceHostTest < Minitest::Test
       contract = File.join(package, 'share/workspace-portal/runtime-contract.json')
       FileUtils.mkdir_p(File.dirname(contract))
       contract_data = {
+        'activationTransitionFD' => 1,
         'developmentClusterStateSchema' => DevWorkspaceHost::RUNTIME_CONTRACT.fetch(
           'developmentClusterStateSchema'
         ),
@@ -179,6 +215,18 @@ class WorkspaceHostTest < Minitest::Test
     }
   end
 
+  # These unregister fixtures mock services and use only ordinary or empty
+  # retained state. Give the executing package its normal private read command.
+  def install_empty_snajpagent_inventory_package(host, directory)
+    package = make_package(directory, 'ordinary-unregister-reader')
+    profile = host.instance_variable_get(:@profile)
+    if File.symlink?(profile)
+      File.unlink(profile)
+      File.symlink(package, profile)
+    end
+    host.define_singleton_method(:package_root) { package }
+  end
+
   def with_transition_host(busy: [])
     Dir.mktmpdir('workspace-host-transition-test') do |directory|
       root = make_workspace(directory, 'workspace')
@@ -198,6 +246,10 @@ class WorkspaceHostTest < Minitest::Test
       host = TransitionHost.new(
         candidate:, busy:, env: environment, out: StringIO.new, err: StringIO.new
       )
+      source_package = make_package(directory, 'source-reader-package')
+      host.define_singleton_method(:package_root) do
+        executing_package || (File.symlink?(@profile) ? File.realpath(@profile) : source_package)
+      end
       yield host, {
         root: directory,
         source:,

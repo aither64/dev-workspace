@@ -575,9 +575,14 @@ func (s *Server) beginArchivePreparation(op lifecycleOperation) error {
 	if op.Kind != "archive" || op.Options.Mode != "archived" || op.Options.JournalExpected {
 		return nil
 	}
-	summary, err := session.Find(s.config.Workspace, op.Slug)
+	summary, err := s.findLifecycleTracking(op.Slug, op.Kind)
 	if err != nil {
 		return err
+	}
+	if summary.Schema == 8 {
+		// The managed archive executor performs its own passive preflight
+		// against the native owner under lifecycle exclusion.
+		return nil
 	}
 	p := archivePreparation{Schema: 1, Workspace: s.config.Workspace, Slug: op.Slug,
 		ReceiptID: op.ReceiptID, Attempt: op.Attempt, JournalID: op.Options.JournalID,
@@ -895,6 +900,7 @@ func (s *Server) runArchivePreparation(ctx context.Context, op lifecycleOperatio
 		}
 	}
 	readerRetries := 0
+	conversationRetried := false
 	fail := func(err error) error {
 		if ctx.Err() == nil {
 			_, _ = s.updateArchivePreparation(p, func(value *archivePreparation) {
@@ -1056,12 +1062,18 @@ func (s *Server) runArchivePreparation(ctx context.Context, op lifecycleOperatio
 			return fail(err)
 		}
 		readerWaiting := p.Thread == "" && result.Count == 1 && result.Blockers[0].Code == "saved_reader_unavailable"
-		if monitorWaiting || readerWaiting {
+		// Native readiness must be proved by the reader. A repair turn cannot
+		// establish identity and would add a separate delivery to reconcile.
+		conversationBlocked := !monitorWaiting && p.Thread != "" && result.Count == 1 && result.Blockers[0].Code == "conversation"
+		if monitorWaiting || readerWaiting || conversationBlocked {
 			message, delay := archiveMonitorWaitMessage, 100*time.Millisecond
-			if readerWaiting {
+			switch {
+			case readerWaiting:
 				message = archiveReaderWaitMessage
 				delay = time.Second << min(readerRetries, 3)
 				readerRetries++
+			case conversationBlocked:
+				message, delay = archiveConversationWaitMessage, time.Second
 			}
 			p, err = s.updateArchivePreparation(p, func(value *archivePreparation) { value.Check = &result; value.Error = message })
 			if err != nil {
@@ -1070,6 +1082,12 @@ func (s *Server) runArchivePreparation(ctx context.Context, op lifecycleOperatio
 			if readerWaiting && readerRetries > 6 {
 				return fail(errors.New("The saved conversation reader is still unavailable. Check the workspace service and retry the archive."))
 			}
+			if conversationBlocked {
+				if conversationRetried {
+					return fail(errors.New("Archive couldn't verify the conversation. Check the preparation details and retry."))
+				}
+				conversationRetried = true
+			}
 			select {
 			case <-ctx.Done():
 				return ctx.Err()
@@ -1077,7 +1095,7 @@ func (s *Server) runArchivePreparation(ctx context.Context, op lifecycleOperatio
 			}
 			continue // No repair round or no-progress accounting during waits.
 		}
-		if p.Error == archiveMonitorWaitMessage || p.Error == archiveReaderWaitMessage {
+		if p.Error == archiveMonitorWaitMessage || p.Error == archiveReaderWaitMessage || p.Error == archiveConversationWaitMessage {
 			p, err = s.updateArchivePreparation(p, func(value *archivePreparation) { value.Error = "" })
 			if err != nil {
 				return err
@@ -1232,6 +1250,7 @@ func (s *Server) cancelArchivePreparation(w http.ResponseWriter, r *http.Request
 
 const archiveReaderWaitMessage = "Waiting for the saved conversation reader. Archive preparation will retry automatically."
 const archiveMonitorWaitMessage = "Waiting for local CI observation to stop. Archive preparation will continue automatically."
+const archiveConversationWaitMessage = "Checking the conversation again…"
 
 // Called immediately after the ordinary readiness check in the same admission.
 // No record lock is held while the original request owner cancels and joins.

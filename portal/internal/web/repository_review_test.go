@@ -19,31 +19,7 @@ import (
 func reviewWebFixture(t *testing.T) (*Server, string, string, string) {
 	t.Helper()
 	s := newTestServer(t)
-	bare := filepath.Join(s.config.Workspace, "repos", "project.git")
-	if err := os.MkdirAll(filepath.Dir(bare), 0755); err != nil {
-		t.Fatal(err)
-	}
-	runWebGit(t, "init", "--bare", "--initial-branch=master", bare)
-	seed := t.TempDir()
-	runWebGit(t, "init", "--initial-branch=master", seed)
-	runWebGit(t, "-C", seed, "config", "user.name", "Test")
-	runWebGit(t, "-C", seed, "config", "user.email", "test@example.invalid")
-	if err := os.WriteFile(filepath.Join(seed, "file"), []byte("before\n"), 0644); err != nil {
-		t.Fatal(err)
-	}
-	runWebGit(t, "-C", seed, "add", "file")
-	runWebGit(t, "-C", seed, "commit", "-m", "base")
-	base := strings.TrimSpace(webGitOutput(t, "-C", seed, "rev-parse", "HEAD"))
-	runWebGit(t, "--git-dir="+bare, "fetch", seed, "HEAD:refs/heads/feature")
-	runWebGit(t, "--git-dir="+bare, "update-ref", "refs/remotes/origin/master", base)
-	worktree := filepath.Join(s.config.Workspace, "worktrees", "example", "project")
-	runWebGit(t, "--git-dir="+bare, "worktree", "add", worktree, "feature")
-	runWebGit(t, "-C", worktree, "config", "user.name", "Test")
-	runWebGit(t, "-C", worktree, "config", "user.email", "test@example.invalid")
-	if err := os.WriteFile(filepath.Join(worktree, "file"), []byte("after\n"), 0644); err != nil {
-		t.Fatal(err)
-	}
-	runWebGit(t, "-C", worktree, "commit", "-am", "feature\n\nBody")
+	bare, worktree, base := reviewWorktreeFixture(t, s.config.Workspace, "example")
 	for _, slug := range []string{"example", "other"} {
 		tracking := filepath.Join(s.config.Workspace, "work", slug)
 		if err := os.MkdirAll(tracking, 0755); err != nil {
@@ -57,6 +33,36 @@ func reviewWebFixture(t *testing.T) (*Server, string, string, string) {
 	}
 	s.repository.GH = "/unavailable-gh"
 	return s, bare, worktree, base
+}
+
+func reviewWorktreeFixture(t *testing.T, workspace, slug string) (bare, worktree, base string) {
+	t.Helper()
+	bare = filepath.Join(workspace, "repos", "project.git")
+	if err := os.MkdirAll(filepath.Dir(bare), 0755); err != nil {
+		t.Fatal(err)
+	}
+	runWebGit(t, "init", "--bare", "--initial-branch=master", bare)
+	seed := t.TempDir()
+	runWebGit(t, "init", "--initial-branch=master", seed)
+	runWebGit(t, "-C", seed, "config", "user.name", "Test")
+	runWebGit(t, "-C", seed, "config", "user.email", "test@example.invalid")
+	if err := os.WriteFile(filepath.Join(seed, "file"), []byte("before\n"), 0644); err != nil {
+		t.Fatal(err)
+	}
+	runWebGit(t, "-C", seed, "add", "file")
+	runWebGit(t, "-C", seed, "commit", "-m", "base")
+	base = strings.TrimSpace(webGitOutput(t, "-C", seed, "rev-parse", "HEAD"))
+	runWebGit(t, "--git-dir="+bare, "fetch", seed, "HEAD:refs/heads/feature")
+	runWebGit(t, "--git-dir="+bare, "update-ref", "refs/remotes/origin/master", base)
+	worktree = filepath.Join(workspace, "worktrees", slug, "project")
+	runWebGit(t, "--git-dir="+bare, "worktree", "add", worktree, "feature")
+	runWebGit(t, "-C", worktree, "config", "user.name", "Test")
+	runWebGit(t, "-C", worktree, "config", "user.email", "test@example.invalid")
+	if err := os.WriteFile(filepath.Join(worktree, "file"), []byte("after\n"), 0644); err != nil {
+		t.Fatal(err)
+	}
+	runWebGit(t, "-C", worktree, "commit", "-am", "feature\n\nBody")
+	return bare, worktree, base
 }
 func reviewRequest(t *testing.T, s *Server, method, path, body string, want int) map[string]json.RawMessage {
 	t.Helper()

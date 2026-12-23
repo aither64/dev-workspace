@@ -455,7 +455,7 @@ func TestLifecycleTargetLegacyReviveMissingJournalNeverAdoptsNewRoot(t *testing.
 		t.Fatalf("missing journal retry = %d %s", response.Code, response.Body.String())
 	}
 	fresh := httptest.NewRecorder()
-	server.startLifecycleOperation(fresh, "example", "revive", "/example/", []string{"revive", "example"},
+	server.startLifecycleOperation(t.Context(), fresh, "example", "revive", "/example/", []string{"revive", "example"},
 		lifecycleOperationOptions{TargetID: deletionTargetForTest(t, server, "example"), JournalID: strings.Repeat("d", 64)}, "", current.ReceiptID)
 	if fresh.Code != http.StatusConflict {
 		t.Fatalf("missing expected journal supersession = %d %s", fresh.Code, fresh.Body.String())

@@ -29,6 +29,23 @@ type goalPolicyRequest struct {
 
 var errGoalPolicyChanged = errors.New("automatic goal preference changed")
 
+func decodeGoalPolicyChange(payload []byte) (goalPolicyRequest, error) {
+	var change goalPolicyRequest
+	d := json.NewDecoder(bytes.NewReader(payload))
+	d.DisallowUnknownFields()
+	var fields struct {
+		Refresh json.RawMessage `json:"refresh"`
+	}
+	_ = json.Unmarshal(payload, &fields)
+	refresh := bytes.TrimSpace(fields.Refresh)
+	if len(refresh) != 0 && !bytes.Equal(refresh, []byte("true")) && !bytes.Equal(refresh, []byte("false")) ||
+		d.Decode(&change) != nil || d.Decode(new(any)) != io.EOF || change.Enabled == nil ||
+		change.ExpectedEnabled == nil || change.ExpectedPending == nil {
+		return goalPolicyRequest{}, userstate.ErrGoalPolicyUnavailable
+	}
+	return change, nil
+}
+
 func (s *Server) currentGoalPolicy(summary *session.Summary) (userstate.GoalPolicy, error) {
 	if summary.Archived || s.requireCodexSessionBackend(summary.Slug) != nil {
 		return userstate.GoalPolicy{}, userstate.ErrGoalPolicyUnavailable
@@ -67,21 +84,13 @@ func (s *Server) goalPolicyAPI(w http.ResponseWriter, r *http.Request, summary *
 			s.writeJSON(w, 403, map[string]string{"error": "request origin is invalid"})
 			return
 		}
-		var change goalPolicyRequest
 		payload, readErr := io.ReadAll(http.MaxBytesReader(w, r.Body, 4096))
 		if readErr != nil || rejectDuplicateCreationJSONKeys(payload) != nil {
 			s.writeJSON(w, 400, map[string]string{"error": "invalid automatic goal setting"})
 			return
 		}
-		d := json.NewDecoder(bytes.NewReader(payload))
-		d.DisallowUnknownFields()
-		var fields struct {
-			Refresh json.RawMessage `json:"refresh"`
-		}
-		_ = json.Unmarshal(payload, &fields)
-		refresh := bytes.TrimSpace(fields.Refresh)
-		invalidRefresh := len(refresh) != 0 && !bytes.Equal(refresh, []byte("true")) && !bytes.Equal(refresh, []byte("false"))
-		if d.Decode(&change) != nil || d.Decode(new(any)) != io.EOF || change.Enabled == nil || change.ExpectedEnabled == nil || change.ExpectedPending == nil || invalidRefresh {
+		change, decodeErr := decodeGoalPolicyChange(payload)
+		if decodeErr != nil {
 			s.writeJSON(w, 400, map[string]string{"error": "the automatic goal setting and its expected state are required"})
 			return
 		}

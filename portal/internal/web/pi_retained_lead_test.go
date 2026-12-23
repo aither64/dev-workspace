@@ -286,7 +286,7 @@ func TestPiRetainedLeadPermissionAndParticipant(t *testing.T) {
 			}
 			old, _ := agentteams.LoadInstalled(f.initial.initial.AppStorePath)
 			preset, err := teamruntime.FindCatalogPreset(*old.Catalog, current.intent.DirectTeam.ID)
-			if err != nil || s.requirePiNewPreset(preset) == nil {
+			if err != nil || s.requirePiNewPreset(preset, "") == nil {
 				t.Fatal("historical preset admitted for new creation", err)
 			}
 		})

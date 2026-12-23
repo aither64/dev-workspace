@@ -484,6 +484,52 @@ class DevSessionTest < Minitest::Test
     end
   end
 
+  def test_list_reads_retained_snajpagent_full_without_ordinary_authority
+    with_workspace do |workspace|
+      root, authority = File.join(workspace, '.test-state'), File.join(workspace, '.test-authority')
+      slug = '2026-12-17-retained-full'
+      binding = {'schema' => 1, 'backend' => 'snajpagent', 'backend_contract' => 1, 'workspace' => workspace, 'slug' => slug,
+                 'session_incarnation' => 'a' * 64, 'creation_receipt_id' => 'd' * 64, 'revision' => 5, 'state' => 'ready',
+                 'conversations' => [
+                   {'address' => 'lead', 'incarnation' => 'b' * 64, 'native_id' => 'e' * 32, 'state' => 'ready'},
+                   {'address' => 'implementer0', 'incarnation' => 'c' * 64, 'native_id' => 'f' * 32, 'state' => 'ready'}
+                 ]}
+      directory = WorkspaceSessionBackends.binding_directory(root, workspace)
+      FileUtils.mkdir_p(directory, mode: 0700)
+      FileUtils.mkdir_p(authority, mode: 0700)
+      FileUtils.mkdir_p(File.join(workspace, 'work', slug))
+      path = File.join(directory, "#{slug}.json")
+      bytes = JSON.generate(binding)
+      File.write(path, bytes, mode: 'w', perm: 0600)
+      tmux = NullTmux.new
+      tmux.define_singleton_method(:session) { |name| raise "unexpected tmux query for #{name}" }
+      out = StringIO.new
+      runner = runner_for(workspace, tmux:, authority_dir: authority, env: {'DEV_WORKSPACES_STATE' => root}, out:)
+
+      runner.list(as_is: true)
+      assert_match(/#{slug}.*none/, out.string)
+      assert_equal(bytes, File.binread(path))
+      assert_empty(Dir.children(authority))
+      assert_raises(DevSession::Error) do
+        runner.send(:with_ready_session_lock, slug) { flunk('passive binding granted ordinary readiness') }
+      end
+
+      ordinary_authority = {'schema' => 2, 'backend' => 'pi', 'backend_contract' => 1,
+        'workspace' => workspace, 'slug' => slug, 'session_incarnation' => binding.fetch('session_incarnation'),
+        'binding_revision' => 5, 'generation' => 'd' * 64, 'state' => 'ready'}
+      authority_path = File.join(authority, "#{slug}.json")
+      File.write(authority_path, JSON.generate(ordinary_authority), mode: 'w', perm: 0600)
+      conflict = assert_raises(DevSession::Error) { runner.list(slug, as_is: true) }
+      assert_match(/ordinary runtime authority conflicts/, conflict.message)
+      File.unlink(authority_path)
+
+      invalid = JSON.generate(binding.merge('backend_contract' => 2))
+      File.write(path, invalid, mode: 'w', perm: 0600)
+      assert_raises(DevSession::Error) { runner.list(slug, as_is: true) }
+      assert_equal(invalid, File.binread(path))
+    end
+  end
+
   def test_pi_manifest_schema4_preserves_explicit_scope_without_codex_metadata
     with_workspace do |workspace|
       runner = runner_for(workspace)
@@ -529,18 +575,26 @@ class DevSessionTest < Minitest::Test
   end
 
   def test_session_backend_guard_preserves_pi_bytes_and_prevents_legacy_writer_effects
+    assert_session_backend_guard_preserves_binding('pi', 'backend conflict')
+  end
+
+  def test_session_backend_guard_preserves_snajpagent_bytes_and_prevents_legacy_writer_effects
+    assert_session_backend_guard_preserves_binding('snajpagent', 'unsupported or invalid session backend binding')
+  end
+
+  def assert_session_backend_guard_preserves_binding(backend, message)
     with_workspace do |workspace|
       root = File.join(workspace, '.test-user-state')
       authority = File.join(workspace, '.test-authority')
       runner = runner_for(workspace, env: {'DEV_WORKSPACES_STATE' => root, DevSession::ENV_AUTHORITY_DIR => authority})
-      slug = '2026-11-12-pi'
+      slug = "2026-11-12-#{backend}"
       directory = WorkspaceSessionBackends.binding_directory(root, workspace)
       FileUtils.mkdir_p(directory, mode: 0700)
       path = File.join(directory, "#{slug}.json")
-      binding = {'schema' => 1, 'backend' => 'pi', 'backend_contract' => 1,
+      binding = {'schema' => 1, 'backend' => backend, 'backend_contract' => 1,
         'workspace' => workspace, 'slug' => slug, 'session_incarnation' => 'a' * 64,
         'creation_receipt_id' => 'receipt', 'revision' => 1, 'state' => 'ready',
-        'conversations' => [{'address' => 'lead', 'incarnation' => 'b' * 64, 'state' => 'ready', 'native_id' => 'pi-session'}]}
+        'conversations' => [{'address' => 'lead', 'incarnation' => 'b' * 64, 'state' => 'ready', 'native_id' => 'native-lead'}]}
       bytes = JSON.generate(binding)
       File.write(path, bytes, mode: 'w', perm: 0600)
       [-> { runner.send(:write_session_authority, slug, Object.new, state: 'ready') },
@@ -549,7 +603,7 @@ class DevSessionTest < Minitest::Test
        -> { runner.send(:with_slug_lock, slug) { flunk('legacy runtime reached') } },
        -> { runner.start(slug, as_is: true, new: false, attach: false, run_codex: false) }].each do |operation|
         error = assert_raises(DevSession::Error, &operation)
-        assert_includes(error.message, 'backend conflict')
+        assert_includes(error.message, message)
         assert_equal(bytes, File.binread(path))
         refute(File.exist?(authority))
         refute(File.exist?(File.join(workspace, 'work', slug)))
@@ -713,6 +767,168 @@ class DevSessionTest < Minitest::Test
       assert_equal('ready', manifest.dig('creation', 'state'))
       refute(manifest.key?('tmux'))
       assert_equal('2026-09-03T12:00:00Z', manifest['finalized_at'])
+    end
+  end
+
+  def test_schema8_tracking_is_passive_and_codex_start_refuses_before_writing
+    with_workspace do |workspace|
+      slug = '2026-09-03-example'
+      out = StringIO.new
+      runner = runner_for(workspace, out:)
+      runner.ensure_tracking_files(slug)
+      root = File.join(workspace, 'work', slug)
+      data = File.binread(File.expand_path('../fixtures/schema8-snajpagent-tracking.yml', __dir__))
+      path = File.join(root, 'portal.yml')
+      File.binwrite(path, data)
+      names = %w[portal.yml plan.md state.md]
+      before = names.to_h { |name| [name, File.binread(File.join(root, name))] }
+
+      runner.validate
+      assert_includes(out.string, 'validated 1 portal manifest')
+      manifest = runner.send(:load_portal_manifest, path, required: true, passive_snajpagent: true)
+      assert_equal({ 'kind' => 'snajpagent', 'contract' => 1, 'session_incarnation' => 'a' * 64 }, manifest['backend'])
+      assert_equal('ready', manifest.dig('creation', 'state'))
+      assert_equal('example-org/example', manifest.fetch('repositories').first['github'])
+      assert_equal('evidence/report.md', manifest.fetch('artifacts').first['path'])
+      refute(manifest.key?('codex'))
+      assert_raises(DevSession::Error) { runner.send(:load_portal_manifest, path, required: true) }
+      assert_raises(DevSession::Error) { runner.send(:write_portal_manifest, slug, manifest) }
+      error = assert_raises(DevSession::Error) do
+        runner.start(slug, as_is: true, new: false, attach: false, run_codex: true, goal_text: 'Fixture input')
+      end
+      assert_includes(error.message, 'unsupported portal manifest')
+      assert_equal(before, names.to_h { |name| [name, File.binread(File.join(root, name))] })
+      %w[creation start].each do |kind|
+        refute(File.exist?(File.join(workspace, 'worktrees', '.locks', "#{slug}.#{kind}.json")))
+      end
+    end
+  end
+
+  def test_schema8_tracking_accepts_creation_and_archived_fork_shapes
+    data = File.binread(File.expand_path('../fixtures/schema8-snajpagent-tracking.yml', __dir__))
+    creating = data.sub('state: ready', 'state: creating').sub('initial_goal_sent: true', 'initial_goal_sent: false')
+    fork = data.sub("backend:\n", "forked_from: 2026-09-02-source\nbackend:\n")
+      .sub(/  goal_sha256: [0-9a-f]{64}\n  initial_goal_sent: true\n/, '')
+      .concat("archive_operation_id: #{'c' * 64}\nfinalized_at: '2026-09-03T12:00:00Z'\n")
+    [['work', 'active', creating], ['archive', 'archived', fork]].each do |root, lifecycle, contents|
+      with_workspace do |workspace|
+        directory = File.join(workspace, root, '2026-09-03-example')
+        FileUtils.mkdir_p(directory)
+        File.write(File.join(directory, 'plan.md'), "# Fixture\n")
+        File.write(File.join(directory, 'state.md'), "---\nlifecycle: #{lifecycle}\n---\n")
+        File.binwrite(File.join(directory, 'portal.yml'), contents)
+        out = StringIO.new
+        runner_for(workspace, out:).validate
+        assert_includes(out.string, 'validated 1 portal manifest')
+      end
+    end
+
+    with_workspace do |workspace|
+      slug = '2026-09-03-example'
+      directory = File.join(workspace, 'work', slug)
+      FileUtils.mkdir_p(directory)
+      File.write(File.join(directory, 'plan.md'), "# Fixture\n")
+      File.write(File.join(directory, 'state.md'), "---\nlifecycle: archived\n---\n")
+      File.binwrite(File.join(directory, 'portal.yml'), data)
+      runner = runner_for(workspace)
+      runner.instance_variable_set(:@explicit_archive_operation_id, 'c' * 64)
+      finalized = runner.send(
+        :finalized_portal_manifest, slug, nil,
+        proven_heads: {}, finalized_at: '2026-09-03T12:00:00Z'
+      )
+      assert_equal(8, finalized['schema'])
+      assert_equal('c' * 64, finalized['archive_operation_id'])
+      assert_equal('2026-09-03T12:00:00Z', finalized['finalized_at'])
+      runner.send(
+        :finalize_portal_manifest, slug, nil,
+        proven_heads: {}, finalized_at: '2026-09-03T12:00:00Z'
+      )
+      saved = runner.send(
+        :load_portal_manifest, File.join(directory, 'portal.yml'),
+        required: true, passive_snajpagent: true
+      )
+      assert_equal(finalized, saved)
+    end
+  end
+
+  def test_snajpagent_whole_fork_tracking_checks_seed_reference_and_package
+    with_workspace do |workspace|
+      slug = '2026-09-03-fork'
+      source = '2026-09-02-source'
+      app = '/nix/store/example-workspace-portal'
+      id = 'a' * 64
+      seed = {
+        'child' => '1' * 32, 'source' => '2' * 32,
+        'watermark' => {'seq' => 3, 'end' => 256, 'sha256' => '3' * 64},
+        'operation' => '4' * 32, 'address' => 'lead',
+        'rows' => [{'role' => 'user', 'text' => '<fixture>'}]
+      }
+      wire = JSON.generate({'version' => 3}.merge(seed)).gsub('<', '\\u003c').gsub('>', '\\u003e')
+      ref = seed.reject { |key, _| key == 'rows' }.merge('bytes' => wire.bytesize, 'sha256' => Digest::SHA256.hexdigest(wire))
+      identity = {
+        'leadIncarnation' => 'b' * 64, 'sessionIncarnation' => 'c' * 64,
+        'hostInstanceId' => 'host', 'hostRequestId' => 'request', 'workerRequestId' => 'worker',
+        'configDigest' => 'd' * 64
+      }
+      request = {'backend' => 'snajpagent', 'kind' => 'fork', 'slug' => slug, 'wholeFork' => {
+        'sourceSlug' => source, 'destinationApp' => app, 'roles' => [{'ref' => ref, 'seed' => seed}]
+      }}
+      receipt = {'schema' => 10, 'request' => request, 'receiptId' => id, 'snajpagent' => identity}
+      worker = {'id' => 'worker', 'config_digest' => identity['configDigest'], 'fork_role' => ref.dup, 'managed_new_v1' => ref['sha256']}
+      descriptor = {'instance_id' => 'host', 'request_id' => 'request', 'workspace' => workspace, 'slug' => slug,
+                    'session_incarnation' => identity['sessionIncarnation'], 'app_store_path' => app}
+      record = {'schema' => 1, 'phase' => 'fork-proved',
+                'spec' => {'receipt_id' => id, 'lead_incarnation' => identity['leadIncarnation'],
+                           'initial_operation_id' => ref['operation'], 'worker' => worker, 'descriptor' => descriptor},
+                'owner' => {'SessionID' => ref['child'], 'InstanceID' => '5' * 32, 'PID' => 123, 'StartTicks' => 456, 'BootID' => 'boot'}}
+      binding = {'revision' => 3, 'state' => 'ready', 'conversations' => [
+        {'address' => 'lead', 'incarnation' => identity['leadIncarnation'], 'native_id' => ref['child'], 'state' => 'ready'}
+      ]}
+      runner = runner_for(workspace)
+      root = File.join(runner.instance_variable_get(:@workspace_state_root), 'snajpagent', 'fixture', 'creation')
+      FileUtils.mkdir_p(root, mode: 0o700)
+      save = -> { File.write(File.join(root, "#{slug}.json"), JSON.generate(record), perm: 0o600) }
+      verify = -> { runner.send(:require_snajpagent_tracking_fork!, slug, receipt, binding, 'fixture') }
+      assert_equal('fork', runner.send(:snajpagent_creation_kind, receipt, slug))
+      save.call
+      verify.call
+      descriptor['app_store_path'] = '/nix/store/other-workspace-portal'
+      save.call
+      assert_raises(DevSession::Error, &verify)
+      descriptor['app_store_path'] = app
+      worker['fork_role']['address'] = 'implementer0'
+      save.call
+      assert_raises(DevSession::Error, &verify)
+      request['initialInput'] = {'text' => 'foreign'}
+      assert_nil(runner.send(:snajpagent_creation_kind, receipt, slug))
+    end
+  end
+
+  def test_schema8_tracking_rejects_malformed_content_and_wrong_filename
+    with_workspace do |workspace|
+      slug = '2026-09-03-example'
+      runner = runner_for(workspace)
+      runner.ensure_tracking_files(slug)
+      path = File.join(workspace, 'work', slug, 'portal.yml')
+      data = File.binread(File.expand_path('../fixtures/schema8-snajpagent-tracking.yml', __dir__))
+      changes = {
+        slug => 'foreign-slug', 'kind: snajpagent' => 'kind: pi', 'contract: 1' => 'contract: "1"',
+        'session_incarnation: ' => 'native_id: ', "backend:\n" => "codex: {}\nbackend:\n",
+        'initial_goal_sent: true' => 'initial_goal_sent: yes', 'state: ready' => 'state: creating',
+        "  initial_goal_sent: true\n" => '', 'repositories:' => 'repo:',
+        'evidence/report.md' => '../report.md', "artifacts:\n" => "finalized_at: '2026-09-03T12:00:00Z'\nartifacts:\n"
+      }
+      changes.each do |old, replacement|
+        File.binwrite(path, data.sub(old, replacement))
+        assert_raises(DevSession::Error, old) { runner.validate }
+      end
+      File.binwrite(path, data.sub('evidence/report.md', 'plan.md'))
+      assert_raises(DevSession::Error) { runner.validate }
+      backup = path + '.backup'
+      File.binwrite(backup, data)
+      assert_raises(DevSession::Error) do
+        runner.send(:load_portal_manifest, backup, required: true, passive_snajpagent: true)
+      end
     end
   end
 

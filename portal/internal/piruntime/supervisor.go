@@ -10,6 +10,7 @@ import (
 	"net"
 	"os"
 	"path/filepath"
+	"slices"
 	"strconv"
 	"strings"
 	"sync"
@@ -34,6 +35,7 @@ type supervisor struct {
 	metadata                     workerMetadata
 	conversationIdentityContract func(string) (bool, error)
 	modelsPath                   string
+	directModelsPath             string
 	stateRoot                    string
 	mu                           sync.Mutex
 	members                      map[string]*conversation
@@ -145,7 +147,7 @@ func readRuntimeConfiguration(path string, launch LaunchRequest, digest string) 
 	if validateAccountBindings(config.AccountBindings) != nil {
 		return config, "", ErrUnavailable
 	}
-	if config.Schema != 1 || config.Scope != launch.Scope || config.InstanceID != launch.InstanceID || config.RequestID != launch.RequestID || config.Generation != launch.Generation || config.LaunchDigest != digest {
+	if config.Schema != 1 || config.SubscriptionAccountProof != "" && !config.DirectSubscription || config.Scope != launch.Scope || config.InstanceID != launch.InstanceID || config.RequestID != launch.RequestID || config.Generation != launch.Generation || config.LaunchDigest != digest {
 		return config, "", ErrScope
 	}
 	for _, path := range []*string{&config.UserStateRoot, &config.AuthDirectory} {
@@ -175,12 +177,26 @@ func newSupervisor(launch LaunchRequest, config runtimeConfig, handshake Handsha
 			return nil, ErrUnavailable
 		}
 	}
+	directModelsPath := ""
+	if config.DirectSubscription {
+		if !ValidSubscriptionAccountProof(config.SubscriptionAccountProof) {
+			return nil, ErrHeld
+		}
+		hasDirectAccount := slices.ContainsFunc(config.AccountBindings, func(binding AccountBinding) bool { return binding.Provider == "openai-codex" })
+		if !hasDirectAccount {
+			return nil, ErrUnavailable
+		}
+		directModelsPath, _, err = LoadInstalledDirectModelConfiguration(launch.AppStorePath)
+		if err != nil || directModelsPath == "" {
+			return nil, ErrUnavailable
+		}
+	}
 	ref := RuntimeRef{Session: agentbackend.SessionRef{Workspace: launch.Scope.Workspace, Slug: launch.Scope.Slug, Incarnation: launch.Scope.SessionIncarnation}, InstanceID: launch.InstanceID, RequestID: launch.RequestID, Digest: handshake.Digest, Generation: launch.Generation}
 	root, err := stateDirectory(config.UserStateRoot, ref.Session)
 	if err != nil {
 		return nil, err
 	}
-	s := &supervisor{ref: ref, launch: launch, config: config, handshake: handshake, metadata: metadata, modelsPath: models.Path, stateRoot: root, members: map[string]*conversation{}, start: startWorker, conversationIdentityContract: readConversationIdentityContract}
+	s := &supervisor{ref: ref, launch: launch, config: config, handshake: handshake, metadata: metadata, modelsPath: models.Path, directModelsPath: directModelsPath, stateRoot: root, members: map[string]*conversation{}, start: startWorker, conversationIdentityContract: readConversationIdentityContract}
 	if metadata.Protocol == 2 {
 		s.start = func(ctx context.Context, metadata workerMetadata, handle agentbackend.ExecutionHandle, cfg workerConfig, changed func()) (worker, error) {
 			return s.startShared(ctx, retainedWorkerIdentity(handle), cfg, changed)
@@ -303,6 +319,8 @@ func (s *supervisor) connection(ctx context.Context, connection *net.UnixConn) {
 
 func errorCode(err error) string {
 	switch {
+	case errors.Is(err, ErrSubscriptionInitRefused):
+		return subscriptionInitRefused
 	case errors.Is(err, ErrScope):
 		return "scope"
 	case errors.Is(err, ErrHeld):

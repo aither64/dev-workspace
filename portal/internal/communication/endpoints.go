@@ -43,7 +43,7 @@ func (v EndpointView) ValidatePublic() error {
 	ids := map[string]bool{}
 	for _, m := range v.Messages {
 		g, ok := grants[m.GrantID]
-		if !ok || ids[m.ID] || !messageIDPattern.MatchString(m.ID) || m.From.Validate() != nil || m.To.Validate() != nil || m.CreatedAt.IsZero() || len(m.Text) > session.MaxMessageBytes || !utf8.ValidString(m.Text) || m.Envelope != "" || m.Options != nil || m.Receipt != nil || m.PiDelivery != nil || !((m.From.equal(g.A) && m.To.equal(g.B)) || (m.From.equal(g.B) && m.To.equal(g.A))) {
+		if !ok || ids[m.ID] || !messageIDPattern.MatchString(m.ID) || m.From.Validate() != nil || m.To.Validate() != nil || m.CreatedAt.IsZero() || len(m.Text) > session.MaxMessageBytes || !utf8.ValidString(m.Text) || m.Envelope != "" || m.Options != nil || m.Receipt != nil || m.PiDelivery != nil || m.SnajpagentDelivery != nil || !((m.From.equal(g.A) && m.To.equal(g.B)) || (m.From.equal(g.B) && m.To.equal(g.A))) {
 			return piruntime.ErrScope
 		}
 		switch m.Status {
@@ -70,7 +70,7 @@ type PiTransport interface {
 }
 
 func EndpointFor(workspace, stateRoot, slug string, archived bool) (EndpointRecord, error) {
-	binding, err := (session.BackendBindingStore{Root: stateRoot, Workspace: workspace}).Load(slug)
+	binding, err := (session.BackendBindingStore{Root: stateRoot, Workspace: workspace}).LoadRetained(slug)
 	if errors.Is(err, agentbackend.ErrNotBound) {
 		identity, err := IdentityFor(workspace, slug, archived)
 		return EndpointRecord{Codex: &identity}, err
@@ -78,7 +78,11 @@ func EndpointFor(workspace, stateRoot, slug string, archived bool) (EndpointReco
 	if err != nil {
 		return EndpointRecord{}, err
 	}
-	summary, err := session.Find(workspace, slug)
+	find := session.Find
+	if binding.Backend == "snajpagent" {
+		find = session.FindSnajpagentTracking
+	}
+	summary, err := find(workspace, slug)
 	if err != nil || summary.Archived && !archived || summary.Codex.ThreadID != "" {
 		return EndpointRecord{}, piruntime.ErrScope
 	}
@@ -87,6 +91,20 @@ func EndpointFor(workspace, stateRoot, slug string, archived bool) (EndpointReco
 		if err != nil || pending != "" {
 			return EndpointRecord{}, errors.Join(piruntime.ErrHeld, err)
 		}
+	}
+	if binding.Backend == "snajpagent" {
+		if summary.Schema != 8 || summary.Backend == nil || summary.Backend.Kind != binding.Backend ||
+			summary.Backend.Contract != binding.BackendContract || summary.Backend.SessionIncarnation != binding.SessionIncarnation ||
+			summary.Creation.State != "ready" || !summary.Archived && (summary.Lifecycle != "active" || summary.ArchiveOperationID != "") ||
+			binding.State != "ready" || len(binding.Conversations) == 0 || binding.Conversations[0].Address != "lead" ||
+			binding.Conversations[0].State != "ready" || binding.Revision < 3 {
+			return EndpointRecord{}, piruntime.ErrScope
+		}
+		lead := binding.Conversations[0]
+		endpoint := EndpointRecord{Snajpagent: &SnajpagentEndpoint{Backend: "snajpagent",
+			Session:         monitoroperation.PiSessionRecord{Workspace: workspace, Slug: slug, Incarnation: binding.SessionIncarnation},
+			LeadIncarnation: lead.Incarnation, NativeID: lead.NativeID}}
+		return endpoint, endpoint.Validate()
 	}
 	lead, err := binding.Resolve("lead")
 	if err != nil {
@@ -98,6 +116,9 @@ func EndpointFor(workspace, stateRoot, slug string, archived bool) (EndpointReco
 
 func (e EndpointRecord) Slug() string { return e.slug() }
 func (e EndpointRecord) Conversation() agentbackend.ConversationRef {
+	if e.Snajpagent != nil {
+		return e.Snajpagent.conversation()
+	}
 	if e.Pi == nil {
 		return agentbackend.ConversationRef{}
 	}
@@ -135,7 +156,7 @@ func (st *state) replaceAggregate(p PiCommunicationState) error {
 	}
 	hasPi := st.Schema == 2
 	for _, g := range p.Grants {
-		hasPi = hasPi || g.A.Pi != nil || g.B.Pi != nil
+		hasPi = hasPi || g.A.Codex == nil || g.B.Codex == nil
 	}
 	if hasPi {
 		data, err := json.Marshal(p)
@@ -178,6 +199,7 @@ func (s Service) ReadEndpoint(ctx context.Context, caller EndpointRecord) (Endpo
 				m.Options = nil
 				m.Receipt = nil
 				m.PiDelivery = nil
+				m.SnajpagentDelivery = nil
 				view.Messages = append(view.Messages, m)
 			}
 		}
@@ -193,6 +215,9 @@ func validateRequest(caller EndpointRecord, req Request) error {
 	}
 	if req.Action != "allow" && req.Action != "revoke" && req.Action != "send" && req.Action != "reply" {
 		return errors.New("unknown communication operation")
+	}
+	if req.GrantID != "" && (req.Action != "revoke" && !(req.Action == "send" && caller.Snajpagent != nil) || !messageIDPattern.MatchString(req.GrantID)) {
+		return piruntime.ErrScope
 	}
 	if req.Peer == caller.slug() {
 		return errors.New("choose another session")
@@ -245,7 +270,10 @@ func (s Service) authorizeEndpoint(ctx context.Context, endpoint EndpointRecord,
 		if err := s.AuthorizeEndpoint(ctx, endpoint); err != nil {
 			return err
 		}
-	} else if endpoint.Pi != nil {
+	} else if endpoint.Pi != nil || endpoint.Snajpagent != nil {
+		return piruntime.ErrUnavailable
+	}
+	if endpoint.Snajpagent != nil && s.Snajpagent == nil {
 		return piruntime.ErrUnavailable
 	}
 	if delivery && endpoint.Pi != nil {
@@ -259,6 +287,22 @@ func (s Service) authorizeEndpoint(ctx context.Context, endpoint EndpointRecord,
 }
 
 func (s Service) RunEndpoint(ctx context.Context, caller EndpointRecord, req Request) (EndpointView, error) {
+	if req.ReportPair != "" && req.Action != "allow" {
+		return EndpointView{}, ErrReportSelectionChanged
+	}
+	return s.runEndpoint(ctx, caller, req, req.ReportPair)
+}
+
+// RunSettingsReportAllow keeps the displayed identity bound across the
+// existing pair-lock wait. The HTTP caller qualifies Settings independently.
+func (s Service) RunSettingsReportAllow(ctx context.Context, caller EndpointRecord, req Request, scope string) (EndpointView, error) {
+	if req.Action != "allow" || scope == "" || req.ReportPair != "" {
+		return EndpointView{}, ErrReportSelectionChanged
+	}
+	return s.runEndpoint(ctx, caller, req, scope)
+}
+
+func (s Service) runEndpoint(ctx context.Context, caller EndpointRecord, req Request, reportScope string) (EndpointView, error) {
 	if req.Action == "list" || req.Action == "history" {
 		return s.ReadEndpoint(ctx, caller)
 	}
@@ -272,47 +316,124 @@ func (s Service) RunEndpoint(ctx context.Context, caller EndpointRecord, req Req
 	defer unlock()
 	current, err := s.resolveEndpoint(caller.slug())
 	if err != nil || !current.equal(caller) {
+		if reportScope != "" {
+			return EndpointView{}, ErrReportSelectionChanged
+		}
 		return EndpointView{}, errors.New("calling session identity changed")
 	}
 	peer, err := s.resolveEndpoint(req.Peer)
+	if reportScope != "" && (err != nil || reportScope != ReportPairScope(s.Store.workspace, current, peer)) {
+		return EndpointView{}, ErrReportSelectionChanged
+	}
 	if err != nil {
 		return EndpointView{}, err
 	}
+	if IsSnajpagentLegacySend(caller, peer, req) {
+		return s.ReadSnajpagentLegacySend(ctx, caller, peer, req)
+	}
+	contact := caller.Snajpagent != nil && peer.Snajpagent != nil
+	reportPair := FullCodexReportPair(caller, peer)
+	reportSend := IsFullCodexReportSend(caller, peer, req)
+	reportAllow := reportPair && req.Action == "allow"
+	if reportAllow && reportScope == "" {
+		return EndpointView{}, ErrReportSelectionChanged
+	}
+	if req.Action == "send" && req.GrantID != "" && (!reportSend || req.ReplyTo != "") {
+		return EndpointView{}, piruntime.ErrScope
+	}
+	if (contact || reportPair) && req.Action == "revoke" && req.GrantID == "" {
+		return EndpointView{}, errors.New("Select a specific Communication approval to revoke.")
+	}
+	if req.Action == "allow" && !reportAllow && (caller.Snajpagent != nil || peer.Snajpagent != nil) && (!contact || s.Contact == nil || s.CheckContact == nil) {
+		return EndpointView{}, ErrSnajpagentNativeContact
+	}
 	for _, endpoint := range []EndpointRecord{caller, peer} {
+		if (reportSend || reportAllow) && endpoint.Snajpagent != nil {
+			continue // The report guard holds independently admitted Team custody.
+		}
 		if err := s.authorizeEndpoint(ctx, endpoint, req.Action != "revoke"); err != nil {
 			return EndpointView{}, err
 		}
+		if contact && req.Action == "allow" {
+			if err := s.CheckContact(ctx, endpoint); err != nil {
+				return EndpointView{}, err
+			}
+		}
 	}
-	err = s.writeEndpoints(ctx, caller.Pi != nil || peer.Pi != nil, func(st *state) error {
+	var recheckReport func(context.Context) error
+	if reportSend || reportAllow {
+		if s.HoldReportRequest == nil || s.Transport == nil {
+			return EndpointView{}, piruntime.ErrUnavailable
+		}
+		recheck, release, err := s.HoldReportRequest(ctx, caller, peer, req)
+		if err != nil {
+			return EndpointView{}, err
+		}
+		defer release()
+		recheckReport = recheck
+	}
+	mixed := caller.Codex == nil || peer.Codex == nil
+	var selected PiGrantRecord
+	err = s.writeEndpoints(ctx, mixed, func(st *state) error {
 		p := st.aggregate()
 		old, _ := json.Marshal(p)
+		if reportSend || reportAllow {
+			if err := recheckReport(ctx); err != nil {
+				return err
+			}
+		}
 		var grant *PiGrantRecord
 		for i := range p.Grants {
 			g := &p.Grants[i]
-			if g.RevokedAt == nil && ((g.A.equal(caller) && g.B.equal(peer)) || (g.B.equal(caller) && g.A.equal(peer))) {
+			if (req.GrantID != "" && g.ID == req.GrantID || req.GrantID == "" && g.RevokedAt == nil) &&
+				((g.A.equal(caller) && g.B.equal(peer)) || (g.B.equal(caller) && g.A.equal(peer))) {
 				grant = g
 				break
 			}
 		}
-		if req.Action == "allow" {
+		if reportAllow {
+			report, appendGrant, err := fullCodexReportGrant(s.Store.workspace, p.Grants, caller, peer, req.Approval)
+			if err != nil || !appendGrant {
+				return err
+			}
+			p.Grants = append(p.Grants, report)
+		} else if req.Action == "allow" {
 			if grant != nil {
+				selected = *grant
 				return nil
 			}
-			p.Grants = append(p.Grants, PiGrantRecord{ID: newID(), A: caller, B: peer, ApprovedBy: caller.slug(), Approval: req.Approval, CreatedAt: time.Now().UTC()})
+			selected = PiGrantRecord{ID: newID(), A: caller, B: peer, ApprovedBy: caller.slug(), Approval: req.Approval, CreatedAt: time.Now().UTC()}
+			p.Grants = append(p.Grants, selected)
 		} else if req.Action == "revoke" {
-			if grant != nil {
-				revokeEndpoint(&p, grant, "Revoked by user", time.Now().UTC())
+			if grant == nil && req.GrantID != "" {
+				return piruntime.ErrScope
 			}
+			if grant == nil {
+				return nil
+			}
+			if grant.RevokedAt != nil {
+				if grant.DisconnectPending() {
+					selected = *grant
+				}
+				return nil
+			}
+			revokeEndpoint(&p, grant, grantRevokedByUser, time.Now().UTC())
+			if contact {
+				// Save the authorization fence before attempting native closure.
+				grant.Reason = contactDisconnectPending
+			}
+			selected = *grant
 		} else {
 			for _, m := range p.Messages {
 				if m.ID == req.MessageID {
-					if !m.From.equal(caller) || !m.To.equal(peer) || m.Text != req.Message || m.ReplyTo != req.ReplyTo {
+					if !m.From.equal(caller) || !m.To.equal(peer) || m.Text != req.Message || m.ReplyTo != req.ReplyTo ||
+						reportSend && (grant == nil || !canonicalFullCodexReport(s.Store.workspace, *grant, m)) {
 						return errors.New("message ID was already used with different content")
 					}
 					return nil
 				}
 			}
-			if grant == nil {
+			if grant == nil || reportSend && (grant.RevokedAt != nil || !grant.FullCodexReport(s.Store.workspace)) {
 				return errors.New("user approval is required for this session pair")
 			}
 			if req.ReplyTo != "" {
@@ -330,10 +451,16 @@ func (s Service) RunEndpoint(ctx context.Context, caller EndpointRecord, req Req
 			message := PiMessageRecord{ID: req.MessageID, GrantID: grant.ID, From: caller, To: peer, Text: req.Message, ReplyTo: req.ReplyTo, CreatedAt: time.Now().UTC(), Status: "pending"}
 			if caller.Codex != nil && peer.Codex != nil {
 				message.Envelope = envelope(*caller.Codex, *peer.Codex, message.ID, message.Text)
+			} else if reportSend {
+				var err error
+				message.Envelope, err = fullCodexReportEnvelope(message)
+				if err != nil {
+					return err
+				}
 			}
 			p.Messages = append(p.Messages, message)
 		}
-		if caller.Pi != nil || peer.Pi != nil {
+		if mixed {
 			if err := validatePiCommunicationTransition(old, p); err != nil {
 				return err
 			}
@@ -344,10 +471,28 @@ func (s Service) RunEndpoint(ctx context.Context, caller EndpointRecord, req Req
 		if req.Action == "revoke" {
 			return s.Store.save(st)
 		}
+		if recheckReport != nil {
+			if err := recheckReport(ctx); err != nil {
+				return err
+			}
+		}
 		return s.Store.admit(st)
 	})
 	if err != nil {
 		return EndpointView{}, err
+	}
+	if contact && selected.ID != "" {
+		if s.Contact == nil {
+			return EndpointView{}, ErrSnajpagentNativeContact
+		}
+		if err := s.Contact(ctx, selected, req.Action == "revoke"); err != nil {
+			return EndpointView{}, err
+		}
+		if selected.DisconnectPending() {
+			if err := s.settleContactDisconnect(ctx, selected); err != nil {
+				return EndpointView{}, err
+			}
+		}
 	}
 	return s.ReadEndpoint(ctx, caller)
 }
@@ -360,7 +505,7 @@ func revokeEndpoint(st *PiCommunicationState, g *PiGrantRecord, reason string, a
 		if m.GrantID != g.ID || m.Status != "pending" && m.Status != "held" {
 			continue
 		}
-		if m.To.Pi != nil && m.PiDelivery != nil || m.From.Pi != nil && m.To.Codex != nil && m.Options != nil {
+		if m.To.Pi != nil && m.PiDelivery != nil || m.From.Codex == nil && m.To.Codex != nil && m.Options != nil || m.SnajpagentDelivery != nil {
 			continue
 		}
 		m.Status = "canceled"
@@ -370,10 +515,18 @@ func revokeEndpoint(st *PiCommunicationState, g *PiGrantRecord, reason string, a
 
 func (s Service) dispatchEndpoint(ctx context.Context, id string) error {
 	var original PiMessageRecord
+	var reportCandidate bool
 	err := s.Store.locked(ctx, false, func(st *state) error {
-		for _, m := range st.aggregate().Messages {
+		aggregate := st.aggregate()
+		for _, m := range aggregate.Messages {
 			if m.ID == id {
 				original = m
+				for _, grant := range aggregate.Grants {
+					if grant.ID == m.GrantID && grant.RevokedAt == nil {
+						reportCandidate = canonicalFullCodexReport(s.Store.workspace, grant, m)
+						break
+					}
+				}
 				return nil
 			}
 		}
@@ -387,7 +540,18 @@ func (s Service) dispatchEndpoint(ctx context.Context, id string) error {
 		return err
 	}
 	defer unlock()
-	mixed := original.From.Pi != nil || original.To.Pi != nil
+	var reportChecks []func(context.Context) error
+	if reportCandidate && s.HoldReportEndpoint != nil {
+		for _, endpoint := range []EndpointRecord{original.From, original.To} {
+			check, release, err := s.HoldReportEndpoint(ctx, endpoint)
+			if err != nil {
+				break // A possible prior issue can still reconcile.
+			}
+			defer release()
+			reportChecks = append(reportChecks, check)
+		}
+	}
+	mixed := original.From.Codex == nil || original.To.Codex == nil
 	err = s.writeEndpoints(ctx, mixed, func(st *state) error {
 		p := st.aggregate()
 		var old []byte
@@ -429,13 +593,37 @@ func (s Service) dispatchEndpoint(ctx context.Context, id string) error {
 			old, _ = json.Marshal(p)
 			return nil
 		}
+		report := grant != nil && canonicalFullCodexReport(s.Store.workspace, *grant, *m)
+		if !report && (m.From.Snajpagent != nil || m.To.Snajpagent != nil) {
+			switch {
+			case m.SnajpagentDelivery != nil:
+				return errSnajpagentCommunicationDispatch
+			case m.PiDelivery != nil:
+				return errPiLookupRequired
+			case m.To.Codex != nil && m.Options != nil:
+				if s.Transport == nil {
+					return piruntime.ErrUnavailable
+				}
+				receipt, found, err := s.Transport.Reconcile(ctx, m.legacy())
+				if err != nil || !found {
+					return err
+				}
+				old, _ = json.Marshal(p)
+				legacy := m.legacy()
+				confirmDelivery(&legacy, receipt)
+				m.Status, m.Detail, m.Receipt = legacy.Status, legacy.Detail, legacy.Receipt
+				return save()
+			default:
+				return nil
+			}
+		}
 		if m.To.Pi != nil && m.PiDelivery != nil {
 			return errPiLookupRequired
 		}
 		// Captured Pi lookup makes no mutation in this callback. All remaining
 		// paths retain the old aggregate BEFORE modifying it or any alias.
 		old, _ = json.Marshal(p)
-		if m.To.Codex != nil && (m.Status == "submitting" || m.From.Pi != nil && m.Options != nil) {
+		if m.To.Codex != nil && (m.Status == "submitting" || m.From.Codex == nil && m.Options != nil) {
 			if s.Transport == nil {
 				return errors.New("communication transport unavailable")
 			}
@@ -450,7 +638,7 @@ func (s Service) dispatchEndpoint(ctx context.Context, id string) error {
 				m.Detail = "Delivery is unconfirmed; reconciliation will retry"
 				return save()
 			}
-			if m.From.Pi != nil {
+			if m.From.Codex == nil {
 				proof, supported := s.Transport.(OriginalSubmitter)
 				canSubmit := false
 				if allowed && supported {
@@ -467,11 +655,25 @@ func (s Service) dispatchEndpoint(ctx context.Context, id string) error {
 			m.Detail = "Approval or session identity is no longer valid"
 			return save()
 		}
-		for _, endpoint := range []EndpointRecord{from, to} {
-			if err := s.authorizeEndpoint(ctx, endpoint, true); err != nil {
+		checkReport := func() error {
+			if len(reportChecks) != 2 {
+				return piruntime.ErrUnavailable
+			}
+			return errors.Join(reportChecks[0](ctx), reportChecks[1](ctx))
+		}
+		if report {
+			if err := checkReport(); err != nil {
 				m.Status = "held"
 				m.Detail = "Session admission is unavailable"
 				return save()
+			}
+		} else {
+			for _, endpoint := range []EndpointRecord{from, to} {
+				if err := s.authorizeEndpoint(ctx, endpoint, true); err != nil {
+					m.Status = "held"
+					m.Detail = "Session admission is unavailable"
+					return save()
+				}
 			}
 		}
 		if m.To.Pi != nil {
@@ -528,7 +730,11 @@ func (s Service) dispatchEndpoint(ctx context.Context, id string) error {
 		if m.Options == nil {
 			options, err := s.Transport.Prepare(ctx, *m.To.Codex)
 			if err == nil {
-				options, err = withEndpointAuthorizationContext(options, *grant, *m)
+				if report {
+					options, err = withFullCodexReportContext(options, *grant, *m)
+				} else {
+					options, err = withEndpointAuthorizationContext(options, *grant, *m)
+				}
 			}
 			if err != nil {
 				m.Status = "held"
@@ -554,6 +760,11 @@ func (s Service) dispatchEndpoint(ctx context.Context, id string) error {
 		if err := save(); err != nil {
 			return err
 		}
+		if report {
+			if err := checkReport(); err != nil {
+				return err
+			}
+		}
 		receipt, err := s.Transport.Send(ctx, m.legacy())
 		if err != nil {
 			m.Detail = "Delivery is unconfirmed; reconciliation will retry"
@@ -566,6 +777,9 @@ func (s Service) dispatchEndpoint(ctx context.Context, id string) error {
 	})
 	if errors.Is(err, errPiLookupRequired) {
 		return s.reconcileCapturedPi(ctx, id)
+	}
+	if errors.Is(err, errSnajpagentCommunicationDispatch) {
+		return s.dispatchSnajpagentCommunication(ctx, id)
 	}
 	return err
 }

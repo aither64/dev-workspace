@@ -97,15 +97,19 @@ func (s *Server) piRuntimeUpgradeAPI(w http.ResponseWriter, r *http.Request, slu
 		workflowError(w, errors.Join(piruntime.ErrHeld, err))
 		return
 	}
+	if err := s.requirePiIntentSubscriptionAccount(current.intent); err != nil {
+		workflowError(w, err)
+		return
+	}
 	start := piruntime.StartRequest{Session: ref, BindingRevision: current.Binding.Revision,
 		RequestID: input.RequestID, ReplacesRequestID: previous.RequestID, AppStorePath: s.config.PackageRoot,
-		ProfilePath: s.config.HostProfile, ProfileGeneration: piProfileToken(s.hostProfile)}
+		ProfilePath: s.config.HostProfile, ProfileGeneration: piProfileToken(s.hostProfile), DirectSubscription: current.intent.DirectSubscription(), SubscriptionAccountProof: current.intent.ProviderSelection.SubscriptionAccountProof}
 	if previous.RequestID == input.RequestID {
 		// Recovery uses the frozen request, including its original predecessor.
 		// A compatible team-recovery reader may differ from the frozen execution
 		// target. Reuse the whole saved Start; never retarget the operation.
 		saved, err := runtime.ReadStart(r.Context(), ref)
-		if err != nil || saved.Session != ref || saved.RequestID != input.RequestID || saved.ReplacesRequestID == "" || saved.BindingRevision != start.BindingRevision || saved.ProfilePath != start.ProfilePath || recovery == nil && (saved.AppStorePath != start.AppStorePath || saved.ProfileGeneration != start.ProfileGeneration) {
+		if err != nil || saved.Session != ref || saved.RequestID != input.RequestID || saved.ReplacesRequestID == "" || saved.BindingRevision != start.BindingRevision || saved.ProfilePath != start.ProfilePath || saved.DirectSubscription != start.DirectSubscription || saved.SubscriptionAccountProof != start.SubscriptionAccountProof || recovery == nil && (saved.AppStorePath != start.AppStorePath || saved.ProfileGeneration != start.ProfileGeneration) {
 			workflowError(w, errors.Join(piruntime.ErrConflict, err))
 			return
 		}

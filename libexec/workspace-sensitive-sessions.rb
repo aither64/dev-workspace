@@ -34,12 +34,15 @@ module DevSession
       end
     end
 
-    def sensitivity_record(slug)
+    def sensitivity_record(slug, strict: false)
       path = sensitivity_file(slug)
       return nil unless path_exists?(path)
 
+      raise Error, "session sensitivity is a symlink: #{slug}" if strict && File.symlink?(path)
+
       record = read_private_json_object(path, 'session sensitivity', max_size: 4096, mode: 0o600)
       unless record.keys.sort == %w[archived schema slug workspace] && record['schema'] == 1 &&
+             (!strict || record['schema'].is_a?(Integer)) &&
              record['slug'] == slug && record['workspace'] == workspace &&
              [true, false].include?(record['archived'])
         raise Error, "invalid session sensitivity: #{slug}"
@@ -130,10 +133,16 @@ module DevSession
       unless !path_exists?(source) && File.directory?(destination)
         raise Error, "local sensitive tracking transition is incomplete: #{slug}"
       end
-      manifest = load_portal_manifest(File.join(destination, PORTAL_MANIFEST), required: true, expected_slug: slug)
+      managed_revive = snajpagent_revive_selected?(slug)
+      managed = managed_revive || (direction == 'archive' && snajpagent_archive_selected?(slug))
+      manifest = load_portal_manifest(File.join(destination, PORTAL_MANIFEST), required: true, expected_slug: slug,
+                                     passive_snajpagent: managed)
       raise Error, 'sensitive tracking lost its sensitivity marker' unless manifest['sensitive'] == true
-      record = sensitivity_record(slug)
+      record = sensitivity_record(slug, strict: managed)
       archived = direction == 'archive'
+      if managed && (!record || manifest['schema'] != 8 || (managed_revive && archived && !record['archived']))
+        raise Error, "invalid managed sensitive tracking: #{slug}"
+      end
       write_sensitivity_record!(slug, record.merge('archived' => archived)) if record['archived'] != archived
     end
   end

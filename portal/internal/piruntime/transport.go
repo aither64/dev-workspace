@@ -108,6 +108,11 @@ func (m *Manager) callRaw(ctx context.Context, ref RuntimeRef, operation string,
 	}
 	switch response.Error {
 	case "":
+	case subscriptionInitRefused:
+		if operation == "create" && ctx.Err() == nil {
+			return ErrSubscriptionInitRefused
+		}
+		return ErrHeld
 	case "scope":
 		return ErrScope
 	case "held":

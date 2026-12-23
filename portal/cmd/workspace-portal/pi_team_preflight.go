@@ -152,7 +152,7 @@ func piTeamHeader(data []byte, limit int) (int, error) {
 		return 0, errors.New("invalid retained record JSON")
 	}
 	var schema int
-	if json.Unmarshal(fields["schema"], &schema) != nil || (schema != 1 && schema != 2 && schema != 3 && schema != 4 && schema != 5) {
+	if json.Unmarshal(fields["schema"], &schema) != nil || schema < 1 || schema > 6 {
 		return 0, errors.New("unsupported retained record schema")
 	}
 	if schema == 1 {
@@ -238,6 +238,15 @@ func (s *piTeamScanner) inventory(ctx context.Context, namespace, kind string, l
 				}
 				continue
 			}
+			if kind == "monitor" && owners[entry.Name()] != "" {
+				recognized, err := s.monitorSidecar(owners[entry.Name()], path, limit)
+				if err != nil {
+					return err
+				}
+				if recognized {
+					continue
+				}
+			}
 			// Roster discovery owns canonical JSON, not visible ancillary files.
 			// Hidden writer residues and unknown lock names remain unresolved.
 			if kind == "roster" && owners[entry.Name()] != "" && !strings.HasPrefix(file.Name(), ".") &&
@@ -264,6 +273,9 @@ func (s *piTeamScanner) inventory(ctx context.Context, namespace, kind string, l
 				return err
 			}
 			schema, err := piTeamHeader(data, limit)
+			if err == nil && schema == 6 && kind != "roster" {
+				err = errors.New("unsupported schema for retained store")
+			}
 			if err == nil {
 				err = consume(owners[entry.Name()], path, data, schema)
 			}
@@ -273,6 +285,42 @@ func (s *piTeamScanner) inventory(ctx context.Context, namespace, kind string, l
 		}
 	}
 	return nil
+}
+
+func (s *piTeamScanner) monitorSidecar(workspace, path string, limit int) (bool, error) {
+	id, suffix, ok := strings.Cut(filepath.Base(path), ".json.")
+	if !ok || !piTeamID.MatchString(id) {
+		return false, nil
+	}
+	ownerDigest, canceled := strings.CutPrefix(suffix, "canceled-")
+	if suffix != "source" && (!canceled || !piTeamHex.MatchString(ownerDigest)) {
+		return false, nil
+	}
+	s.count++
+	if s.count > 65536 {
+		return false, errors.New("retained Pi record inventory exceeds limit")
+	}
+	receipt, err := piTeamRead(path, 128)
+	if err != nil {
+		return false, err
+	}
+	if canceled {
+		// The receipt can precede registration and fences only the named
+		// lead. An operation with another owner can still use the same ID.
+		if string(receipt) != id+"\n" {
+			return false, errors.New("invalid monitor cancellation receipt")
+		}
+		return true, nil
+	}
+	operation, err := piTeamRead(strings.TrimSuffix(path, ".source"), limit)
+	if err != nil {
+		return false, err
+	}
+	store, err := monitoroperation.NewStore(s.root, workspace)
+	if err != nil {
+		return false, err
+	}
+	return true, store.ValidateRetainedSourceReceipt(id, operation, receipt)
 }
 
 func (s *piTeamScanner) monitorObservers(ctx context.Context, directory, workspace string, limit int) error {
@@ -343,6 +391,14 @@ func (s *piTeamScanner) roster(workspace, path string, data []byte, schema int) 
 		return err
 	}
 	slug := strings.TrimSuffix(filepath.Base(path), ".json")
+	if schema == 6 {
+		if record.Snajpagent == nil || record.Snajpagent.Workspace != workspace || record.Snajpagent.Slug != slug {
+			return errors.New("managed roster path differs")
+		}
+		// Native inventory owns these claims. The Pi result must not promote
+		// a snajpagent roster into a Pi execution or package requirement.
+		return nil
+	}
 	if schema == 1 {
 		if record.Legacy == nil || record.Legacy.Workspace != workspace || record.Legacy.Slug != slug {
 			return errors.New("legacy roster path differs")
@@ -421,7 +477,9 @@ func (s *piTeamScanner) communication(workspace, path string, data []byte, schem
 		return errors.New("communication workspace differs")
 	}
 	before := len(s.claims)
+	native := false
 	endpoint := func(kind, id string, e communication.EndpointRecord) error {
+		native = native || e.Snajpagent != nil
 		if e.Pi == nil {
 			return nil
 		}
@@ -441,7 +499,7 @@ func (s *piTeamScanner) communication(workspace, path string, data []byte, schem
 			}
 		}
 	}
-	if len(s.claims) == before {
+	if len(s.claims) == before && !native {
 		return errors.New("orphan schema-2 communication has no original Pi fence owner")
 	}
 	return nil
@@ -595,7 +653,11 @@ type piTeamWorkspaceFlags []string
 func (f *piTeamWorkspaceFlags) String() string         { return strings.Join(*f, ",") }
 func (f *piTeamWorkspaceFlags) Set(value string) error { *f = append(*f, value); return nil }
 
-func piTeamPreflightCommand(args []string) (resultErr error) {
+func piTeamPreflightCommand(args []string) error {
+	return piTeamPreflightWithServingPair(args, readPortalServingPair)
+}
+
+func piTeamPreflightWithServingPair(args []string, readPair func(serveOptions, bool) (*portalServingSelection, error)) (resultErr error) {
 	defer func() {
 		if resultErr != nil && len(resultErr.Error()) > 4000 {
 			message := resultErr.Error()[:4000]
@@ -617,10 +679,21 @@ func piTeamPreflightCommand(args []string) (resultErr error) {
 	flags := flag.NewFlagSet("pi-team-preflight", flag.ContinueOnError)
 	flags.SetOutput(io.Discard)
 	root := flags.String("state-root", "", "explicit private state root")
+	source := flags.String("source-package", "", "selected package for unissued Pi preparations")
+	target := flags.String("target-package", "", "candidate package for retained Pi subscription")
+	pairedName := flags.String("paired-workspace-name", "", "registered workspace name for the candidate viewer")
+	pairedRoot := flags.String("paired-workspace-root", "", "registered workspace root for the candidate viewer")
 	var workspaces piTeamWorkspaceFlags
 	flags.Var(&workspaces, "workspace", "registered canonical workspace (repeatable)")
 	if err := flags.Parse(args); err != nil || flags.NArg() != 0 || !piTeamCanonical(*root) || len(workspaces) > 1024 {
 		return errors.New("pi-team-preflight requires one canonical --state-root and unique --workspace roots")
+	}
+	var packages *web.PiDirectPackagePreflight
+	if *source != "" || *target != "" {
+		if !piTeamCanonical(*source) || !piTeamCanonical(*target) {
+			return errors.New("Pi package compatibility requires canonical source and target paths")
+		}
+		packages = &web.PiDirectPackagePreflight{Source: *source, Target: *target}
 	}
 	seen := map[string]bool{}
 	for _, workspace := range workspaces {
@@ -629,9 +702,31 @@ func piTeamPreflightCommand(args []string) (resultErr error) {
 		}
 		seen[workspace] = true
 	}
+	paired := false
+	flags.Visit(func(flag *flag.Flag) {
+		paired = paired || flag.Name == "paired-workspace-name" || flag.Name == "paired-workspace-root"
+	})
+	if paired {
+		if packages == nil || *source != *target || !workspaceNamePattern.MatchString(*pairedName) || !seen[*pairedRoot] {
+			return errors.New("paired Daybreak inventory requires a scoped workspace and one original runtime package")
+		}
+		selection, err := readPair(serveOptions{
+			workspaceName: *pairedName, workspace: *pairedRoot, packageRoot: *source, pairedCommand: true,
+		}, false)
+		if err != nil || selection.declaredPrimary == "" {
+			return errors.New("paired Daybreak inventory requires the declared candidate viewer")
+		}
+		// In nested pairing selection.packageRoot is the incumbent. Only the
+		// candidate executable can identify the package carrying this policy.
+		policy, err := teamruntime.LoadDaybreakStartingPolicy(filepath.Dir(filepath.Dir(selection.executable)))
+		if err != nil {
+			return err
+		}
+		packages.PairedCodexPolicy = &web.PairedCodexPreparationPolicy{Workspace: *pairedRoot, Policy: policy}
+	}
 	ctx, cancel := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)
 	defer cancel()
-	preparations, err := web.InspectRetainedPiPreparations(ctx, *root, workspaces)
+	preparations, err := packages.InspectPreparations(ctx, *root, workspaces)
 	if err != nil {
 		return err
 	}
@@ -644,7 +739,7 @@ func piTeamPreflightCommand(args []string) (resultErr error) {
 	// The no-roots host path separately retains require_empty_team_namespaces!.
 	// Native readers require real registered scopes; a preparation has none.
 	if len(workspaces) != 0 {
-		result, err = piTeamSessionPreflight(ctx, *root, workspaces)
+		result, err = piTeamSessionPreflight(ctx, *root, workspaces, packages)
 		if err != nil {
 			return err
 		}
@@ -674,10 +769,12 @@ func piTeamPreflightCommand(args []string) (resultErr error) {
 	return err
 }
 
-func piTeamSessionPreflight(ctx context.Context, root string, workspaces []string) (piTeamPreflight, error) {
+func piTeamSessionPreflight(ctx context.Context, root string, workspaces []string, packages *web.PiDirectPackagePreflight) (piTeamPreflight, error) {
 	scanner := &piTeamScanner{root: root, workspaces: workspaces, claims: []piTeamClaim{}, monitors: map[string]monitoroperation.PiOperation{}, lifecycles: map[string]bool{}}
+	directLifecycles := map[monitoroperation.PiSessionRecord]bool{}
+	terminals := map[piruntime.RuntimeRef]session.PiLifecycleCapture{}
 	for _, workspace := range workspaces {
-		captures, err := session.InspectRetainedPiLifecycles(ctx, root, workspace)
+		captures, err := session.InspectRetainedPiLifecycles(ctx, root, workspace, web.ValidateSnajpagentArchivedRecord)
 		if err != nil {
 			return piTeamPreflight{}, err
 		}
@@ -691,6 +788,12 @@ func piTeamSessionPreflight(ctx context.Context, root string, workspaces []strin
 				native := ""
 				if member.Conversation != nil {
 					native = member.Conversation.NativeID
+				}
+				if packages != nil && member.Slot.InitialSettings.Subscription != "" {
+					directLifecycles[scope] = true
+					if capture.Terminal != nil {
+						terminals[capture.Runtime] = capture
+					}
 				}
 				members = append(members, piTeamMember{Address: member.Slot.Member, Incarnation: member.Slot.Incarnation, CreationID: member.Slot.CreationID, InitialInputID: member.Slot.InitialInputID, NativeID: native})
 			}
@@ -744,13 +847,28 @@ func piTeamSessionPreflight(ctx context.Context, root string, workspaces []strin
 	}
 	for _, retained := range runtimes {
 		ref := retained.Runtime
+		scope := monitoroperation.PiSessionRecord{Workspace: ref.Session.Workspace, Slug: ref.Session.Slug, Incarnation: ref.Session.Incarnation}
+		if retained.DirectOriginPackage != "" {
+			delete(directLifecycles, scope)
+		}
+		terminal, stopped := terminals[ref]
+		var proof *session.PiLifecycleCapture
+		if stopped {
+			proof = &terminal
+		}
+		if err := packages.CheckRuntime(retained, proof); err != nil {
+			return piTeamPreflight{}, errors.New("retained Pi subscription runtime is incompatible with target package")
+		}
 		inputDelivery, err := piTeamInputDeliveryPackage(retained.AppStorePath)
 		if err != nil {
 			return piTeamPreflight{}, err
 		}
 		result.PiRuntimes = append(result.PiRuntimes, piTeamCurrentRuntime{
-			Session:    monitoroperation.PiSessionRecord{Workspace: ref.Session.Workspace, Slug: ref.Session.Slug, Incarnation: ref.Session.Incarnation},
+			Session:    scope,
 			Generation: ref.Generation, Phase: retained.Phase, InputDelivery: inputDelivery, TeamConflictRecovery: retained.TeamConflictRecovery})
+	}
+	if len(directLifecycles) != 0 {
+		return piTeamPreflight{}, errors.New("retained Pi subscription runtime is incompatible with target package")
 	}
 	sort.Slice(result.PiRuntimes, func(i, j int) bool {
 		a, b := result.PiRuntimes[i].Session, result.PiRuntimes[j].Session

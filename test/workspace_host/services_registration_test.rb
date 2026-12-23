@@ -81,7 +81,8 @@ class WorkspaceHostTest < Minitest::Test
           'aliases' => ['workspace-file-alias.example.test']
         }
       ))
-      config = File.join(directory, 'config/registry.json')
+      namespace = 'example-host'
+      config = File.join(directory, '.config', namespace, 'registry.json')
       DevWorkspaceHost::Registry.new(config).register(
         name: 'example-workspace', root:, hostname: 'workspace.example.test',
         aliases: ['registered-alias.example.test'], replace: false
@@ -90,11 +91,14 @@ class WorkspaceHostTest < Minitest::Test
       profile = File.join(directory, 'state/profile')
       FileUtils.mkdir_p(File.dirname(profile))
       File.symlink(package, profile)
+      environment = host_environment(directory, config:).merge('DEV_WORKSPACES_NAMESPACE' => namespace)
+      environment.delete('DEV_WORKSPACES_CONFIG')
       host = PortalArgumentHost.new(
-        package_root: package, env: host_environment(directory, config:),
+        package_root: package, env: environment,
         out: StringIO.new, err: StringIO.new
       )
       host.send(:run_portal, ['example-workspace'])
+      assert_equal(config, host.execution.first.fetch('DEV_WORKSPACES_CONFIG'))
       arguments = host.execution.drop(2)
       refute_includes(arguments, '--pi-auth-dir')
       refute_includes(arguments, '--pi-host-state-root')
@@ -123,7 +127,7 @@ class WorkspaceHostTest < Minitest::Test
     end
   end
 
-  def test_unregister_stops_instance_services_and_removes_the_registry_entry
+  def test_snajpagent_inventory_preserves_ordinary_unregister
     Dir.mktmpdir('workspace-host-test') do |directory|
       root = make_workspace(directory, 'workspace')
       config = File.join(directory, 'config', 'registry.json')
@@ -132,24 +136,33 @@ class WorkspaceHostTest < Minitest::Test
       authority = File.join(runtime, 'example-workspace', 'authority')
       FileUtils.mkdir_p(authority)
       File.write(File.join(authority, 'old.json'), "old authority\n")
+      pi = write_unregister_binding(state, root, backend: 'pi')
+      other_workspace = make_workspace(directory, 'other')
+      write_unregister_binding(state, other_workspace, backend: 'snajpagent')
       DevWorkspaceHost::Registry.new(config).register(
         name: 'example-workspace', root:, hostname: 'example-workspace.workspace.example.test',
         aliases: [], replace: false
       )
+      package = make_package(directory, 'ordinary-unregister-reader')
+      profile = File.join(state, 'profile')
+      File.symlink(package, profile)
       host = UnregisterHost.new(
-        env: install_source_profile({
+        env: {
           'HOME' => directory,
           'PATH' => ENV.fetch('PATH'),
           'DEV_WORKSPACES_CONFIG' => config,
           'DEV_WORKSPACES_STATE' => state,
+          'DEV_WORKSPACES_PROFILE' => profile,
           'DEV_WORKSPACES_RUNTIME_DIR' => runtime
-        }),
+        },
         out: StringIO.new,
         err: StringIO.new
       )
 
-      assert_equal(0, host.run('workspace-host', ['unregister', 'example-workspace']))
+      host.define_singleton_method(:package_root) { package }
+      assert_equal(0, host.run('workspace-host', ['unregister', 'example-workspace']), host.instance_variable_get(:@err).string)
       assert_empty(DevWorkspaceHost::Registry.new(config).entries)
+      assert(File.file?(pi))
       disable = host.commands.find do |command|
         command[0, 4] == ['systemctl', '--user', 'disable', '--now']
       end
@@ -181,6 +194,7 @@ class WorkspaceHostTest < Minitest::Test
       host = BootstrappingHost.new(
         env: environment, out: StringIO.new, err: StringIO.new
       )
+      install_empty_snajpagent_inventory_package(host, directory)
 
       assert_equal(0, host.run('workspace-host', [
         'register', 'example-workspace', original,
@@ -222,6 +236,7 @@ class WorkspaceHostTest < Minitest::Test
         out: StringIO.new,
         err: StringIO.new
       )
+      install_empty_snajpagent_inventory_package(host, directory)
 
       assert_equal(1, host.run('workspace-host', ['unregister', 'example-workspace']))
       refute_nil(DevWorkspaceHost::Registry.new(config).find('example-workspace'))
@@ -261,6 +276,7 @@ class WorkspaceHostTest < Minitest::Test
         out: StringIO.new,
         err: StringIO.new
       )
+      install_empty_snajpagent_inventory_package(host, directory)
 
       assert_equal(1, host.run('workspace-host', ['unregister', 'example-workspace']))
       assert_equal(entry, DevWorkspaceHost::Registry.new(config).find('example-workspace'))
@@ -298,6 +314,7 @@ class WorkspaceHostTest < Minitest::Test
         out: StringIO.new,
         err: StringIO.new
       )
+      install_empty_snajpagent_inventory_package(host, directory)
 
       assert_equal(1, host.run('workspace-host', ['unregister', 'example-workspace']))
       assert_nil(DevWorkspaceHost::Registry.new(config).find('example-workspace'))
@@ -352,6 +369,7 @@ class WorkspaceHostTest < Minitest::Test
         out: StringIO.new,
         err: StringIO.new
       )
+      install_empty_snajpagent_inventory_package(host, directory)
 
       assert_equal(1, host.run('workspace-host', ['unregister', 'example-workspace']))
       registered = DevWorkspaceHost::Registry.new(config).find('example-workspace')
@@ -393,6 +411,7 @@ class WorkspaceHostTest < Minitest::Test
         out: StringIO.new,
         err: StringIO.new
       )
+      install_empty_snajpagent_inventory_package(host, directory)
 
       assert_equal(1, host.run('workspace-host', ['unregister', 'example-workspace']))
       assert_equal(entry, DevWorkspaceHost::Registry.new(config).find('example-workspace'))
@@ -426,6 +445,7 @@ class WorkspaceHostTest < Minitest::Test
         out: FailedOutput.new,
         err: StringIO.new
       )
+      install_empty_snajpagent_inventory_package(host, directory)
 
       assert_equal(1, host.run('workspace-host', ['unregister', 'example-workspace']))
       assert_nil(DevWorkspaceHost::Registry.new(config).find('example-workspace'))
@@ -455,6 +475,7 @@ class WorkspaceHostTest < Minitest::Test
         out: StringIO.new,
         err: error_output
       )
+      install_empty_snajpagent_inventory_package(host, directory)
 
       assert_equal(1, host.run('workspace-host', ['unregister', 'example-workspace']))
       refute_nil(DevWorkspaceHost::Registry.new(config).find('example-workspace'))
@@ -462,6 +483,69 @@ class WorkspaceHostTest < Minitest::Test
       assert_includes(error_output.string, 'example-workspace/alpha/2026-09-07-active-cluster')
       assert_empty(host.commands)
     end
+  end
+
+  def test_unregister_holds_retained_snajpagent_and_invalid_backend_inventory
+    {
+      'creating' => 'unknown',
+      'stopped' => 'retained',
+      'malformed' => 'unknown',
+      'unsafe mode' => 'unknown'
+    }.each do |fixture, disposition|
+      Dir.mktmpdir('workspace-host-test') do |directory|
+        root = make_workspace(directory, 'workspace')
+        config = File.join(directory, 'config', 'registry.json')
+        package = make_package(directory, 'inventory-reader')
+        environment = host_environment(directory, config:)
+        profile = File.join(environment.fetch('DEV_WORKSPACES_STATE'), 'profile')
+        FileUtils.mkdir_p(File.dirname(profile), mode: 0700)
+        File.symlink(package, profile)
+        environment['DEV_WORKSPACES_PROFILE'] = profile
+        DevWorkspaceHost::Registry.new(config).register(
+          name: 'example-workspace', root:, hostname: 'example-workspace.workspace.example.test',
+          aliases: [], replace: false
+        )
+        state = environment.fetch('DEV_WORKSPACES_STATE')
+        path = write_unregister_binding(state, root, backend: 'snajpagent', ready: fixture != 'creating')
+        File.write(path, "{\n") if fixture == 'malformed'
+        File.chmod(0644, path) if fixture == 'unsafe mode'
+        original = File.binread(path)
+        registry_bytes = File.binread(config)
+        error_output = StringIO.new
+        host = UnregisterHost.new(env: environment, out: StringIO.new, err: error_output)
+        host.define_singleton_method(:package_root) { package }
+        phases = disposition == 'retained' ? ['binding-ready'] : []
+        reason = disposition == 'retained' ? 'retained' : 'unverified'
+        write_snajpagent_inventory_fixture(package, JSON.generate('version' => 1, 'disposition' => disposition, 'phases' => phases, 'reason' => reason))
+        host.define_singleton_method(:quiesce_sessions) { |_| raise 'unregister entered quiescence' }
+
+        assert_equal(1, host.run('workspace-host', ['unregister', 'example-workspace']), fixture)
+        expected = if disposition == 'retained'
+                     'Cannot unregister the workspace while snajpagent session data is retained.'
+                   else
+                     'Cannot unregister the workspace because the retained snajpagent state could not be verified.'
+                   end
+        assert_equal("error: #{expected}\n", error_output.string)
+        assert_equal(registry_bytes, File.binread(config))
+        assert_equal(original, File.binread(path))
+        assert_empty(host.commands)
+        refute(File.exist?(environment.fetch('DEV_WORKSPACES_RUNTIME_DIR')))
+      end
+    end
+  end
+
+  def write_unregister_binding(state, workspace, backend:, ready: true)
+    directory = WorkspaceSessionBackends.binding_directory(state, workspace)
+    FileUtils.mkdir_p(directory, mode: 0700)
+    path = File.join(directory, 'retained.json')
+    phase = ready ? 'ready' : 'creating'
+    lead = {'address' => 'lead', 'incarnation' => 'b' * 64, 'state' => phase}
+    lead['native_id'] = 'native-lead' if ready
+    binding = {'schema' => 1, 'backend' => backend, 'backend_contract' => 1, 'workspace' => workspace, 'slug' => 'retained',
+      'session_incarnation' => 'a' * 64, 'creation_receipt_id' => 'original', 'revision' => 1, 'state' => phase,
+      'conversations' => [lead]}
+    File.write(path, JSON.generate(binding), mode: 'w', perm: 0600)
+    path
   end
 
   def test_register_and_unregister_refuse_unfinished_lifecycle_operations
@@ -476,6 +560,7 @@ class WorkspaceHostTest < Minitest::Test
         env: install_source_profile(host_environment(directory, config:)),
         out: StringIO.new, err: error_output
       )
+      install_empty_snajpagent_inventory_package(host, directory)
 
       assert_equal(1, host.run('workspace-host', [
         'register', 'example-workspace', root,
