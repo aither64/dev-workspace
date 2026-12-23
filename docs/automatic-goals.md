@@ -190,6 +190,10 @@ objective from the current goal revision. Usage and time cover the lead's
 work. Goals can share a turn, so their usage totals can overlap. The dialog
 marks usage or time as unknown when the native owner cannot verify it.
 
+If you can’t load a goal’s details, you can
+[check the lead’s goals in a private terminal](workspace-portal.md#attach-to-the-managed-lead)
+when Handoff offers the command.
+
 Automatic goals start off unless the operator explicitly enables them. The
 portal records the choice under the original managed session identity. It
 confirms the setting with the live writer before permitting work. A pending

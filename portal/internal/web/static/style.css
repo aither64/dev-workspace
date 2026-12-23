@@ -23,7 +23,7 @@ a:hover { text-decoration: underline; }
 button, input, textarea, select { font: inherit; }
 button { border: 0; border-radius: 9px; padding: .7rem 1rem; background: var(--accent); color: #062117; font-weight: 700; cursor: pointer; }
 button:hover { background: #9aebca; }
-button:disabled { cursor: default; opacity: .55; }
+button:disabled, #goal-dialog button[aria-disabled="true"] { cursor: default; opacity: .55; }
 button.quiet { background: transparent; border: 1px solid var(--line); color: var(--text); }
 button.danger { background: transparent; border: 1px solid #713b46; color: var(--danger); }
 .button-link { display: inline-flex; align-items: center; border-radius: 9px; padding: .55rem .8rem; background: var(--accent); color: #062117; font-weight: 700; }
@@ -272,7 +272,9 @@ a.icon-button { display: inline-flex; align-items: center; justify-content: cent
 .chat-heading { display: flex; align-items: center; gap: .5rem; }
 .chat-heading .transcript-filters { margin-left: .5rem; margin-right: 0; }
 .transcript { flex: 1; overflow-y: auto; min-height: 0; padding: 1.2rem .3rem; overscroll-behavior: contain; overflow-anchor: none; display: flex; flex-direction: column; }
-#transcript-entries { flex: 1 0 auto; display: grid; grid-template-columns: minmax(0, 1fr); align-content: start; gap: .7rem; }
+/* A long transcript can exceed the browser's implicit grid track limit. */
+#transcript-entries { flex: 1 0 auto; display: flex; flex-direction: column; gap: .7rem; }
+#transcript-entries > * { flex: none; }
 #automatic-turn-retry { flex: 0 0 auto; --codex-border: var(--line); --codex-accent: var(--accent-2); --codex-surface: var(--panel-2); --codex-muted: var(--muted); }
 #automatic-turn-retry .codex-retry-activity-notice { margin: 0; }
 #automatic-turn-retry .codex-retry-activity-dismiss { color: var(--muted); }
@@ -354,6 +356,11 @@ a.icon-button { display: inline-flex; align-items: center; justify-content: cent
 #goal-details dd { min-width: 0; margin: 0; overflow-wrap: anywhere; }
 @media (max-width: 480px) { #goal-details > div { grid-template-columns: minmax(0, 1fr); } }
 #goal-dialog .goal-text { white-space: pre-wrap; overflow-wrap: anywhere; }
+/* Blocker is the first detail in the shared Goal directory. Let the dialog body scroll it. */
+#goal-dialog .codex-goal-entry-details > div:first-child > dd.goal-text {
+  max-block-size: none;
+  overflow: visible;
+}
 #goal-dialog .dialog-actions { flex-wrap: wrap; }
 .chat-actions > div { display: flex; gap: .55rem; }
 .chat-actions .composer-actions, .chat-actions .composer-controls { display: flex; align-items: center; gap: .55rem; }
@@ -375,6 +382,8 @@ a.icon-button { display: inline-flex; align-items: center; justify-content: cent
 .queue-panel li { padding-left: .2rem; }
 .queue-panel li::marker { color: var(--muted); }
 .queue-panel li:not(.notice) { display: grid; grid-template-columns: minmax(0, 1fr) auto; gap: .7rem; align-items: start; }
+.queue-panel li:has(> .queue-actions) { grid-template-columns: minmax(0, 1fr) fit-content(50%); }
+.queue-actions { display: flex; flex-wrap: wrap; gap: .4rem; }
 .queue-panel li span { white-space: pre-wrap; overflow-wrap: anywhere; }
 .message-receipts { display: grid; gap: .4rem; margin-top: .7rem; }
 .message-receipt { position: relative; padding: .55rem 2.1rem .55rem .7rem; border: 1px solid var(--line); border-radius: 8px; background: var(--panel); color: var(--muted); font-size: .8rem; }
@@ -448,13 +457,25 @@ a.icon-button { display: inline-flex; align-items: center; justify-content: cent
 .sidebar-actions > .badge { align-self: start; margin: .3rem .5rem; }
 .workspace-shell > .page { width: 100%; max-width: none; margin: 0; min-width: 0; min-height: 0; }
 .session-page > .notice { flex: none; margin: .6rem .8rem 0; }
+[data-protected-member] [data-protected-lead-only] { display: none; }
+#codex:not([data-protected-member]) [data-protected-member-form] :is(textarea, #message-send, #message-queue, #goal-strip, #goal-set, .composer-settings) { display: none; }
+[data-protected-member-composer] #message-form:not([hidden]),
+[data-protected-member-composer] #message-submission-status:not([hidden]) { display: block; }
+[data-protected-member-composer] #message-check-delivery:not([hidden]) { display: inline-flex; }
+[data-protected-member-composer] :is(#goal-strip, #goal-set, #message-uploads, #message-upload-controls, .composer-controls) { display: none; }
 .composer-context { flex: none; max-height: min(34dvh, 22rem); overflow-y: auto; overscroll-behavior: contain; }
 .composer-context > :last-child { margin-bottom: .6rem; }
 .codex-work { margin: .5rem 0; }
 .new-output { display: block; margin: .4rem auto; }
 .chat-actions { flex-wrap: wrap; }
+[data-protected-composer="true"] .composer-actions :is(#message-send, #message-queue) { white-space: nowrap; }
+[data-protected-lead] .codex-work time:empty { display: block; }
+[data-protected-lead] .codex-work time { max-inline-size: 45%; }
+.message-mode { display: block; color: var(--muted); }
 .message-footer { display: flex; align-items: center; justify-content: flex-end; gap: .65rem; margin-top: .5rem; white-space: normal; }
-.message-time { color: var(--muted); opacity: .8; font-size: .7rem; line-height: 1.2; font-family: inherit; text-align: right; }
+.message-time, .message-mode-labels { color: var(--muted); opacity: .8; font-size: .7rem; line-height: 1.2; font-family: inherit; text-align: right; }
+.message-footer:has(.message-mode) { flex-wrap: wrap; }
+.message-footer .message-mode { font-size: inherit; }
 .message-footer .codex-entry-copy { flex: none; padding: .2rem .4rem; border: 0; background: transparent; color: var(--muted); font-size: .7rem; font-weight: 400; }
 .message-footer .codex-entry-copy:hover, .message-footer .codex-entry-copy:focus-visible { background: var(--panel-2); color: var(--text); }
 .message-footer .codex-entry-copy[data-copy-state="error"] { color: var(--danger); }
@@ -604,12 +625,13 @@ button.icon-button:focus-visible { outline: 2px solid var(--accent); outline-off
 .team-table th:nth-child(2) { width: 12%; }
 .team-table th:nth-child(9) { width: 16%; }
 .team-table th:last-child { width: 8%; }
+#team[data-protected-team] .team-table th:last-child { width: max(8%, 7.5rem); }
 .team-table .team-number { text-align: right; font-variant-numeric: tabular-nums; }
 .team-member-detail, .team-coverage { display: block; margin-top: .25rem; }
 .team-thread, .team-settings { display: flex; align-items: center; gap: .2rem; min-width: 0; }
 .team-thread code { font-size: .7rem; }
 .team-settings span { min-width: 0; overflow-wrap: anywhere; }
-.team-action { padding: .25rem .35rem; font-size: .75rem; }
+.team-action { padding: .25rem .35rem; font-size: .75rem; white-space: nowrap; }
 #team-daybreak-actions { display: flex; flex-wrap: wrap; gap: .7rem; margin-block-start: 1rem; }
 #team-daybreak-result { margin-block-start: .75rem; }
 .team-add-fields { grid-template-columns: repeat(3, minmax(0, 1fr)); }

@@ -327,7 +327,23 @@ func testProtectedComposerBrowser(t *testing.T, scenario string) {
 	roomTabs := strings.HasPrefix(scenario, "tabs") || scenario == "read-steps"
 	foregroundLayout := strings.HasPrefix(scenario, "layout-browser-return")
 	steadyTranscript := strings.HasPrefix(scenario, "steady-transcript-")
+	recoveryNavigation := scenario == "durable-composer-earlier-history" || scenario == "tabs-earlier-history-hold"
 	web.Config.Handler = http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if recoveryNavigation {
+			// These fixtures supply a synthetic scope. The unrelated installed-owner
+			// handlers would retire it before the mocked History reply could paint.
+			switch r.URL.Path {
+			case "/api/sessions/" + f.audience.receipt.Slug + "/provider-limits":
+				http.NotFound(w, r)
+				return
+			case "/api/sessions/" + f.audience.receipt.Slug + "/details":
+				if r.URL.Query().Get("section") == "repository-count" {
+					w.Header().Set("Content-Type", "application/json")
+					_, _ = fmt.Fprintf(w, `{"conversationScope":%q,"repositoryCountSnapshot":{"known":true,"value":0}}`, strings.Repeat("e", 64))
+					return
+				}
+			}
+		}
 		if scenario == "tabs-seat-return" && r.URL.Path == "/fixture/seat-reading" {
 			serveSeatReadingPage(t, f.server, w, r.URL.Query().Get("cursor"))
 			return
@@ -403,6 +419,18 @@ func testProtectedComposerBrowser(t *testing.T, scenario string) {
 			if durableComposer {
 				data.ProtectedContinuity = strings.Repeat("b", 64)
 				data.TeamIRCAutomatic, data.TeamIRCGeneration, data.CommunicationScope = false, "", ""
+			}
+			if recoveryNavigation {
+				data.ProtectedNavigation = true
+				if !r.URL.Query().Has("no-attach") {
+					data.ProtectedAttachCLI, data.ProtectedAttachWorkspace = "/fixture/dev-session", "fixture-workspace"
+				}
+			}
+			if scenario == "tabs-earlier-history-hold" {
+				data.TeamIRCClosing = r.URL.Query().Get("room") == "closing"
+				if data.TeamIRCClosing {
+					data.TeamIRCGeneration = ""
+				}
 			}
 			if scenario == "durable-composer-earlier-history" {
 				data.GoalReadSupported, data.GoalWriteSupported = true, true

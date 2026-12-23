@@ -352,6 +352,16 @@ func TestQuestionBrowser(t *testing.T) {
 			return
 		}
 
+		if r.URL.Path == "/report-full/" {
+			server.render(w, "session", pageData{
+				Session:        &session.Summary{Manifest: session.Manifest{Slug: "report-full"}, Lifecycle: "active"},
+				SessionBackend: "snajpagent", ProtectedLead: true, ProtectedPaging: true, ProtectedNavigation: true,
+				ConversationScope: strings.Repeat("e", 64), ProtectedContinuity: strings.Repeat("d", 64),
+				CommunicationScope: "fixture-report-source", ProtectedSettingsModel: "fixture-model",
+			})
+			return
+		}
+
 		if r.URL.Path == "/fixture/presentation" {
 			transcript := codex.Transcript{ThreadID: "thread-1", Status: "idle", CollaborationMode: "default", Entries: []codex.TranscriptEntry{
 				{Kind: "userMessage", ItemID: "user", Text: "# User heading\n\n- item\n\n[Plan](" + filepath.Join(server.config.Workspace, "work", "example", "plan.md") + ":1)"},
@@ -437,7 +447,7 @@ func TestQuestionBrowser(t *testing.T) {
 	})
 	httpServer.StartTLS()
 	defer httpServer.Close()
-	for _, script := range []string{"chat_images_browser_test.cjs", "fork_settings_browser_test.cjs", "transcript_exact_visibility_browser_test.cjs", "communication_browser_test.cjs", "pending_drop_browser_test.cjs", "message_delivery_browser_test.cjs", "portal_delivery_browser_test.cjs", "portal_improvements_browser_test.cjs", "question_browser_test.cjs", "optional_questions_browser_test.cjs", "page_lifecycle_browser_test.cjs", "presentation_browser_test.cjs", "team_settings_browser_test.cjs", "team_activity_browser_test.cjs", "usability_browser_test.cjs", "repository_review_live_browser_test.cjs", "paging_browser_live_test.cjs", "mode_refresh_browser_test.cjs", "cluster_controls_browser_test.cjs", "recovery_display_browser_test.cjs", "retry_activity_browser_test.cjs", "composer_handoff_browser_test.cjs", "required_question_keyboard_browser_test.cjs"} {
+	for _, script := range []string{"chat_images_browser_test.cjs", "fork_settings_browser_test.cjs", "transcript_exact_visibility_browser_test.cjs", "long_transcript_browser_test.cjs", "communication_browser_test.cjs", "pending_drop_browser_test.cjs", "message_delivery_browser_test.cjs", "portal_delivery_browser_test.cjs", "portal_improvements_browser_test.cjs", "question_browser_test.cjs", "optional_questions_browser_test.cjs", "page_lifecycle_browser_test.cjs", "presentation_browser_test.cjs", "team_settings_browser_test.cjs", "team_activity_browser_test.cjs", "usability_browser_test.cjs", "repository_review_live_browser_test.cjs", "paging_browser_live_test.cjs", "mode_refresh_browser_test.cjs", "cluster_controls_browser_test.cjs", "recovery_display_browser_test.cjs", "receipt_rollback_browser_test.cjs", "retry_activity_browser_test.cjs", "composer_handoff_browser_test.cjs", "required_question_keyboard_browser_test.cjs", "codex_control_preload_browser_test.cjs"} {
 		t.Run(script, func(t *testing.T) {
 			if script == "chat_images_browser_test.cjs" || script == "retry_activity_browser_test.cjs" || script == "composer_handoff_browser_test.cjs" {
 				store, err := teamruntime.NewStore(server.config.UserStateRoot, server.config.Workspace)

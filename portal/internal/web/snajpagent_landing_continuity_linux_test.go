@@ -7,8 +7,10 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/aither64/dev-workspace/portal/internal/inputdelivery"
 	"github.com/aither64/dev-workspace/portal/internal/snajpruntime/sessionlaunch"
 	"github.com/aither64/dev-workspace/portal/internal/snajpruntime/supervisor"
+	"github.com/aither64/dev-workspace/portal/internal/teamruntime"
 )
 
 func TestSnajpagentLandingContinuity(t *testing.T) {
@@ -35,6 +37,53 @@ func TestSnajpagentLandingContinuity(t *testing.T) {
 	audience.handle.Generation = "replacement owner"
 	if got := snajpagentLandingContinuity(audience, &page); got == original {
 		t.Fatal("replacement owner preserved the continuity marker")
+	}
+}
+
+func TestSnajpagentLandingRoomClosing(t *testing.T) {
+	custody := sessionlaunch.LeadCustody{}
+	custody.Owner.SessionID = strings.Repeat("a", 32)
+	custody.Owner.InstanceID = strings.Repeat("b", 32)
+	room := teamruntime.SnajpagentIRCRoom{
+		State: "closing", Generation: strings.Repeat("c", 32),
+		SupervisorSHA256: inputdelivery.Digest(custody.Supervisor.WorkerHost()),
+		Owners: []teamruntime.SnajpagentIRCRoomOwner{{
+			Address: "lead", Session: custody.Owner.SessionID, Instance: custody.Owner.InstanceID,
+			WorkerSHA256: inputdelivery.Digest(custody.Worker),
+		}},
+	}
+	for _, test := range []struct {
+		name    string
+		change  func(*teamruntime.SnajpagentIRCRoom)
+		closing bool
+		enabled bool
+	}{
+		{name: "closing", closing: true},
+		{name: "enabled", enabled: true, change: func(r *teamruntime.SnajpagentIRCRoom) { r.State = "enabled" }},
+		{name: "revoked", change: func(r *teamruntime.SnajpagentIRCRoom) { r.State = "revoked" }},
+		{name: "wrong supervisor", change: func(r *teamruntime.SnajpagentIRCRoom) { r.SupervisorSHA256 = strings.Repeat("d", 64) }},
+		{name: "wrong session", change: func(r *teamruntime.SnajpagentIRCRoom) { r.Owners[0].Session = strings.Repeat("d", 32) }},
+		{name: "wrong instance", change: func(r *teamruntime.SnajpagentIRCRoom) { r.Owners[0].Instance = strings.Repeat("d", 32) }},
+		{name: "wrong worker", change: func(r *teamruntime.SnajpagentIRCRoom) { r.Owners[0].WorkerSHA256 = strings.Repeat("d", 64) }},
+		{name: "missing owner", change: func(r *teamruntime.SnajpagentIRCRoom) { r.Owners = nil }},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			current := room
+			current.Owners = append([]teamruntime.SnajpagentIRCRoomOwner(nil), room.Owners...)
+			if test.change != nil {
+				test.change(&current)
+			}
+			var data pageData
+			setSnajpagentRoomPage(&data, &current, custody)
+			if data.TeamIRCClosing != test.closing || (data.TeamIRCGeneration != "") != test.enabled {
+				t.Fatal("wrong closing indication or Room generation")
+			}
+		})
+	}
+	var data pageData
+	setSnajpagentRoomPage(&data, nil, custody)
+	if data.TeamIRCClosing || data.TeamIRCGeneration != "" {
+		t.Fatal("missing Room supplied a closing indication or generation")
 	}
 }
 

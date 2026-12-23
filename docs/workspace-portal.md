@@ -88,6 +88,34 @@ notifications, Play sound and Keep open. Click a switch's label or focus it and
 press Space to change it. These preferences save when changed; the model and
 reasoning dialog keeps its separate **Save** action.
 
+## Managed lead settings
+
+Use the pencil beside the message box to open Snajpagent settings. Eligible
+Solo sessions can change the next turn’s provider, model and reasoning effort.
+Fixed sessions show their saved model and reasoning effort. To change
+automatic goals, use **Settings → Automation**.
+
+Eligible new Full sessions support changes within their original provider.
+When the lead is idle, open **Settings** beside the composer to change its
+model and reasoning effort. The choices depend on the session's provider and
+access settings.
+
+**Next turn** shows the writer's confirmed primary selection. **Fallback** describes the
+frozen launch configuration. **Local readiness** describes the gateway key
+reference and the workspace's subscription enrollment when the portal can
+verify them. The portal leaves enrollment to the native command line.
+
+**Last completed response** describes the provider, model and reasoning
+effort used by the same live writer. If fallback was used, the portal marks
+that route. A Daybreak request or accepted response confirms neither
+entitlement nor treatment.
+
+Select **Save** to change the next-turn settings. If the result is uncertain,
+use **Check status**. The tab keeps the original request and checks its
+receipt after reopening Settings or reloading the page. A confirmed receipt
+describes that request. The **Next turn** display can show a later change
+made in the terminal.
+
 ## Optional Codex questions
 
 Optional questions appear in their original Codex message and in a panel below
@@ -150,6 +178,30 @@ Origin header.
 
 Provider IDs must exist in the immutable package extension catalog. Workspace
 files cannot choose executable paths or labels.
+
+## Managed session navigation
+
+Open a verified managed session from **Work** or expand **Archive** to see
+its retained entry. **Files** and **Repositories** load when selected.
+Use your browser’s Find command to search the conversation already displayed.
+Select **Load older** before searching earlier messages.
+
+A file bookmark or download checks current access each time it opens.
+Following a repository comparison link after archival opens its saved commits.
+Archived sessions show retained tracking files and committed repository content.
+Working changes and uploads are unavailable on archived pages. When a lifecycle
+operation is pending, use the session’s lifecycle controls.
+
+### Attach to the managed lead
+
+If Messages or Goals can’t load, open **Handoff**. If you see **Attach to the lead**,
+copy the command and run it in a private terminal. Only one terminal can control
+the lead at a time. Attaching can delay portal messages. If the session is busy
+or refuses the connection, stop. Leave pending messages in the queue and don’t
+send them again.
+
+At an empty prompt, enter `/goal` to see the lead’s goals and what’s blocking
+them. Use `/session detach` to disconnect and leave the lead running.
 
 ## File links
 
@@ -271,14 +323,17 @@ responses cannot replace rows, selected content or controls. This state lives
 only in the page, without browser persistence or a server listing cache.
 
 **Refresh** reloads page one of the root and expanded, loaded directories only.
-It preserves old rows until replacement succeeds, keeps surviving directories
+It keeps old rows visible while loading fresh rows, keeps surviving directories
 open, and invalidates continuation pages. Collapsed cached directories reload
-when next expanded. Refresh also rereads the selected file. A path absent from
-a loaded page remains selected; only a failed content request that confirms the
-file is unavailable clears its content and actions. A transient content failure
-keeps the last successful content with a notice. Directory loading, retry and
-change notices appear beside the affected directory. A changed directory keeps
-its old rows and offers **Reload directory**, without automatically restarting.
+when next expanded. If a protected directory read returns HTTP 401 or 403, Files
+clears the directory's contents and any file selected within it. Temporary
+directory failures keep the last listing. Refresh also rereads the selected
+file. A path absent from a loaded page remains selected. If the file read
+confirms the file is unavailable, Files clears its content and actions. A
+temporary content failure keeps the last successful content with a notice.
+Directory loading, retry and change notices appear beside the affected directory.
+A changed directory keeps its old rows and offers **Reload directory** without
+automatically restarting.
 
 ### Session directory API
 
@@ -338,6 +393,28 @@ checks as their preview endpoints. They return an attachment with an
 preview limit. Oversized downloads return HTTP 413. Archived repository downloads
 read the recorded final Git object. No new file access is granted by downloading.
 
+### Managed conversation attachments
+
+The existing upload store owns the file bytes. A managed New request reserves
+its original request ID and destination before claiming the selected draft.
+Send retains the exact caption digest, ordered file IDs and rendered prompt in
+its original delivery record. After a lost reply, the same authorized tab can
+look up that record and its native receipt even if the payload is gone.
+
+Before issuance, the portal verifies retained chunk hashes and compares each
+file with the object visible through the original worker’s mount namespace.
+The final checks reuse metadata from that proof. Moving or replacing a file
+between upload and dispatch can hold the input. The receipt confirms submission
+of a file reference. Evidence of a later tool read belongs to protected history.
+
+Installed permission requires explicit file authority and a qualified producer
+and reader for protected file-bearing turns. The existing clean-pair marker
+does not qualify them. Upload, original delivery recovery and authenticated
+content read have separate checks. Before enabling uploads, fence older catalog
+writers that discard ready-file hashes and qualify a tool-read cycle under the
+installed worker mounts. Ordinary uploads and text-only conversations retain
+their existing contracts.
+
 ## Development cluster controls
 
 Each cluster card shows its state and readiness above the services. Its toolbar
@@ -381,6 +458,11 @@ A confirmed zero hides that kind's indicator. `?` means the count is unknown;
 zero remains visible. Counts refresh while any session section is open. Reads
 pause when the page is hidden. Reading resource status does not reset inactivity or perform cleanup.
 
+On protected Snajpagent sessions with local resource sampling, **Resources**
+shows estimates for local processes and visible scratch files. The panel
+refreshes while visible. Byte totals use readable units and show the exact
+byte count on hover.
+
 **Team (N)** counts the lead plus all retained roster members except removed
 members. Idle, creating, failed and archived members remain part of the team.
 Utility watchers outside the roster do not contribute. A solo session shows
@@ -412,6 +494,11 @@ and an unknown count. The CLI and portal read status separately; a successful CL
 command does not clear a portal refresh failure.
 
 ## Repository comparisons
+
+On protected Snajpagent sessions, **Repositories** opens with the cards from
+the same inventory as its sidebar count. Review details load once the panel
+is visible. Reopening the panel keeps its cards in place while the page
+checks for changes if the list has expired or the count has changed.
 
 Visible repository cards load their histories independently, with at most two
 history requests in progress. Off-screen cards load when they approach the viewport.
@@ -691,48 +778,100 @@ delivery; accepted queued work appears under **Queued messages**. Native FIFO
 and **Start next** still apply to that queue. The local dispatch order does not
 promise a combined execution order across steers, queued turns and other clients.
 
+When the portal knows which action you chose, it shows that action separately
+from the delivery status. If the confirmed action differs, **Requested** shows
+your choice and **Confirmed** shows how the message reached the session.
+
 The queue shows why the first message is waiting and how long this page
 has seen it in the queue. Codex supplies no enqueue timestamp. Reloading
 starts the displayed time over. The display follows the existing queue
 refresh and has no effect on delivery.
 
-Reloading the same tab retains submission order. A saved message that has not
+When automatic delivery is enabled for the Snajpagent lead, the portal
+saves plain messages when you choose **Send**. Some sessions also support
+automatic delivery for **Steer now** and **Queue next**. **Steer now**
+targets only the turn you selected. **Queue next** asks Snajpagent to
+add the message to its queue.
+
+Once the portal accepts a message, you can close the tab. The portal
+forwards saved messages in order and continues after a restart if
+automatic delivery is still enabled. To withdraw one message before
+the portal starts forwarding it, choose **Drop message** on that message.
+
+For actions without automatic delivery and for earlier clients, the tab keeps
+a preview until the message appears in the conversation or the queue. When
+delivery is uncertain, the tab checks the original receipt while the conversation
+is visible and access is current.
+This includes messages with attachments, queue edits and removals, and
+**Implement here**. **Check delivery**, where shown, checks the same receipt.
+
+With tab-based delivery, a plain message waiting for the lead can stay in the
+same tab across a reload. The tab can use a fresh
+**Send** offer or an exact **Steer now** offer for the current turn, including
+a turn started by a timer. If neither offer is available, the message waits.
+If you chose **Steer now** for a specific turn, the message stays tied to that
+turn.
+Once an attempt has been submitted, it can be issued again only if the server
+proves that the original attempt did not take effect and verifies a fresh offer.
+Some saved actions require **Resume sending**.
+
+With tab-based delivery, **Drop message** removes a waiting or unresolved
+message from the tab's sending queue. A request the tab already submitted
+can still arrive.
+
+In Snajpagent, look under **Message delivery** to edit or remove messages in the
+native queue. Earlier clients call this panel **Queued messages**. To start the
+next message from the terminal, use `/next`. For a serving-only portal update, see
+the [host guide](snajpagent-runtime-host.md#compatible-portal-serving).
+
+In Codex, reloading the same tab retains submission order. A saved message that has not
 been dispatched resumes automatically when the current conversation is ready.
 The portal keeps its original action, ID, text, attachments and delivery mode.
-Uncertain outcomes remain blocked; use **Retry original** to reconcile the
-original attempt. Saved transient retries follow the policy below. A
-buffered **Outcome unknown.** entry holds later submissions, including revised
-wording, until it is resolved, dropped or you explicitly choose another copy. Uncertain
-entries cannot be edited or replaced with the draft. An uncertain
+If the portal loses the response to a Codex Send, the message shows
+**Checking delivery**. When the conversation is available, the portal checks
+whether Codex received the message and its attachments. Once it confirms
+delivery, the portal sends the next message in this tab’s queue.
+**Drop message** stops the checks in this tab. The original message may still
+arrive.
+If the portal can no longer check delivery, it keeps the original message in
+the queue. It won’t send another copy.
+
+For older messages saved without an owner identifier, the portal can confirm
+delivery from conversation history. **Retry original** uses the same ID, text
+and attachments and may submit the message if the original did not go through.
+An **Outcome unknown.** entry holds later messages, including revised wording,
+until you resolve it, drop it or explicitly choose another copy. Codex may
+still hold later messages until it resolves the original submission.
+Uncertain entries cannot be edited or replaced with the draft. An uncertain
 **Queue next** entry uses its original queue ID for retry and observation; it
 offers no copy action.
 
-**Drop message** removes an inactive Send entry from this tab's pending sends,
-including waiting messages and unknown outcomes. Dropping an unknown outcome asks
-for confirmation because Codex may already have received it; dropping does not
-undo native work. Later entries keep their order and the current draft stays
-intact. The next known unsent message can continue once the conversation is ready.
-Execution holds still require an explicit activation. A saved drop survives
-reload, including an interrupted order update or a linked replacement copy. The receipt remains for delivery reconciliation and
-is excluded from future same-text retry matching. A storage failure blocks
-sending; restore browser storage and reload to finish any saved drop. Older
+You can also drop a waiting Send. The portal asks for confirmation before
+dropping an unknown outcome because Codex may already have received it.
+Dropping the message leaves any native work in place. Later entries keep their
+order and the current draft stays intact. The next known unsent message can
+continue once the conversation is ready. Execution holds still require an
+explicit activation. A saved drop survives reload, including an interrupted
+order update or a linked replacement copy. The receipt remains available for
+delivery checks and stays out of future same-text retry matching. If storage
+fails, restore browser storage and reload to finish any saved drop. Older
 portal versions do not understand the drop marker and may show an uncertain
 receipt again; it stays subject to their explicit recovery controls.
 
-For Codex, a confirmed **Not sent.** result offers **Retry original** with the
-same ID, text and attachments. This also applies to
-a recovered attempt that was previously uncertain. A lost retry reply can make
-the outcome uncertain again. Older responses without this proof remain uncertain.
+For Codex, **Not sent.** records confirmed non-submission. Where the receipt
+offers **Retry original**, it uses the same ID, text and attachments. A lost
+reply to that retry can make the outcome uncertain again. Older refusals that
+omit retryability keep the existing manual retry action.
 
-For a transient **Not sent.** failure marked retryable, the portal retries the
-original ID, text and attachments automatically. Delays increase from 250 ms to
-five seconds. Retries wait while the page is hidden or offline, settings are
+Automatic retries for **Implement here** and older unbound Send records require
+a transient **Not sent.** failure marked retryable. The portal uses the original
+ID, text and attachments. Delays increase from 250 ms to five seconds. Retries wait while the page is hidden or offline, settings are
 being saved, or another submission or plan delivery is in progress. A buffered
 message can retry only at the head. An older transient receipt outside the
 buffer can retry only when the buffer is empty and idle. Unknown outcomes never
-retry automatically. Reload restores saved retryability. **Implement here**
-keeps its plan context and dedicated delivery endpoint, with the same retry
-policy and busy checks. These retries leave the current draft intact.
+retry automatically. **Implement here** keeps its plan context and dedicated
+delivery endpoint, with the same retry policy and busy checks. These retries
+leave the current draft intact.
 
 When the session's Pi worker supports steering, **Send** starts an idle turn.
 During a turn, **Steer now** sends input to the active turn and **Queue next**
@@ -840,8 +979,8 @@ the draft intact. **Drop message** abandons a rejected Send entry. **Discard uns
 same for a rejected Queue next entry. The same validation error during recovery of an uncertain ID does
 not establish that its earlier request was unsent.
 
-For an uncertain Send or Steer receipt, **Send another copy…** first waits for
-reconciliation of the original ID. If delivery is still unknown, it asks you to
+When an uncertain Send or Steer receipt offers **Send another copy…**, the
+portal first waits for reconciliation of the original ID. If delivery is still unknown, it asks you to
 confirm that the original might still arrive. If the check confirms delivery
 or proves the message was not sent, the portal uses that result without
 creating a copy. The copy gets a new saved ID and retains the original unknown
@@ -945,12 +1084,66 @@ It carries no user input and cannot prevent normal delivery. Never replay
 it manually. If re-enabled, the original package can check the same receipt
 while that turn and queue are still eligible.
 
+### Protected original-lead conversation
+
+The installed portal leaves this read-only view disabled unless it can
+verify the selected application, its exact native executable and the
+original worker. The portal can still read retained receipts with New
+actions disabled.
+
+The Work list checks who owns the session without opening the transcript.
+Opening the original lead's page grants access for the current workspace
+audience. The grant covers a specific receipt, privacy setting, session
+incarnation and owner. Tabs can share a grant. The portal keeps up to
+eight grants for original leads and retires a grant when it replaces it.
+After a portal restart or grant eviction, an open tab can request a fresh
+landing in the background. It resumes when the landing confirms the same
+owner, team and permissions. The landing marker compares identities and
+permissions. Every protected operation still requires its current scope.
+
+The page requests only the newest page of the conversation, which shows
+the first input and the completed answer. Each read requires a current
+grant and the original worker in the ready state. A transient read failure
+retries on the existing refresh schedule. While the portal reconnects, you
+can still read the messages on screen. When it verifies the same
+conversation, it replaces them with the latest messages. It clears them if
+access is denied or the conversation changes. Scope retirement discards
+offers from earlier reads. A successful
+reconnect keeps the selected member and section, draft text and staged
+attachments in the same tab. Pending messages keep their existing delivery
+checks. If access or ownership changes, or an unfinished attachment makes
+recovery unsafe, the tab stays on hold.
+
+When you return to a background tab, the protected conversation keeps its
+visible messages, queue and draft while it refreshes. If you were following
+the latest messages, the view stays at the bottom. If you scroll up while
+the refresh is pending, the view keeps that position. Actions wait for fresh
+proof that they are available.
+
+The portal keeps the grant and journal pinned until it flushes the
+HTTP/1.x response. A successful flush confirms a write to the local
+connection. It cannot confirm delivery to the browser.
+
+When plan approval is available, choose **Use latest answer as plan** to
+review the latest verified final answer. To start work in the current session,
+choose **Implement here**. To start in a new session, choose **New session…**,
+review the details and select **Create session**. A newer final answer clears
+your selection, even if the wording is identical. If an **Implement here** reply
+is lost, the tab checks that attempt when the same conversation is available.
+
 ## Session goals
 
-Supported lead conversations show one goal row above the composer. Long objectives
+Supported Codex lead conversations show one goal row above the composer. Long objectives
 are shortened to fit; select the row to read the full text, status, token usage and
 budget. An absent goal reserves no row. A failed refresh keeps the last confirmed
 goal with an unavailable warning. Pi conversations do not expose goal controls.
+
+In a Snajpagent lead conversation, open **Goals** to see each unfinished
+goal’s objective, status, token usage, budget and time. For a blocked goal,
+**Blocker** and **Waiting for** explain what the agent recorded when it
+stopped. The lead can still be working on other requests. Once the lead is
+idle, choose **Resume** beside the goal you want to continue. The portal
+checks that goal again and tells you if it can’t confirm the change.
 
 When the conversation is idle and has no goal, select **Set goal** beside **Queue
 next** to enter an objective and optional token budget. **Save** creates the goal
@@ -1206,6 +1399,36 @@ and session identity. Clearing the error does not release held work or change
 original message receipts. Identity, lifecycle and malformed-state refusals
 require explicit Retry after repair.
 
+### Retained managed Snajpagent Send after provider failure
+
+The paired reader can qualify an explicit ordinary Submit on an original
+fixed gateway Full team after a settled provider failure. The portal checks
+the prior Direct input at the exact idle journal boundary and accounts for
+the intervening controller generations. When this offer is available, click
+**Send** in the composer to submit a new plain message. Concurrent native
+work can cause the message to join a current turn or enter the native queue.
+
+The portal retains the ordinary receipt and reports the recorded outcome.
+After a lost response, the same authorized tab checks the original request.
+A matching predecessor and input proof also qualify the new input for
+protected History. A deployment that disables fresh ordinary issuance must
+keep readers compatible with existing ordinary receipts.
+
+### Managed Snajpagent after a host reboot
+
+The portal checks active managed Snajpagent sessions during its startup recovery
+sweep. Opening a session page is a read. Recovery requires the same selected
+application package, a matched host helper and a settled journal for each
+retained writer. A missing proof or unresolved effect keeps the session held
+with its original records.
+
+A successful recovery keeps the session URL, conversations and file claims.
+For a fixed Full team, the portal restores the existing room after checking
+all replacement workers. Saved work stays in the original journals, and new
+input uses the normal Send action.
+
+[Host admission and package requirements](snajpagent-runtime-host.md#same-package-admission-after-a-host-reboot)
+
 ## User-profile state
 
 The default paths are:
@@ -1309,6 +1532,32 @@ actually started Codex. Inventory describes the selected package. Neither a
 catalog update nor a live switch rewrites launch provenance. Existing rosters
 keep their saved settings; newly selected presets and members use the selected
 catalog.
+
+A paired viewer that offers Codex subscription Daybreak Blue supplies the
+preset policy for New and for its public CLI. Keep the team catalog, provider
+configuration and launch helpers on the registered runtime. To withdraw the
+offer during a portal-only reconnect, keep a compatible viewer and inventory
+reader while saved requests are pending.
+
+Before selecting a paired viewer that offers or withdraws Blue, run the
+candidate's inventory command under the release lock. Use the exact reviewed
+viewer output, the selected runtime, and every registered workspace root.
+Pass the original runtime as both Pi package arguments.
+
+```sh
+"$viewer/bin/workspace-portal" pi-team-preflight \
+  --state-root "$state_root" \
+  --source-package "$runtime" --target-package "$runtime" \
+  --paired-workspace-name "$workspace_name" \
+  --paired-workspace-root "$workspace_root" \
+  --workspace "$workspace_root"
+```
+
+Add one `--workspace` argument for each other registered root. The command
+reads the viewer's marker for pending Codex requests in the named workspace
+and uses the original runtime for Pi. A viewer with `offerCodex: false`
+can read saved Blue requests. If the inventory refuses the candidate,
+keep the current selection until a compatible viewer passes.
 
 Reporting policy 4 validates Pi and Codex rosters with their respective readers
 before resolving a Codex caller. Adopting policy 4 from policy 3 requires ordinary
@@ -1640,6 +1889,15 @@ The layout changes only where these controls appear: every action retains its
 availability, confirmation, retry and permission checks. Closing an action
 dialog returns keyboard focus to the control that opened it.
 
+After a held whole-session Snajpagent Fork, submit the same destination
+and settings to reopen the saved request. Before the first host start
+was reserved, the portal can continue if the original source still
+matches the accepted history and settings and both sides still allow
+the transfer. It uses the original destination and seeds. If a lead
+worker start was already reserved, the portal checks that exact attempt
+without asking the source to be idle or issuing another start. A reserved
+host start with no recorded worker attempt stays held.
+
 ## Automatic archival overview
 
 The ⋮ menu at the top of the workspace and session sidebars contains
@@ -1814,6 +2072,16 @@ implementers)**. They contain five through nine members including the lead.
 Names are a presentation of the installed catalog; retained creation snapshots
 and existing rosters keep their saved names, settings and instructions.
 
+On workspaces that offer Daybreak Blue for Codex subscription, choose
+**Daybreak** under **Starting preset** to use GPT-6 Astra and GPT-6.1 Sol.
+Each role keeps its starting reasoning effort. **Starting models** shows the
+team's settings before creation. A compatible model and effort chosen in
+**Options** apply to the lead only. If a saved draft asks you to review the
+preset, choose **Use Daybreak settings** or switch to **Standard**.
+For a paired viewer, **Copy** includes the viewer's public `dev-session`
+path and workspace. Run that command on the host while the viewer is active
+and Daybreak Blue is available.
+
 The selected team and its member settings are saved with the creation receipt.
 Member threads are created before the lead receives the initial request. A
 failed creation can be retried with that saved selection.
@@ -1853,6 +2121,11 @@ questions to `lead` through the package-owned `report_to_lead` tool. Each
 message has a unique ID that the member reuses only if delivery needs a retry.
 The member's work remains in its own transcript.
 
+For a ready Snajpagent team member using the fixed gateway, select that
+member in the Codex tab and use **Send** once the member is idle. Each
+conversation keeps its own draft and delivery status. If the reply is lost,
+return to that member in the same tab to resume checking the original receipt.
+
 When the focused conversation is idle or waiting, the Codex panel shows ongoing
 work by other ready members. A single peer appears as `architect0 is working`,
 `architect0 is sleeping (auto)`, `architect0 is waiting for team (auto)` or
@@ -1877,6 +2150,15 @@ when the Team tab is closed. The table and status row share one read. Observatio
 older than 15 seconds or invalidated by a failed read show `Team status
 unavailable` instead of asserting ongoing work. Returning to the page requests
 a fresh observation. This read does not activate held or stopped threads.
+
+For Snajpagent, the visible Codex tab reads peer status separately from the
+selected conversation’s activity. While the selected lead or member is idle,
+the status row can name other ready team members with fresh working states.
+The selected conversation still supplies its badge, timer and Stop control.
+The portal omits a peer when its state is unavailable or stale.
+
+When Snajpagent confirms a scheduled wake, **Sleeping** shows the next wake time
+in your local time zone. The usual rules for **Send** and **Stop** still apply.
 
 The new-session form labels presets by size and role counts, such as
 `Full team (5): 1 lead, 1 architect, 2 implementers, 1 reviewer`. It also shows
@@ -2160,6 +2442,11 @@ and accepted turn. The read has a five-second total budget and at most four
 concurrent native probes. It does not load workers, poll GitHub, reconcile
 receipts or change monitor records.
 
+In a protected Snajpagent session, open **Resources** and select **Clusters**,
+**Reservations** or **Monitors**. The first two tabs show this session’s
+cluster status and machine reservations. Only the selected tab requests
+updates. The current managed package has no monitor support.
+
 Pi records use the same projection for retained source, result and notification
 facts. Its utility lookup proves submission but cannot establish current
 activity, so live health is unsupported. A terminal result or accepted
@@ -2374,10 +2661,123 @@ The catalog defines a verification watcher separately from the team. The
 site selects its model and effort for each fresh, operation-scoped subagent;
 it is not a persistent team member.
 
+### Managed snajpagent member admission
+
+Managed snajpagent Teams require the same qualified application and native
+output, the matching installed host authority, and explicit schema 6 full
+execution access. The protected Team caller also needs operator provenance
+from its transport. A saved role, a scope token or an IRC nickname grants
+none of these permissions. On Linux the router accepts the nginx service's
+Unix connections, and the portal recognizes the exact selected router. A
+local CLI uses the selected portal executable in the portal's host mount
+namespace outside managed worker units. The Linux kernel must expose the
+connected peer's PID file descriptor for this proof.
+
+In New, select snajpagent and choose a preset under **Starting team**.
+On an eligible Full team, check **Manage goals automatically** to let the
+lead create and update a goal for work you request. The checkbox is off by
+default. If the option is unavailable and a saved draft has it checked,
+clear it before you select **Create**. See
+[managed snajpagent goals](automatic-goals.md#managed-snajpagent-leads) for
+the Goals dialog and settings.
+
+When the workspace offers it, choose **Codex subscription** in **New session**
+to start on your subscription. The primary provider stays fixed for the
+session. You can enable Daybreak for the lead and starting team. Private IRC
+replies use the gateway. The gateway remains the default. If you start on
+`codex-lb`, native fallback to the subscription applies where configured.
+
+Where **Starting preset** is available, **Standard** uses the starting team's
+usual models. **Daybreak** starts the team on the workspace's Daybreak model
+at each role's preset reasoning effort. **Starting models** shows these
+settings before creation. A supported model and effort chosen in **Options**
+apply to the lead only.
+
+Full teams require a native runtime that supports the shared IRC room. The
+portal saves the ordered roster, lead and member settings, and each member’s
+startup ID with the creation request. If you retry, it reuses that selection
+and your original prompt. Keep a portal version that can read Full team
+requests and receipts. Existing Solo sessions keep their original format.
+New Solo sessions that start on Codex subscription also record the provider
+and Daybreak choice.
+
+In legacy managed Teams, adding a member first reserves its distinct
+conversation. The first formal assignment starts that member and records the
+original input proof before publishing Ready. Reports use the member's private
+host-tool channel. Team IRC has a separate operator grant for the exact lead
+and member. A withdrawn or uncertain operation retains its evidence for exact
+recovery. Communication
+keeps its existing pair approval and its own delivery receipt. The Team and
+member views reopen the admitted roster before showing a conversation. A
+replacement Team must be published before the portal can open its current
+writers. See [Attaching and syncing](dev-sessions.md#attaching-and-syncing) for
+terminal access to the same conversation.
+
+When the workspace enables native fallback for a Full team, each worker can
+use the Codex subscription for one request if the gateway reports an eligible
+outage. The next request starts on the gateway. Private replies stay on the
+gateway. Where the workspace offers fallback that uses the original effort,
+starting on `codex-lb` sets up `gpt-6-sol` fallback for each agent using that
+agent's initial reasoning effort. Changing the primary model or effort later
+leaves the fallback setting unchanged. Run `/fallback` in the attached terminal
+to check the route. The portal’s automatic provider switcher skips snajpagent
+sessions.
+
+Legacy managed IRC workers need a gateway-only configuration for the portal
+to show their protected IRC history. Granting IRC access or reviving a
+session preserves its saved configuration.
+
+### Team IRC and saved private conversations
+
+When you choose a Full team in New, the lead hosts `#team` and every member
+joins automatically before the lead starts work. The agents use room mentions
+to assign work, ask each other questions and report back. You can mention a
+roster address such as `implementer0` to ask that agent to work. Reading history
+or posting without a mention doesn’t start a task.
+
+Open **Conversation → Team** to read `#team`. The **All** filter also shows
+the shared room. To assign work in a Full team, open the room in the attached
+terminal and send a message with the member's exact `@nick`. Use
+`dev-session team list <slug> --as-is` to see the roster.
+Agents use `irc_state` to find the joined `#team` channel and
+`irc_send` to send assignments, questions and reports to an exact `@nick`
+there. The classic `dev-session team assign` command cannot send
+assignments to a Full team.
+A private request to an agent can start a reply-only exchange. The agent's
+reply goes to the sender, and the room view contains only public messages.
+If one peer disconnects, the supervisor can reconnect that peer under the
+current room grant. It keeps the other links and the room history in place.
+Archive withdraws the room, and a verified Revive joins the replacement
+writers before they resume work.
+
+For a manually enabled pair, the Team IRC grant applies to the selected lead
+and ready member. Both writers must support private IRC before the supervisor
+attaches the streams.
+Use a room mention or a formal assignment for shared work. A private message
+to an agent can start a separate reply-only request. The agent can reply to
+the sender with an IRC notice. Messages between human operators stay in chat.
+
+Use the attached terminal for the original operator seat to open its IRC
+queries. A Fork or replacement member has its own scope. Agent correspondence
+stays with the agent's private reply request. Local files and owner sockets
+remain accessible to processes running as the trusted workspace account.
+
+If a previous browser IRC send still has an unresolved receipt, open the
+original operator seat's **Conversation** in the same browser tab and select
+**Check IRC delivery**. The check uses the saved request and its original IRC
+grant. It remains available after withdrawal while that grant still matches.
+**Accepted locally** means the writer recorded the request. An unknown
+result keeps the receipt for a later check. The check never sends the message.
+
 ## Team activity statistics
 
+For managed Snajpagent conversations, expand **Details** on a tool event in
+**Activity** or **All**. When the paired history reader verifies the command or
+file paths and they fit the display limit, the disclosure shows them as text.
+Other pages can still show the available outcome and duration.
+
 The Team tab shows activity separately from roster state for the lead and every
-retained member. Both backends use the same metric definitions. Sent messages
+retained member. In Codex and Pi, sent messages
 count assistant replies and plans; received messages count conversation prompts,
 including team reports. Tool calls count distinct native tool items. Lifecycle
 notifications and tool results do not increase these counters. Counts cover each
@@ -2408,6 +2808,37 @@ observations show unavailable statistics. A member awaiting its first assignment
 has no measurement, rather than zero activity. Pi timing covers the current worker
 attachment and remains partial; its [native activity mapping](pi-runtime.md#activity-timing)
 defines the counters and observation boundary.
+
+For managed Snajpagent, the Team tab samples the current activity of each
+ready member while the tab is visible. When History has already verified the
+same journal position, **Sent** and **Tools** can show counts for the current
+turn and **Idle** can show time since the last turn. **Partial** marks this
+coverage. A dash means the metric is unavailable. Select **Conversation** on
+a member's row to open that conversation.
+
+The selected conversation shows a separate work sample with its time. An idle
+writer can still have active goals. Member Send requires a writer that
+preserves the first turn through compaction. On older teams, you can still read
+member conversations.
+
+With a paired History reader that supports session timing, the selected
+conversation can also show **Working**, **Waiting** and **Idle** totals for
+that worker. **Since fork** starts the totals at the verified fork. Provider
+and tool execution count as working time. Gaps and recovery can leave part of
+the timing unclassified. The current-turn display remains available when
+History can verify that turn alone.
+
+The portal requests these totals with `X-Workspace-Session-Timing: 1` on
+protected Activity or selected member statistics. The totals use the existing
+verified Newest read and current STATE sample. They add no requests or
+background observer. Older tabs and readers keep their existing timing.
+
+The portal can also sample whether another client held input control. The
+sample has its own check time. If the check is missing or stale, the status
+is unknown. Stop uses its own admission. When another client prevents a
+fresh send before input was accepted, the portal keeps the draft for the
+next explicit send. If delivery is uncertain, the tab checks the original
+attempt when the conversation is available.
 
 The idle waiting indicator measures time since the observed native state change
 and extends it while the observation is fresh. Polling, tab changes and page

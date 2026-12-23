@@ -356,6 +356,12 @@ func (w *retryBackendNativeWire) serve(t *testing.T, socket string) {
 				failure = "unexpected private native thread"
 			} else {
 				switch request.Method {
+				case "thread/goal/get":
+					if thread != "thread-1" || len(request.Params) != 1 {
+						failure = "goal read must address the fixture's lead thread"
+						break
+					}
+					result = map[string]any{"goal": nil}
 				case "thread/read":
 					result = map[string]any{"thread": map[string]any{"id": thread, "cwd": w.cwd, "source": "vscode", "modelProvider": "fixture", "status": map[string]any{"type": "idle"}}}
 				case "thread/turns/list":

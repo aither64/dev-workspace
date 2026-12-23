@@ -3,6 +3,8 @@ const assert = require("node:assert/strict"), fs = require("node:fs"), path = re
 const {createHash} = require("node:crypto");
 const {chromium, expect} = require("@playwright/test");
 const baseURL = process.argv[2], capture = process.env.PORTAL_RETRY_SCREENSHOTS;
+const modesOnly = process.env.PORTAL_CODEX_MESSAGE_MODES_ONLY === "1";
+const previewChatWords = process.env.PORTAL_CODEX_PREVIEW_CHAT_WORDS === "1";
 const digest = text => createHash("sha256").update(text).digest("hex");
 (async () => {
   const browser = await chromium.launch({headless: true, channel: "chromium"});
@@ -15,6 +17,10 @@ const digest = text => createHash("sha256").update(text).digest("hex");
       let entries = [], holdReads = false, holdAck = true, ackCount = 0, interruptCount = 0, queueCount = 0;
       let lost = false, validationRefusal = null, phase = "startup", transientRefusals = 0;
       let threadReads = 0, threadResponses = 0, streamHints = 0, lastTranscript = null;
+      const acknowledged = new Map(), failedAcknowledgements = new Map();
+      let lateLookupReply = false;
+      let threadStatus = "active", denyHistory = false;
+      const nativeQueue = [];
       const transcriptTimeline = [];
       const uploadTimeline = [];
       const traceUpload = (event, detail = {}) => {
@@ -63,31 +69,64 @@ const digest = text => createHash("sha256").update(text).digest("hex");
           const read = ++threadReads;
           trace("request", {read, held: holdReads});
           if (holdReads) await new Promise(resolve => readHolds.push(resolve));
-          const payload = {threadId, latestTurnId: "turn-1", status: "active", collaborationMode: "default",
+          if (denyHistory) return json({error: "Fixture History access denied"}, 403);
+          const payload = {threadId, latestTurnId: "turn-1", status: threadStatus, collaborationMode: "default",
             model: "model-1", reasoningEffort: "medium", entries, hasOlder: false};
           lastTranscript = {read, response: ++threadResponses, identities: entries.filter(entry => entry.clientUserMessageId)
             .map(entry => ({id: entry.clientUserMessageId, digest: entry.clientUserMessageDigest}))};
           trace("fulfill", lastTranscript);
           return json(payload);
         }
-        if (operation === "pending" || operation === "queue" && route.request().method() === "GET") return json([]);
+        if (operation === "pending") return json([]);
+        if (operation === "queue" && route.request().method() === "GET") return json(nativeQueue);
         if (operation === "queue") {
           queueCount++; queuedBodies.push(route.request().postDataJSON());
           if (validationRefusal) {const error = validationRefusal; validationRefusal = null; return json(error, 400);}
+          if (modesOnly) {
+            const body = queuedBodies.at(-1), id = "queued-" + body.clientUserMessageId;
+            await new Promise(resolve => held.push(resolve));
+            nativeQueue.push({id, text: body.message});
+            return json(nativeQueue.at(-1), 202);
+          }
           return json({queued: true});
         }
         if (operation === "message-ack") {
           ackCount++;
-          return holdAck ? json({error: "Fixture acknowledgment unavailable"}, 503) : json({acknowledgedClientUserMessageIds:
-            route.request().postDataJSON().acknowledgements.map(row => row.clientUserMessageId)});
+          const attempts = route.request().postDataJSON().acknowledgements;
+          if (holdAck) {
+            for (const {clientUserMessageId, digest} of attempts) failedAcknowledgements.set(clientUserMessageId, digest);
+            return json({error: "Fixture acknowledgment unavailable"}, 503);
+          }
+          for (const {clientUserMessageId, digest} of attempts) acknowledged.set(clientUserMessageId, digest);
+          return json({acknowledgedClientUserMessageIds: attempts.map(row => row.clientUserMessageId)});
         }
         if (operation === "message") {
-          const body = route.request().postDataJSON(); sends.push({body, url: route.request().url()});
+          const body = route.request().postDataJSON(); sends.push({body, url: route.request().url(), condition: route.request().headers()["x-workspace-worker-condition"]});
           if (validationRefusal) {const error = validationRefusal; validationRefusal = null; return json(error, 400);}
           await new Promise(resolve => held.push(resolve));
           if (body.message === "Transient ordered retry" && transientRefusals > 0) {
             transientRefusals--;
             return json({code: "message_not_sent", notSent: true, retryable: true, error: "Connection was unavailable"}, 503);
+          }
+          if (body.message === "Accepted while the response was unavailable") {
+            if (!route.request().headers()["x-workspace-worker-condition"]) return json({error: "Service unavailable"}, 503);
+            // The browser may already have canceled this response after History won.
+            await json({turnId: "turn-1", clientUserMessageId: body.clientUserMessageId}, 202).catch(() => {});
+            lateLookupReply = true;
+            return;
+          }
+          if (modesOnly && body.message === "Restore this pending input") {
+            if (route.request().headers()["x-workspace-worker-condition"]) {
+              return json({error: "Fixture has no confirmed receipt"}, 503).catch(() => {});
+            }
+            return json({code: "message_delivery_unknown", error: "Delivery could not be confirmed."}, 409).catch(() => {});
+          }
+          if (modesOnly && body.message === "Plain waiting input") {
+            return json({turnId: "turn-1", clientUserMessageId: body.clientUserMessageId, steered: false}, 202);
+          }
+          if (modesOnly && body.message === "Queued by the confirmed receipt") {
+            return json({queuedSubmissionId: "accepted-" + body.clientUserMessageId,
+              turnId: "", clientUserMessageId: body.clientUserMessageId, steered: !previewChatWords}, 202);
           }
           if (lost) {lost = false; return route.abort("failed");}
           return json({turnId: "turn-1", clientUserMessageId: body.clientUserMessageId, steered: true}, 202);
@@ -95,7 +134,8 @@ const digest = text => createHash("sha256").update(text).digest("hex");
         if (operation === "interrupt") {interruptCount++; return json({ok: true});}
         if (operation === "reconcile") return json({ok: true});
         if (operation === "activity") return json({currentState: "working", coverageComplete: true});
-        if (operation === "details") return json({repositoriesHTML: "", artifactsHTML: ""});
+        if (operation === "details") return json({repositoriesHTML: "", artifactsHTML: "", interactive: true,
+          readyMembers: ["implementer0"], recovery: {state: "active"}});
         return route.continue();
       };
       await page.route("**/api/sessions/example/**", serve);
@@ -140,6 +180,252 @@ const digest = text => createHash("sha256").update(text).digest("hex");
       };
       try {
         await load();
+        if (modesOnly) {
+          phase = "mode-overlap-first-paint";
+          const queue = page.locator("#message-queue");
+          const identical = "Identical outgoing input";
+          const expectModes = async (receipt, values) => {
+            const labels = receipt.locator(".message-mode");
+            await expect(labels, phase).toHaveText(values);
+            for (let index = 0; index < values.length; index++) await expect(labels.nth(index)).toBeVisible();
+          };
+          const submit = async (button, value) => {
+            await prompt.fill(value);
+            await button.click();
+            await expect(prompt).toBeEmpty();
+          };
+          const requestSnapshot = () => [
+            ...sends.filter(({condition}) => !condition).map(({body}) => ["message", body.clientUserMessageId, body.message]),
+            ...queuedBodies.map(body => ["queue", body.clientUserMessageId, body.message]),
+          ];
+          await expect(send).toHaveText("Steer now");
+          await expect(queue).toHaveText("Queue next");
+          const first = member ? queue : send, second = member ? send : queue;
+          await submit(first, identical);
+          await expect.poll(() => held.length).toBe(1);
+          await submit(second, identical);
+          const sameText = row(identical);
+          await expect(sameText).toHaveCount(2);
+          const dispatch = await page.evaluate(thread => JSON.parse(sessionStorage.getItem(
+            `workspace-portal.message-dispatch.example.${thread}`)).entries, threadId);
+          assert.deepEqual(dispatch.map(({action, message}) => [action, message]),
+            (member ? ["queue", "send"] : ["send", "queue"]).map(action => [action, identical]));
+          assert.equal(dispatch.find(({action}) => action === "queue").steered, true,
+            "explicit queue was captured when the turn was active");
+          assert.notEqual(dispatch[0].id, dispatch[1].id);
+          assert.equal(requestSnapshot().length, 1, "only the head may reach the backend");
+          await expect(sameText.filter({hasText: "Waiting to send"})).toHaveCount(1);
+          await expectModes(sameText.first(), [member ? "Queue next" : "Steer now"]);
+          await expectModes(sameText.last(), [member ? "Steer now" : "Queue next"]);
+          if (member) {
+            assert.ok(await sameText.evaluateAll(receipts => receipts.every(receipt => {
+              const mode = receipt.querySelector(".message-mode"), box = mode.getBoundingClientRect();
+              return box.width > 0 && box.left >= 0 && box.right <= innerWidth && mode.tabIndex === -1;
+            })), "mode labels fit the narrow viewport and do not enter the tab order");
+          }
+          phase = "mode-exact-queue-handoff";
+          release();
+          await expect.poll(() => requestSnapshot().length).toBe(2);
+          await expect.poll(() => held.length).toBe(1);
+          release();
+          const nativeRow = page.locator("#queue-list li").filter({hasText: identical});
+          await expect(nativeRow).toHaveCount(1);
+          await expectModes(nativeRow, ["Queue next"]);
+          await expectModes(sameText, ["Steer now"]);
+          assert.deepEqual(requestSnapshot().map(([, id]) => id).sort(), dispatch.map(({id}) => id).sort());
+          assert.equal(nativeQueue.length, 1);
+
+          phase = "mode-plain-wait-and-differing-confirmation";
+          threadStatus = "idle";
+          await refresh();
+          await expect(send).toHaveText("Send");
+          await submit(send, "Idle capture with a later active turn");
+          await expect.poll(() => held.length).toBe(1);
+          await submit(send, "Plain waiting input");
+          const plain = row("Plain waiting input"), different = row("Idle capture with a later active turn");
+          await expect(plain).toContainText("Waiting to send");
+          await expectModes(different, ["Send"]);
+          await expectModes(plain, ["Send"]);
+          assert.equal(requestSnapshot().length, 3);
+          release();
+          await expectModes(different, ["Requested · Send", "Confirmed · Steer now"]);
+          await expect.poll(() => held.length).toBe(1);
+          release();
+          await expect(plain).toContainText("Sent to Codex");
+          await expectModes(plain, ["Send"]);
+
+          phase = "mode-confirmed-chat";
+          const queuedMessage = "Queued by the confirmed receipt";
+          await submit(send, queuedMessage);
+          await expect.poll(() => held.length).toBe(1);
+          const queuedID = sends.at(-1).body.clientUserMessageId;
+          const queuedReceipt = row(queuedMessage);
+          await expectModes(queuedReceipt, ["Send"]);
+          const chat = page.locator("#transcript-entries > [data-transcript-entry-key]");
+          const identity = (id, text) => ({turnId: "turn-1", itemId: "chat-" + id, kind: "userMessage", text,
+            clientUserMessageId: id, clientUserMessageDigest: digest(text)});
+          const steerID = dispatch.find(value => value.action === "send").id;
+          const otherID = dispatch.find(value => value.action === "queue").id;
+          const sameChat = chat.filter({hasText: identical});
+          entries = [identity(steerID, identical), identity(otherID, identical)];
+          release();
+          await expectModes(queuedReceipt, ["Requested · Send", "Confirmed · Queue next"]);
+          await expect(queuedReceipt).toContainText("Accepted");
+          await refresh();
+          await expect(sameChat).toHaveCount(2);
+          await expectModes(sameChat.first(), [previewChatWords ? "Steer now" : "Steer"]);
+          await expect(sameChat.last().locator(".message-mode")).toHaveCount(0);
+          entries.push(identity(queuedID, queuedMessage));
+          await refresh({id: queuedID, digest: digest(queuedMessage)});
+          const queuedChat = chat.filter({hasText: queuedMessage});
+          await expectModes(queuedChat, ["Requested · Send", previewChatWords ? "Confirmed · Queue next" : "Confirmed · Queued"]);
+          await expect(queuedReceipt).toHaveCount(0);
+
+          phase = "mode-observed-no-accepted-on-tab-return";
+          const watchAccepted = message => {
+            window.fixtureAcceptedReturn = [];
+            const selector = '#message-receipts .message-receipt[data-receipt-state="accepted"]';
+            const remember = row => {
+              if (row.textContent.includes(message)) window.fixtureAcceptedReturn.push(row.textContent);
+            };
+            const observer = new MutationObserver(records => records.forEach(record =>
+              record.addedNodes.forEach(node => {
+                if (node.nodeType !== 1) return;
+                if (node.matches(selector)) remember(node);
+                node.querySelectorAll(selector).forEach(remember);
+              })));
+            observer.observe(document, {childList: true, subtree: true});
+            document.querySelectorAll(selector).forEach(remember);
+          };
+          await page.evaluate(watchAccepted, queuedMessage);
+          await page.addInitScript(watchAccepted, queuedMessage);
+          holdReads = true;
+          await page.locator("#session-tab-team").click();
+          await expect(page.locator("#session-tab-team")).toHaveAttribute("aria-selected", "true");
+          await page.locator("#session-tab-codex").click();
+          await expect(page.locator("#session-tab-codex")).toHaveAttribute("aria-selected", "true");
+          await expect(queuedReceipt).toHaveCount(0);
+          await expect(queuedChat).toBeVisible();
+          holdReads = false;
+          for (const resume of readHolds.splice(0)) resume();
+          await refresh();
+          assert.deepEqual(await page.evaluate(() => window.fixtureAcceptedReturn), []);
+          await expect(queuedReceipt).toHaveCount(0);
+
+          phase = "mode-pending-document-return";
+          await submit(send, "Restore this pending input");
+          await expect.poll(() => held.length).toBe(1);
+          const original = sends.at(-1).body;
+          await submit(send, "Plain follower after navigation");
+          const follower = row("Plain follower after navigation");
+          await expectModes(follower, ["Send"]);
+          release();
+          await expect(row(original.message)).toContainText("Checking delivery…");
+          await expect.poll(() => held.length).toBe(1);
+          assert.equal(sends.at(-1).body.clientUserMessageId, original.clientUserMessageId);
+          assert.ok(sends.at(-1).condition);
+          const beforeNavigation = requestSnapshot();
+          const lookupsBeforeNavigation = sends.filter(request => request.condition).length;
+          const obsolete = held.shift();
+          await page.goto(baseURL + "/");
+          await load();
+          obsolete();
+          await expectModes(row(original.message), ["Send"]);
+          await expectModes(different, ["Requested · Send", "Confirmed · Steer now"]);
+          await expectModes(follower, ["Send"]);
+          await expect(follower).toContainText("Waiting to send");
+          await expectModes(nativeRow, ["Queue next"]);
+          await expect.poll(() => sends.filter(request => request.condition).length).toBeGreaterThan(lookupsBeforeNavigation);
+          await expect.poll(() => held.length).toBe(1);
+          release();
+          await expect(row(original.message)).not.toContainText(/Accepted|Sent to Codex|Confirmed/);
+          await expect(queuedReceipt).toHaveCount(0);
+          assert.deepEqual(await page.evaluate(() => window.fixtureAcceptedReturn), [],
+            "the restored document never paints an Accepted row for observed History");
+          await expectModes(sameChat.first(), [previewChatWords ? "Steer now" : "Steer"]);
+          assert.deepEqual(requestSnapshot(), beforeNavigation, "restored pending rows and identical text never replay");
+          assert.equal(beforeNavigation.length, 6);
+          assert.equal(new Set(beforeNavigation.map(([, id]) => id)).size, 6);
+          for (const {body, condition} of sends.filter(request => request.condition)) {
+            assert.equal(body.clientUserMessageId, original.clientUserMessageId);
+            assert.equal(body.retry, true);
+            assert.ok(condition.endsWith("/" + threadId));
+          }
+          phase = "mode-equivalent-newest-after-ack";
+          const modeWords = [previewChatWords ? "Steer now" : "Steer",
+            previewChatWords ? "Confirmed · Queue next" : "Confirmed · Queued"];
+          await expectModes(sameChat.first(), [modeWords[0]]);
+          await expectModes(queuedChat, ["Requested · Send", modeWords[1]]);
+          const watchModes = async () => {
+            await page.evaluate(keys => {
+              const rows = new Set(keys);
+              window.fixtureModeRemovals = [];
+              const observer = new MutationObserver(records => records.forEach(record => {
+                const row = record.target.closest?.("[data-transcript-entry-key]");
+                if (rows.has(row?.dataset.transcriptEntryKey) &&
+                    [...record.removedNodes].some(node => node.matches?.(".message-mode, .message-mode-labels"))) {
+                  window.fixtureModeRemovals.push(row.dataset.transcriptEntryKey);
+                }
+              }));
+              observer.observe(document.getElementById("transcript-entries"), {childList: true, subtree: true});
+            }, [await sameChat.first().getAttribute("data-transcript-entry-key"),
+              await queuedChat.getAttribute("data-transcript-entry-key")]);
+          };
+          const refreshWithMarker = async sequence => {
+            const marker = `Verified fresh Newest ${sequence}`;
+            entries = [...entries.filter(entry => entry.itemId !== "ack-refresh-marker"),
+              {turnId: "turn-1", itemId: "ack-refresh-marker", kind: "agentMessage", text: marker}];
+            await refresh();
+            await expect(chat.getByText(marker, {exact: true})).toBeVisible();
+          };
+          await watchModes();
+          await refreshWithMarker(0);
+          await expectModes(sameChat.first(), [modeWords[0]]);
+          await expectModes(queuedChat, ["Requested · Send", modeWords[1]]);
+          assert.deepEqual(await page.evaluate(() => window.fixtureModeRemovals), [], "equivalent Newest does not flash before acknowledgment");
+          await expect.poll(() => [failedAcknowledgements.get(steerID), failedAcknowledgements.get(queuedID)])
+            .toEqual([digest(identical), digest(queuedMessage)]);
+          await expect.poll(async () => (await stored()).filter(attempt => [steerID, queuedID].includes(attempt.id)).length)
+            .toBe(2);
+          holdAck = false;
+          await refreshWithMarker(1);
+          await expect.poll(() => [acknowledged.get(steerID), acknowledged.get(queuedID)])
+            .toEqual([digest(identical), digest(queuedMessage)]);
+          await expect.poll(async () => (await stored()).some(attempt => [steerID, queuedID].includes(attempt.id))).toBe(false);
+          await refreshWithMarker(2);
+          await expectModes(sameChat.first(), [modeWords[0]]);
+          await expectModes(queuedChat, ["Requested · Send", modeWords[1]]);
+          assert.deepEqual(await page.evaluate(() => window.fixtureModeRemovals), [], "equivalent Newest preserves the painted labels");
+
+          if (member) {
+            phase = "mode-chat-denial";
+            denyHistory = true;
+            const denied = page.waitForResponse(response => /\/thread(?:\/page)?$/.test(new URL(response.url()).pathname) &&
+              response.status() === 403);
+            await page.evaluate(() => window.composerFixtureEvents.onmessage());
+            await denied;
+            await expect(queuedChat.locator(".message-mode")).toHaveCount(0);
+            denyHistory = false;
+            await refreshWithMarker(3);
+          } else {
+            phase = "mode-crossed-and-evicted-chat";
+            const provedEntries = entries;
+            entries = entries.filter(entry => entry.clientUserMessageId !== steerID).map(entry =>
+              entry.clientUserMessageId === queuedID ? {...entry, clientUserMessageDigest: digest("different message")} : entry);
+            await refreshWithMarker(3);
+            await expect(sameChat).toHaveCount(1);
+            await expect(queuedChat.locator(".message-mode")).toHaveCount(0);
+            entries = provedEntries;
+            await refreshWithMarker(4);
+          }
+          await expect(sameChat).toHaveCount(2);
+          await expect(sameChat.locator(".message-mode")).toHaveCount(0);
+          await expect(queuedChat.locator(".message-mode")).toHaveCount(0);
+          assert.deepEqual(requestSnapshot(), beforeNavigation, "refresh and proof discard add no submissions");
+          assert.deepEqual(errors, []);
+          console.log(`P42 Codex ${label}: ${member ? "Queue → Steer" : "Steer → Queue"}, exact Chat match, no Accepted flash, proof retained across ack and equivalent Newest, six unique submissions and no replay`);
+          continue;
+        }
         for (const kind of ["text", "attachments", "both"]) {
           phase = kind;
           const text = kind === "attachments" ? "" : `Explicit ${kind} message`;
@@ -213,15 +499,20 @@ const digest = text => createHash("sha256").update(text).digest("hex");
         await prompt.fill("Lost original"); await send.click();
         await expect.poll(() => held.length).toBe(1);
         const original = sends.at(-1).body;
+        const sendsBeforeUncertainty = sends.length;
         await prompt.fill("Unrelated next draft"); lost = true; release();
-        await expect(row("Lost original")).toContainText("Outcome unknown.");
+        await expect(row("Lost original")).toContainText("Checking delivery…");
+        await expect(row("Lost original").getByRole("button", {name: "Retry original"})).toHaveCount(0);
         await expect(prompt).toHaveValue("Unrelated next draft");
+        await expect.poll(() => held.length).toBe(1);
+        assert.equal(sends.length, sendsBeforeUncertainty + 1);
+        assert(sends.at(-1).condition, "the original can only be checked");
         await page.reload(); await expect(send).toBeEnabled();
-        await prompt.fill("Lost original");
-        await row("Lost original").getByRole("button", {name: "Retry original"}).click();
+        release(); // Release the obsolete document's read-only check.
         await expect.poll(() => held.length).toBe(1);
         assert.equal(sends.at(-1).body.clientUserMessageId, original.clientUserMessageId);
         assert.equal(sends.at(-1).body.retry, true);
+        assert(sends.at(-1).condition);
         await prompt.fill("Lost original"); // Equal content is a separately owned new draft.
         release(); await expect(send).toBeEnabled(); await expect(prompt).toHaveValue("Lost original");
 
@@ -244,6 +535,53 @@ const digest = text => createHash("sha256").update(text).digest("hex");
         holdAck = false; await refresh();
         await expect.poll(async () => (await stored()).some(value => value.id === observed.clientUserMessageId)).toBe(false);
         await expect(prompt).toHaveValue(observed.message);
+
+        phase = "transient-unknown-convergence";
+        await prompt.fill("Accepted while the response was unavailable"); await send.click();
+        await expect.poll(() => held.length).toBe(1);
+        const ambiguous = sends.at(-1).body, sendsBeforeProof = sends.filter(send => !send.condition).length;
+        await prompt.fill("Next message waits for confirmation"); await send.click();
+        await expect(row("Next message waits for confirmation")).toContainText("Waiting to send");
+        await prompt.fill("New draft survives receipt convergence");
+        const historyRow = {turnId: "turn-1", itemId: "ambiguous", kind: "userMessage", text: ambiguous.message,
+          clientUserMessageId: ambiguous.clientUserMessageId};
+        entries = [{...historyRow, clientUserMessageDigest: digest("Different input")},
+          {...historyRow, itemId: "equal-text", clientUserMessageId: observed.clientUserMessageId, clientUserMessageDigest: digest(ambiguous.message)}];
+        release();
+        await expect(row(ambiguous.message)).toContainText("Checking delivery…", {timeout: 2000});
+        await expect(row(ambiguous.message).getByRole("button", {name: "Retry original"})).toHaveCount(0);
+        await expect(row(ambiguous.message).getByRole("button", {name: "Send another copy…"})).toHaveCount(0);
+        await expect(page.locator("#message-submission-status")).toBeHidden();
+        await expect(page.locator("#transcript-entries").getByText(ambiguous.message, {exact: true})).toHaveCount(2);
+        assert.equal(sends.filter(send => !send.condition).length, sendsBeforeProof,
+          "a different ID or digest cannot release the FIFO");
+        await expect.poll(() => held.length).toBe(1);
+        assert.equal(sends.at(-1).body.clientUserMessageId, ambiguous.clientUserMessageId);
+        assert(sends.at(-1).condition);
+        const finishLookup = held.shift();
+        const canceledLookup = page.waitForEvent("requestfailed", request => Boolean(request.headers()["x-workspace-worker-condition"]) &&
+          request.postDataJSON()?.clientUserMessageId === ambiguous.clientUserMessageId);
+        entries = [{...historyRow, clientUserMessageDigest: digest(ambiguous.message)}];
+        await refresh();
+        const successorRequests = () => sends.filter(send => send.body.message === "Next message waits for confirmation");
+        await expect.poll(() => successorRequests().length, {message: "exact History releases the follower before the lookup reply"}).toBe(1);
+        assert.equal(lateLookupReply, false);
+        assert.equal((await canceledLookup).failure()?.errorText, "net::ERR_ABORTED");
+        await expect(row(ambiguous.message)).toHaveCount(0);
+        assert.equal(sends.at(-1).body.message, "Next message waits for confirmation");
+        assert.equal(sends.at(-1).body.retry, false);
+        assert.notEqual(sends.at(-1).body.clientUserMessageId, ambiguous.clientUserMessageId);
+        assert.equal(sends.filter(send => send.body.clientUserMessageId === ambiguous.clientUserMessageId && !send.condition).length, 1);
+        await expect.poll(() => held.length).toBe(1);
+        finishLookup();
+        await expect.poll(() => lateLookupReply).toBe(true);
+        await expect(row("Next message waits for confirmation")).toContainText("Sending…");
+        assert.equal(successorRequests().length, 1);
+        release();
+        await expect(rows.filter({hasText: "Sending…"})).toHaveCount(0);
+        await expect(prompt).toHaveValue("New draft survives receipt convergence");
+        await expect(page.locator("#message-submission-status")).toBeHidden();
+        entries = [];
 
         for (const fault of ["write", "readback", "detach"]) {
           phase = fault;
@@ -361,6 +699,6 @@ const digest = text => createHash("sha256").update(text).digest("hex");
         await context.close();
       }
     }
-    console.log("Real template composer: durable handoff, editable next draft, receipts, reload, storage failures and one in-flight dispatch passed.");
+    if (!modesOnly) console.log("Real template composer: durable handoff, editable next draft, receipts, reload, storage failures and one in-flight dispatch passed.");
   } finally {await browser.close();}
 })().catch(error => {console.error(error); process.exitCode = 1;});

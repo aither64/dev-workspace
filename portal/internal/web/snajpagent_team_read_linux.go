@@ -1051,17 +1051,7 @@ func (s *Server) setSnajpagentTeamPage(ctx context.Context, r *http.Request, dat
 	data.TeamIRCAutomatic = lead.receipt.Request.Team != nil
 	if data.TeamIRCAutomatic {
 		view.CanAdd = false
-		if room := roster.RoomIRC; room != nil &&
-			room.SupervisorSHA256 == inputdelivery.Digest(lead.custody.Supervisor.WorkerHost()) {
-			if len(room.Owners) > 0 && room.Owners[0].Session == lead.custody.Owner.SessionID &&
-				room.Owners[0].Instance == lead.custody.Owner.InstanceID &&
-				room.Owners[0].WorkerSHA256 == inputdelivery.Digest(lead.custody.Worker) {
-				data.TeamIRCLookupGeneration = room.Generation
-			}
-			if room.State == "enabled" {
-				data.TeamIRCGeneration = room.Generation
-			}
-		}
+		setSnajpagentRoomPage(data, roster.RoomIRC, lead.custody)
 	} else if grant := roster.IRC; grant != nil && grant.LeadSession == lead.custody.Owner.SessionID &&
 		grant.LeadInstance == lead.custody.Owner.InstanceID {
 		data.TeamIRCLookupGeneration = grant.Generation
@@ -1078,6 +1068,22 @@ func (s *Server) setSnajpagentTeamPage(ctx context.Context, r *http.Request, dat
 	data.TeamRoles = teamRoles(s.directTeamPresets())
 	data.TeamOperatorScope = SnajpagentTeamScopeKey(lead.binding)
 	data.protectedTeamContinuity = inputdelivery.Digest(roster)
+}
+
+// The protected Team landing already holds the roster through publication.
+func setSnajpagentRoomPage(data *pageData, room *teamruntime.SnajpagentIRCRoom, custody sessionlaunch.LeadCustody) {
+	if room == nil || room.SupervisorSHA256 != inputdelivery.Digest(custody.Supervisor.WorkerHost()) {
+		return
+	}
+	if len(room.Owners) > 0 && room.Owners[0].Session == custody.Owner.SessionID &&
+		room.Owners[0].Instance == custody.Owner.InstanceID &&
+		room.Owners[0].WorkerSHA256 == inputdelivery.Digest(custody.Worker) {
+		data.TeamIRCLookupGeneration = room.Generation
+		data.TeamIRCClosing = room.State == "closing"
+	}
+	if room.State == "enabled" {
+		data.TeamIRCGeneration = room.Generation
+	}
 }
 
 // dispatchSnajpagentArchivedTeamRead precedes ordinary session lookup. The
