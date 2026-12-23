@@ -160,6 +160,46 @@ const content = (index, snapshot) => ({before: {kind: "file", text: `before ${in
     const totals = summary.locator("[data-repository-history-summary]");
     await expect(totals).toContainText("0 commits · 0 changed files");
     await expect(history.locator("[data-repository-commits] .repository-history-summary")).toHaveCount(0);
+    await page.evaluate(() => {
+      const card = document.querySelector('#fixture-repositories [data-repository-id="fixture"]');
+      window.originalCheckoutCard = card;
+      const template = card.cloneNode(true);
+      window.refreshCheckout = (absent, status) => {
+        const fresh = template.cloneNode(true);
+        fresh.toggleAttribute("data-checkout-absent", absent);
+        fresh.querySelector("[data-repository-status]").textContent = status;
+        if (absent) {
+          for (const control of fresh.querySelectorAll("[data-review-worktree]")) control.remove();
+          fresh.querySelector("[data-review-refresh]").hidden = true;
+          fresh.querySelector(".repository-history").hidden = true;
+        }
+        window.fixtureReview.updateHTML(
+          '<div class="section-heading"><span>1</span></div>' +
+          `<section data-repository-section="local"><h3>Local checkouts (${absent ? 0 : 1})</h3><div class="repo-grid">${absent ? "" : fresh.outerHTML}</div></section>` +
+          (absent ? `<details data-repository-section="retained"><summary>Branches without a local checkout (1)</summary><div class="repo-grid">${fresh.outerHTML}</div></details>` : "")
+        );
+      };
+      window.refreshCheckout(true, "Retained branch");
+    });
+    const checkout = fixture.locator('[data-repository-id="fixture"]');
+    const local = fixture.locator('[data-repository-section="local"]');
+    const retained = fixture.locator('[data-repository-section="retained"]');
+    await expect(local.locator("h3").first()).toHaveText("Local checkouts (0)");
+    await expect(retained.locator("summary").first()).toHaveText("Branches without a local checkout (1)");
+    await expect(retained).not.toHaveAttribute("open");
+    await retained.locator("summary").first().click();
+    await expect(checkout.locator("[data-review-worktree]")).toHaveCount(0);
+    await expect(checkout.locator("[data-review-branch]")).toHaveAttribute("href", /review=review-a/);
+    await page.evaluate(() => window.refreshCheckout(true, "Refreshed retained branch"));
+    await expect(retained).toHaveAttribute("open", "");
+    await expect(checkout.locator("[data-repository-status]")).toHaveText("Refreshed retained branch");
+    await page.evaluate(() => window.refreshCheckout(false, "Checkout restored"));
+    await expect(local.locator("h3").first()).toHaveText("Local checkouts (1)");
+    await expect(local.locator('[data-repository-id="fixture"] [data-review-worktree="staged"]')).toBeVisible();
+    await expect(retained).toHaveCount(0);
+    await expect(fixture.locator(".section-heading span")).toHaveText("1");
+    assert(await page.evaluate(() => window.originalCheckoutCard === document.querySelector('#fixture-repositories [data-repository-id="fixture"]')),
+      "checkout moves replaced the mounted repository card");
     await summary.click();
     await page.evaluate(() => {
       window.fixtureHistory = document.querySelector("#fixture-repositories .repository-history");

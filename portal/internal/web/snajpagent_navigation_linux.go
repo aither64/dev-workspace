@@ -244,6 +244,7 @@ func (s *Server) loadSnajpagentRepositoryPage(ctx context.Context, data *pageDat
 	}
 	data.RepositoryCount = countSnapshot{Known: true, Value: len(repositories)}
 	data.Repositories = s.repository.Skeleton(data.Session.Slug, repositories, data.Session.Archived)
+	s.loadRepositoryCheckoutPresence(data)
 }
 
 func (s *Server) snajpagentRepositories(w http.ResponseWriter, r *http.Request, summary *session.Summary, scope string) {
@@ -253,8 +254,10 @@ func (s *Server) snajpagentRepositories(w http.ResponseWriter, r *http.Request, 
 		return
 	}
 	statuses := s.repository.Skeleton(summary.Slug, repositories, summary.Archived)
+	data := pageData{Session: summary, Repositories: statuses}
+	s.loadRepositoryCheckoutPresence(&data)
 	var fragment strings.Builder
-	if err := s.templates.ExecuteTemplate(&fragment, "repositories", pageData{Session: summary, Repositories: statuses}); err != nil {
+	if err := s.templates.ExecuteTemplate(&fragment, "repositories", data); err != nil {
 		s.writeReviewError(w, summary, err)
 		return
 	}

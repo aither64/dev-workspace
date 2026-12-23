@@ -304,7 +304,7 @@ export function mount({slug, nonce, element, createCopyButton, requestReview = r
     finally { loadingHistory(state, false); }
   };
   const captureWorktree = async (state, kind) => {
-    if (state.capture || states.get(state.id) !== state || paused || destroyed ||
+    if (state.card.hasAttribute("data-checkout-absent") || state.capture || states.get(state.id) !== state || paused || destroyed ||
         document.hidden || !element.classList.contains("active")) return;
     const capture = Symbol();
     // A card owns its pending controls. Only the latest click can open a review.
@@ -312,7 +312,7 @@ export function mount({slug, nonce, element, createCopyButton, requestReview = r
     const source = route, generation = readGeneration, ticket = sequence, href = location.href;
     const isCurrent = () => latestCapture === capture && !destroyed && !paused && !document.hidden && element.classList.contains("active") &&
       readGeneration === generation && sequence === ticket && route === source && location.href === href &&
-      states.get(state.id) === state;
+      states.get(state.id) === state && !state.card.hasAttribute("data-checkout-absent");
     const controls = [...state.card.querySelectorAll("[data-review-worktree]")];
     state.card.querySelector("[data-worktree-capture-error]")?.remove();
     controls.forEach(control => { control.disabled = true; });
@@ -354,7 +354,7 @@ export function mount({slug, nonce, element, createCopyButton, requestReview = r
     for (const state of historyQueue) {
       if (historyJobs >= 2) break;
       historyQueue.delete(state);
-      if (!states.has(state.id) || !state.visible || state.loading) continue;
+      if (!states.has(state.id) || !state.visible || state.loading || state.card.hasAttribute("data-checkout-absent")) continue;
       historyJobs++;
       void loadHistory(state, 0, true).finally(() => {
         historyJobs--;
@@ -365,7 +365,7 @@ export function mount({slug, nonce, element, createCopyButton, requestReview = r
     }
   };
   const queueHistory = state => {
-    if (!state.visible) return;
+    if (!state.visible || state.card.hasAttribute("data-checkout-absent")) return;
     if (state.loading) { state.refreshAgain = true; return; }
     historyQueue.add(state);
     if (!historyScheduled && !paused && !destroyed) { historyScheduled = true; queueMicrotask(flushHistories); }
@@ -927,7 +927,10 @@ export function mount({slug, nonce, element, createCopyButton, requestReview = r
       event.preventDefault(); navigate(comparisonRoute(state));
     });
     card.querySelector("[data-review-refresh]").addEventListener("click", () => queueHistory(state));
-    for (const control of card.querySelectorAll("[data-review-worktree]")) control.addEventListener("click", () => captureWorktree(state, control.dataset.reviewWorktree));
+    card.addEventListener("click", event => {
+      const control = event.target.closest("[data-review-worktree]");
+      if (control) void captureWorktree(state, control.dataset.reviewWorktree);
+    });
     if (cardObserver) cardObserver.observe(card); else queueHistory(state);
   };
   for (const card of overview.querySelectorAll("[data-repository-id]")) hydrate(card);
@@ -936,7 +939,7 @@ export function mount({slug, nonce, element, createCopyButton, requestReview = r
     checking = true;
     const generation = readGeneration;
     try {
-      const items = [...states.values()];
+      const items = [...states.values()].filter(state => !state.card.hasAttribute("data-checkout-absent"));
       for (let offset = 0; offset < items.length; offset += 32) {
         const ticket = ++observation;
         const payload = await read(url("states", null, {repository: items.slice(offset, offset + 32).map(state => state.id)}));
@@ -959,12 +962,20 @@ export function mount({slug, nonce, element, createCopyButton, requestReview = r
   const onSection = event => { if (event.detail === "repositories" || event.detail?.section === "repositories") void checkHeads(); };
   document.addEventListener("session-section-change", onSection);
   addEventListener("popstate", onURL); addEventListener("hashchange", onURL);
+  const panelLayout = root => JSON.stringify([...root.querySelectorAll(".repo-grid")].map(grid => {
+    const section = grid.closest("[data-repository-section]");
+    return [section?.dataset.repositorySection, section?.querySelector(":scope > :is(h3, summary)")?.textContent,
+      [...grid.querySelectorAll(":scope > [data-repository-id]")].map(card => card.dataset.repositoryId)];
+  }));
+  let retainedOpen = false;
   restore();
   return {
     updateHTML(html) {
       const candidate = node("div"); candidate.innerHTML = html;
       const warning = candidate.querySelector(":scope > .notice.warning");
       const incoming = new Map([...candidate.querySelectorAll("[data-repository-id]")].map(card => [card.dataset.repositoryId, card]));
+      const layoutChanged = panelLayout(overview) !== panelLayout(candidate);
+      let focused = overview.contains(document.activeElement) ? document.activeElement : null;
       for (const [id, state] of states) {
         const fresh = incoming.get(id);
         if (!fresh) { cardObserver?.unobserve(state.card); historyQueue.delete(state); state.card.remove(); states.delete(id); if (active?.state === state) restore(); continue; }
@@ -995,19 +1006,39 @@ export function mount({slug, nonce, element, createCopyButton, requestReview = r
           }
           oldStatus.replaceChildren(...newStatus.childNodes);
           focusAfterRefresh?.focus({preventScroll: true});
+          if (focusAfterRefresh) focused = focusAfterRefresh;
+        }
+        const absent = fresh.hasAttribute("data-checkout-absent");
+        if (state.card.hasAttribute("data-checkout-absent") !== absent) {
+          state.card.toggleAttribute("data-checkout-absent", absent);
+          if (absent && state.capture === latestCapture) latestCapture = null;
+          const refresh = state.card.querySelector("[data-review-refresh]");
+          refresh.hidden = absent;
+          state.card.querySelector(".repository-history").hidden = absent;
+          for (const control of state.card.querySelectorAll("[data-review-worktree]")) control.remove();
+          refresh.before(...fresh.querySelectorAll("[data-review-worktree]"));
+          if (!absent) queueHistory(state);
         }
         // Details HTML can predate the latest history read. Poll heads separately.
-        incoming.delete(id);
+        if (layoutChanged) fresh.replaceWith(state.card);
+        else incoming.delete(id);
       }
-      let grid = overview.querySelector(".repo-grid");
-      if (!grid) { overview.replaceChildren(...candidate.childNodes); grid = overview.querySelector(".repo-grid"); }
-      else {
+      if (layoutChanged || !overview.querySelector(".repo-grid")) {
+        const oldDisclosure = overview.querySelector('details[data-repository-section="retained"]');
+        if (oldDisclosure) retainedOpen = oldDisclosure.open;
+        const disclosure = candidate.querySelector('details[data-repository-section="retained"]');
+        if (disclosure) disclosure.open = retainedOpen;
+        if (focused && focused === oldDisclosure?.querySelector("summary")) focused = disclosure?.querySelector("summary");
+        const scroll = element.scrollTop;
+        overview.replaceChildren(...candidate.childNodes);
+        element.scrollTop = scroll;
+        if (focused?.isConnected && document.activeElement === document.body) focused.focus({preventScroll: true});
+      } else {
         overview.querySelector(":scope > .notice.warning")?.remove();
         if (warning) overview.prepend(warning);
       }
-      for (const card of incoming.values()) { grid?.append(card); hydrate(card); }
+      for (const card of incoming.values()) if (overview.contains(card)) hydrate(card);
       const heading = overview.querySelector(".section-heading span"); if (heading) heading.textContent = String(states.size);
-      if (states.size) grid?.querySelector(":scope > .empty")?.remove();
       void checkHeads();
     },
     suspend() {
