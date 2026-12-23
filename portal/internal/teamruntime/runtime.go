@@ -1346,6 +1346,8 @@ type Service struct {
 	ExpectedReporterThread string
 	Catalog                *agentteams.Catalog
 	ValidateSettings       func(context.Context, codex.ThreadSettings) error
+	// Only the CLI owns a fresh client and a parent budget for discovery.
+	PreflightAssignment func(context.Context, string, string, string, string, *codexproviders.ResolvedBinding) (func(context.Context) (context.Context, error), error)
 }
 
 type MemberSettingsError struct{ Err error }
@@ -3332,32 +3334,65 @@ func (service Service) Assign(ctx context.Context, slug, rootThreadID, from, to,
 	if to != "lead" && snapshot.member.ProjectID != "" && !materialized && snapshot.currentBinding == nil {
 		lock = service.Store.LockOperation
 	}
-	unlock, err = lock(ctx, slug)
+	var bindHistory func(context.Context) (context.Context, error)
+	dispatch := func(yieldOnFresh bool) (codex.SendReceipt, error) {
+		unlock, err := lock(ctx, slug)
+		if err != nil {
+			return codex.SendReceipt{}, err
+		}
+		defer unlock()
+		current, err := service.assignmentTarget(slug, rootThreadID, from, to, message)
+		if err != nil {
+			return codex.SendReceipt{}, err
+		}
+		if !reflect.DeepEqual(current, snapshot) {
+			return codex.SendReceipt{}, errors.New("assignment authority changed during recipient inspection")
+		}
+		// Stable sends hold team SH and only their own recipient's EX.
+		bounded, cancel := context.WithTimeout(ctx, assignmentTimeout)
+		defer cancel()
+		release, err := service.Store.LockConversation(bounded, slug, current.thread)
+		if err != nil {
+			return codex.SendReceipt{}, err
+		}
+		defer release()
+		if bindHistory != nil {
+			if materialized {
+				cwd := filepath.Join(service.Store.workspace, "work", slug)
+				ok, err := service.memberThreadMaterialized(bounded, slug, rootThreadID, current.member, current.thread, cwd)
+				if err != nil {
+					return codex.SendReceipt{}, fmt.Errorf("recheck %s thread: %w", to, err)
+				}
+				if !ok {
+					return codex.SendReceipt{}, errors.New("assignment recipient is no longer materialized")
+				}
+			}
+			bounded, err = bindHistory(bounded)
+			if err != nil {
+				return codex.SendReceipt{}, err
+			}
+		}
+		return service.assignLocked(bounded, slug, rootThreadID, from, to, message, model, effort, messageID, current, materialized, yieldOnFresh)
+	}
+	hasPreflight := service.PreflightAssignment != nil && (to == "lead" || materialized)
+	receipt, err := dispatch(hasPreflight)
+	if err != errAssignmentHistoryPreflight {
+		return receipt, err
+	}
+	// No delivery or compaction took place. Reopen current authority and
+	// original options after the unlocked native walk.
+	envelope := teamAssignmentEnvelope(from, snapshot.member.Address, message)
+	action := "team:" + slug + ":" + from + ":" + to
+	bindHistory, err = service.PreflightAssignment(ctx, snapshot.thread, envelope, messageID, action, snapshot.currentBinding)
 	if err != nil {
 		return codex.SendReceipt{}, err
 	}
-	defer unlock()
-	current, err := service.assignmentTarget(slug, rootThreadID, from, to, message)
-	if err != nil {
-		return codex.SendReceipt{}, err
-	}
-	if !reflect.DeepEqual(current, snapshot) {
-		return codex.SendReceipt{}, errors.New("assignment authority changed during recipient inspection")
-	}
-	// Stable sends hold team SH and only their own recipient's EX. A native
-	// stall after preflight cannot exclude another conversation's activity,
-	// queue reconciliation or send. Roster/provider writers remain fenced.
-	bounded, cancel := context.WithTimeout(ctx, assignmentTimeout)
-	defer cancel()
-	release, err := service.Store.LockConversation(bounded, slug, current.thread)
-	if err != nil {
-		return codex.SendReceipt{}, err
-	}
-	defer release()
-	return service.assignLocked(bounded, slug, rootThreadID, from, to, message, model, effort, messageID, current, materialized)
+	return dispatch(false)
 }
 
 const assignmentTimeout = 10 * time.Second
+
+var errAssignmentHistoryPreflight = errors.New("assignment needs history preflight")
 
 type assignmentTarget struct {
 	roster         *Roster
@@ -3456,7 +3491,7 @@ func (service Service) inspectAssignmentTarget(ctx context.Context, slug, root, 
 	return materialized, nil
 }
 
-func (service Service) assignLocked(ctx context.Context, slug, rootThreadID, from, to, message, model, effort, messageID string, prepared assignmentTarget, materialized bool) (codex.SendReceipt, error) {
+func (service Service) assignLocked(ctx context.Context, slug, rootThreadID, from, to, message, model, effort, messageID string, prepared assignmentTarget, materialized, yieldOnFresh bool) (codex.SendReceipt, error) {
 	target := &prepared.member
 	targetThread, currentBinding := prepared.thread, prepared.currentBinding
 	var err error
@@ -3496,12 +3531,15 @@ func (service Service) assignLocked(ctx context.Context, slug, rootThreadID, fro
 	}
 	envelope := teamAssignmentEnvelope(from, target.Address, message)
 	action := "team:" + slug + ":" + from + ":" + to
-	options, accepted, err := ResolveReadPolicyRetry(ctx, service.Client, service.Store.workspace, slug, targetThread, envelope, messageID, action, codex.TurnOptions{Model: model, ReasoningEffort: effort, ThreadPolicy: policy})
+	options, accepted, fresh, err := resolveReadPolicyRetry(ctx, service.Client, service.Store.workspace, slug, targetThread, envelope, messageID, action, codex.TurnOptions{Model: model, ReasoningEffort: effort, ThreadPolicy: policy})
 	if err != nil {
 		return codex.SendReceipt{}, err
 	}
 	if accepted != nil {
 		return *accepted, nil
+	}
+	if fresh && yieldOnFresh {
+		return codex.SendReceipt{}, errAssignmentHistoryPreflight
 	}
 	// Recover options before compaction. Compact only accepted
 	// team attempts before SendWithOptions reserves another ledger entry; the
