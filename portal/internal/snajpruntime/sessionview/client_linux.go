@@ -62,25 +62,26 @@ type Client struct {
 	identity Identity
 	features map[string]bool
 
-	mu               sync.Mutex
-	generation       uint64
-	state            stateObservation
-	stateUnread      bool
-	pendingID        string
-	pendingQueue     QueueMutationRequest
-	terminalQueue    QueueMutationReceipt
-	pendingTurn      turnExpectation
-	terminal         Receipt
-	pendingPause     GoalPauseRequest
-	terminalPause    GoalPauseReceipt
-	pendingGoal      GoalRequest
-	terminalGoal     GoalReceipt
-	pendingSelect    SelectPrimaryRequest
-	terminalSelect   SelectPrimaryReceipt
-	pendingDirect    DirectRequest
-	terminalDirect   DirectReceipt
-	pendingShutdown  PrepareShutdownRequest
-	terminalShutdown PrepareShutdownReceipt
+	mu                           sync.Mutex
+	generation                   uint64
+	state                        stateObservation
+	stateUnread                  bool
+	pendingID                    string
+	pendingQueue                 QueueMutationRequest
+	terminalQueue                QueueMutationReceipt
+	pendingTurn                  turnExpectation
+	terminal                     Receipt
+	pendingPause                 GoalPauseRequest
+	terminalPause                GoalPauseReceipt
+	pendingGoal                  GoalRequest
+	terminalGoal                 GoalReceipt
+	contextRecoveryReleaseIssued bool
+	pendingSelect                SelectPrimaryRequest
+	terminalSelect               SelectPrimaryReceipt
+	pendingDirect                DirectRequest
+	terminalDirect               DirectReceipt
+	pendingShutdown              PrepareShutdownRequest
+	terminalShutdown             PrepareShutdownReceipt
 }
 
 // Probe performs a passive hello for the exact native session and returns the
@@ -403,6 +404,10 @@ func (c *Client) receive(ctx context.Context) (message, string, error) {
 		}
 		if state.GoalPolicy.Present() != c.Supports(GoalPolicyCapability) {
 			return nil, "", c.fail(ctx, protocolField("managed goal policy capability"))
+		}
+		if state.ContextRecovery != (ContextRecovery{}) && (!c.Supports(ContextRecoveryCapability) ||
+			state.ContextRecovery.Predecessor == c.identity.InstanceID) {
+			return nil, "", c.fail(ctx, protocolField("context recovery capability or predecessor"))
 		}
 		c.state, c.stateUnread = state, true
 	case "exit":

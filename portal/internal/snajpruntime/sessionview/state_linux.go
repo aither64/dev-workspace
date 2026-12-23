@@ -44,6 +44,7 @@ type State struct {
 	// direct submission. It is empty when this exact observation has no offer.
 	ProtectedDirectRevision string
 	Startup                 StartupAnchor
+	ContextRecovery         ContextRecovery
 }
 
 // Directory evidence stays in the connection's observation. NextState exposes
@@ -152,6 +153,14 @@ func decodeState(reply message, previous stateObservation, goalOwner Identity, s
 	}
 	if !validJournalBoundary(state.Sequence, state.End, state.SHA256) {
 		return stateObservation{}, protocolField("journal boundary")
+	}
+	if raw, present := inner[ContextRecoveryCapability]; present {
+		state.ContextRecovery, err = decodeContextRecovery(raw, state.State, previous.ContextRecovery)
+		if err != nil {
+			return stateObservation{}, err
+		}
+	} else if previous.ContextRecovery != (ContextRecovery{}) {
+		return stateObservation{}, protocolField("context recovery binding disappeared")
 	}
 	if raw, present := inner["startup"]; present {
 		anchor, ok := readStartupAnchor(raw)

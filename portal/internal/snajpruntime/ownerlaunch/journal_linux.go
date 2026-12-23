@@ -53,10 +53,11 @@ type StoppedJournalSnapshot struct {
 // StoppedJournalPin holds the original writer lock against a POSIX writer.
 // The caller retains lifecycle exclusion and read access through use.
 type StoppedJournalPin struct {
-	mu                 sync.Mutex
-	snapshot           StoppedJournalSnapshot
-	check              func(context.Context, StoppedJournalSnapshot) error
-	dir, lock, journal *os.File
+	mu                  sync.Mutex
+	snapshot            StoppedJournalSnapshot
+	check               func(context.Context, StoppedJournalSnapshot) error
+	dir, lock, journal  *os.File
+	legacyWritersFenced bool
 }
 
 // SnapshotStoppedJournal captures the private lock identity while the exact
@@ -189,7 +190,7 @@ func (pin *StoppedJournalPin) Recheck(ctx context.Context) error {
 	if err := pin.admit(ctx); err != nil {
 		return err
 	}
-	if !pin.currentNames() {
+	if !pin.currentNames() || pin.legacyWritersFenced && !pin.matchesRecoveryLockPair() {
 		return journalRefusal(ctx)
 	}
 	return ctx.Err()

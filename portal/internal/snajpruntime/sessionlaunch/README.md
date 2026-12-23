@@ -185,3 +185,22 @@ A continuation can link across Archive and cold sources. The reader
 follows the exact links under the caller's context. It opens each
 linked record once per walk and rejects a repeated link. The stored initial
 input, peer startup proofs and prior writer intervals stay available.
+
+## Same-boot fresh-context recovery
+
+The schema-7 recovery arm binds an independent private stopped handoff and
+its canonical source to one same-boot host replacement. It preserves the
+original lead and ordered eight Startup member IDs, settings, initial input
+and role proofs. It requires the exact separately qualified source and target
+packages. The installed controller stages one host request with the additive
+helper and retains the original helper for passive reconciliation. Use the
+existing issue checkpoints and keep each stopped pin through its own worker
+issue.
+
+Recovery Ready attests custody of the held replacements. The caller retains
+administrative exclusion until the same-authority Room is verified running,
+every protected read and preserved object is verified, and the original
+release is proved on every fresh owner with the lead last. A lost issue is
+resolved by observing the original request and owner. Legacy continuity
+readers hold at the recovery arm. The negotiated interval reader uses the
+new boundary and its exact original role proof to open the protected suffix.

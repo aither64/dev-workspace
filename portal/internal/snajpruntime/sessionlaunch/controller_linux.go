@@ -74,13 +74,14 @@ type Worker interface {
 }
 
 type Controller struct {
-	Bindings      session.BackendBindingStore
-	Admit         session.SnajpagentBindingAdmission
-	Host          Host
-	Worker        Worker
-	ResumeTeam    *ManagedResumeTeamAdmission
-	ResumeArchive ResumeArchiveReader
-	ResumeCold    ResumeColdReader
+	Bindings       session.BackendBindingStore
+	Admit          session.SnajpagentBindingAdmission
+	Host           Host
+	Worker         Worker
+	ResumeTeam     *ManagedResumeTeamAdmission
+	ResumeArchive  ResumeArchiveReader
+	ResumeCold     ResumeColdReader
+	ResumeRecovery ResumeRecoveryReader
 
 	retiredContinuation string
 

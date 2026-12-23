@@ -21,6 +21,7 @@ const (
 	ReadStepRoom
 	ReadStepGoal
 	ReadStepEarlier
+	ReadStepInterval
 )
 
 // ErrReadStepDenied is a stale or competing continuation. It must not cause
@@ -128,6 +129,8 @@ func (step *ReadStep) Lane() ReadStepLane {
 		return 0
 	}
 	switch {
+	case step.member.interval:
+		return ReadStepInterval
 	case step.member.earlierPage:
 		return ReadStepEarlier
 	case step.member.room:

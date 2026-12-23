@@ -635,11 +635,16 @@ func (s *workerServer) proveIRCWriterJoins(ctx context.Context, endpoint string,
 	if writer == nil {
 		return sessionview.ManagedAuthDirectory{}, ErrIdentity
 	}
-	cut := writer.resumeRoomCut
-	return s.proveIRCWriterJoinsAfter(ctx, endpoint, owner, cut, wait)
+	return s.proveIRCWriterJoinsAfter(ctx, endpoint, owner, writer, writer.resumeRoomCut, wait)
 }
 
-func (s *workerServer) proveIRCWriterJoinsAfter(ctx context.Context, endpoint string, owner IRCRoomOwner, cut uint64, wait bool) (sessionview.ManagedAuthDirectory, error) {
+func (s *workerServer) proveIRCWriterJoinsAfter(ctx context.Context, endpoint string, owner IRCRoomOwner,
+	writer *ircWriter, cut uint64, wait bool,
+) (sessionview.ManagedAuthDirectory, error) {
+	if writer == nil || writer.owner != owner.Owner {
+		return sessionview.ManagedAuthDirectory{}, ErrIdentity
+	}
+	recovery := writer.recoveryOperation
 	dotdir := filepath.Join(s.scope.InstanceDirectory, "members", owner.Ref.Member, "dotdir")
 	ctx, cancel := context.WithTimeout(ctx, ircControlWait)
 	defer cancel()
@@ -665,7 +670,11 @@ func (s *workerServer) proveIRCWriterJoinsAfter(ctx context.Context, endpoint st
 		if err != nil {
 			return sessionview.ManagedAuthDirectory{}, err
 		}
-		if joinedIRCRoom(routes, cut != 0) {
+		if recovery != "" && state.ContextRecovery.Operation != recovery {
+			return sessionview.ManagedAuthDirectory{}, ErrIdentity
+		}
+		if joinedIRCRoom(routes, cut != 0 || recovery != "") &&
+			(recovery == "" || state.ContextRecovery.Status == "joining" || state.ContextRecovery.Status == "released") {
 			return state.AuthDirectory, peer(ctx)
 		}
 		if !wait {

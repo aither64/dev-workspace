@@ -42,13 +42,15 @@ type continuation struct {
 func (r continuation) sizeLimit() int {
 	if r.Resume != nil && (r.Phase == InputProved || r.Phase == ForkProved && r.Spec.isWholeTeamFork()) {
 		request := r.Resume.Request
-		linked := r.Schema == 4 && request.Cold == nil && request.Archive != nil && request.Archive.Valid() ||
-			r.Schema == 5 && request.Archive == nil && request.Cold != nil &&
-				request.Cold.Valid() && request.Cold.OperationID == request.OperationID
+		linked := r.Schema == 4 && request.Recovery == nil && request.Cold == nil && request.Archive != nil && request.Archive.Valid() ||
+			r.Schema == 5 && request.Recovery == nil && request.Archive == nil && request.Cold != nil &&
+				request.Cold.Valid() && request.Cold.OperationID == request.OperationID ||
+			r.Schema == 7 && request.Archive == nil && request.Cold == nil && request.Recovery != nil &&
+				request.Recovery.Valid() && request.Recovery.OperationID == request.OperationID && request.memberCount() == 8
 		peers := request.memberCount()
 		if linked && peers >= 5 && peers <= 9 &&
 			r.Spec.Worker.FixedPrimarySelection && request.Spec.Worker.FixedPrimarySelection &&
-			r.Spec.Descriptor.AppStorePath == request.Spec.Descriptor.AppStorePath {
+			(r.Spec.Descriptor.AppStorePath == request.Spec.Descriptor.AppStorePath || request.Recovery != nil) {
 			return ContinuationReadLimit
 		}
 	}

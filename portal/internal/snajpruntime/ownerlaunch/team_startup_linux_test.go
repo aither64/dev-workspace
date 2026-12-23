@@ -70,6 +70,17 @@ func TestManagedIRCLeadArgumentsForNewAndResume(t *testing.T) {
 	if err := r.validate(); err != nil || !slices.Equal(r.command().Args, wantGoals) {
 		t.Fatalf("fixed gateway lead goal Resume arguments = %q, error %v", r.command().Args, err)
 	}
+	r.RecoveryOperation, r.RecoveryPredecessor = strings.Repeat("a", 32), strings.Repeat("b", 32)
+	wantGoals[8], wantGoals[12] = "--recover-context-v1", "--recovery-cut"
+	wantGoals = slices.Insert(wantGoals, 14, "--recovery-operation", r.RecoveryOperation,
+		"--recovery-predecessor", r.RecoveryPredecessor)
+	if err := r.validate(); err != nil || !slices.Equal(r.command().Args, wantGoals) {
+		t.Fatalf("held lead recovery arguments = %q, error %v", r.command().Args, err)
+	}
+	r.RecoveryPredecessor = ""
+	if r.validate() == nil {
+		t.Fatal("accepted a recovery without the original incarnation")
+	}
 }
 
 func TestManagedIRCPeerStartupArgumentsAndResumeCut(t *testing.T) {
@@ -142,6 +153,14 @@ func TestManagedIRCPeerStartupArgumentsAndResumeCut(t *testing.T) {
 	}
 	r.NativeTeamFallback = false
 	r.ResumeCut = keyOnlyCut
+	r.RecoveryOperation, r.RecoveryPredecessor = strings.Repeat("a", 32), strings.Repeat("b", 32)
+	want = []string{"--recover-context-v1", r.SessionID, "--config-sha256", r.ConfigDigest,
+		"--recovery-cut", r.ResumeCut, "--recovery-operation", r.RecoveryOperation,
+		"--recovery-predecessor", r.RecoveryPredecessor, "--host-context-v1", r.HostContextSHA256, "--irc-control-v2"}
+	args = r.command().Args
+	if err := r.validate(); err != nil || !slices.Equal(args[len(args)-len(want):], want) {
+		t.Fatalf("held Startup recovery arguments = %q, error %v", args, err)
+	}
 	r.ResumeCut = strings.Replace(r.ResumeCut, ":peer:1024:", ":peer:8193:", 1)
 	if r.validate() == nil {
 		t.Fatal("peer Resume accepted an anchor outside the retained cut")

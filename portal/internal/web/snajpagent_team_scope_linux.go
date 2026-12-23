@@ -14,6 +14,7 @@ import (
 	"github.com/aither64/dev-workspace/portal/internal/inputdelivery"
 	"github.com/aither64/dev-workspace/portal/internal/session"
 	"github.com/aither64/dev-workspace/portal/internal/snajpruntime/sessionlaunch"
+	"github.com/aither64/dev-workspace/portal/internal/snajpruntime/supervisor"
 	"github.com/aither64/dev-workspace/portal/internal/teamruntime"
 	"golang.org/x/sys/unix"
 )
@@ -96,6 +97,9 @@ type SnajpagentTeamConfig struct {
 	// CheckIRCRoomWatch can only withdraw an armed Full Room. It does not
 	// establish the transition lock ownership required by Check.
 	CheckIRCRoomWatch func(context.Context, *os.File) error
+	// OpenRecovery selects the exact administrative successor independently of
+	// the inbound wire. A known recovery without its current proof must hold.
+	OpenRecovery func(context.Context, supervisor.Observation) (SnajpagentRecoverySupervisorProof, bool, error)
 }
 
 func (c SnajpagentTeamConfig) checkWriterPackage(ctx context.Context, app string) error {

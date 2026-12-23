@@ -77,6 +77,10 @@ func ReadWorkerLaunch(instanceDirectory string, host Observation, ref WorkerRequ
 		NativeDirect:          record.Request.NativeDirect,
 		PrimaryDaybreak:       record.Request.PrimaryDaybreak,
 	}
+	if record.Request.ManagedResume.RecoveryOperation != "" {
+		native.RecoveryOperation = record.Request.ManagedResume.RecoveryOperation
+		native.RecoveryPredecessor = record.Request.ManagedResume.Owner.InstanceID
+	}
 	return WorkerLaunchProjection{Request: record.Request, Native: native, Owner: record.Owner,
 		Predecessor:       ManagedResumePredecessor{Host: host, Worker: ref, EnvironmentDigest: record.Binding.EnvironmentDigest},
 		EnvironmentDigest: record.Binding.EnvironmentDigest, Config: config}, nil
