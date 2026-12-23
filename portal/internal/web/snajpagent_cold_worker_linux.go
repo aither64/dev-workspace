@@ -59,7 +59,7 @@ func admitSnajpagentColdWorker(ctx context.Context, config SnajpagentTeamConfig,
 		}
 		return ctx.Err()
 	}
-	a, err := openSnajpagentColdAdmission(ctx, scope, check)
+	a, err := openSnajpagentColdCommandAdmission(ctx, scope, check, config.CheckReleasedRecovery)
 	if err != nil {
 		return proof, err
 	}

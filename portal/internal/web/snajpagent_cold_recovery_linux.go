@@ -114,10 +114,11 @@ func (s *Server) recoverSnajpagentCold(parent context.Context, slug, boot string
 			}
 			return ctx.Err()
 		}
-		a, err := openSnajpagentColdAdmission(ctx, scope, check)
+		a, err := openSnajpagentColdCommandAdmission(ctx, scope, check, installed.CheckReleasedRecovery)
 		if err != nil {
 			return err
 		}
+		a.boundaries = snajpagentCommandBoundaries(installed.RecoveryWriterBoundaries, scope, a.proof.ExpectedReceiptSHA256, a.check)
 		app := a.original.Spec.Descriptor.AppStorePath
 		if !a.receipt.sameRequest(receipt) || s.requireSnajpagentWriter(ctx, app) != nil {
 			return sessionlaunch.ErrHeld
@@ -228,8 +229,15 @@ func (s *Server) continueSnajpagentCold(ctx context.Context, transition *os.File
 		if prior.Running.BootID == boot {
 			return nil
 		}
-		if prior.Spec.Descriptor.AppStorePath != a.original.Spec.Descriptor.AppStorePath ||
-			host.ValidateRequest(prior.Spec.Descriptor, prior.Host) != nil || prior.Owner.BootID != prior.Running.BootID ||
+		app := prior.Spec.Descriptor.AppStorePath
+		if app != a.original.Spec.Descriptor.AppStorePath {
+			packages, err := ReadSnajpagentRecoveryPackages(ctx, a.scope, prior, nil, a.admit, installed.CheckReleasedRecovery)
+			if err != nil || len(packages.Recovery) == 0 || packages.OriginalApp != a.original.Spec.Descriptor.AppStorePath ||
+				packages.CurrentApp != app || s.requireSnajpagentRecoveryCommandWriter(ctx, app) != nil {
+				return sessionlaunch.ErrHeld
+			}
+		}
+		if host.ValidateRequest(prior.Spec.Descriptor, prior.Host) != nil || prior.Owner.BootID != prior.Running.BootID ||
 			prior.Supervisor.BootID != prior.Running.BootID || prior.Supervisor.ControlGroup != prior.Running.ControlGroup {
 			return sessionlaunch.ErrHeld
 		}
@@ -286,7 +294,14 @@ func (s *Server) continueSnajpagentCold(ctx context.Context, transition *os.File
 	}
 	checkSource := func(ctx context.Context) error {
 		current, err := readSnajpagentColdSource(ctx, a.scope, link)
-		if err != nil || !reflect.DeepEqual(current, source) || s.requireSnajpagentWriter(ctx, prior.Spec.Descriptor.AppStorePath) != nil ||
+		app := prior.Spec.Descriptor.AppStorePath
+		checkWriter := s.requireSnajpagentWriter
+		if app != a.original.Spec.Descriptor.AppStorePath {
+			// openLead or ColdLead proved the linked predecessor and all
+			// historical recovery arms before selecting this Cold source.
+			checkWriter = s.requireSnajpagentRecoveryCommandWriter
+		}
+		if err != nil || !reflect.DeepEqual(current, source) || checkWriter(ctx, app) != nil ||
 			enrollment != nil && enrollment.check(ctx) != nil ||
 			gatewayFallback && installed.checkFixedFallbackProvider(ctx, worker, a.receipt) != nil || files.recheck(ctx) != nil {
 			return sessionlaunch.ErrHeld

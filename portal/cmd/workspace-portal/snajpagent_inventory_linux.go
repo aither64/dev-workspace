@@ -152,13 +152,34 @@ func readPairedWriterRelease(ctx context.Context, options retainedInventoryOptio
 	scope.ReleaseApp, scope.HostStateRoot, scope.HostHelper = options.packageRoot, authority.StateRoot, authority.HostHelper
 	scope.NixStore, scope.AuthDirectory = authority.NixStore, snajpagentNewAuthDirectory(authority)
 	scope.ManagedSessionV1 = original.managedSessionV1
-	return portalweb.ReadSnajpagentInventory(ctx, scope, func(ctx context.Context) error {
+	var recovery *portalServingSelection
+	check := func(ctx context.Context) error {
 		current, err := loadInstalledSnajpagentNewAuthority()
-		if err != nil || current != authority {
+		if err != nil || current != authority || recovery != nil && recovery.check() != nil {
 			return errSnajpagentInventory
 		}
 		return admit(ctx)
-	}), nil
+	}
+	if decl.RecoveryPackage != "" {
+		paths, err := readSnajpagentTeamPaths(authority.HostHelper)
+		if err != nil || paths.Registry != options.registry {
+			return zero, errSnajpagentInventory
+		}
+		serve := serveOptions{packageRoot: runtime, workspace: scope.Workspace, workspaceName: scope.WorkspaceName,
+			hostProfile: options.profile, userStateRoot: scope.UserStateRoot, transitionLock: options.lock,
+			authorityDir: paths.AuthorityDir, registrationMarker: options.registry, pairedCommand: true}
+		recovery, err = openFreshPortalServingSelection(serve)
+		if err != nil || recovery.executable != filepath.Join(options.packageRoot, "bin", "workspace-portal") ||
+			recovery.recoveryPackage != decl.RecoveryPackage {
+			return zero, errSnajpagentInventory
+		}
+		_, scope.CheckReleasedRecovery, err = composeSnajpagentCommandRecovery(serve, authority, recovery, check)
+		if err != nil {
+			return zero, errSnajpagentInventory
+		}
+		scope.ReleaseRecoveryApp = recovery.recoveryPackage
+	}
+	return portalweb.ReadSnajpagentInventory(ctx, scope, check), nil
 }
 
 func retainedInventoryReadContext(parent context.Context, recovery bool) (context.Context, context.CancelFunc) {

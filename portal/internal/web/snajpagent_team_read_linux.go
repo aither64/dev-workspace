@@ -418,7 +418,7 @@ func (s *Server) snajpagentTeamThreadAPI(w http.ResponseWriter, r *http.Request,
 		http.NotFound(w, r)
 		return true
 	}
-	config := s.snajpagentTeamRequestConfig(r, summary.Slug)
+	config := s.snajpagentTeamRetainedReadConfig(r, summary.Slug)
 	op, err := OpenSnajpagentTeamScope(ctx, config, false, false, "", nil)
 	if err != nil {
 		http.NotFound(w, r)
@@ -447,7 +447,8 @@ func (s *Server) snajpagentTeamThreadAPI(w http.ResponseWriter, r *http.Request,
 	}
 	policy := planDigest(grant.policyRevision + "\x00" + identity.ScopeKey)
 	identity.Generation = planDigest(policy + "\x00" + identity.Generation)
-	seat := SnajpagentRecoveryHistorySeat{Scope: op.config.Scope, Lead: op.Custody, Conversation: ref, Ready: &proof}
+	seat := SnajpagentRecoveryHistorySeat{Scope: op.config.Scope, Lead: op.Custody, Conversation: ref, Ready: &proof,
+		recovered: len(op.recovery.Recovery) != 0, check: op.Check}
 	projection, err := s.openSnajpagentRecoveryHistory(ctx, seat, acceptsSnajpagentRecoveryHistory(r.Header))
 	if err != nil {
 		http.NotFound(w, r)
@@ -887,7 +888,7 @@ func (s *Server) snajpagentTeamStatsAPI(w http.ResponseWriter, r *http.Request, 
 	// read window. Individual peer samples have their own shorter deadline.
 	ctx, cancel := context.WithTimeout(r.Context(), snajpagentTeamReadTimeout)
 	defer cancel()
-	op, err := OpenSnajpagentTeamScope(ctx, s.snajpagentTeamRequestConfig(r, summary.Slug), false, false, "", nil)
+	op, err := OpenSnajpagentTeamScope(ctx, s.snajpagentTeamRetainedReadConfig(r, summary.Slug), false, false, "", nil)
 	if err != nil {
 		http.NotFound(w, r)
 		return true
@@ -1136,8 +1137,15 @@ func (s *Server) setSnajpagentTeamPage(ctx context.Context, r *http.Request, dat
 		if !matchesSnajpagentRoomLanding(lead, roster) {
 			return nil, teamruntime.ErrSnajpagentTeamHeld
 		}
+		landing := lead.recoveredLanding
+		if landing == nil {
+			landing = s.snajpagentHistory.services.roomLanding
+		}
+		if landing == nil {
+			return nil, teamruntime.ErrSnajpagentTeamHeld
+		}
 		var err error
-		room, err = s.snajpagentHistory.services.roomLanding.read(ctx, lead, roster)
+		room, err = landing.read(ctx, lead, roster)
 		if err != nil {
 			return nil, err
 		}
@@ -1169,7 +1177,7 @@ func (s *Server) setSnajpagentTeamPage(ctx context.Context, r *http.Request, dat
 			row.Stats = true
 			row.Scope = s.snajpagentTeamMemberScope(&roster, member, lead.custody.Owner.InstanceID)
 			row.ProtectedHistory = true
-			if member.Ready.Startup != nil && roster.RoomIRC != nil && s.snajpagentProtectedDirect() {
+			if !lead.recovered && member.Ready.Startup != nil && roster.RoomIRC != nil && s.snajpagentProtectedDirect() {
 				row.DirectKey = inputdelivery.Digest([]string{"member-direct-browser-v1", roster.SessionIncarnation, member.Incarnation})
 				data.ProtectedMemberSend = true
 			}

@@ -49,7 +49,9 @@ func runSnajpagentTeamAttach(ctx context.Context, args snajpagentAttachOptions, 
 	scope := portalweb.SnajpagentReceiptScope{WorkspaceName: install.workspaceName, Workspace: install.workspace,
 		UserStateRoot: install.userStateRoot, Slug: args.slug}
 	op, err := portalweb.OpenSnajpagentTeamScopeBorrowed(ctx, portalweb.SnajpagentTeamConfig{Scope: scope, PackageRoot: app,
-		HostStateRoot: services.HostStateRoot, AuthorityDir: install.authorityDir, Catalog: policy.Catalog, Check: check},
+		HostStateRoot: services.HostStateRoot, AuthorityDir: install.authorityDir, Catalog: policy.Catalog, Check: check,
+		CheckReleasedRecovery: services.CheckReleasedRecovery, CheckRecoveryCommandPackage: services.CheckRecoveryCommandPackage,
+		RecoveryWriterBoundaries: services.RecoveryWriterBoundaries},
 		transition, runtime)
 	if err != nil {
 		return err

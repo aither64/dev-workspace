@@ -11,8 +11,10 @@ import (
 	"io"
 	"net"
 	"os"
+	"os/signal"
 	"path/filepath"
 	"strconv"
+	"syscall"
 	"time"
 
 	"github.com/aither64/dev-workspace/portal/internal/session"
@@ -21,8 +23,69 @@ import (
 	"github.com/aither64/dev-workspace/portal/internal/snajpruntime/sessionlaunch"
 	"github.com/aither64/dev-workspace/portal/internal/snajpruntime/supervisor"
 	"github.com/aither64/dev-workspace/portal/internal/userstate"
+	portalweb "github.com/aither64/dev-workspace/portal/internal/web"
 	"golang.org/x/sys/unix"
 )
+
+func handleSnajpagentRecoveryContinue(args []string) error {
+	pins, err := parseSnajpagentRecoveryContinue(args)
+	if err != nil {
+		return err
+	}
+	ctx, cancel := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
+	defer cancel()
+	authority, err := loadInstalledSnajpagentNewAuthority()
+	if err != nil || authority.Schema != snajpagentGatewayTurnsSchema || authority.OwnerUID != os.Geteuid() {
+		return sessionlaunch.ErrHeld
+	}
+	paths, err := readSnajpagentTeamPaths(authority.HostHelper)
+	if err != nil {
+		return sessionlaunch.ErrHeld
+	}
+	original, err := filepath.EvalSymlinks(paths.HostProfile)
+	if err != nil {
+		return sessionlaunch.ErrHeld
+	}
+	options := serveOptions{
+		workspace: authority.WorkspaceRoot, workspaceName: authority.WorkspaceName,
+		userStateRoot: paths.UserStateRoot, registrationMarker: paths.Registry, packageRoot: original,
+		hostProfile: paths.HostProfile, authorityDir: paths.AuthorityDir, pairedCommand: true,
+		transitionLock: filepath.Join(paths.UserStateRoot, "transition.lock"),
+	}
+	executable, err := os.Executable()
+	if err != nil {
+		return sessionlaunch.ErrHeld
+	}
+	borrow, err := openSnajpagentRecoveryBorrow(authority, paths, pins)
+	if err != nil {
+		return sessionlaunch.ErrHeld
+	}
+	defer borrow.close()
+	selection, err := selectInstalledSnajpagentRecovery(ctx, authority, paths, options, borrow, executable)
+	if err != nil {
+		return sessionlaunch.ErrHeld
+	}
+	if err := borrow.take(ctx); err != nil {
+		return sessionlaunch.ErrHeld
+	}
+	run, err := openInstalledSnajpagentRecoveryContinue(ctx, authority, paths, options, selection, borrow)
+	if err != nil || run.Borrowed != borrow.files ||
+		run.Scope.Workspace != authority.WorkspaceRoot || run.Scope.WorkspaceName != authority.WorkspaceName ||
+		run.Scope.UserStateRoot != paths.UserStateRoot || run.Scope.Slug != borrow.slug ||
+		run.Finish.Link.OperationID != pins.operation || run.Finish.Link.StoppedSHA256 != pins.stopped ||
+		run.Finish.ReservationSHA256 != pins.reservation || run.Finish.HolderSHA256 != pins.holder ||
+		run.Finish.BorrowGeneration != borrow.generation {
+		return sessionlaunch.ErrHeld
+	}
+	if err := portalweb.RunSnajpagentRecoveryContinue(ctx, run); err != nil {
+		return sessionlaunch.ErrHeld
+	}
+	proposal, err := borrow.finishProposal(ctx, run.Finish)
+	if err != nil {
+		return sessionlaunch.ErrHeld
+	}
+	return json.NewEncoder(os.Stdout).Encode(proposal)
+}
 
 type snajpagentRecoveryContinuePins struct {
 	operation, reservation, holder, stopped string
@@ -426,7 +489,8 @@ func (b *snajpagentRecoveryBorrow) bindObservation(ctx context.Context, observed
 		if err := errors.Join(writeErr, file.Sync(), file.Close(), b.attempt.Sync()); err != nil {
 			return "", sessionlaunch.ErrHeld
 		}
-	} else if !errors.Is(err, unix.EEXIST) {
+	} else if !errors.Is(err, unix.EEXIST) || b.observation != digest {
+		// A file alone cannot prove that the earlier sync and bind completed.
 		return "", sessionlaunch.ErrHeld
 	}
 	saved, err := snajpagentRecoveryMember(b.attempt, name, digest)

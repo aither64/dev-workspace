@@ -380,6 +380,22 @@ func (op *snajpagentWebStop) closeStore(ctx context.Context) error {
 	return store.Close(context.WithoutCancel(ctx))
 }
 
+func (op *snajpagentWebStop) checkWriter(ctx context.Context, current sessionlaunch.LeadCustody) error {
+	app := current.Spec.Descriptor.AppStorePath
+	if err := op.server.requireSnajpagentWriter(ctx, app); err == nil {
+		return nil
+	}
+	if op.lead.checkRecovery == nil {
+		return stop.ErrHeld
+	}
+	packages, err := ReadSnajpagentRecoveryPackages(ctx, op.grant.audience.receipt, current, nil,
+		op.admitReopeningReceipt, op.lead.checkRecovery)
+	if err != nil || len(packages.Recovery) == 0 || packages.CurrentApp != app {
+		return stop.ErrHeld
+	}
+	return op.server.requireSnajpagentRecoveryCommandWriter(ctx, app)
+}
+
 func (op *snajpagentWebStop) Stop(ctx context.Context, identity backend.Identity) (backend.StopResult, error) {
 	if !op.held || identity != op.identity || op.store == nil || ctx.Err() != nil || op.fresh == (hostcontroller.HostObservation{}) {
 		return backend.StopResult{}, sessionlaunch.ErrHeld
@@ -412,7 +428,7 @@ func (op *snajpagentWebStop) Stop(ctx context.Context, identity backend.Identity
 		},
 		qualify: func(ctx context.Context, executable string) error {
 			app := op.lead.custody.Spec.Descriptor.AppStorePath
-			if executable != filepath.Join(app, "bin", "snajpagent") || op.server.requireSnajpagentWriter(ctx, app) != nil {
+			if executable != filepath.Join(app, "bin", "snajpagent") || op.checkWriter(ctx, op.lead.custody) != nil {
 				return stop.ErrHeld
 			}
 			return op.runtime.services.protected.checkPair(ctx)
@@ -940,7 +956,7 @@ func (c *snajpagentStopCall) openLead(ctx context.Context) (sessionlaunch.LeadCu
 		current, err := c.reopenWebLead(ctx, op)
 		if err != nil ||
 			current.Spec.Worker.ManagedNewV1 == "" ||
-			c.server.requireSnajpagentWriter(ctx, current.Spec.Descriptor.AppStorePath) != nil {
+			op.checkWriter(ctx, current) != nil {
 			return zero, stop.ErrHeld
 		}
 		if _, _, err := current.Origin(); err != nil {

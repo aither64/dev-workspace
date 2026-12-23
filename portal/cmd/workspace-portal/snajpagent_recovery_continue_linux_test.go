@@ -100,6 +100,13 @@ func TestSnajpagentRecoveryBorrowCustodian(t *testing.T) {
 	if same, err := b.bindObservation(t.Context(), f.Observation); err != nil || same != first {
 		t.Fatalf("bind same observation: %v", err)
 	}
+	// The exact file exists, but this borrower cannot attest an earlier
+	// successful sync and bind. Same-generation retry must hold.
+	b.observation = ""
+	if _, err := b.bindObservation(t.Context(), f.Observation); !errors.Is(err, sessionlaunch.ErrHeld) {
+		t.Fatalf("existing unsynced observation accepted: %v", err)
+	}
+	b.observation = first
 	if _, err := b.finishProposal(t.Context(), recoveryfinish.Binding{}); !errors.Is(err, sessionlaunch.ErrHeld) {
 		t.Fatalf("interrupted finish proposed success: %v", err)
 	}

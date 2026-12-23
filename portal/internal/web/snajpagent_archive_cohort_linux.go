@@ -457,8 +457,9 @@ func sampleSnajpagentArchiveMembers(ctx context.Context, services snajpagentArch
 		resultCohort.IRC = roster.IRC
 	}
 	verifyLocal := func(ctx context.Context) bool { return check(ctx) == nil }
-	controller := snajpagentContinuityReadController(scope)
-	leadContinuity, err := controller.ReadWriterContinuity(ctx, lead, nil)
+	controller := snajpagentCommandContinuity(scope, leadSample.ReceiptSHA256, check, services.recovery)
+	boundaries := snajpagentCommandBoundaries(services.boundaries, scope, leadSample.ReceiptSHA256, check)
+	leadContinuity, err := readSnajpagentCommandWriterIssuers(ctx, &controller, lead, nil, boundaries)
 	if err != nil {
 		return resultCohort, zeroPlan, err
 	}
@@ -473,10 +474,8 @@ func sampleSnajpagentArchiveMembers(ctx context.Context, services snajpagentArch
 	roleProofs := make(map[string]teamruntime.SnajpagentLifecycleMember, len(roster.Members))
 	cuts := map[string]ownerlaunch.StoppedJournalSnapshot{"lead": leadSample.Journal}
 	for i, m := range roster.Members {
-		original, originalErr := teamruntime.ReadSnajpagentReadyMember(ctx, store, roster.Scope(), m)
-		ready, err := teamruntime.CurrentSnajpagentReadyMember(ctx, store, roster.Scope(), m, lead)
-		if err != nil || originalErr != nil || m.PackageRoot != lead.Spec.Descriptor.AppStorePath ||
-			ready.Worker.Owner.BootID != lead.Supervisor.BootID || m.ExecutionAccess != "full_access" {
+		original, ready, continuity, err := readSnajpagentCommandMember(ctx, &controller, store, roster, lead, m, nil, fork, boundaries)
+		if err != nil || ready.Worker.Owner.BootID != lead.Supervisor.BootID || m.ExecutionAccess != "full_access" {
 			return SnajpagentArchiveCohort{}, zeroPlan, errors.Join(err, sessionlaunch.ErrHeld)
 		}
 		readLaunch := services.launch
@@ -524,18 +523,13 @@ func sampleSnajpagentArchiveMembers(ctx context.Context, services snajpagentArch
 		if err != nil {
 			return resultCohort, zeroPlan, err
 		}
-		var roles []ownerlaunch.ForkRoleRef
 		var forkPage *history.ForkPageOrigin
 		if role != nil {
 			page, err := history.NewForkRolePageOrigin(role.Ref, role.Seed)
 			if err != nil {
 				return resultCohort, zeroPlan, err
 			}
-			roles, forkPage = append(roles, role.Ref), &page
-		}
-		continuity, err := resolveSnajpagentMemberContinuity(ctx, &controller, lead, m, original, ready, nil, roles...)
-		if err != nil {
-			return resultCohort, zeroPlan, err
+			forkPage = &page
 		}
 		readySHA := inputdelivery.Digest(ready)
 		var requestID string

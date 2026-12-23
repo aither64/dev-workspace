@@ -230,6 +230,28 @@ func (decision *snajpagentColdDecision) composePaired(ctx context.Context) (*por
 	if !services.ManagedSessionV1 {
 		return services, nil
 	}
+	if selection := decision.options.serving; selection != nil && selection.recoveryPackage != "" {
+		pair, verify, err := composeSnajpagentCommandRecovery(decision.options, authority, selection, baseCheck)
+		if err != nil {
+			return nil, err
+		}
+		services.CheckReleasedRecovery = verify
+		services.CheckRecoveryCommandPackage = pair.checkPackage
+		services.RecoveryWriterBoundaries = pair.writerBoundaries
+		services.OpenRecoveryHistory = portalweb.NewSnajpagentReleasedRecoveryHistory(verify)
+		services.OpenRecoveryIntervalReader = func(ctx context.Context, app, writer string) (string, error) {
+			reader, err := selection.openRecoveryIntervalReader(ctx, app, writer)
+			if err != nil {
+				return "", err
+			}
+			marker, err := readSnajpagentRecoveryPair(app)
+			if err != nil || marker.Reader != reader {
+				return "", errPortalServingSelection
+			}
+			return reader, ctx.Err()
+		}
+		services.RecoveredAttachCLI = filepath.Join(filepath.Dir(selection.executable), "dev-session")
+	}
 	menu, err := resolveSnajpagentSelectionMenu(authority)
 	if err != nil {
 		return nil, err

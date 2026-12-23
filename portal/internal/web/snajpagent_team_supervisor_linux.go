@@ -96,12 +96,15 @@ func (runtime *snajpagentHistoryRuntime) inspectHistoryMember(ctx context.Contex
 
 func (op *SnajpagentTeamScope) currentReadyMember(ctx context.Context, address string) (teamruntime.SnajpagentReadyMember, error) {
 	member, exists := op.member(address)
-	if !exists || member.PackageRoot != op.config.PackageRoot {
+	if !exists || (len(op.recovery.Recovery) == 0 && member.PackageRoot != op.config.PackageRoot) {
 		return teamruntime.SnajpagentReadyMember{}, teamruntime.ErrSnajpagentTeamHeld
 	}
 	store, err := op.Delivery(ctx)
 	if err != nil {
 		return teamruntime.SnajpagentReadyMember{}, err
+	}
+	if len(op.recovery.Recovery) != 0 {
+		return op.currentRecoveredStartup(ctx, store, member)
 	}
 	return teamruntime.CurrentSnajpagentReadyMember(ctx, store, op.leadCaller().Session, member, op.Custody)
 }

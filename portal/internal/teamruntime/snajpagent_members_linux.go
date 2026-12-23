@@ -102,6 +102,30 @@ func CurrentSnajpagentReadyMember(ctx context.Context, store *inputdelivery.Mana
 	if err != nil || lead.Spec.Worker.Action != supervisor.WorkerResume {
 		return original, err
 	}
+	return currentSnajpagentReadyMember(ctx, member, lead, original, nil)
+}
+
+// CurrentRecoveredSnajpagentStartup preserves the original roster and Ready
+// proof. The roots come from verified retained custody. Check joins the two
+// Ready records to the ordered member transfer chain under the same guards.
+func CurrentRecoveredSnajpagentStartup(ctx context.Context, store *inputdelivery.ManagedStore, ref agentbackend.SessionRef,
+	member SnajpagentRosterMember, lead sessionlaunch.LeadCustody, originalApp, currentApp string,
+	check func(context.Context, SnajpagentReadyMember, SnajpagentReadyMember) error,
+) (SnajpagentReadyMember, error) {
+	original, err := ReadSnajpagentReadyMember(ctx, store, ref, member)
+	if err != nil || original.Startup == nil || check == nil || lead.Spec.Worker.Action != supervisor.WorkerResume ||
+		originalApp == "" || originalApp != member.PackageRoot || currentApp == "" ||
+		currentApp != lead.Spec.Descriptor.AppStorePath || currentApp != lead.Supervisor.Descriptor.AppStorePath {
+		return SnajpagentReadyMember{}, errors.Join(err, ErrSnajpagentTeamHeld)
+	}
+	return currentSnajpagentReadyMember(ctx, member, lead, original, func(ctx context.Context, current SnajpagentReadyMember) error {
+		return check(ctx, original, current)
+	})
+}
+
+func currentSnajpagentReadyMember(ctx context.Context, member SnajpagentRosterMember, lead sessionlaunch.LeadCustody,
+	original SnajpagentReadyMember, checkRecoveredStartup func(context.Context, SnajpagentReadyMember) error,
+) (SnajpagentReadyMember, error) {
 	var zero SnajpagentReadyMember
 	readySHA256 := inputdelivery.Digest(original)
 	for _, current := range lead.Members {
@@ -122,7 +146,8 @@ func CurrentSnajpagentReadyMember(ctx context.Context, store *inputdelivery.Mana
 		originalTransfer := prior.Predecessor.Worker == original.WorkerRef
 		if refErr != nil || !policyOK || ref != current.Worker || member.AddID != worker.AddID ||
 			member.Incarnation != worker.MemberIncarnation || member.ConfigDigest != worker.ConfigDigest ||
-			member.PackageRoot != lead.Spec.Descriptor.AppStorePath || member.ExecutionAccess != "full_access" ||
+			(checkRecoveredStartup == nil && member.PackageRoot != lead.Spec.Descriptor.AppStorePath) ||
+			member.ExecutionAccess != "full_access" ||
 			originalTransfer && (prior.ReadySHA256 != readySHA256 || prior.Owner != original.Worker.Owner) ||
 			prior.Predecessor.Worker.AddID != member.AddID || prior.Predecessor.Worker.MemberIncarnation != member.Incarnation ||
 			prior.Owner.SessionID != original.Worker.Owner.SessionID || current.Spec.FirstInput != original.FirstInput ||
@@ -131,14 +156,21 @@ func CurrentSnajpagentReadyMember(ctx context.Context, store *inputdelivery.Mana
 			current.Ready.Owner.InstanceID == prior.Owner.InstanceID || current.Ready.Owner.BootID != lead.Supervisor.BootID {
 			return zero, ErrSnajpagentTeamHeld
 		}
-		original.WorkerRef, original.Worker = current.Worker, current.Ready
-		original.Caller.Owner.InstanceID = current.Ready.Owner.InstanceID
-		original.Caller.Identity.Generation = current.Ready.Owner.InstanceID
-		return original, ctx.Err()
+		projected := original
+		projected.WorkerRef, projected.Worker = current.Worker, current.Ready
+		projected.Caller.Owner.InstanceID = current.Ready.Owner.InstanceID
+		projected.Caller.Identity.Generation = current.Ready.Owner.InstanceID
+		if checkRecoveredStartup != nil {
+			if err := checkRecoveredStartup(ctx, projected); err != nil {
+				return zero, err
+			}
+		}
+		return projected, ctx.Err()
 	}
 	// The complete restored prefix has two publication revisions per member.
 	// An Add published after that prefix starts on this host.
-	if member.Ready.BindingRevision > 3+uint64(len(lead.Members))*2 && original.Worker.Owner.BootID == lead.Supervisor.BootID &&
+	if checkRecoveredStartup == nil && member.Ready.BindingRevision > 3+uint64(len(lead.Members))*2 &&
+		original.Worker.Owner.BootID == lead.Supervisor.BootID &&
 		original.Worker.PreviousOwner == (ownerlaunch.Owner{}) {
 		return original, ctx.Err()
 	}

@@ -8,6 +8,24 @@ import (
 	"github.com/aither64/dev-workspace/portal/internal/snajpruntime/sessionlaunch"
 )
 
+// NewSnajpagentReleasedRecoveryHistory binds the terminal verifier used by
+// retained custody to the existing protected Lead and Startup read grants.
+func NewSnajpagentReleasedRecoveryHistory(verify SnajpagentReleasedRecoveryCheck) SnajpagentRecoveryHistoryOpen {
+	if verify == nil {
+		return nil
+	}
+	return func(ctx context.Context, seat SnajpagentRecoveryHistorySeat) (*SnajpagentRecoveryHistoryProjection, error) {
+		if !seat.recovered {
+			return nil, nil
+		}
+		source, arm, err := openSnajpagentReleasedRecovery(ctx, seat.Scope, seat.Lead, seat.check, verify)
+		if err != nil {
+			return nil, err
+		}
+		return bindSnajpagentReleasedInterval(ctx, seat, source, *arm.Request.Recovery, *arm, seat.check)
+	}
+}
+
 // bindSnajpagentReleasedInterval is called only after locating the published
 // schema-7 arm and reopening its linked stopped source. Check must reprove
 // all-seat handback and current read authority under the retained locks.

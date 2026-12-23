@@ -697,6 +697,14 @@ The primary remains the package for fresh New. Keep the original launch
 package and the recovery package rooted through active, stopped and
 interrupted recoveries. A released recovery needs both package identities
 and its verified handback under the existing retained authority.
+Attach and Stop check retained ownership before using the recovered
+supervisor. Stop ends the current turn. This recovery package can reconnect
+the room while the recovered workers are running. It cannot shut down the
+team for Archive, revive it or perform a cold restart. If a worker exits or
+the host reboots, the team can remain offline. Keep the saved work, journals
+and both package roots intact. The verified chain identifies the original
+launch, each linked recovery and the current owner. Paired writer release
+checks both the viewer and the recovery package in the same inventory scan.
 
 On a paired portal, new files are available for immediate Send by an active,
 fixed-provider managed lead on the qualified paired writer. Closing fresh

@@ -42,6 +42,19 @@ func (s *Server) readSnajpagentHistoryStop(ctx context.Context, target stop.Targ
 	})
 }
 
+func (s *Server) readSnajpagentStopIssuers(ctx context.Context, lead *snajpagentHistoryLead,
+	read func(context.Context) error,
+) (sessionlaunch.WriterContinuity, error) {
+	scope, receipt := lead.audience.receipt, lead.audience.receiptSHA256
+	controller := snajpagentCommandContinuity(scope, receipt, read, lead.checkRecovery)
+	var provider SnajpagentRecoveryWriterBoundaries
+	if installed := s.config.SnajpagentNew; installed != nil {
+		provider = installed.RecoveryWriterBoundaries
+	}
+	boundaries := snajpagentCommandBoundaries(provider, scope, receipt, read)
+	return readSnajpagentCommandWriterIssuers(ctx, &controller, lead.custody, nil, boundaries)
+}
+
 func (s *Server) readSnajpagentDirectStop(ctx context.Context, lead *snajpagentHistoryLead, target stop.Target,
 	pin ownerlaunch.JournalSnapshot, group string, state sessionview.State, read func(context.Context) error,
 ) (stop.Settled, error) {
@@ -56,7 +69,7 @@ func (s *Server) readSnajpagentDirectStop(ctx context.Context, lead *snajpagentH
 	if lead.custody.Spec.Worker.ManagedResume.Owner == (ownerlaunch.Owner{}) {
 		return stop.Settled{}, err
 	}
-	continuity, err := loadSnajpagentLeadWriterContinuity(ctx, lead.audience.receipt, lead.custody, nil)
+	continuity, err := s.readSnajpagentStopIssuers(ctx, lead, read)
 	if err != nil {
 		return stop.Settled{}, err
 	}
@@ -113,7 +126,7 @@ func (s *Server) verifySnajpagentPreviousStop(ctx context.Context, lead *snajpag
 	if err := read(ctx); err != nil {
 		return err
 	}
-	continuity, err := loadSnajpagentLeadWriterContinuity(ctx, lead.audience.receipt, lead.custody, nil)
+	continuity, err := s.readSnajpagentStopIssuers(ctx, lead, read)
 	if err != nil {
 		return err
 	}
@@ -204,7 +217,8 @@ func recoverSnajpagentHistoricalDelivery(ctx context.Context, lead *snajpagentHi
 	if err := read(ctx); err != nil {
 		return held, err
 	}
-	continuity, err := loadSnajpagentLeadWriterContinuity(ctx, lead.audience.receipt, lead.custody, nil)
+	controller := snajpagentCommandContinuity(lead.audience.receipt, lead.audience.receiptSHA256, read, lead.checkRecovery)
+	continuity, err := controller.ReadWriterContinuity(ctx, lead.custody, nil)
 	if err != nil || continuity.Owner != lead.custody.Owner {
 		return held, sessionlaunch.ErrHeld
 	}

@@ -12,6 +12,9 @@ import (
 )
 
 func handleSnajpagentRuntime(args []string) error {
+	if len(args) > 0 && args[0] == "recovery-continue" {
+		return handleSnajpagentRecoveryContinue(args[1:])
+	}
 	if len(args) > 0 && args[0] == "provision-managed" {
 		return handleSnajpagentManagedProvision(args[1:], verifySnajpagentGatewayTurnsPackage)
 	}
@@ -49,9 +52,14 @@ func handleSnajpagentRuntime(args []string) error {
 	}
 	ctx, cancel := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer cancel()
-	return supervisor.Run(ctx, supervisor.Launch{
+	launch := supervisor.Launch{
 		LaunchRequest: args[2], InstanceID: args[4], RequestID: args[6], Digest: args[8], InstanceDirectory: args[10],
 		CredentialsDir: os.Getenv("CREDENTIALS_DIRECTORY"), InvocationID: os.Getenv("INVOCATION_ID"), AuthDirectory: auth,
-		Team: installedSnajpagentSupervisorTeam(ctx, args[10], auth),
-	})
+	}
+	descriptor, err := launch.ReadDescriptor()
+	if err != nil {
+		return err
+	}
+	launch.Team = installedSnajpagentSupervisorTeam(ctx, args[10], auth, descriptor)
+	return supervisor.Run(ctx, launch)
 }
