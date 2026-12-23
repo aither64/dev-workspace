@@ -112,9 +112,9 @@ class WorkspaceHostTest < Minitest::Test
       host.define_singleton_method(:maintenance_terminal_sessions) { |_| [] }
       host.define_singleton_method(:stop_auto_archive_services) { sequence << :stop_timers }
       pending_writer = host.method(:write_pending_codex_update)
-      host.define_singleton_method(:write_pending_codex_update) do |*arguments|
+      host.define_singleton_method(:write_pending_codex_update) do |*arguments, **keywords|
         sequence << :pending
-        pending_writer.call(*arguments)
+        pending_writer.call(*arguments, **keywords)
       end
       startup = {'pending' => false, 'enabled' => prepared.fetch('sourceMaintenanceTarget')}
       host.define_singleton_method(:maintenance_startup_selection) { startup }
