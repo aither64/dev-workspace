@@ -1,10 +1,12 @@
 package sessionview
 
 import (
+	"bytes"
 	"context"
 	"crypto/sha256"
 	"encoding/hex"
 	"math"
+	"syscall"
 	"unicode/utf8"
 )
 
@@ -176,6 +178,38 @@ func (c *Client) matchesProtectedDirectOffer(target DirectRequest) bool {
 	return state.ProtectedDirectRevision == target.ProtectedDirectRevision &&
 		state.Sequence == target.Watermark.Sequence && state.End == target.Watermark.End &&
 		state.SHA256 == target.Watermark.SHA256
+}
+
+// BufferCommittedDirectReceipt tries one receive after the caller has saved
+// the exact Pending receipt. Use only on a connection that will now close.
+// On a hit AwaitDirectReceipt consumes the buffered proof without socket I/O.
+func (c *Client) BufferCommittedDirectReceipt(ctx context.Context, target DirectRequest) bool {
+	if target.PrivateInputSHA256 != "" || c.checkDirect(target) != nil || c.lock(ctx) != nil {
+		return false
+	}
+	defer c.mu.Unlock()
+	if ctx.Err() != nil || c.pendingDirect != target || c.pendingID != target.RequestID || c.generation != target.Generation {
+		return false
+	}
+	if c.terminalDirect.Status != "" {
+		return c.terminalDirect.Status == Committed && c.terminalDirect.ScopedFor(target)
+	}
+	raw, err := c.conn.SyscallConn()
+	if err != nil {
+		return false
+	}
+	var frame [frameHeaderSize + maxFramePayload]byte
+	var n int
+	var receiveErr error
+	if err := raw.Control(func(fd uintptr) {
+		n, _, receiveErr = syscall.Recvfrom(int(fd), frame[:], syscall.MSG_DONTWAIT)
+	}); err != nil || receiveErr != nil || n <= 0 || ctx.Err() != nil {
+		return false
+	}
+	reply, err := readMessage(bytes.NewReader(frame[:n]))
+	var status ReceiptStatus
+	return err == nil && reply.read("status", &status) && status == Committed &&
+		ctx.Err() == nil && c.retainTerminal(reply) == nil
 }
 
 // AwaitDirectReceipt reads the pushed settlement after an observed Pending
