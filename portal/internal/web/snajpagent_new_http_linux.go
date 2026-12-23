@@ -6,6 +6,7 @@ import (
 	"io/fs"
 	"net/http"
 	"os"
+	"slices"
 	"strings"
 	"time"
 
@@ -480,7 +481,7 @@ func (s *Server) launchManagedNewLocked(record sessionPreparation, runtime snajp
 	return nil
 }
 
-// A retained N or R writer may confirm only its exact handed-off
+// A retained New writer may confirm only its exact handed-off
 // receipt. The transport must still prove the currently selected CLI.
 func (s *Server) isSavedManagedNewHandoff(record sessionPreparation) bool {
 	installed := s.config.SnajpagentNew
@@ -488,7 +489,7 @@ func (s *Server) isSavedManagedNewHandoff(record sessionPreparation) bool {
 		return false
 	}
 	writer := installed.primaryPairedWriter(record.Managed.Package)
-	return writer != nil && (writer == installed.SavedNWriter || writer == installed.SavedRWriter)
+	return writer != nil && (writer == installed.SavedNWriter || writer == installed.SavedRWriter || slices.Contains(installed.SavedOrdinaryWriters, writer))
 }
 
 func (s *Server) checkManagedNewCLIReceipt(ctx context.Context, peer managedNewCLIPeer, record sessionPreparation, confirmSaved bool) error {

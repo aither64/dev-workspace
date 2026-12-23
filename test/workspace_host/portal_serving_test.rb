@@ -659,6 +659,41 @@ class WorkspaceHostTest < Minitest::Test
       assert_raises(DevWorkspaceHost::Error) { host.send(:run_selected_portal, ['fixture']) }
       File.write(primary_marker, JSON.generate(previous_writer))
       assert_equal(targets, links.map { |link| File.readlink(link) })
+
+      successor_of_s = make_package(File.dirname(paired), 'ordinary-successor-of-s')
+      successor_unit = File.join(successor_of_s, 'share/dev-workspace/portal-serving', paths.fetch(:unit))
+      FileUtils.mkdir_p(File.dirname(successor_unit))
+      FileUtils.cp(unit, successor_unit)
+      successor_of_s_marker = File.join(successor_of_s, 'share/dev-workspace/portal-serving.json')
+      successor_of_s_writer = next_writer.merge('previousPrimaryPackage' => next_app)
+      File.write(successor_of_s_marker, JSON.generate(successor_of_s_writer))
+      store_path_before_successor = host.method(:portal_serving_store_path?)
+      host.define_singleton_method(:portal_serving_store_path?) do |path|
+        path == successor_of_s || store_path_before_successor.call(path)
+      end
+      pins_path = File.join(web, 'share/dev-workspace/portal-serving-ordinary-predecessors.json')
+      pin = {'app' => next_app, 'writerSHA256' => 'a' * 64, 'boundFailedDirect' => true}
+      File.write(pins_path, JSON.generate([pin]))
+      headed_viewer = next_viewer.merge('primaryPackage' => successor_of_s)
+      File.write(web_marker, JSON.generate(headed_viewer))
+      successor_argv = next_argv.dup
+      successor_argv[successor_argv.index('--dev-session') + 1] = File.join(successor_of_s, 'bin/dev-session')
+      host.send(:run_selected_portal, ['fixture'])
+      assert_equal(successor_argv, execution)
+      execution.clear
+      assert_snajpagent_start_dispatch(host, paths, runtime, web)
+      [pin.merge('app' => rebased), pin.merge('writerSHA256' => 'wrong')].each do |wrong_pin|
+        File.write(pins_path, JSON.generate([wrong_pin]))
+        assert_raises(DevWorkspaceHost::Error) { host.send(:run_selected_portal, ['fixture']) }
+      end
+      File.write(pins_path, JSON.generate([pin, pin]))
+      assert_raises(DevWorkspaceHost::Error) { host.send(:run_selected_portal, ['fixture']) }
+      File.write(pins_path, JSON.generate([pin]))
+      File.write(next_marker, JSON.generate(next_writer.merge('reader' => rebased_viewer.fetch('reader'))))
+      assert_raises(DevWorkspaceHost::Error) { host.send(:run_selected_portal, ['fixture']) }
+      File.write(next_marker, JSON.generate(next_writer))
+      File.unlink(pins_path)
+      assert_raises(DevWorkspaceHost::Error) { host.send(:run_selected_portal, ['fixture']) }
       File.write(web_marker, JSON.generate(rebased_viewer))
 
       extra = make_package(File.dirname(paired), 'extra-predecessor')

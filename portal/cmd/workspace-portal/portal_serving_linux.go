@@ -5,6 +5,7 @@ package main
 import (
 	"context"
 	"crypto/sha256"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
@@ -32,6 +33,7 @@ var portalServingSavedRFailedDirectReaderSHA256 string
 var portalServingOrdinaryWriterSHA256 string
 var portalServingOrdinaryOwnReaderSHA256 string
 var portalServingOrdinaryViewerReaderSHA256 string
+var portalServingOrdinaryPredecessorFile string
 var portalServingSavedNFailedDirectWriterSHA256 string
 var portalServingSavedNFailedDirectReaderSHA256 string
 
@@ -170,6 +172,15 @@ func readPortalServingPair(options serveOptions, allowServeOnly bool) (*portalSe
 		*app.path = native
 		writers = append(writers, native)
 	}
+	for i := range selection.ordinaryPredecessors {
+		predecessor := &selection.ordinaryPredecessors[i]
+		native, err := snajpagentReadNative(predecessor.App)
+		if err != nil || slices.Contains(writers, native) || slices.Contains(readers, native) {
+			return nil, errPortalServingSelection
+		}
+		predecessor.writer = native
+		writers = append(writers, native)
+	}
 	if selection.recoveryPackage != "" {
 		ok, err := supervisor.ReadRoomRecoveryMarker(selection.recoveryPackage)
 		reader := portalServingRecoveryIntervalReader
@@ -241,7 +252,7 @@ func (s *portalServingSelection) checkPrimaryHistoryReader(digest func(string) s
 		return s.checkOrdinaryHistoryReaders(digest)
 	}
 	if s.hasSavedRReaderFlags() || portalServingOrdinaryWriterSHA256 != "" ||
-		portalServingOrdinaryOwnReaderSHA256 != "" || portalServingOrdinaryViewerReaderSHA256 != "" {
+		portalServingOrdinaryOwnReaderSHA256 != "" || portalServingOrdinaryViewerReaderSHA256 != "" || len(s.ordinaryPredecessors) != 0 {
 		return errPortalServingSelection
 	}
 	if s.savedN != "" {
@@ -285,6 +296,14 @@ func (s *portalServingSelection) checkOrdinaryHistoryReaders(digest func(string)
 		digest(s.savedPrimaryWriter) != originalHWriterSHA256 || digest(s.previousPrimaryWriter) != originalDWriterSHA256 {
 		return errPortalServingSelection
 	}
+	seen := []string{portalServingOrdinaryWriterSHA256, originalBWriterSHA256, rebasedWriterSHA256,
+		originalNWriterSHA256, originalHWriterSHA256, originalDWriterSHA256}
+	for _, predecessor := range s.ordinaryPredecessors {
+		if digest(predecessor.writer) != predecessor.WriterSHA256 || slices.Contains(seen, predecessor.WriterSHA256) {
+			return errPortalServingSelection
+		}
+		seen = append(seen, predecessor.WriterSHA256)
+	}
 	if s.useOwnWriter {
 		if digest(s.primaryReader) != portalServingOrdinaryOwnReaderSHA256 || s.hasSavedRReaderFlags() ||
 			s.hasSavedNReaderFlags() || portalServingOrdinaryViewerReaderSHA256 != "" ||
@@ -314,6 +333,10 @@ func (s *portalServingSelection) checkOrdinaryHistoryReaders(digest func(string)
 	}
 	if (portalServingBoundFailedDirectWriterSHA256 != "" || portalServingBoundFailedDirectReaderSHA256 != "") &&
 		!ordinaryBoundDirectProof() {
+		return errPortalServingSelection
+	}
+	if len(s.ordinaryPredecessors) != 0 &&
+		(portalServingPrimaryReadStepsReader != s.primaryReader || portalServingPrimarySessionTimingReader != s.primaryReader) {
 		return errPortalServingSelection
 	}
 	return nil
@@ -369,6 +392,40 @@ func (s *portalServingSelection) checkRebasedHistoryReaders(digest func(string) 
 // links. With useOwnWriter it also supplies its own supervisor and CLI.
 func readPortalServingPackage(options serveOptions, executable string, allowServeOnly bool,
 	readDeclaration func(string) ([]byte, error)) (*portalServingSelection, error) {
+	var predecessors []portalServingOrdinaryPredecessor
+	if portalServingOrdinaryPredecessorFile != "" {
+		raw, err := readSnajpagentAuthorityFile(portalServingOrdinaryPredecessorFile, 0)
+		if err != nil {
+			return nil, errPortalServingSelection
+		}
+		predecessors, err = decodeOrdinaryPredecessors(raw)
+		if err != nil {
+			return nil, err
+		}
+	}
+	return readPortalServingPackageWithPredecessors(options, executable, allowServeOnly, readDeclaration, predecessors)
+}
+
+func decodeOrdinaryPredecessors(data []byte) ([]portalServingOrdinaryPredecessor, error) {
+	var rows []json.RawMessage
+	if decodeSnajpagentInstalledValue(data, &rows) != nil || len(rows) == 0 {
+		return nil, errPortalServingSelection
+	}
+	pins := make([]portalServingOrdinaryPredecessor, len(rows))
+	for i, row := range rows {
+		pin := &pins[i]
+		if decodeSnajpagentInstalledValue(row, pin) != nil ||
+			requireSnajpagentInstalledFields(row, []string{"app", "writerSHA256", "boundFailedDirect"}) != nil ||
+			!snajpagentNewStorePath.MatchString(pin.App) || len(pin.WriterSHA256) != 64 ||
+			strings.Trim(pin.WriterSHA256, "0123456789abcdef") != "" {
+			return nil, errPortalServingSelection
+		}
+	}
+	return pins, nil
+}
+
+func readPortalServingPackageWithPredecessors(options serveOptions, executable string, allowServeOnly bool,
+	readDeclaration func(string) ([]byte, error), ordinary []portalServingOrdinaryPredecessor) (*portalServingSelection, error) {
 	root := filepath.Dir(filepath.Dir(executable))
 	raw, err := readDeclaration(root)
 	if err != nil {
@@ -382,6 +439,9 @@ func readPortalServingPackage(options serveOptions, executable string, allowServ
 		freshManagedNew: decl.FreshManagedNew, useOwnWriter: decl.UseOwnWriter, declaredPrimary: decl.PrimaryPackage,
 		previousPrimary: decl.PreviousPrimaryPackage, recoveryPackage: decl.RecoveryPackage, updateHost: decl.UpdateHost}
 	paired := decl.PairedPackage
+	if len(ordinary) != 0 && (!selection.hasSeparatePrimary() || paired == "" || decl.RecoveryPackage != "") {
+		return nil, errPortalServingSelection
+	}
 	if paired == "" {
 		return selection, nil
 	}
@@ -417,15 +477,27 @@ func readPortalServingPackage(options serveOptions, executable string, allowServ
 		selection.previousPrimary = previous
 		primaryReader = primary.Reader
 	}
-	if previous := selection.previousPrimary; previous != "" {
+	if previous := selection.previousPrimary; previous != "" || len(ordinary) != 0 {
 		applications := []string{root, decl.PrimaryPackage, paired, decl.RuntimeRoot}
-		chain, err := readPortalServingPredecessors(decl, previous, 4, applications, options, readDeclaration)
-		if err != nil {
+		chain, err := readPortalServingPredecessors(decl, previous, len(ordinary)+4, applications, options, readDeclaration)
+		if err != nil || len(ordinary) != 0 && len(chain) != len(ordinary)+4 {
 			return nil, errPortalServingSelection
 		}
 		for _, owner := range chain {
 			applications = append(applications, owner.root)
 		}
+		ownReader := primaryReader
+		if decl.UseOwnWriter {
+			ownReader = decl.Reader
+		}
+		selection.ordinaryPredecessors = slices.Clone(ordinary)
+		for i, pin := range ordinary {
+			if chain[i].root != pin.App || chain[i].declaration.Reader != ownReader {
+				return nil, errPortalServingSelection
+			}
+			selection.ordinaryPredecessors[i].previous = chain[i].declaration.PreviousPrimaryPackage
+		}
+		chain = chain[len(ordinary):]
 		selection.previousPrimary = chain[len(chain)-1].root
 		if len(chain) >= 2 {
 			selection.savedPrimary = chain[len(chain)-2].root
@@ -642,14 +714,16 @@ func openFreshPortalServingSelection(options serveOptions) (*portalServingSelect
 	return selection, nil
 }
 
-func loadServePairedSnajpagentWriters(ctx context.Context, options serveOptions, selection *portalServingSelection) (primary, retained, previous, saved, savedN, savedR *portalweb.SnajpagentPairedWriter, err error) {
+func loadServePairedSnajpagentWriters(ctx context.Context, options serveOptions, selection *portalServingSelection) (
+	primary, retained, previous, saved, savedN, savedR *portalweb.SnajpagentPairedWriter, ordinary []*portalweb.SnajpagentPairedWriter, err error,
+) {
 	authority, err := loadInstalledSnajpagentNewAuthority()
 	if err != nil {
-		return nil, nil, nil, nil, nil, nil, err
+		return nil, nil, nil, nil, nil, nil, nil, err
 	}
 	primary, err = preparePairedSnajpagentWriter(ctx, options, authority, selection, selection.primaryPackage())
 	if err != nil {
-		return nil, nil, nil, nil, nil, nil, err
+		return nil, nil, nil, nil, nil, nil, nil, err
 	}
 	readFiles := func() ([]byte, error) {
 		return readSnajpagentAuthorityFile(snajpagentPairedFilesPath, 0)
@@ -657,39 +731,47 @@ func loadServePairedSnajpagentWriters(ctx context.Context, options serveOptions,
 	bindSnajpagentPairedFiles(primary, authority, readFiles)
 	if !selection.hasSeparatePrimary() {
 		selection.loadFailedDirectReaders(snajpagentDirectWriterDigest)
-		return primary, nil, nil, nil, nil, nil, nil
+		return primary, nil, nil, nil, nil, nil, nil, nil
 	}
 	retained, err = preparePairedSnajpagentWriter(ctx, options, authority, selection, selection.packageRoot)
 	if err != nil {
-		return nil, nil, nil, nil, nil, nil, err
+		return nil, nil, nil, nil, nil, nil, nil, err
 	}
 	bindSnajpagentPairedFiles(retained, authority, readFiles)
 	if selection.savedPrimary != "" {
 		saved, err = preparePairedSnajpagentWriter(ctx, options, authority, selection, selection.savedPrimary)
 		if err != nil {
-			return nil, nil, nil, nil, nil, nil, err
+			return nil, nil, nil, nil, nil, nil, nil, err
 		}
 		bindSnajpagentPairedFiles(saved, authority, readFiles)
 	}
 	if selection.savedN != "" {
 		savedN, err = preparePairedSnajpagentWriter(ctx, options, authority, selection, selection.savedN)
 		if err != nil {
-			return nil, nil, nil, nil, nil, nil, err
+			return nil, nil, nil, nil, nil, nil, nil, err
 		}
 		bindSnajpagentPairedFiles(savedN, authority, readFiles)
 	}
 	if selection.savedR != "" {
 		savedR, err = preparePairedSnajpagentWriter(ctx, options, authority, selection, selection.savedR)
 		if err != nil {
-			return nil, nil, nil, nil, nil, nil, err
+			return nil, nil, nil, nil, nil, nil, nil, err
 		}
 		bindSnajpagentPairedFiles(savedR, authority, readFiles)
+	}
+	for _, predecessor := range selection.ordinaryPredecessors {
+		writer, err := preparePairedSnajpagentWriter(ctx, options, authority, selection, predecessor.App)
+		if err != nil {
+			return nil, nil, nil, nil, nil, nil, nil, err
+		}
+		bindSnajpagentPairedFiles(writer, authority, readFiles)
+		ordinary = append(ordinary, writer)
 	}
 	fork := primary
 	if selection.previousPrimary != "" {
 		previous, err = preparePairedSnajpagentWriter(ctx, options, authority, selection, selection.previousPrimary)
 		if err != nil {
-			return nil, nil, nil, nil, nil, nil, err
+			return nil, nil, nil, nil, nil, nil, nil, err
 		}
 		bindSnajpagentPairedFiles(previous, authority, readFiles)
 		fork = previous
@@ -698,7 +780,7 @@ func loadServePairedSnajpagentWriters(ctx context.Context, options serveOptions,
 		return readSnajpagentAuthorityFile(snajpagentPairedForkPath, 0)
 	})
 	selection.loadFailedDirectReaders(snajpagentDirectWriterDigest)
-	return primary, retained, previous, saved, savedN, savedR, nil
+	return primary, retained, previous, saved, savedN, savedR, ordinary, nil
 }
 
 // Resolve the private proof modes at serving startup. Native paths were
@@ -761,11 +843,14 @@ func preparePairedSnajpagentWriter(ctx context.Context, options serveOptions, au
 	saved := app == selection.savedPrimary
 	savedN := app == selection.savedN
 	savedR := app == selection.savedR
+	ordinary := selection.ordinaryPredecessor(app)
 	if selection.hasSeparatePrimary() {
 		expected := selection.pairedWriter
 		switch {
 		case primary:
 			expected = selection.primaryWriter
+		case ordinary != nil:
+			expected = ordinary.writer
 		case savedR:
 			expected = selection.savedRWriter
 		case savedN:
@@ -808,13 +893,17 @@ func preparePairedSnajpagentWriter(ctx context.Context, options serveOptions, au
 		supervisor.ReadNativeTeamFallbackMarker, supervisor.ReadNativeTeamGoalsMarker, supervisor.ReadNativeDirectMarker,
 	}
 	predecessor := original
-	if selection.hasSeparatePrimary() && (primary || previous || saved || savedN || savedR) {
+	if selection.hasSeparatePrimary() && (primary || previous || saved || savedN || savedR || ordinary != nil) {
 		predecessor = selection.packageRoot
 		markers = append(markers, supervisor.ReadFixedPrimarySelectionMarker, supervisor.ReadNativeFileContinuityMarker)
 	}
-	if saved || savedN || savedR || primary && selection.previousPrimary != "" {
+	if saved || savedN || savedR || ordinary != nil || primary && selection.previousPrimary != "" {
 		predecessor = selection.previousPrimary
 		switch {
+		case primary && len(selection.ordinaryPredecessors) != 0:
+			predecessor = selection.ordinaryPredecessors[0].App
+		case ordinary != nil:
+			predecessor = ordinary.previous
 		case primary && selection.savedR != "":
 			predecessor = selection.savedR
 		case savedR || primary && selection.savedN != "":
@@ -823,6 +912,9 @@ func preparePairedSnajpagentWriter(ctx context.Context, options serveOptions, au
 			predecessor = selection.savedPrimary
 		}
 		markers = append(markers, supervisor.ReadNativeWholeForkMarker, supervisor.ReadNativeWholeForkDirectV1Marker)
+	}
+	if ordinary != nil || primary && len(selection.ordinaryPredecessors) != 0 {
+		markers = append(markers, supervisor.ReadRoomRecoveryMarker)
 	}
 	for _, marker := range markers {
 		before, beforeErr := marker(predecessor)
@@ -838,7 +930,7 @@ func preparePairedSnajpagentWriter(ctx context.Context, options serveOptions, au
 		selection.pairedWriter = native
 	}
 	var nativeDigest string
-	if primary || previous || saved || savedN || savedR {
+	if primary || previous || saved || savedN || savedR || ordinary != nil {
 		nativeDigest = snajpagentDirectWriterDigest(native)
 	}
 	readmission, snapshotReady, err := selection.pairedWriterDirectCapabilities(app, nativeDigest)
@@ -887,6 +979,14 @@ func (s *portalServingSelection) pairedWriterDirectCapabilities(app, digest stri
 		if primary != (digest != "" && digest == portalServingOrdinaryWriterSHA256) ||
 			savedR != (digest == rebasedWriterSHA256) || savedN != (digest == originalNWriterSHA256) {
 			return false, false, errPortalServingSelection
+		}
+		for _, predecessor := range s.ordinaryPredecessors {
+			if (app == predecessor.App) != (digest == predecessor.WriterSHA256) {
+				return false, false, errPortalServingSelection
+			}
+			if app == predecessor.App {
+				return predecessor.BoundFailedDirect && s.supportsPrimaryHistoryReader(s.primaryReader), false, nil
+			}
 		}
 		return primary && ordinaryBoundDirectProof() || savedR || savedN || digest == originalHWriterSHA256,
 			digest == originalDWriterSHA256, nil

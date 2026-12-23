@@ -2224,6 +2224,25 @@ module DevWorkspaceHost
         portal_serving_store_path?(reader.delete_suffix('/bin/snajpagent'))
     end
 
+    def portal_serving_ordinary_predecessors
+      path = File.join(package_root, 'share/dev-workspace/portal-serving-ordinary-predecessors.json')
+      return [] unless File.exist?(path)
+
+      data = File.binread(path, 16 * 1024 + 1)
+      pins = JSON.parse(data, object_class: StrictJSONHash)
+      unless data.bytesize <= 16 * 1024 && pins.is_a?(Array) && !pins.empty? && pins.all? { |pin|
+        pin.is_a?(Hash) && pin.keys.sort == %w[app boundFailedDirect writerSHA256] &&
+          portal_serving_store_path?(pin['app']) && WorkspaceSessionBackends.hex?(pin['writerSHA256']) &&
+          [true, false].include?(pin['boundFailedDirect'])
+      }
+        raise Error, 'portal serving ordinary predecessor pins are invalid'
+      end
+
+      pins.map { |pin| pin.fetch('app') }
+    rescue JSON::ParserError
+      raise Error, 'portal serving ordinary predecessor pins are invalid'
+    end
+
     def selected_portal_serving_pair(declaration, unit_file, unit_link)
       selected = declaration.fetch('pairedPackage', package_root)
       if declaration.key?('pairedPackage')
@@ -2231,6 +2250,10 @@ module DevWorkspaceHost
         expected = declaration.reject { |key, _| %w[pairedPackage primaryPackage previousPrimaryPackage useOwnWriter recoveryPackage updateHost].include?(key) }
         viewer = declaration.key?('primaryPackage')
         primary_root = declaration.fetch('primaryPackage', package_root)
+        ordinary = portal_serving_ordinary_predecessors
+        if !ordinary.empty? && (!(viewer || declaration['useOwnWriter']) || declaration.key?('recoveryPackage'))
+          raise Error, 'ordinary predecessor pins require a separate ordinary primary'
+        end
         if viewer || declaration['useOwnWriter']
           own_writer = expected.merge('pairedPackage' => selected, 'useOwnWriter' => true)
           primary = viewer ? selected_portal_serving_writer(primary_root, own_writer) : declaration
@@ -2238,7 +2261,9 @@ module DevWorkspaceHost
           applications = [package_root, primary_root, selected, declaration.fetch('runtimeRoot')]
           predecessors = []
           while previous_root
-            if predecessors.size == 4 || applications.include?(previous_root)
+            expected_app = ordinary[predecessors.size]
+            if predecessors.size == ordinary.size + 4 || applications.include?(previous_root) ||
+               expected_app && previous_root != expected_app
               raise Error, 'portal serving declaration does not match the previous primary'
             end
             previous = selected_portal_serving_writer(previous_root, own_writer)
@@ -2246,12 +2271,18 @@ module DevWorkspaceHost
             applications << previous_root
             previous_root = previous['previousPrimaryPackage']
           end
+          if !ordinary.empty? && predecessors.size != ordinary.size + 4
+            raise Error, 'portal serving declaration does not match the previous primary'
+          end
           previous_root = applications.last unless predecessors.empty?
           reader = declaration.fetch('reader')
           primary_reader = primary.fetch('reader')
+          if predecessors.take(ordinary.size).any? { |writer| writer.fetch('reader') != primary_reader }
+            raise Error, 'portal serving declaration has a conflicting viewer reader'
+          end
           if predecessors.size >= 2
             reader_paths = viewer ? [reader, primary_reader] : [primary_reader]
-            retained_readers = [incumbent, *predecessors].map { |writer| writer.fetch('reader') }
+            retained_readers = [incumbent, *predecessors.drop(ordinary.size)].map { |writer| writer.fetch('reader') }
             if predecessors.size >= 3
               reader_paths.concat(retained_readers.drop(1))
               retained_readers = [incumbent.fetch('reader')]

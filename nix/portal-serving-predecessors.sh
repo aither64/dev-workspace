@@ -41,7 +41,7 @@ fi
 # The measured R proof selects the fixed R chain. Ordinary New adds one
 # exact saved R predecessor with its own separate measured proof.
 if [[ $# -ne 0 ]]; then
-  [[ $# -eq 8 || $# -eq 13 ]]
+  [[ $# -eq 8 || $# -eq 13 || $# -eq 14 ]]
   rebased_writer_sha256=$1
   rebased_reader_sha256=$2
   n_writer_sha256=$3
@@ -53,17 +53,41 @@ if [[ $# -ne 0 ]]; then
 
   rebased_app=$head
   saved_r_reader=""
-  if [[ $# -eq 13 ]]; then
+  ordinary_apps=()
+  if [[ $# -ge 13 ]]; then
+    ordinary_reader=$reader
+    if [[ -n "$primary" ]]; then
+      ordinary_reader=$("$jq" -er .reader "$head/share/dev-workspace/portal-serving.json")
+    fi
+    if [[ $# -eq 14 ]]; then
+      ordinary_pins=$("$jq" -er '
+        if type == "array" and length > 0 and all(.[];
+          type == "object" and keys == ["app", "boundFailedDirect", "writerSHA256"] and
+          (.app | type == "string" and test("^/nix/store/[a-z0-9]{32}-[^/]+$")) and
+          (.writerSHA256 | type == "string" and test("^[a-f0-9]{64}$")) and
+          (.boundFailedDirect | type == "boolean")
+        ) then .[] | [.app, .writerSHA256] | @tsv
+        else error("invalid ordinary predecessor list") end
+      ' "${14}")
+      while IFS=$'\t' read -r app writer_sha256; do
+        test -n "$app" && test "$app" = "$previous"
+        for used in "$application" "$head" "$paired" "$runtime" "${ordinary_apps[@]}"; do
+          test "$app" != "$used"
+        done
+        previous=$(read_previous "$app")
+        test "$("$jq" -er .reader "$app/share/dev-workspace/portal-serving.json")" = "$ordinary_reader"
+        printf '%s  %s\n' "$writer_sha256" "$app/bin/snajpagent" | sha256sum --check
+        ordinary_apps+=("$app")
+      done <<< "$ordinary_pins"
+    fi
     rebased_app=$previous
     test -n "$rebased_app"
     test "$rebased_app" = "$9"
     case "$rebased_app" in "$application"|"$head"|"$paired"|"$runtime") exit 1 ;; esac
     previous=$(read_previous "$rebased_app")
-    ordinary_reader=$reader
     saved_r_reader=${12}
     if [[ -n "$primary" ]]; then
       test -n "$saved_r_reader"
-      ordinary_reader=$("$jq" -er .reader "$head/share/dev-workspace/portal-serving.json")
       printf '%s  %s\n' "${13}" "$saved_r_reader" | sha256sum --check
     else
       test -z "$saved_r_reader"
@@ -81,6 +105,9 @@ if [[ $# -ne 0 ]]; then
   case "$d" in "$application"|"$head"|"$paired"|"$runtime"|"$previous"|"$h"|"$rebased_app") exit 1 ;; esac
   older=$(read_previous "$d")
   test -z "$older"
+  for app in "${ordinary_apps[@]}"; do
+    case "$app" in "$rebased_app"|"$previous"|"$h"|"$d") exit 1 ;; esac
+  done
 
   rebased_reader=$reader
   if [[ "$rebased_app" != "$application" ]]; then
@@ -107,9 +134,9 @@ if [[ $# -ne 0 ]]; then
 
   readers=("$rebased_reader" "$n_reader")
   writers=("$head" "$previous" "$h" "$d" "$paired")
-  if [[ $# -eq 13 ]]; then
+  if [[ $# -ge 13 ]]; then
     readers+=("$ordinary_reader")
-    writers+=("$rebased_app")
+    writers+=("$rebased_app" "${ordinary_apps[@]}")
     if [[ -n "$saved_r_reader" ]]; then readers+=("$saved_r_reader"); fi
   fi
   if [[ -n "$primary" ]]; then readers+=("$reader" "$qualified_reader" "$saved_n_reader"); fi
@@ -125,11 +152,16 @@ if [[ $# -ne 0 ]]; then
     done
     seen_readers+=("$selected_reader")
   done
+  seen_writers=("$runtime")
   for original in "${writers[@]}"; do
-    test ! "$original/bin/snajpagent" -ef "$runtime/bin/snajpagent"
+    for retained_writer in "${seen_writers[@]}"; do
+      test ! "$original/bin/snajpagent" -ef "$retained_writer/bin/snajpagent"
+    done
+    if [[ ${#ordinary_apps[@]} -ne 0 ]]; then seen_writers+=("$original"); fi
   done
 
   recovery=$("$jq" -er '.recoveryPackage // ""' "$declaration")
+  if [[ $# -eq 14 ]]; then test -z "$recovery"; fi
   if [[ $# -eq 13 && -n "$recovery" ]]; then
     test -n "$primary"
     recovery_reader=$("$jq" -er --arg h "$h" --arg d "$d" '
