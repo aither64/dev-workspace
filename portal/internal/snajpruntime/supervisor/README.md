@@ -152,6 +152,15 @@ witness keeps the operation held. A partial Add or Ready may finish only
 for the exact next slot in the frozen roster prefix. The room coordinator
 proves every JOIN before enabling model work.
 
+While a Room grant stays enabled and the original writer controls remain
+open, the authority watch can reconnect one dropped peer pair at a time.
+It settles outstanding commands and releases the previous transfers before
+checking whether the peer is idle. A busy peer yields the next watch pass
+to other dropped peers. Repair keeps the same generation and the other peers'
+streams. Full Room status still requires joined agent and operator routes.
+Withdrawal or loss of the authority watch cuts the Room and uses the
+existing retirement path.
+
 Fixed mixed Team workers record `native_team_fallback` in the worker
 request and retain the exact configuration digest on Resume. The app earns
 `snajpagent-native-team-fallback.json` when the selected native Team executable
