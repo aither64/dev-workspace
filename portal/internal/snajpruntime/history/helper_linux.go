@@ -495,11 +495,12 @@ func (source *helperSource) page(slot *helperSlot, req *PageRequest) (NativePage
 }
 
 type historyChild struct {
-	input       *os.File
-	output      *bufio.Reader
-	done        chan struct{}
-	pipesClosed chan struct{}
-	timerWakes  bool
+	input             *os.File
+	output            *bufio.Reader
+	done              chan struct{}
+	pipesClosed       chan struct{}
+	timerWakes        bool
+	intervalPriorSent bool
 }
 
 func (source *helperSource) startChild(ctx context.Context, slot *helperSlot) (*historyChild, error) {

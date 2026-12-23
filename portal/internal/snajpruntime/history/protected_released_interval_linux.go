@@ -101,7 +101,7 @@ func (req *protectedIntervalRequest) bindReleased(chain *ReleasedIntervalChain,
 	}
 	req.Interval.Version, req.Interval.Prior = 2, issuers
 	req.continuity = continuity
-	return nil
+	return req.selectPriorWire()
 }
 
 func releasedIntervalDigest(wire [32]byte, chain *ReleasedIntervalChain,

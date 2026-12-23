@@ -26,6 +26,8 @@ type protectedIntervalScope struct {
 	ConfigSHA256 string                    `json:"config_sha256"`
 	Boundary     helperWatermark           `json:"boundary"`
 	Prior        []protectedIntervalIssuer `json:"prior,omitempty"`
+	PriorCount   uint64                    `json:"prior_count,omitempty"`
+	PriorSHA256  string                    `json:"prior_sha256,omitempty"`
 }
 
 type protectedIntervalIssuer struct {
@@ -42,10 +44,18 @@ type protectedIntervalRequest struct {
 	Before             uint64
 	Interval           protectedIntervalScope
 	continuity         *ProtectedContinuity
+	streamPrior        []protectedIntervalIssuer
 }
 
 func (req protectedIntervalRequest) validIssuers() bool {
 	scope := req.Interval
+	if scope.Version == 3 {
+		return len(scope.Prior) == 0 && scope.PriorCount != 0 &&
+			scope.PriorCount == uint64(len(req.streamPrior)) && lowerHex(scope.PriorSHA256, 64)
+	}
+	if scope.PriorCount != 0 || scope.PriorSHA256 != "" {
+		return false
+	}
 	if scope.Version == 1 {
 		return len(scope.Prior) == 0
 	}
@@ -127,7 +137,7 @@ func (req protectedIntervalRequest) MarshalJSON() ([]byte, error) {
 
 func (req protectedIntervalRequest) echoed(raw json.RawMessage) bool {
 	fields := readProtectedObject(raw, 9)
-	interval := readProtectedObject(fields["interval"], 6)
+	interval := readProtectedObject(fields["interval"], 7)
 	boundary, boundaryOK := readHelperWatermark(interval["boundary"])
 	watermark, watermarkOK := readHelperWatermark(fields["watermark"])
 	var turns, version, through, before uint64
@@ -156,6 +166,12 @@ func (req protectedIntervalRequest) echoed(raw json.RawMessage) bool {
 }
 
 func (req protectedIntervalRequest) echoedIssuers(interval helperFields) bool {
+	if req.Interval.Version == 3 {
+		var count uint64
+		var digest string
+		return len(interval) == 7 && interval.read("prior_count", &count) && count == req.Interval.PriorCount &&
+			interval.read("prior_sha256", &digest) && digest == req.Interval.PriorSHA256
+	}
 	if req.Interval.Version == 1 {
 		return len(interval) == 5
 	}
@@ -380,6 +396,14 @@ func (s *ProtectedIntervalSource) readHistoryPage(ctx context.Context, page Page
 		}
 		if step != nil {
 			progress = step.cursor.result
+		}
+		if req.Interval.Version == 3 && !slot.child.intervalPriorSent {
+			if err := slot.child.sendIntervalPrior(page.Target.NativeID, req); err != nil {
+				return protectedIntervalResult{}, err
+			}
+			if source.checkPagingPin(ctx) != nil {
+				return protectedIntervalResult{}, ErrSourceLost
+			}
 		}
 		result, err := slot.child.protectedIntervalStep(page.Target, req, progress, source.memberDirect)
 		progress = result.progress

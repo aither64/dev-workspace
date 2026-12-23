@@ -12,8 +12,10 @@ import (
 	"path/filepath"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/aither64/dev-workspace/portal/internal/snajpruntime/ownerlaunch"
+	"github.com/aither64/dev-workspace/portal/internal/snajpruntime/sessionview"
 	"golang.org/x/sys/unix"
 )
 
@@ -160,6 +162,7 @@ func TestProtectedReleasedIntervalStoppedProgress(t *testing.T) {
 		{"withdrew", 1, ErrSourceLost},
 		{"pin-lost", 1, ErrSourceLost},
 		{"canceled", 1, context.Canceled},
+		{"stream-canceled", 0, context.Canceled},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			fixture, stopped, admissionCheck := stoppedPagingFixture(t, "interval-"+tc.name)
@@ -168,7 +171,7 @@ func TestProtectedReleasedIntervalStoppedProgress(t *testing.T) {
 			if err := os.Link(filepath.Join(filepath.Dir(alias), "lock"), alias); err != nil {
 				t.Fatal(err)
 			}
-			ctx, cancel := context.WithCancel(t.Context())
+			ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
 			defer cancel()
 			pin, err := ownerlaunch.OpenStoppedJournal(ctx, snapshot, func(ctx context.Context, now ownerlaunch.StoppedJournalSnapshot) error {
 				candidate := stopped
@@ -183,9 +186,36 @@ func TestProtectedReleasedIntervalStoppedProgress(t *testing.T) {
 			defer pool.Close()
 			checks, afterFirst := 0, 0
 			req := intervalTestRequest()
+			chain := &ReleasedIntervalChain{BoundaryOwner: snapshot.Owner, Lock: snapshot.Lock}
+			if tc.name == "stream-canceled" {
+				cut := Watermark(req.Interval.Boundary)
+				for i := 1; i <= 55; i++ {
+					seal := snapshot
+					seal.Owner.InstanceID = fmt.Sprintf("%032x", i)
+					seal.Sequence, seal.End, seal.SHA256 = cut.Sequence, cut.End, cut.SHA256
+					chain.Seals = append(chain.Seals, seal)
+				}
+				chain.BoundaryOwner = chain.Seals[0].Owner
+				go func() {
+					ticker := time.NewTicker(5 * time.Millisecond)
+					defer ticker.Stop()
+					for {
+						select {
+						case <-ctx.Done():
+							return
+						case <-ticker.C:
+							log, _ := os.ReadFile(filepath.Join(fixture.Dotdir, "traffic"))
+							if strings.Contains(string(log), "prior-upload") {
+								cancel()
+								return
+							}
+						}
+					}
+				}()
+			}
 			source, err := pool.StoppedProtectedIntervalSource(ctx, ProtectedIntervalAdmission{
 				Conversation: fixture.Conversation, Owner: snapshot.Owner, Reader: fixture.Executable,
-				Policy: strings.Repeat("a", 64), Chain: &ReleasedIntervalChain{BoundaryOwner: snapshot.Owner, Lock: snapshot.Lock},
+				Policy: strings.Repeat("a", 64), Chain: chain,
 				InitialSeq: req.Initial.Sequence, InitialID: req.Initial.ID, Operation: req.Interval.Operation,
 				Predecessor: req.Interval.Predecessor, ConfigSHA256: req.Interval.ConfigSHA256,
 				Cut: Watermark{Sequence: 21, End: 2100, SHA256: strings.Repeat("9", 64)}, Boundary: Watermark(req.Interval.Boundary),
@@ -225,11 +255,29 @@ func TestProtectedReleasedIntervalStoppedProgress(t *testing.T) {
 			if strings.Count(log, "protected-start") != 1 || strings.Count(log, "interval-read") != tc.reads {
 				t.Fatalf("unexpected stopped helper exchanges: %q", log)
 			}
+			if tc.name == "stream-canceled" && strings.Count(log, "prior-upload") != 1 {
+				t.Fatal("cancellation did not interrupt the first issuer acknowledgement")
+			}
 		})
 	}
 }
 
 func fakeStoppedIntervalPager(input *bufio.Scanner, output *json.Encoder, log *os.File, scenario, session string) int {
+	if strings.HasSuffix(scenario, "-stream-canceled") {
+		if !input.Scan() || output.Encode(map[string]any{
+			"type": "protected_interval_prior_ready", "session": session, "request": json.RawMessage(input.Bytes()),
+		}) != nil || !input.Scan() {
+			return 2
+		}
+		fmt.Fprintln(log, "prior-upload")
+		// Hold this acknowledgement until cancellation closes the pipe. A
+		// later frame means the producer wrote ahead of the acknowledgement.
+		if input.Scan() {
+			fmt.Fprintln(log, "interval-read")
+			return 2
+		}
+		return 0
+	}
 	var first string
 	for reads := 1; input.Scan(); reads++ {
 		if reads == 1 {
@@ -263,30 +311,37 @@ func fakeStoppedIntervalPager(input *bufio.Scanner, output *json.Encoder, log *o
 	return 0
 }
 
-func TestProtectedReleasedIntervalStoppedHelper(t *testing.T) {
-	fixture, reader := os.Getenv("SNAG_TEST_RELEASED_INTERVAL_FIXTURES"), os.Getenv("SNAG_TEST_RELEASED_INTERVAL_READER")
-	if fixture == "" || reader == "" {
-		t.Skip("requires the paired passive reader and codec fixtures")
+type releasedIntervalCase struct {
+	Role         string
+	Session      string
+	Cut          helperWatermark
+	MemberDirect MemberDirectInputs `json:"member_direct"`
+	Request      struct {
+		Instance  string
+		Initial   protectedInitial
+		Startup   sessionview.StartupAnchor
+		Interval  protectedIntervalScope
+		Watermark helperWatermark
 	}
+}
+
+func readReleasedIntervalCases(t *testing.T, fixture string) []releasedIntervalCase {
+	t.Helper()
 	data, err := os.ReadFile(filepath.Join(fixture, "cases.json"))
 	if err != nil {
 		t.Fatal(err)
 	}
-	var cases []struct {
-		Role    string
-		Session string
-		Cut     helperWatermark
-		Request struct {
-			Instance  string
-			Initial   protectedInitial
-			Interval  protectedIntervalScope
-			Watermark helperWatermark
-		}
-	}
-	if err := json.Unmarshal(data, &cases); err != nil || len(cases) != 2 || cases[0].Role != "lead" {
+	var cases []releasedIntervalCase
+	if err := json.Unmarshal(data, &cases); err != nil || len(cases) != 2 ||
+		cases[0].Role != "lead" || cases[1].Role != "startup" {
 		t.Fatalf("invalid paired fixture: %v", err)
 	}
-	c := cases[0]
+	return cases
+}
+
+func openReleasedIntervalFixture(t *testing.T, fixture, reader string, c releasedIntervalCase,
+) (ProtectedIntervalAdmission, *ownerlaunch.StoppedJournalPin, ownerlaunch.JournalSnapshot) {
+	t.Helper()
 	req := c.Request
 	dotdir := t.TempDir()
 	if err := os.Chmod(dotdir, 0o700); err != nil {
@@ -342,7 +397,7 @@ func TestProtectedReleasedIntervalStoppedHelper(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	defer pin.Close()
+	t.Cleanup(func() { pin.Close() })
 	chain := &ReleasedIntervalChain{Lock: want.Lock}
 	for _, owner := range req.Interval.Prior {
 		seal := want
@@ -351,19 +406,32 @@ func TestProtectedReleasedIntervalStoppedHelper(t *testing.T) {
 		chain.Seals = append(chain.Seals, seal)
 	}
 	chain.BoundaryOwner = chain.Seals[0].Owner
-	pool := NewHelperPool()
-	defer pool.Close()
-	source, err := pool.StoppedProtectedIntervalSource(ctx, ProtectedIntervalAdmission{
+	return ProtectedIntervalAdmission{
 		Conversation: ref, Owner: want.Owner, Reader: reader, Policy: strings.Repeat("a", 64),
 		Check: func(ctx context.Context) error { return ctx.Err() }, Chain: chain,
-		InitialSeq: req.Initial.Sequence, InitialID: req.Initial.ID,
-		Operation: req.Interval.Operation, Predecessor: req.Interval.Predecessor, ConfigSHA256: req.Interval.ConfigSHA256,
+		InitialSeq: req.Initial.Sequence, InitialID: req.Initial.ID, Startup: req.Startup,
+		MemberDirect: &c.MemberDirect,
+		Operation:    req.Interval.Operation, Predecessor: req.Interval.Predecessor, ConfigSHA256: req.Interval.ConfigSHA256,
 		Cut: Watermark(c.Cut), Boundary: Watermark(req.Interval.Boundary),
-	}, pin)
+	}, pin, want.JournalSnapshot
+}
+
+func TestProtectedReleasedIntervalStoppedHelper(t *testing.T) {
+	fixture, reader := os.Getenv("SNAG_TEST_RELEASED_INTERVAL_FIXTURES"), os.Getenv("SNAG_TEST_RELEASED_INTERVAL_READER")
+	if fixture == "" || reader == "" {
+		t.Skip("requires the paired passive reader and codec fixtures")
+	}
+	c := readReleasedIntervalCases(t, fixture)[0]
+	admission, pin, snapshot := openReleasedIntervalFixture(t, fixture, reader, c)
+	pool := NewHelperPool()
+	defer pool.Close()
+	ctx := t.Context()
+	source, err := pool.StoppedProtectedIntervalSource(ctx, admission, pin)
 	if err != nil {
 		t.Fatal(err)
 	}
-	request := PageRequest{Target: ref, Watermark: Watermark(req.Watermark), Before: req.Watermark.Sequence + 1}
+	bound := source.Watermark()
+	request := PageRequest{Target: admission.Conversation, Watermark: bound, Before: bound.Sequence + 1}
 	newest, err := source.ReadHistoryPage(ctx, request)
 	if err != nil || len(newest.Rows) != 100 || !newest.More {
 		t.Fatalf("stopped newest: %d rows: %v", len(newest.Rows), err)
@@ -373,6 +441,7 @@ func TestProtectedReleasedIntervalStoppedHelper(t *testing.T) {
 	if err != nil || len(older.Rows) != 2 || older.More {
 		t.Fatalf("stopped older: %d rows: %v", len(older.Rows), err)
 	}
+	alias := filepath.Join(snapshot.Dotdir, "sessions", snapshot.Owner.SessionID, "lock.recovery")
 	if err := os.Remove(alias); err != nil {
 		t.Fatal(err)
 	}
