@@ -16,7 +16,6 @@ import (
 	"github.com/aither64/dev-workspace/portal/internal/snajpruntime/sessionview"
 	"github.com/aither64/dev-workspace/portal/internal/snajpruntime/stop"
 	"github.com/aither64/dev-workspace/portal/internal/snajpruntime/supervisor"
-	"github.com/aither64/dev-workspace/portal/internal/teamruntime"
 )
 
 // SnajpagentRecoveryContinueInputs carries installed facts from the same
@@ -49,11 +48,8 @@ func OpenSnajpagentRecoveryContinue(ctx context.Context, inputs SnajpagentRecove
 		inputs.Check(ctx) != nil {
 		return zero, sessionlaunch.ErrHeld
 	}
-	var allowedRoom teamruntime.SnajpagentIRCRoom
-	admitRoom := func(saved, current *teamruntime.SnajpagentIRCRoom) bool {
-		return reflect.DeepEqual(saved, current) || current != nil && reflect.DeepEqual(*current, allowedRoom)
-	}
-	a, err := openSnajpagentRetainedFullAdmission(ctx, scope, inputs.Check, admitRoom, nil)
+	var roomAdmission snajpagentRecoveryRoomAdmission
+	a, err := openSnajpagentRetainedFullAdmission(ctx, scope, inputs.Check, roomAdmission.admits, nil)
 	if err != nil {
 		return zero, err
 	}
@@ -237,8 +233,7 @@ func OpenSnajpagentRecoveryContinue(ctx context.Context, inputs SnajpagentRecove
 		if err != nil {
 			return zero, err
 		}
-		allowedRoom = revoked
-		predecessor, err = revokeSnajpagentRecoveryRoom(ctx, a.teams, *a.roster, closing, stopped)
+		predecessor, err = roomAdmission.retire(ctx, a.teams, *a.roster, closing, stopped)
 		unlock()
 		if err != nil {
 			return zero, err
@@ -247,9 +242,7 @@ func OpenSnajpagentRecoveryContinue(ctx context.Context, inputs SnajpagentRecove
 		return zero, sessionlaunch.ErrHeld
 	}
 
-	bindSnajpagentHeldRoom(&run, inputs.Config, a.teams, predecessor, inputs.Host, inputs.HeldIntervalReader, func(room teamruntime.SnajpagentIRCRoom) {
-		allowedRoom = room
-	})
+	bindSnajpagentHeldRoom(&run, inputs.Config, a.teams, predecessor, inputs.Host, inputs.HeldIntervalReader, &roomAdmission)
 	return run, run.Check(ctx)
 }
 

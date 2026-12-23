@@ -15,11 +15,76 @@ import (
 	"github.com/aither64/dev-workspace/portal/internal/teamruntime"
 )
 
+// The synchronous borrower admits only the currently committed Room. The
+// saved roster provides the starting phase until the first successful CAS.
+type snajpagentRecoveryRoomAdmission struct {
+	selected *teamruntime.SnajpagentIRCRoom
+}
+
+func (a *snajpagentRecoveryRoomAdmission) admits(saved, current *teamruntime.SnajpagentIRCRoom) bool {
+	want := a.selected
+	if want == nil {
+		want = saved
+	}
+	if want != nil && want.Recovery != nil {
+		// The retained Full admission reads the canonical roster. The
+		// Room callback separately rechecks the exact private projection.
+		canonical := *want
+		canonical.Recovery = nil
+		want = &canonical
+	}
+	return reflect.DeepEqual(want, current)
+}
+
+func (a *snajpagentRecoveryRoomAdmission) retire(ctx context.Context, store *teamruntime.Store,
+	roster teamruntime.SnajpagentRoster, closing teamruntime.SnajpagentIRCRoom, check func(context.Context) error,
+) (teamruntime.SnajpagentRoster, error) {
+	retired, err := revokeSnajpagentRecoveryRoom(ctx, store, roster, closing, check)
+	if err == nil {
+		a.selected = retired.RoomIRC
+	}
+	return retired, err
+}
+
+// The roster and private binding must be durable and select the same first
+// epoch before the borrower's authority moves off the revoked predecessor.
+func (a *snajpagentRecoveryRoomAdmission) publish(ctx context.Context, store *teamruntime.Store,
+	roster teamruntime.SnajpagentRoster, revoked, next teamruntime.SnajpagentIRCRoom,
+	checkInterval func(context.Context, string) error, check func(context.Context) error,
+) (teamruntime.SnajpagentRoster, error) {
+	var zero teamruntime.SnajpagentRoster
+	for _, owner := range next.Owners {
+		if err := checkInterval(ctx, owner.Address); err != nil {
+			return zero, err
+		}
+	}
+	published, err := publishSnajpagentRecoveryRoom(ctx, roster, revoked, next, check, store.WriteInitialSnajpagentIRCRoomRecovery)
+	if err != nil {
+		return zero, err
+	}
+	current, err := store.LoadSnajpagentRoomRecovery(roster.Slug)
+	if err != nil || !reflect.DeepEqual(current, published) {
+		return zero, sessionlaunch.ErrHeld
+	}
+	a.selected = current.RoomIRC
+	return current, nil
+}
+
+func recheckSnajpagentHeldRoom(ctx context.Context, store *teamruntime.Store,
+	installed teamruntime.SnajpagentRoster, check func(context.Context) error,
+) error {
+	current, err := store.LoadSnajpagentRoomRecovery(installed.Slug)
+	if err != nil || !reflect.DeepEqual(current, installed) {
+		return sessionlaunch.ErrHeld
+	}
+	return check(ctx)
+}
+
 // bindSnajpagentHeldRoom uses the saved original roster and the staged Ready
 // custody to select the first epoch. The runtime lock stays with the holder.
 func bindSnajpagentHeldRoom(run *SnajpagentRecoveryContinueRun, config SnajpagentTeamConfig,
 	teams *teamruntime.Store, predecessor teamruntime.SnajpagentRoster, host *hostcontroller.Controller,
-	reader string, admitSuccessor func(teamruntime.SnajpagentIRCRoom),
+	reader string, roomAdmission *snajpagentRecoveryRoomAdmission,
 ) {
 	var (
 		successor sessionlaunch.LeadCustody
@@ -48,13 +113,7 @@ func bindSnajpagentHeldRoom(run *SnajpagentRecoveryContinueRun, config Snajpagen
 		for _, member := range lead.Members {
 			grant.Owners = append(grant.Owners, supervisor.IRCRoomOwner{Ref: member.Worker, Owner: member.Ready.Owner})
 		}
-		planned, err := newSnajpagentIRCRoom(current, lead.Supervisor, grant)
-		if err != nil {
-			return err
-		}
-		planned.Generation = teamruntime.SnajpagentIRCRoomEpochGeneration(current.RootCreationID, planned.SupervisorSHA256, 1)
-		admitSuccessor(planned)
-		installed, err = prepareSnajpagentHeldRoomEpoch(ctx, config, current, *predecessor.RoomIRC, grant, arm, lead, reader, check)
+		installed, err = prepareSnajpagentHeldRoomEpoch(ctx, config, current, *predecessor.RoomIRC, grant, arm, lead, reader, check, roomAdmission)
 		if err != nil {
 			return err
 		}
@@ -62,11 +121,7 @@ func bindSnajpagentHeldRoom(run *SnajpagentRecoveryContinueRun, config Snajpagen
 		// The supervisor admits each effect under its own Team SH. Do not
 		// retain the epoch CAS lock across any socket call.
 		sameRoom := func(ctx context.Context) error {
-			current, err := teams.LoadSnajpagentRoomRecovery(predecessor.Slug)
-			if err != nil || !reflect.DeepEqual(current, installed) {
-				return sessionlaunch.ErrHeld
-			}
-			return check(ctx)
+			return recheckSnajpagentHeldRoom(ctx, teams, installed, check)
 		}
 		return reconcileSnajpagentColdRoom(ctx, sameRoom, func(statusOnly bool) error {
 			fresh, ready, _, err := observeSnajpagentHistoryOwner(ctx, host, lead)
