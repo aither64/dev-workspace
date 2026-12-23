@@ -1165,16 +1165,19 @@ func serve(args []string) error {
 			snajpagentNew.SupportsHistoryEarlierFrontier = selection.supportsHistoryEarlierFrontier
 			if selection.supportsHistoryGoalField(selection.pairedReader) ||
 				selection.supportsHistoryGoalField(selection.primaryReader) ||
+				selection.supportsHistoryGoalField(selection.savedRReader) ||
 				selection.supportsHistoryGoalField(selection.savedNReader) {
 				snajpagentNew.SupportsHistoryGoalField = selection.supportsHistoryGoalField
 			}
 			if selection.supportsHistoryReadSteps(selection.pairedReader) ||
 				selection.supportsHistoryReadSteps(selection.primaryReader) ||
+				selection.supportsHistoryReadSteps(selection.savedRReader) ||
 				selection.supportsHistoryReadSteps(selection.savedNReader) {
 				snajpagentNew.SupportsHistoryReadSteps = selection.supportsHistoryReadSteps
 			}
 			if selection.supportsHistorySessionTiming(selection.pairedReader) ||
 				selection.supportsHistorySessionTiming(selection.primaryReader) ||
+				selection.supportsHistorySessionTiming(selection.savedRReader) ||
 				selection.supportsHistorySessionTiming(selection.savedNReader) {
 				snajpagentNew.SupportsHistorySessionTiming = selection.supportsHistorySessionTiming
 			}
@@ -1184,7 +1187,7 @@ func serve(args []string) error {
 			}
 		}
 		if selection.freshManagedNew {
-			paired, retained, previous, saved, savedN, err := loadServePairedSnajpagentWriters(stopContext, *options, selection)
+			paired, retained, previous, saved, savedN, savedR, err := loadServePairedSnajpagentWriters(stopContext, *options, selection)
 			if err != nil {
 				return err
 			}
@@ -1193,6 +1196,7 @@ func serve(args []string) error {
 			snajpagentNew.PreviousPrimaryWriter = previous
 			snajpagentNew.SavedPrimaryWriter = saved
 			snajpagentNew.SavedNWriter = savedN
+			snajpagentNew.SavedRWriter = savedR
 			snajpagentNew.FailedDirectReaderMode = selection.failedDirectReaderMode
 			attachPackage := filepath.Dir(filepath.Dir(selection.executable))
 			if selection.declaredPrimary != "" {

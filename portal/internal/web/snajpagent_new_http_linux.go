@@ -480,21 +480,24 @@ func (s *Server) launchManagedNewLocked(record sessionPreparation, runtime snajp
 	return nil
 }
 
-// Only the independently selected saved N writer can confirm a handoff made
-// by a different package. The transport must still prove the current CLI.
-func (s *Server) isSavedNManagedNewHandoff(record sessionPreparation) bool {
+// A retained N or R writer may confirm only its exact handed-off
+// receipt. The transport must still prove the currently selected CLI.
+func (s *Server) isSavedManagedNewHandoff(record sessionPreparation) bool {
 	installed := s.config.SnajpagentNew
-	return record.State == "handed_off" && installed != nil && installed.SavedNWriter != nil &&
-		installed.primaryPairedWriter(record.Managed.Package) == installed.SavedNWriter
+	if record.State != "handed_off" || installed == nil {
+		return false
+	}
+	writer := installed.primaryPairedWriter(record.Managed.Package)
+	return writer != nil && (writer == installed.SavedNWriter || writer == installed.SavedRWriter)
 }
 
-func (s *Server) checkManagedNewCLIReceipt(ctx context.Context, peer managedNewCLIPeer, record sessionPreparation, confirmSavedN bool) error {
+func (s *Server) checkManagedNewCLIReceipt(ctx context.Context, peer managedNewCLIPeer, record sessionPreparation, confirmSaved bool) error {
 	if record.Snapshot.Input.Plan != nil || len(record.Snapshot.Input.Attachments) != 0 {
 		return sessionlaunch.ErrHeld
 	}
 	app := record.Managed.Package
-	if confirmSavedN {
-		if !s.isSavedNManagedNewHandoff(record) || record.Managed.HostStateRoot != s.config.SnajpagentNew.HostStateRoot {
+	if confirmSaved {
+		if !s.isSavedManagedNewHandoff(record) || record.Managed.HostStateRoot != s.config.SnajpagentNew.HostStateRoot {
 			return sessionlaunch.ErrHeld
 		}
 		if err := s.requireSnajpagentWriter(ctx, app); err != nil {
@@ -550,8 +553,8 @@ func (s *Server) confirmManagedPreparationStatus(r *http.Request, id string, pag
 			return zero, true, nil
 		}
 	}
-	confirmSavedN := cli && s.isSavedNManagedNewHandoff(record)
-	if cli && s.checkManagedNewCLIReceipt(ctx, peer, record, confirmSavedN) != nil {
+	confirmSaved := cli && s.isSavedManagedNewHandoff(record)
+	if cli && s.checkManagedNewCLIReceipt(ctx, peer, record, confirmSaved) != nil {
 		return zero, true, nil
 	}
 	if record.State != "handed_off" {
@@ -580,13 +583,13 @@ func (s *Server) confirmManagedPreparationStatus(r *http.Request, id string, pag
 		return busy()
 	}
 	work := s.preparationWork[id]
-	unconfirmed := confirmSavedN && s.preparationUnconfirmed[id] != ""
+	unconfirmed := confirmSaved && s.preparationUnconfirmed[id] != ""
 	s.operationMu.Unlock()
 	if unconfirmed {
 		return zero, true, errPreparationPersistenceUnconfirmed
 	}
 	status := managedHTTPStatus(record, "running")
-	if confirmSavedN && work.dispatched && !work.stopped {
+	if confirmSaved && work.dispatched && !work.stopped {
 		if work.attempt != record.Attempt || s.checkManagedNewReceipt(record) != nil ||
 			s.requireSnajpagentCreationAdmission(ctx, transition, record.managedReceipt()) != nil {
 			return zero, true, errPreparationPersistenceUnconfirmed
@@ -633,7 +636,7 @@ func (s *Server) confirmManagedPreparationStatus(r *http.Request, id string, pag
 		}
 		return zero, true, nil
 	}
-	if cli && s.checkManagedNewCLIReceipt(ctx, peer, record, confirmSavedN) != nil {
+	if cli && s.checkManagedNewCLIReceipt(ctx, peer, record, confirmSaved) != nil {
 		return zero, true, nil
 	}
 	keep = true

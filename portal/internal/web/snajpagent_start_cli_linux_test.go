@@ -281,29 +281,35 @@ func TestManagedNewCLIConfirmsLostHandoff(t *testing.T) {
 	}
 }
 
-func TestManagedNewCLIConfirmsLostSavedN(t *testing.T) {
+func TestManagedNewCLIConfirmsLostSavedWriter(t *testing.T) {
+	for _, role := range []string{"N", "R"} {
+		t.Run(role, func(t *testing.T) { testManagedNewCLIConfirmsLostSavedWriter(t, role) })
+	}
+}
+
+func testManagedNewCLIConfirmsLostSavedWriter(t *testing.T, role string) {
 	f := newPairedNewSplitFixture(t, GatewayTurnsWrite, 2)
 	s := f.server
 	allow := func(ctx context.Context) error { return ctx.Err() }
 	oldApp, newApp := t.TempDir(), t.TempDir()
-	n := &SnajpagentPairedWriter{
+	old := &SnajpagentPairedWriter{
 		PackageRoot: oldApp,
 		Check:       allow,
 		Fresh:       func(context.Context) (func(), error) { return func() {}, nil },
 	}
-	s.config.SnajpagentNew.PairedWriter = n
+	s.config.SnajpagentNew.PairedWriter = old
 	f.form.Set("automaticGoals", "false")
 	oldCLI := WithManagedNewCLI(t.Context(), oldApp, allow)
 	// Lose the accepted response. Pause the original worker before it has
 	// provisioned or issued anything, then reopen with the successor viewer.
 	f.file(t, "fail-2")
 	if got := f.request(oldCLI); got.Code != http.StatusAccepted {
-		t.Fatalf("original N handoff = %d, want accepted", got.Code)
+		t.Fatalf("original handoff = %d, want accepted", got.Code)
 	}
 	s.operationWG.Wait()
 	record, err := s.readManagedPreparation(managedTestRequestID)
 	if err != nil || record.State != "handed_off" || record.Managed.Package != oldApp {
-		t.Fatalf("original N handoff did not survive: %v", err)
+		t.Fatalf("original handoff did not survive: %v", err)
 	}
 	read := func(path string) []byte {
 		t.Helper()
@@ -329,7 +335,11 @@ func TestManagedNewCLIConfirmsLostSavedN(t *testing.T) {
 			return ctx.Err()
 		},
 	}
-	installed.SavedNWriter = saved
+	savedSlot := &installed.SavedNWriter
+	if role == "R" {
+		savedSlot = &installed.SavedRWriter
+	}
+	*savedSlot = saved
 	installed.PairedWriter = &SnajpagentPairedWriter{
 		PackageRoot: newApp, Check: allow,
 		Fresh: func(context.Context) (func(), error) {
@@ -383,8 +393,8 @@ func TestManagedNewCLIConfirmsLostSavedN(t *testing.T) {
 	if got := freshChecks.Load(); got != 0 {
 		t.Fatalf("saved confirmation attempted fresh intake %d times", got)
 	}
-	held("stale N peer repeat", f.request(oldCLI))
-	held("stale N peer status", poll(oldCLI, record.ReceiptID))
+	held("stale saved peer repeat", f.request(oldCLI))
+	held("stale saved peer status", poll(oldCLI, record.ReceiptID))
 	held("receiptless", poll(newCLI, ""))
 	held("crossed receipt", poll(newCLI, strings.Repeat("f", 64)))
 	held("CLI status page", webRequest(newCLI, http.MethodGet, "/creations/"+record.RequestID+"/", record.ReceiptID, ""))
@@ -396,10 +406,10 @@ func TestManagedNewCLIConfirmsLostSavedN(t *testing.T) {
 	f.form.Set("name", record.Snapshot.Input.CustomName)
 
 	// A different retained slot cannot provide the exception.
-	installed.SavedNWriter, installed.SavedPrimaryWriter = nil, saved
+	*savedSlot, installed.SavedPrimaryWriter = nil, saved
 	held("only saved H slot admits this app", f.request(newCLI))
 	held("saved H status", poll(newCLI, record.ReceiptID))
-	installed.SavedNWriter, installed.SavedPrimaryWriter = saved, nil
+	*savedSlot, installed.SavedPrimaryWriter = saved, nil
 
 	if err := os.Rename(receiptPath, receiptPath+".held"); err != nil {
 		t.Fatal(err)
@@ -442,15 +452,15 @@ func TestManagedNewCLIConfirmsLostSavedN(t *testing.T) {
 
 	f.form.Set("clientRequestId", "00000000-0000-4000-8000-000000000057")
 	f.form.Set("name", "another-exact-name")
-	held("closed R intake", f.request(newCLI))
+	held("closed successor intake", f.request(newCLI))
 	if freshChecks.Load() != 1 {
-		t.Fatal("new request did not reach the current R readiness check")
+		t.Fatal("new request did not reach the current readiness check")
 	}
 	if _, err := s.readManagedPreparation(f.form.Get("clientRequestId")); !errors.Is(err, os.ErrNotExist) {
 		t.Fatalf("closed intake left a reservation: %v", err)
 	}
 
-	// An explicit Web Retry reopens only the accepted N receipt. The held
+	// An explicit Web Retry reopens only the accepted receipt. The held
 	// fixture has no rooted worker, so it remains held without a new grant.
 	retryBody, err := json.Marshal(struct {
 		ReceiptID string `json:"receiptId"`

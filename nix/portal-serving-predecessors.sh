@@ -38,10 +38,10 @@ if [[ -n "$primary" ]]; then
   previous=$(read_previous "$primary")
 fi
 
-# R adds one exact own-writer predecessor to the N chain. The presence of
-# its measured proof arguments selects this check and requires every role.
+# The measured R proof selects the fixed R chain. Ordinary New adds one
+# exact saved R predecessor with its own separate measured proof.
 if [[ $# -ne 0 ]]; then
-  test "$#" -eq 8
+  [[ $# -eq 8 || $# -eq 13 ]]
   rebased_writer_sha256=$1
   rebased_reader_sha256=$2
   n_writer_sha256=$3
@@ -51,22 +51,44 @@ if [[ $# -ne 0 ]]; then
   saved_n_reader=$7
   saved_n_reader_sha256=$8
 
+  rebased_app=$head
+  saved_r_reader=""
+  if [[ $# -eq 13 ]]; then
+    rebased_app=$previous
+    test -n "$rebased_app"
+    test "$rebased_app" = "$9"
+    case "$rebased_app" in "$application"|"$head"|"$paired"|"$runtime") exit 1 ;; esac
+    previous=$(read_previous "$rebased_app")
+    ordinary_reader=$reader
+    saved_r_reader=${12}
+    if [[ -n "$primary" ]]; then
+      test -n "$saved_r_reader"
+      ordinary_reader=$("$jq" -er .reader "$head/share/dev-workspace/portal-serving.json")
+      printf '%s  %s\n' "${13}" "$saved_r_reader" | sha256sum --check
+    else
+      test -z "$saved_r_reader"
+    fi
+    printf '%s  %s\n' "${10}" "$head/bin/snajpagent" "${11}" "$ordinary_reader" | sha256sum --check
+  fi
+
   test -n "$previous"
-  case "$previous" in "$application"|"$head"|"$paired"|"$runtime") exit 1 ;; esac
+  case "$previous" in "$application"|"$head"|"$paired"|"$runtime"|"$rebased_app") exit 1 ;; esac
   h=$(read_previous "$previous")
   test -n "$h"
-  case "$h" in "$application"|"$head"|"$paired"|"$runtime"|"$previous") exit 1 ;; esac
+  case "$h" in "$application"|"$head"|"$paired"|"$runtime"|"$previous"|"$rebased_app") exit 1 ;; esac
   d=$(read_previous "$h")
   test -n "$d"
-  case "$d" in "$application"|"$head"|"$paired"|"$runtime"|"$previous"|"$h") exit 1 ;; esac
+  case "$d" in "$application"|"$head"|"$paired"|"$runtime"|"$previous"|"$h"|"$rebased_app") exit 1 ;; esac
   older=$(read_previous "$d")
   test -z "$older"
 
   rebased_reader=$reader
+  if [[ "$rebased_app" != "$application" ]]; then
+    rebased_reader=$("$jq" -er .reader "$rebased_app/share/dev-workspace/portal-serving.json")
+  fi
   if [[ -n "$primary" ]]; then
     case "$application" in "$head"|"$paired"|"$runtime") exit 1 ;; esac
     test -n "$qualified_reader" && test -n "$saved_n_reader"
-    rebased_reader=$("$jq" -er .reader "$head/share/dev-workspace/portal-serving.json")
     printf '%s  %s\n' "$saved_n_reader_sha256" "$saved_n_reader" | sha256sum --check
   else
     test -z "$qualified_reader" && test -z "$saved_n_reader"
@@ -75,7 +97,7 @@ if [[ $# -ne 0 ]]; then
   h_reader=$("$jq" -er .reader "$h/share/dev-workspace/portal-serving.json")
   d_reader=$("$jq" -er .reader "$d/share/dev-workspace/portal-serving.json")
   printf '%s  %s\n' \
-    "$rebased_writer_sha256" "$head/bin/snajpagent" \
+    "$rebased_writer_sha256" "$rebased_app/bin/snajpagent" \
     "$rebased_reader_sha256" "$rebased_reader" \
     "$n_writer_sha256" "$previous/bin/snajpagent" \
     "$original_reader_sha256" "$n_reader" \
@@ -84,6 +106,12 @@ if [[ $# -ne 0 ]]; then
     "$b_writer_sha256" "$paired/bin/snajpagent" | sha256sum --check
 
   readers=("$rebased_reader" "$n_reader")
+  writers=("$head" "$previous" "$h" "$d" "$paired")
+  if [[ $# -eq 13 ]]; then
+    readers+=("$ordinary_reader")
+    writers+=("$rebased_app")
+    if [[ -n "$saved_r_reader" ]]; then readers+=("$saved_r_reader"); fi
+  fi
   if [[ -n "$primary" ]]; then readers+=("$reader" "$qualified_reader" "$saved_n_reader"); fi
   seen_readers=("$paired_reader" "$h_reader" "$d_reader")
   for selected_reader in "${readers[@]}"; do
@@ -91,13 +119,13 @@ if [[ $# -ne 0 ]]; then
       test "$selected_reader" != "$retained_reader"
       test ! "$selected_reader" -ef "$retained_reader"
     done
-    for original in "$application" "$head" "$previous" "$h" "$d" "$paired" "$runtime"; do
+    for original in "$application" "$runtime" "${writers[@]}"; do
       test "$selected_reader" != "$original/bin/snajpagent"
       test ! "$selected_reader" -ef "$original/bin/snajpagent"
     done
     seen_readers+=("$selected_reader")
   done
-  for original in "$head" "$previous" "$h" "$d" "$paired"; do
+  for original in "${writers[@]}"; do
     test ! "$original/bin/snajpagent" -ef "$runtime/bin/snajpagent"
   done
   exit

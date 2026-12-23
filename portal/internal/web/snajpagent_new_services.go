@@ -117,6 +117,8 @@ type SnajpagentNewServices struct {
 	// SavedNWriter resolves the previous N owner's receipts and operations
 	// after R becomes primary. It has no fresh intake.
 	SavedNWriter *SnajpagentPairedWriter
+	// SavedRWriter resolves the R owner's existing receipts and operations.
+	SavedRWriter *SnajpagentPairedWriter
 	// A display successor can supply an attach client for its admitted B pair.
 	AttachCLI string
 	// RecoveredAttachCLI is the checked viewer's public command for a

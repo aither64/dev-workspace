@@ -607,6 +607,43 @@ class WorkspaceHostTest < Minitest::Test
       end
       host.define_singleton_method(:package_root) { web }
 
+      next_app = make_package(File.dirname(paired), 'ordinary-successor')
+      next_unit = File.join(next_app, 'share/dev-workspace/portal-serving', paths.fetch(:unit))
+      FileUtils.mkdir_p(File.dirname(next_unit))
+      FileUtils.cp(unit, next_unit)
+      next_reader = File.join(File.dirname(web), 'ordinary-own-reader')
+      store_path_before_new = host.method(:portal_serving_store_path?)
+      host.define_singleton_method(:portal_serving_store_path?) do |path|
+        [next_app, next_reader].include?(path) || store_path_before_new.call(path)
+      end
+      next_marker = File.join(next_app, 'share/dev-workspace/portal-serving.json')
+      next_writer = rebased_writer.merge('previousPrimaryPackage' => rebased,
+                                         'reader' => File.join(next_reader, 'bin/snajpagent'))
+      next_viewer = rebased_viewer.merge('primaryPackage' => next_app)
+      File.write(next_marker, JSON.generate(next_writer))
+      File.write(web_marker, JSON.generate(next_viewer))
+      next_argv = expected.dup
+      next_argv[next_argv.index('--dev-session') + 1] = File.join(next_app, 'bin/dev-session')
+      host.send(:run_selected_portal, ['fixture'])
+      assert_equal(next_argv, execution)
+      execution.clear
+      assert_equal([runtime, next_app], host.send(:dispatch_serving_packages, entry, 'attach'))
+      assert_equal([runtime, web], host.send(:dispatch_serving_packages, entry, 'worktree'))
+      assert_snajpagent_start_dispatch(host, paths, runtime, web)
+      host.define_singleton_method(:package_root) { next_app }
+      assert_snajpagent_start_dispatch(host, paths, runtime, next_app)
+      assert_raises(DevWorkspaceHost::Error) { host.send(:run_selected_portal, ['fixture']) }
+      host.define_singleton_method(:package_root) { web }
+      File.write(web_marker, JSON.generate(next_viewer.merge('recoveryPackage' => recovery, 'updateHost' => update_host)))
+      assert_raises(DevWorkspaceHost::Error) { host.send(:run_selected_portal, ['fixture']) }
+      assert_raises(DevWorkspaceHost::Error) { host.send(:dispatch_serving_packages, entry, 'attach') }
+      File.write(web_marker, JSON.generate(next_viewer))
+      File.write(primary_marker, JSON.generate(previous_writer.merge('previousPrimaryPackage' => next_app)))
+      assert_raises(DevWorkspaceHost::Error) { host.send(:run_selected_portal, ['fixture']) }
+      File.write(primary_marker, JSON.generate(previous_writer))
+      assert_equal(targets, links.map { |link| File.readlink(link) })
+      File.write(web_marker, JSON.generate(rebased_viewer))
+
       extra = make_package(File.dirname(paired), 'extra-predecessor')
       extra_unit = File.join(extra, 'share/dev-workspace/portal-serving', paths.fetch(:unit))
       FileUtils.mkdir_p(File.dirname(extra_unit))
