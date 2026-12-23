@@ -74,7 +74,7 @@ func TestSnajpagentArchivePairPersistsOnlyForwardReceiptTransitions(t *testing.T
 				Lock: ownerlaunch.JournalFileID{Device: 1, Inode: 4}}},
 		Request: sessionview.PrepareShutdownRequest{Owner: sessionview.Identity{SessionID: owner.SessionID, InstanceID: owner.InstanceID},
 			RequestID: strings.Repeat("8", 32), Watermark: watermark}}
-	write := func(name string, schema int, value snajpagentArchiveRecord) {
+	write := func(name string, schema int, value snajpagentArchiveRecord, completed ...bool) {
 		t.Helper()
 		document := map[string]any{"schema": schema, "workspace": workspace, "slug": options.slug,
 			"operation_id": options.operation, "phase": "prepared", "mode": "archived",
@@ -83,6 +83,9 @@ func TestSnajpagentArchivePairPersistsOnlyForwardReceiptTransitions(t *testing.T
 		if schema == 5 {
 			delete(document, "phase")
 			document["sealed"], document["completed"] = true, false
+			if len(completed) == 1 {
+				document["completed"] = completed[0]
+			}
 		}
 		data, err := json.Marshal(document)
 		if err != nil {
@@ -175,6 +178,22 @@ func TestSnajpagentArchivePairPersistsOnlyForwardReceiptTransitions(t *testing.T
 			t.Fatalf("solo recovery failed, issues=%d lookups=%d: %v", issued, lookups, err)
 		}
 		t.Logf("solo issues=%d lookups=%d journal=%s sidecar=%s", issued, lookups, opened.journal.record.Phase, opened.sidecar.record.Phase)
+	})
+	t.Run("completed-sidecar-selects-only-terminal-proof", func(t *testing.T) {
+		drained := prepared
+		drained.Phase, drained.Drained = "drained", &target
+		write(".archive-cleanup.json", 5, drained)
+		if _, err := readSnajpagentCompletedArchiveSidecar(options); err == nil {
+			t.Fatal("an incomplete sidecar selected terminal proof")
+		}
+		write(".archive-cleanup.json", 5, prepared, true)
+		if _, err := readSnajpagentCompletedArchiveSidecar(options); err == nil {
+			t.Fatal("a prepared record selected terminal proof")
+		}
+		write(".archive-cleanup.json", 5, drained, true)
+		if sidecar, err := readSnajpagentCompletedArchiveSidecar(options); err != nil || !reflect.DeepEqual(sidecar.record, drained) {
+			t.Fatalf("exact completed sidecar held: %v", err)
+		}
 	})
 	t.Run("solo-pair-immutable-evidence", func(t *testing.T) {
 		drained := prepared

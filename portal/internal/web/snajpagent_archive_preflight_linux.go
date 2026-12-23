@@ -15,6 +15,7 @@ import (
 	"github.com/aither64/codex-web/conversation/backend"
 	"github.com/aither64/dev-workspace/portal/internal/agentbackend"
 	"github.com/aither64/dev-workspace/portal/internal/agentteams"
+	"github.com/aither64/dev-workspace/portal/internal/inputdelivery"
 	"github.com/aither64/dev-workspace/portal/internal/session"
 	"github.com/aither64/dev-workspace/portal/internal/snajpruntime/history"
 	"github.com/aither64/dev-workspace/portal/internal/snajpruntime/hostcontroller"
@@ -126,6 +127,29 @@ func RecheckSnajpagentArchiveCohort(ctx context.Context, options SnajpagentArchi
 	}
 	if record.Phase == "quiescing" && record.Cohort.Final == nil &&
 		(record.Cohort.RoomIRC != nil || record.Cohort.ReleaseGeneration() != "") {
+		if options.Operation == "archive" && record.Cohort.RoomIRC != nil {
+			// Check the ordinary owner chain before the first Room CAS. A
+			// released chain needs this Archive's own joined/retirement proof.
+			config := options.Config
+			scope := SnajpagentReceiptScope{Workspace: config.Workspace, WorkspaceName: config.WorkspaceName,
+				UserStateRoot: config.UserStateRoot, Slug: options.Slug}
+			check := func(ctx context.Context) error {
+				if options.Check == nil || options.Check(ctx) != nil || matchingArchiveCohortOperation(options, record) != nil {
+					return sessionlaunch.ErrHeld
+				}
+				return ctx.Err()
+			}
+			_, _, lead, unlock, err := openSnajpagentLifecycleRoomCohort(ctx, scope, record, check, nil, false,
+				record.Cohort.matchesRosterTransition)
+			if err != nil {
+				return SnajpagentArchiveRecord{}, err
+			}
+			unlock()
+			if lead.Owner != record.Sample.Owner || lead.Worker != record.Sample.Worker.Worker ||
+				lead.Supervisor != record.Sample.Worker.Host || inputdelivery.Digest(lead) != record.Sample.ReadySHA256 {
+				return SnajpagentArchiveRecord{}, sessionlaunch.ErrHeld
+			}
+		}
 		if _, err := revokeSnajpagentArchiveIRC(ctx, options, record); err != nil {
 			return SnajpagentArchiveRecord{}, err
 		}

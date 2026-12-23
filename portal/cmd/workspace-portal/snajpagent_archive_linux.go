@@ -32,7 +32,7 @@ var snajpagentArchiveID = regexp.MustCompile(`^[0-9a-f]{64}$`)
 type snajpagentArchiveOptions struct {
 	workspace, workspaceName, registry, stateRoot, packageRoot string
 	hostProfile, transitionLock, authorityDir, slug, operation string
-	kind, archivedFrom                                         string
+	kind, archivedFrom, reviveContinuation, revivePreparation  string
 	profileIdentity                                            communicationProfileIdentity
 	hasProfileIdentity                                         bool
 	transitionFD, creationFD, runtimeFD                        int
@@ -309,7 +309,27 @@ func openSnajpagentArchiveCommand(options snajpagentArchiveOptions) (*snajpagent
 	if options.kind == "revive" {
 		archivedFrom = options.operation
 	}
-	app, err := resolveSnajpagentLifecyclePackage(ctx, selection, serve, authority, options.slug, archivedFrom, check, services)
+	if options.kind == "archive" && options.continuation && archivedFrom == "" && errors.Is(pairErr, os.ErrNotExist) {
+		// With the journal gone, a completed sidecar selects only the
+		// passive terminal proof. The command still compares both records.
+		if _, err := readSnajpagentCompletedArchiveSidecar(options); err != nil {
+			cancel()
+			return fail()
+		}
+		archivedFrom = options.operation
+	}
+	route := portalweb.SnajpagentLifecyclePackageRoute{
+		ArchivedFrom: archivedFrom, ReviveContinuation: options.reviveContinuation,
+		RevivePreparation:     options.revivePreparation,
+		RequireOrdinaryWriter: options.kind == "archive" && archivedFrom == "" || options.kind == "revive",
+	}
+	if pairErr == nil && pair != nil && options.kind == "archive" && options.continuation && !options.worktree && archivedFrom == "" &&
+		pair.journal.record.Phase == "drained" && reflect.DeepEqual(pair.journal.record, pair.sidecar.record) {
+		route.DrainedArchive = &pair.journal.record
+		route.ArchiveFinalizedAt, _ = pair.journal.value["finalized_at"].(string)
+		route.AllowPendingArchivePrivacy = pair.allowsPendingArchivePrivacy(options)
+	}
+	app, err := resolveSnajpagentLifecyclePackage(ctx, selection, serve, authority, options.slug, route, check, services)
 	if err != nil {
 		cancel()
 		return fail()

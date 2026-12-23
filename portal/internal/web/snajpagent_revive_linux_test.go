@@ -15,6 +15,7 @@ import (
 	"time"
 
 	"github.com/aither64/dev-workspace/portal/internal/agentteams"
+	"github.com/aither64/dev-workspace/portal/internal/session"
 	"github.com/aither64/dev-workspace/portal/internal/snajpruntime/ownerlaunch"
 	"github.com/aither64/dev-workspace/portal/internal/snajpruntime/providerconfig"
 	"github.com/aither64/dev-workspace/portal/internal/snajpruntime/sessionlaunch"
@@ -133,6 +134,7 @@ func TestSnajpagentManagedResumeCommandAdmitsRetainedReceipt(t *testing.T) {
 		"operation_id": operation, "phase": "runtime_starting", "lifecycle": "archived",
 		"retained_thread_id": nil, "archive_operation_id": record.OperationID,
 		"snajpagent_archive_sha256": digest, "snajpagent_tracking_local": true,
+		"plan_sha256": digest, "target_state_sha256": digest, "target_portal_sha256": digest,
 	})
 	if err != nil {
 		t.Fatal(err)
@@ -183,6 +185,207 @@ func TestSnajpagentManagedResumeCommandAdmitsRetainedReceipt(t *testing.T) {
 		if !errors.Is(err, sessionlaunch.ErrHeld) || checks != wantChecks {
 			t.Fatalf("receipt present=%v: got %d checks and %v, want %d checks and a held command", present, checks, err, wantChecks)
 		}
+	}
+}
+
+func TestSnajpagentPairedReviveTrackingUsesOnlyTheExactRuntimeContinuation(t *testing.T) {
+	// Use one retained package on the launch and the archived worker seal.
+	f := newArchiveFixture(t, "/nix/store/"+strings.Repeat("a", 32)+"-fixture")
+	scope := f.audience.receipt
+	record, _, _ := writeTerminalSnajpagentArchiveFixture(t, f, true)
+	_, finalized, err := readSnajpagentArchivedRecord(scope, record.OperationID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	operation := planDigest("confirmed revive")
+	authorize := func(mode string, want bool) {
+		t.Helper()
+		checkSnajpagentOrdinaryLifecycleRoute(t, f, SnajpagentLifecyclePackageRoute{
+			ArchivedFrom: record.OperationID, ReviveContinuation: mode,
+		}, want)
+	}
+	authorize("", true)
+	authorize(operation, false)
+	work := filepath.Join(scope.Workspace, "work", scope.Slug)
+	archive := filepath.Join(scope.Workspace, "archive", scope.Slug)
+	if err := os.Rename(archive, work); err != nil {
+		t.Fatal(err)
+	}
+	read := func(name string) string {
+		t.Helper()
+		raw, err := os.ReadFile(filepath.Join(work, name))
+		if err != nil {
+			t.Fatal(err)
+		}
+		return string(raw)
+	}
+	write := func(path, contents string) {
+		t.Helper()
+		if err := os.WriteFile(path, []byte(contents), 0o600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	originalManifest, originalState := read(session.ManifestName), read("state.md")
+	manifest := strings.Replace(originalManifest, "archive_operation_id: "+record.OperationID+"\nfinalized_at: '"+finalized+"'\n", "", 1)
+	state := strings.Replace(originalState, "lifecycle: archived", "lifecycle: active", 1)
+	write(filepath.Join(work, session.ManifestName), manifest)
+	write(filepath.Join(work, "state.md"), state)
+	plan := read("plan.md")
+	digest, err := snajpagentArchiveDigest(record)
+	if err != nil {
+		t.Fatal(err)
+	}
+	journal := map[string]any{
+		"schema": 7, "workspace": scope.Workspace, "slug": scope.Slug,
+		"operation_id": operation, "phase": "runtime_starting", "lifecycle": "archived",
+		"retained_thread_id": nil, "archive_operation_id": record.OperationID,
+		"snajpagent_archive_sha256": digest, "snajpagent_tracking_local": true,
+		"plan_sha256": planDigest(plan), "target_state_sha256": planDigest(state),
+		"target_portal_sha256": planDigest(manifest), "state_sha256": planDigest(originalState),
+		"portal_sha256": planDigest(originalManifest),
+	}
+	locks := filepath.Join(scope.Workspace, "worktrees", ".locks")
+	if err := os.MkdirAll(locks, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	save := func() {
+		t.Helper()
+		raw, err := json.Marshal(journal)
+		if err != nil {
+			t.Fatal(err)
+		}
+		write(filepath.Join(locks, scope.Slug+".revive.json"), string(raw))
+	}
+	authorize(operation, false)
+	save()
+	authorize(operation, true)
+	authorize("", false)
+	authorize(planDigest("crossed revive"), false)
+	for key, bad := range map[string]string{
+		"phase": "prepared", "archive_operation_id": planDigest("crossed archive"),
+		"snajpagent_archive_sha256": planDigest("crossed record"), "target_state_sha256": planDigest("crossed state"),
+	} {
+		t.Run(key, func(t *testing.T) {
+			want := journal[key]
+			journal[key] = bad
+			save()
+			authorize(operation, false)
+			journal[key] = want
+			save()
+		})
+	}
+	t.Run("moved preparation", func(t *testing.T) {
+		journal["phase"] = "prepared"
+		save()
+		route := SnajpagentLifecyclePackageRoute{ArchivedFrom: record.OperationID, RevivePreparation: operation, RequireOrdinaryWriter: true}
+		for _, tc := range []struct {
+			name, state, portal string
+			ready               bool
+		}{
+			{"after rename", originalState, originalManifest, true},
+			{"after state", state, originalManifest, true},
+			{"after portal", state, manifest, true},
+			{"reversed", originalState, manifest, false},
+			{"changed state", state + "\nchanged", manifest, false},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				write(filepath.Join(work, "state.md"), tc.state)
+				write(filepath.Join(work, session.ManifestName), tc.portal)
+				checkSnajpagentOrdinaryLifecycleRoute(t, f, route, tc.ready)
+			})
+		}
+		write(filepath.Join(work, "state.md"), state)
+		write(filepath.Join(work, session.ManifestName), manifest)
+		crossed := route
+		crossed.RevivePreparation = planDigest("different moved operation")
+		checkSnajpagentOrdinaryLifecycleRoute(t, f, crossed, false)
+		journal["phase"] = "tracking_restored"
+		save()
+		write(filepath.Join(work, session.ManifestName), originalManifest)
+		checkSnajpagentOrdinaryLifecycleRoute(t, f, route, false)
+		write(filepath.Join(work, session.ManifestName), manifest)
+		checkSnajpagentOrdinaryLifecycleRoute(t, f, route, true)
+		if err := os.Mkdir(archive, 0o700); err != nil {
+			t.Fatal(err)
+		}
+		checkSnajpagentOrdinaryLifecycleRoute(t, f, route, false)
+		if err := os.Remove(archive); err != nil {
+			t.Fatal(err)
+		}
+		journal["phase"] = "runtime_starting"
+		save()
+	})
+	write(filepath.Join(work, "plan.md"), plan+"\nchanged\n")
+	authorize(operation, false)
+	write(filepath.Join(work, "plan.md"), plan)
+	authorize(operation, true)
+}
+
+func TestSnajpagentPairedArchiveSelectsTheExactMovedDrain(t *testing.T) {
+	f := newArchiveFixture(t)
+	scope := f.audience.receipt
+	record, _, _ := writeTerminalSnajpagentArchiveFixture(t, f, true)
+	_, finalized, err := readSnajpagentArchivedRecord(scope, record.OperationID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	route := SnajpagentLifecyclePackageRoute{DrainedArchive: &record, ArchiveFinalizedAt: finalized}
+	locks := filepath.Join(scope.Workspace, "worktrees", ".locks")
+	if err := os.MkdirAll(locks, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	journal := map[string]any{
+		"schema": 6, "workspace": scope.Workspace, "slug": scope.Slug, "mode": "archived",
+		"operation_id": record.OperationID, "phase": "clusters_released", "snajpagent": record,
+	}
+	check := func(want bool) {
+		t.Helper()
+		checkSnajpagentOrdinaryLifecycleRoute(t, f, route, want)
+	}
+	save := func() {
+		t.Helper()
+		raw, err := json.Marshal(journal)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(filepath.Join(locks, scope.Slug+".archive.json"), raw, 0o600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	check(false)
+	save()
+	check(true)
+	journal["phase"] = "prepared"
+	save()
+	check(false)
+	journal["phase"] = "thread_retired"
+	save()
+	check(true)
+	route.ArchiveFinalizedAt = "2026-12-20T12:00:00Z"
+	check(false)
+	route.ArchiveFinalizedAt = finalized
+	crossed := record
+	crossed.Sample.ReceiptSHA256 = planDigest("crossed receipt")
+	route.DrainedArchive = &crossed
+	check(false)
+}
+
+func checkSnajpagentOrdinaryLifecycleRoute(t *testing.T, f *archiveFixture, route SnajpagentLifecyclePackageRoute, ready bool) {
+	t.Helper()
+	calls := 0
+	// Deliberately refuse the installed package gate. The fixture supplies
+	// the real retained receipt and tracking but performs no host checks.
+	selected, err := ResolveSnajpagentLifecyclePackage(t.Context(), f.audience.receipt, f.services.hostRoot, "", "",
+		func(ctx context.Context) error { return ctx.Err() }, func(_ context.Context, app string) error {
+			calls++
+			if app != f.lead.Spec.Descriptor.AppStorePath {
+				t.Fatal("package admission received another writer")
+			}
+			return sessionlaunch.ErrHeld
+		}, route, nil)
+	if selected != "" || !errors.Is(err, sessionlaunch.ErrHeld) || (calls == 1) != ready || calls > 1 {
+		t.Fatalf("ordinary paired route called the package gate %d times, selection %q, err %v, want reach %t",
+			calls, selected, err, ready)
 	}
 }
 

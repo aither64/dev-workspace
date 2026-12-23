@@ -2,6 +2,8 @@ package session
 
 import (
 	"context"
+	"crypto/sha256"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"io"
@@ -67,6 +69,60 @@ func OpenTrackingFile(summary *Summary, value string) (*os.File, os.FileInfo, st
 		}
 	}
 	return nil, nil, path, err
+}
+
+// VerifyRestoredTracking checks the three restored files which identify a
+// managed Revive. The lifecycle command separately verifies the full tree.
+func (r ManagedReviveOrigin) VerifyRestoredTracking(summary *Summary) error {
+	if _, err := trackingRoot(summary); err != nil || summary.Archived || summary.Schema != snajpagentManifestSchema {
+		return fs.ErrPermission
+	}
+	return r.verifyMovedTracking(summary.Workspace, summary.Slug, false)
+}
+
+// VerifyMovedTracking admits only the saved write order after the archive
+// directory moved into work. The caller separately admits the operation.
+func (r ManagedReviveOrigin) VerifyMovedTracking(workspace, slug string, prepared bool) error {
+	if !ValidSlug(slug) || !filepath.IsAbs(workspace) ||
+		!validLifecycleJournalID(r.OriginalStateSHA256) || !validLifecycleJournalID(r.OriginalPortalSHA256) {
+		return fs.ErrPermission
+	}
+	if _, err := os.Lstat(filepath.Join(workspace, "archive", slug)); !errors.Is(err, os.ErrNotExist) {
+		return fs.ErrPermission
+	}
+	return r.verifyMovedTracking(workspace, slug, prepared)
+}
+
+func (r ManagedReviveOrigin) verifyMovedTracking(workspace, slug string, prepared bool) error {
+	root := filepath.Join("work", slug)
+	for _, target := range []struct {
+		name, digest, original string
+		limit                  int64
+	}{
+		{"plan.md", r.PlanSHA256, "", TrackingMaxSize},
+		{ManifestName, r.TargetPortalSHA256, r.OriginalPortalSHA256, manifestMaxSize},
+		{"state.md", r.TargetStateSHA256, r.OriginalStateSHA256, TrackingMaxSize},
+	} {
+		file, info, err := OpenRegularFile(workspace, filepath.Join(root, target.name))
+		if err != nil {
+			return err
+		}
+		sum := sha256.New()
+		size, err := io.Copy(sum, io.LimitReader(file, target.limit+1))
+		closeErr := file.Close()
+		if err != nil || closeErr != nil || size > target.limit || size != info.Size() {
+			return fs.ErrPermission
+		}
+		digest := hex.EncodeToString(sum.Sum(nil))
+		if digest != target.digest && (!prepared || digest != target.original) {
+			return fs.ErrPermission
+		}
+		if target.name == ManifestName && digest != target.original {
+			// A changed portal can only follow the completed state write.
+			prepared = false
+		}
+	}
+	return nil
 }
 
 // ListTrackingFiles walks nofollow directory descriptors in bounded batches.

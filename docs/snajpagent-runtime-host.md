@@ -16,6 +16,27 @@ and fixed host helper. The application still comes from the independently
 selected user profile. Enabling this prerequisite only prepares the host.
 A compatible application must advertise the supervisor contract below.
 
+The paired Revive command checks the terminal archive before tracking moves.
+If a prepared Revive resumes while tracking is still archived, it rechecks the
+same archive before rebinding the operation. After a move into `work`, it
+checks the original plan and the journaled state and portal digests before
+rebinding. The reachable write order is both original files, changed state
+only, then both target files. From tracking restoration onward both target
+digests are required. Before rebinding or completing the writes in a moved
+partial restore, the paired helper rereads the same journal, terminal
+archive and ordinary writer chain under the borrowed lifecycle locks.
+At runtime continuation it checks the saved Revive operation, that same
+archive, and the restored tracking digests under the lifecycle locks. A
+matching active session by itself does not authorize continuation.
+After Archive moves tracking, the paired command still requires the exact
+drained operation and its saved finalization before it can verify completion.
+
+Recovered Full cohorts require an authenticated joined Room projection and
+retirement for the exact Archive operation before Archive or Revive can
+proceed. The ordinary lifecycle helper holds these cohorts before effects.
+Their protected stopped reads and independently admitted changed-boot Cold
+recovery still use their own verified writer chains.
+
 ## Changing the gateway declaration
 
 Leave `services.dev-workspaces.snajpagentRuntime.new.gatewayTextV1` off until

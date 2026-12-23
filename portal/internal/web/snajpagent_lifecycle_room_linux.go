@@ -81,7 +81,11 @@ func admitSnajpagentLifecycleIRCRoomRelease(ctx context.Context, config Snajpage
 			}
 			return authority(ctx)
 		}
-		store, roster, lead, unlock, err := openSnajpagentLifecycleRoomCohort(ctx, scope, record, check, config.CheckReleasedRecovery, true,
+		verifyRecovery := config.CheckReleasedRecovery
+		if progress.Operation == "archive" {
+			verifyRecovery = nil // The legacy Archive grant has no sealed released-owner retirement authority.
+		}
+		store, roster, lead, unlock, err := openSnajpagentLifecycleRoomCohort(ctx, scope, record, check, verifyRecovery, true,
 			func(r teamruntime.SnajpagentRoster) bool {
 				return r.RoomIRC != nil && r.RoomIRC.State == "closing" && cohort.matchesRosterTransition(r)
 			})

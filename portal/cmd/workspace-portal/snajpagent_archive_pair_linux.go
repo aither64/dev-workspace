@@ -50,9 +50,8 @@ func handleSnajpagentArchiveContinue(args []string) error {
 	defer scope.close()
 	pair, err := scope.shutdownPair, scope.shutdownErr
 	if errors.Is(err, os.ErrNotExist) {
-		root := filepath.Join(options.workspace, "worktrees", ".locks")
-		sidecar, err := readSnajpagentArchiveDocument(filepath.Join(root, options.slug+".archive-cleanup.json"), 5, options)
-		if err != nil || sidecar.value["completed"] != true {
+		sidecar, err := readSnajpagentCompletedArchiveSidecar(options)
+		if err != nil {
 			return errSnajpagentArchive
 		}
 		proof := scope.preflightOptions(nil)
@@ -72,6 +71,15 @@ func handleSnajpagentArchiveContinue(args []string) error {
 	}
 	scope.archiveFinalizedAt, _ = pair.journal.value["finalized_at"].(string)
 	return continueSnajpagentShutdown(scope, pair)
+}
+
+func readSnajpagentCompletedArchiveSidecar(options snajpagentArchiveOptions) (snajpagentArchiveDocument, error) {
+	root := filepath.Join(options.workspace, "worktrees", ".locks")
+	sidecar, err := readSnajpagentArchiveDocument(filepath.Join(root, options.slug+".archive-cleanup.json"), 5, options)
+	if err != nil || sidecar.value["completed"] != true || sidecar.record.Phase != "drained" {
+		return snajpagentArchiveDocument{}, errSnajpagentArchive
+	}
+	return sidecar, nil
 }
 
 func (pair *snajpagentArchivePair) allowsPendingArchivePrivacy(options snajpagentArchiveOptions) bool {

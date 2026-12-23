@@ -3478,7 +3478,7 @@ module DevSession
           select_tmux_for_slug!(slug)
           reject_conflicting_lifecycle_journal!(slug, operation: 'revive')
           current = load_revive_journal(slug, operation_id:)
-          unless current
+          if current.nil?
             coordination_store.require_lifecycle_capacity!(workspace, slug, 'revive')
             manifest = load_portal_manifest(File.join(archive_dir(slug), PORTAL_MANIFEST), required: true,
                                            expected_slug: slug, passive_snajpagent: snajpagent_revive_selected?(slug))
@@ -3505,6 +3505,17 @@ module DevSession
               codex_targets: archive_sha256 ? nil : lifecycle_codex_targets!(slug, 'revive', [current]),
               snajpagent_archive_sha256: archive_sha256
             )
+          elsif current['schema'] == 7
+            if path_exists?(archive_dir(slug))
+              unless current['phase'] == 'prepared' && !path_exists?(work_dir(slug))
+                raise Error, "invalid managed snajpagent revive tracking: #{slug}"
+              end
+              verify_revive_originals!(archive_dir(slug), current)
+              verify_managed_revive_source!(slug, archive_dir(slug), current)
+            else
+              verify_managed_moved_revive_tracking!(slug, current)
+              verify_managed_moved_revive_source!(slug, current)
+            end
           end
           coordination_store.bind_revival(workspace, slug, operation_id: current.fetch('operation_id'), archive_operation_id: current['archive_operation_id'])
           recover_revive_phase!(slug, current)
@@ -9969,12 +9980,7 @@ module DevSession
 
       if source_exists
         verify_revive_originals!(source, journal)
-        if journal['schema'] == 7
-          manifest = load_portal_manifest(File.join(source, PORTAL_MANIFEST), required: true, passive_snajpagent: true)
-          unless snajpagent_revive_preflight!(slug, manifest, journal.fetch('operation_id')) == journal['snajpagent_archive_sha256']
-            raise Error, 'managed snajpagent archive helper returned invalid evidence'
-          end
-        end
+        verify_managed_revive_source!(slug, source, journal) if journal['schema'] == 7
         ensure_directory!(File.join(workspace, 'work'), 'work root', create: true)
         unless File.stat(source).dev == File.stat(File.join(workspace, 'work')).dev
           raise Error, 'work and archive directories must be on the same filesystem'
@@ -9987,7 +9993,12 @@ module DevSession
         fsync_directory(File.dirname(source))
         fsync_directory(File.dirname(destination))
       end
-      verify_revived_plan!(destination, journal)
+      if journal['schema'] == 7
+        verify_managed_moved_revive_tracking!(slug, journal)
+        verify_managed_moved_revive_source!(slug, journal) unless source_exists
+      else
+        verify_revived_plan!(destination, journal)
+      end
 
       finish_revive_file!(
         File.join(destination, 'state.md'),
@@ -10017,6 +10028,40 @@ module DevSession
       advance_revive!(slug, journal, 'tracking_restored')
     end
 
+    # The directory rename precedes both writes, and state precedes portal.
+    # A moved prefix is only tracking evidence for this saved journal.
+    def verify_managed_moved_revive_tracking!(slug, journal)
+      raise Error, "invalid managed snajpagent revive tracking: #{slug}" if path_exists?(archive_dir(slug))
+
+      directory = validate_work_directory!(slug)
+      validate_tracking_files!(slug, directory:)
+      portal_path = File.join(directory, PORTAL_MANIFEST)
+      raise Error, "portal manifest is a symlink: #{portal_path}" if File.symlink?(portal_path)
+      raise Error, "portal manifest is not a file: #{portal_path}" unless File.file?(portal_path)
+
+      verify_revived_plan!(directory, journal)
+      state = Digest::SHA256.hexdigest(read_bounded_file(File.join(directory, 'state.md'), 'state.md'))
+      portal = Digest::SHA256.hexdigest(read_bounded_file(
+        portal_path, 'portal manifest', max_size: PORTAL_MANIFEST_MAX_SIZE
+      ))
+      target = journal.values_at('target_state_sha256', 'target_portal_sha256')
+      return if [state, portal] == target
+      if journal['phase'] == 'prepared' && portal == journal.fetch('portal_sha256') &&
+         [journal.fetch('state_sha256'), target.first].include?(state)
+        return
+      end
+
+      raise Error, "invalid managed snajpagent revive tracking order: #{slug}"
+    end
+
+    def verify_managed_moved_revive_source!(slug, journal)
+      digest = snajpagent_archive_command('revive-preflight', slug, journal.fetch('archive_operation_id'),
+                                         revive_operation_id: journal.fetch('operation_id'), moved_tracking: true)
+      unless digest == journal.fetch('snajpagent_archive_sha256')
+        raise Error, 'managed snajpagent archive helper returned invalid evidence'
+      end
+    end
+
     def verify_revive_originals!(directory, journal)
       verify_revived_plan!(directory, journal, label: 'archived plan')
       state = read_bounded_file(File.join(directory, 'state.md'), 'state.md')
@@ -10035,6 +10080,13 @@ module DevSession
         end
       elsif path_exists?(portal_path)
         raise Error, 'archived portal manifest appeared after revive was prepared'
+      end
+    end
+
+    def verify_managed_revive_source!(slug, source, journal)
+      manifest = load_portal_manifest(File.join(source, PORTAL_MANIFEST), required: true, passive_snajpagent: true)
+      unless snajpagent_revive_preflight!(slug, manifest, journal.fetch('operation_id')) == journal['snajpagent_archive_sha256']
+        raise Error, 'managed snajpagent archive helper returned invalid evidence'
       end
     end
 
@@ -10779,7 +10831,7 @@ module DevSession
       raise Error, e.message
     end
 
-    def snajpagent_archive_command(action, slug, operation_id, revive_operation_id: nil, archived_from: nil)
+    def snajpagent_archive_command(action, slug, operation_id, revive_operation_id: nil, archived_from: nil, moved_tracking: false)
       unless %w[archive-preflight archive-continue revive-preflight revive-continue delete-preflight delete-continue].include?(action)
         raise Error, 'invalid managed snajpagent archive action'
       end
@@ -10807,6 +10859,7 @@ module DevSession
       profile_proof = helper == File.join(invocation.package, 'bin/workspace-portal') ? [] :
         ['--expected-profile-identity', invocation.identity_json]
       command = [helper, 'snajpagent-runtime', action]
+      command << '--moved-tracking' if action == 'revive-preflight' && moved_tracking
       command << revive_operation_id if revive
       command << (archived_from || '-') if action.start_with?('delete-')
       command.concat([
@@ -10859,6 +10912,7 @@ module DevSession
       unless manifest['schema'] == 8 && manifest.dig('backend', 'contract') == 1
         raise Error, "invalid managed snajpagent revive tracking: #{slug}"
       end
+      verify_revived_tracking_tree!(slug, journal) if journal['schema'] == 7
       snajpagent_archive_command(
         'revive-continue', slug, archive_operation,
         revive_operation_id: journal.fetch('operation_id')

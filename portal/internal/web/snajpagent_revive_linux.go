@@ -253,6 +253,28 @@ func snajpagentArchiveDigest(record SnajpagentArchiveRecord) (string, error) {
 	return planDigest(string(encoded)), nil
 }
 
+func readSnajpagentRuntimeRevive(scope SnajpagentReceiptScope, operation string, record SnajpagentArchiveRecord) (*session.LifecycleProgress, error) {
+	progress, err := session.PendingLifecycleProgress(scope.Workspace, scope.Slug)
+	if err != nil || progress == nil || progress.Operation != "revive" || progress.Phase != "runtime_starting" ||
+		progress.JournalID != operation || operation == record.OperationID || progress.ManagedRevive == nil ||
+		progress.ManagedRevive.ArchiveOperation != record.OperationID {
+		return nil, sessionlaunch.ErrHeld
+	}
+	digest, err := snajpagentArchiveDigest(record)
+	if err != nil || progress.ManagedRevive.ArchiveSHA256 != digest {
+		return nil, sessionlaunch.ErrHeld
+	}
+	return progress, nil
+}
+
+func recheckSnajpagentRuntimeRevive(scope SnajpagentReceiptScope, original *session.LifecycleProgress, record SnajpagentArchiveRecord) error {
+	progress, err := readSnajpagentRuntimeRevive(scope, original.JournalID, record)
+	if err != nil || progress.Evidence != original.Evidence {
+		return sessionlaunch.ErrHeld
+	}
+	return nil
+}
+
 // ResumeSnajpagentArchivedLead stages or reconciles one successor from the
 // terminal archive record. It never repeats New or the native resume write
 // after its durable worker issue checkpoint.
@@ -270,21 +292,16 @@ func ResumeSnajpagentArchivedLead(ctx context.Context, options SnajpagentManaged
 	}
 	scope := SnajpagentReceiptScope{WorkspaceName: config.WorkspaceName, Workspace: config.Workspace,
 		UserStateRoot: config.UserStateRoot, Slug: options.Slug}
-	progress, err := session.PendingLifecycleProgress(scope.Workspace, scope.Slug)
-	if err != nil || progress == nil || progress.Operation != "revive" || progress.Phase != "runtime_starting" ||
-		progress.JournalID != options.OperationID || progress.ManagedRevive == nil ||
-		progress.ManagedRevive.ArchiveOperation != options.ArchiveOperationID {
-		return zero, sessionlaunch.ErrHeld
-	}
 	record, _, err := readSnajpagentArchivedRecord(scope, options.ArchiveOperationID)
 	if err != nil || record.Receipt == nil || record.Phase != "drained" ||
 		record.nativeTeamFallback() && (installed.CheckNativeTeamFallback == nil || installed.CheckNativeTeamFallback(ctx) != nil) {
 		return zero, sessionlaunch.ErrHeld
 	}
-	archiveSHA256, err := snajpagentArchiveDigest(record)
-	if err != nil || archiveSHA256 != progress.ManagedRevive.ArchiveSHA256 {
+	progress, err := readSnajpagentRuntimeRevive(scope, options.OperationID, record)
+	if err != nil {
 		return zero, sessionlaunch.ErrHeld
 	}
+	archiveSHA256 := progress.ManagedRevive.ArchiveSHA256
 	roster := filepath.Join(userstate.WorkspaceDirectory(scope.UserStateRoot, "codex-teams", scope.Workspace), scope.Slug+".json")
 	var teamRead *snajpagentArchiveTeamRead
 	releaseTeam := func() {}

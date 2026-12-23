@@ -13,6 +13,10 @@ import (
 )
 
 func handleSnajpagentManagedResume(args []string, preflight bool) error {
+	moved := preflight && len(args) > 0 && args[0] == "--moved-tracking"
+	if moved {
+		args = args[1:]
+	}
 	if len(args) == 0 || !snajpagentArchiveID.MatchString(args[0]) {
 		return errSnajpagentArchive
 	}
@@ -22,6 +26,11 @@ func handleSnajpagentManagedResume(args []string, preflight bool) error {
 		return err
 	}
 	options.kind = "revive"
+	if moved {
+		options.revivePreparation = operation
+	} else if !preflight {
+		options.reviveContinuation = operation
+	}
 	scope, err := openSnajpagentArchiveCommand(options)
 	if err != nil {
 		return err
@@ -34,7 +43,17 @@ func handleSnajpagentManagedResume(args []string, preflight bool) error {
 	if preflight {
 		proof := scope.preflightOptions(nil)
 		proof.Operation, proof.OperationID, proof.ArchivedFrom = "revive", operation, options.operation
-		digest, err := portalweb.PreflightSnajpagentArchivedResume(scope.ctx, proof)
+		var digest string
+		if moved {
+			progress, err := session.PendingLifecycleProgress(options.workspace, options.slug)
+			if err != nil || progress == nil || progress.Operation != "revive" || progress.JournalID != operation ||
+				progress.ManagedRevive == nil || progress.ManagedRevive.ArchiveOperation != options.operation {
+				return errSnajpagentArchive
+			}
+			digest = progress.ManagedRevive.ArchiveSHA256
+		} else {
+			digest, err = portalweb.PreflightSnajpagentArchivedResume(scope.ctx, proof)
+		}
 		if err != nil || scope.check(scope.ctx) != nil {
 			return errSnajpagentArchive
 		}

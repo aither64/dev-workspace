@@ -199,7 +199,8 @@ func runSnajpagentAttach(ctx context.Context, o snajpagentAttachOptions, executa
 		if err != nil {
 			return leadattach.ErrHeld
 		}
-		app, err = resolveSnajpagentLifecyclePackage(ctx, selection, install, authority, o.slug, "", checkInvocation, services)
+		app, err = resolveSnajpagentLifecyclePackage(ctx, selection, install, authority, o.slug,
+			portalweb.SnajpagentLifecyclePackageRoute{}, checkInvocation, services)
 		if err != nil {
 			return leadattach.ErrHeld
 		}

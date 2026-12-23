@@ -9,6 +9,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"reflect"
 	"strings"
 	"testing"
 	"time"
@@ -533,10 +534,18 @@ func TestArchiveAdoptsAutomaticallyRetiredRoom(t *testing.T) {
 				t.Fatalf("refused lifecycle operation changed current desire: %v", err)
 			}
 
-			// The incomplete preflight options stop the caller after withdrawal.
-			// No host helper is configured, so a second FD5 request cannot pass.
+			// A matching roster and journal alone cannot authorize continuation.
 			if _, err := RecheckSnajpagentArchiveCohort(ctx, options, record); !errors.Is(err, sessionlaunch.ErrHeld) {
-				t.Fatalf("expected the later preflight to hold: %v", err)
+				t.Fatalf("incomplete custody authorized archive continuation: %v", err)
+			}
+			after, err := store.LoadSnajpagentRoomRecovery(roster.Slug)
+			if err != nil || !reflect.DeepEqual(after, before) {
+				t.Fatalf("held continuation changed the retired roster: %v", err)
+			}
+			// Keep the isolated ordinary retirement primitive control. It has
+			// no host helper and must reconcile the already revoked epoch.
+			if _, err := revokeSnajpagentArchiveIRC(ctx, options, record); err != nil {
+				t.Fatalf("ordinary retirement primitive refused: %v", err)
 			}
 			withdrawn, err := store.LoadSnajpagentRoomRecovery(roster.Slug)
 			if err != nil || withdrawn.RoomIRC.Recovery.Desired != teamruntime.SnajpagentRoomWithdrawn ||

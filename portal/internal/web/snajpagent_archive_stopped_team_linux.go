@@ -181,21 +181,36 @@ func proveSnajpagentCohortDrain(ctx context.Context, options SnajpagentArchivePr
 			return checkSnajpagentActiveDrain(ctx, options, record, pageCheck)
 		}
 	}
-	cut, err := stopSnajpagentArchiveCohortHost(ctx, host, retained, target, lead.Running, active, fresh, finalCheck)
-	if err != nil {
-		return err
-	}
-	if err := proveSnajpagentArchiveCohortFiles(ctx, record, pageCheck); err != nil {
-		return err
-	}
-
 	archive := record.resumeArchive()
 	boundaries := snajpagentCommandBoundaries(installed.RecoveryWriterBoundaries, scope, sample.ReceiptSHA256, check)
 	continuity, err := readSnajpagentCommandWriterIssuers(ctx, &controller, lead, &archive, boundaries)
 	if err != nil {
 		return err
 	}
-	if !coldRead && installed.ManagedSessionV1 {
+	recovered := snajpagentHasRecoveryIssuerBoundary(continuity)
+	var verifyReleasedFiles func(int, *ownerlaunch.StoppedJournalPin) error
+	if recovered {
+		// This verifier only admits stopped custody. A running recovered
+		// cohort first needs the qualified pre-effect Archive path.
+		if active || coldRead || !installed.ManagedSessionV1 || !record.nativeTeamFallback() ||
+			receipt.Request.WholeFork != nil || record.Receipt == nil {
+			return sessionlaunch.ErrHeld
+		}
+		verifyReleasedFiles, err = bindSnajpagentReleasedStoppedCohort(ctx, config, scope,
+			&controller, lead, roster, record, archive, boundaries, pageCheck)
+		if err != nil {
+			return err
+		}
+	}
+	cut, err := stopSnajpagentArchiveCohortHost(ctx, host, retained, target, lead.Running, active, fresh, finalCheck)
+	if err != nil {
+		return err
+	}
+	if err := proveSnajpagentArchiveCohortFilesWith(ctx, record, pageCheck, verifyReleasedFiles); err != nil {
+		return err
+	}
+
+	if !recovered && !coldRead && installed.ManagedSessionV1 {
 		origin, err := retainedForkPageOrigin(receipt, "lead")
 		if err != nil {
 			return err
@@ -315,6 +330,12 @@ func stopSnajpagentArchiveCohortHost(ctx context.Context, host snajpagentArchive
 func proveSnajpagentArchiveCohortFiles(ctx context.Context, record SnajpagentArchiveRecord,
 	check func(context.Context) error,
 ) error {
+	return proveSnajpagentArchiveCohortFilesWith(ctx, record, check, nil)
+}
+
+func proveSnajpagentArchiveCohortFilesWith(ctx context.Context, record SnajpagentArchiveRecord,
+	check func(context.Context) error, verify func(int, *ownerlaunch.StoppedJournalPin) error,
+) error {
 	if record.Cohort == nil || check == nil || check(ctx) != nil {
 		return sessionlaunch.ErrHeld
 	}
@@ -349,6 +370,13 @@ func proveSnajpagentArchiveCohortFiles(ctx context.Context, record SnajpagentArc
 			return err
 		}
 		pins = append(pins, pin)
+	}
+	if verify != nil {
+		for i, pin := range pins {
+			if err := verify(i, pin); err != nil {
+				return err
+			}
+		}
 	}
 	for _, pin := range pins {
 		if err := pin.Recheck(ctx); err != nil {

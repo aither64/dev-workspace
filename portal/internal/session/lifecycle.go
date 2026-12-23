@@ -348,7 +348,9 @@ type LifecycleProgress struct {
 }
 
 type ManagedReviveOrigin struct {
-	ArchiveOperation, ArchiveSHA256 string
+	ArchiveOperation, ArchiveSHA256                   string
+	PlanSHA256, TargetStateSHA256, TargetPortalSHA256 string
+	OriginalStateSHA256, OriginalPortalSHA256         string
 }
 
 // PendingLifecycles discovers lifecycle journals, including deletions whose
@@ -641,9 +643,21 @@ func readLifecycleProgressFile(
 			json.Unmarshal(fields["archive_operation_id"], &origin.ArchiveOperation) != nil ||
 			json.Unmarshal(fields["snajpagent_archive_sha256"], &origin.ArchiveSHA256) != nil ||
 			json.Unmarshal(fields["snajpagent_tracking_local"], &local) != nil ||
+			json.Unmarshal(fields["plan_sha256"], &origin.PlanSHA256) != nil ||
+			json.Unmarshal(fields["target_state_sha256"], &origin.TargetStateSHA256) != nil ||
+			json.Unmarshal(fields["target_portal_sha256"], &origin.TargetPortalSHA256) != nil ||
 			!validLifecycleJournalID(origin.ArchiveOperation) || !validLifecycleJournalID(origin.ArchiveSHA256) ||
+			!validLifecycleJournalID(origin.PlanSHA256) || !validLifecycleJournalID(origin.TargetStateSHA256) ||
+			!validLifecycleJournalID(origin.TargetPortalSHA256) ||
 			(local && payload.Phase == "tracking_committed") || (!local && payload.Phase == "tracking_saved") {
 			return nil, false, errors.New("managed revive journal has an invalid archived owner")
+		}
+		for key, value := range map[string]*string{
+			"state_sha256": &origin.OriginalStateSHA256, "portal_sha256": &origin.OriginalPortalSHA256,
+		} {
+			if raw, present := fields[key]; present && (json.Unmarshal(raw, value) != nil || !validLifecycleJournalID(*value)) {
+				return nil, false, errors.New("managed revive journal has invalid original tracking")
+			}
 		}
 		managedRevive = &origin
 	} else if fields["snajpagent_archive_sha256"] != nil || fields["snajpagent_tracking_local"] != nil {

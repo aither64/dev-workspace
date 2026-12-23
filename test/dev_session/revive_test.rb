@@ -31,6 +31,15 @@ class DevSessionTest < Minitest::Test
     assert_snajpagent_revive_tracking
   end
 
+  def test_snajpagent_revive_rechecks_saved_archived_source_before_binding
+    assert_snajpagent_revive_tracking(interrupt_before_bind: true)
+  end
+
+  def test_snajpagent_revive_rechecks_the_moved_tracking_write_order_before_binding
+    assert_snajpagent_revive_tracking(interrupted_move: :rename)
+    assert_snajpagent_revive_tracking(interrupted_move: :state)
+  end
+
   def test_snajpagent_fork_revive_preserves_fork_provenance_after_lost_reply
     assert_snajpagent_revive_tracking(fork: true)
   end
@@ -51,7 +60,8 @@ class DevSessionTest < Minitest::Test
     assert_snajpagent_revive_tracking(cohort: true, sensitive: true)
   end
 
-  def assert_snajpagent_revive_tracking(fork: false, cold_only: false, cohort: false, sensitive: false)
+  def assert_snajpagent_revive_tracking(fork: false, cold_only: false, cohort: false, sensitive: false,
+                                       interrupt_before_bind: false, interrupted_move: nil)
     with_workspace do |workspace|
       slug = '2026-06-06-managed-revive'
       archive_operation = 'a' * 64
@@ -147,13 +157,16 @@ class DevSessionTest < Minitest::Test
       File.write(helper, <<~RUBY, perm: 0700)
         #!#{RbConfig.ruby}
         require 'json'
-        verb, action, operation, *remainder = ARGV
+        verb, action, *remainder = ARGV
+        moved = remainder.first == '--moved-tracking'
+        remainder.shift if moved
+        operation = remainder.shift
         flags = remainder.each_slice(2).to_h
         abort unless verb == 'snajpagent-runtime' && operation == #{revive_operation.inspect} &&
           flags.fetch('--operation-id') == #{archive_operation.inspect} && flags.fetch('--slug') == #{slug.inspect}
         abort unless flags.values_at('--package-root', '--host-profile') == [#{package.inspect}, #{profile.inspect}]
         %w[transition creation runtime].each { |name| IO.for_fd(Integer(flags.fetch('--' + name + '-fd')), autoclose: false).stat }
-        File.open(#{calls.inspect}, 'a') { |file| file.puts(action) }
+        File.open(#{calls.inspect}, 'a') { |file| file.puts(moved ? 'revive-preflight-moved' : action) }
         if action == 'revive-preflight'
           exit 8 if #{cold_only} || File.exist?(#{preflight_hold.inspect})
           puts JSON.generate('schema' => 1, 'archive_sha256' => #{sealed_archive.inspect})
@@ -193,7 +206,7 @@ class DevSessionTest < Minitest::Test
           refute(File.exist?(calls))
         end
         runner.with_communication_invocation(invocation) do
-          expected_calls = %w[revive-preflight revive-preflight revive-continue revive-continue]
+          expected_calls = %w[revive-preflight revive-preflight revive-continue revive-preflight-moved revive-continue]
           if sensitive
             assert_sensitive_snajpagent_revive_holds(runner, revive, slug, archived_marker, calls:, preflight_hold:)
           elsif cohort
@@ -236,6 +249,37 @@ class DevSessionTest < Minitest::Test
             expected_calls.unshift('revive-preflight')
           end
 
+          if interrupt_before_bind
+            coordination = runner.send(:coordination_store)
+            bind = coordination.method(:bind_revival)
+            bindings = 0
+            coordination.define_singleton_method(:bind_revival) do |*args, **kwargs, &publish|
+              bindings += 1
+              raise DevSession::Error, 'fixture interrupted before bind' if bindings == 2
+
+              bind.call(*args, **kwargs, &publish)
+            end
+            stopped = assert_raises(DevSession::Error, &revive)
+            assert_equal('fixture interrupted before bind', stopped.message)
+            prepared = File.binread(journal_path)
+            assert_equal('prepared', JSON.parse(prepared).fetch('phase'))
+            File.write(preflight_hold, '')
+            held = assert_raises(DevSession::CommandError, &revive)
+            assert_equal(8, held.status.exitstatus)
+            assert_equal(2, bindings)
+            assert_equal(prepared, File.binread(journal_path))
+            assert_equal(archive_bytes, File.binread(archive_portal))
+            refute(File.exist?(File.join(workspace, 'work', slug)))
+            File.unlink(preflight_hold)
+            expected_calls.unshift('revive-preflight', 'revive-preflight')
+          end
+
+          if interrupted_move
+            moved_calls = assert_snajpagent_moved_revive_tracking(runner, revive, slug, journal_path, archive_bytes,
+                                                                  YAML.dump(manifest), calls, preflight_hold, interrupted_move)
+            expected_calls.insert(expected_calls.index('revive-continue'), *moved_calls)
+          end
+
           interruption = assert_raises(DevSession::CommandError, &revive)
           assert_equal(9, interruption.status.exitstatus, interruption.message)
           journal = JSON.parse(File.read(journal_path))
@@ -266,6 +310,96 @@ class DevSessionTest < Minitest::Test
         end
       end
     end
+  end
+
+  def assert_snajpagent_moved_revive_tracking(runner, revive, slug, journal_path, archive_portal, target_portal,
+                                             calls, preflight_hold, interrupted_move)
+    coordination = runner.send(:coordination_store)
+    bind = coordination.method(:bind_revival)
+    bindings = 0
+    coordination.define_singleton_method(:bind_revival) do |*args, **kwargs, &publish|
+      bindings += 1
+      bind.call(*args, **kwargs, &publish)
+    end
+    if interrupted_move == :rename
+      move = runner.method(:atomic_archive_move!)
+      runner.define_singleton_method(:atomic_archive_move!) do |*args|
+        move.call(*args)
+        raise DevSession::Error, 'fixture interrupted after rename'
+      end
+    else
+      write = runner.method(:finish_revive_file!)
+      runner.define_singleton_method(:finish_revive_file!) do |path, *args, **kwargs, &transform|
+        write.call(path, *args, **kwargs, &transform)
+        raise DevSession::Error, 'fixture interrupted after state' if File.basename(path) == 'state.md'
+      end
+    end
+    stopped = assert_raises(DevSession::Error, &revive)
+    assert_equal("fixture interrupted after #{interrupted_move}", stopped.message)
+    runner.singleton_class.remove_method(interrupted_move == :rename ? :atomic_archive_move! : :finish_revive_file!)
+    prepared = File.binread(journal_path)
+    journal = JSON.parse(prepared)
+    assert_equal('prepared', journal.fetch('phase'))
+    directory = File.join(runner.workspace, 'work', slug)
+    state_path = File.join(directory, 'state.md')
+    portal_path = File.join(directory, 'portal.yml')
+    state = File.binread(state_path)
+    assert_equal(archive_portal, File.binread(portal_path))
+    assert_equal(journal.fetch(interrupted_move == :rename ? 'state_sha256' : 'target_state_sha256'), Digest::SHA256.hexdigest(state))
+    refute(File.exist?(File.join(runner.workspace, 'archive', slug)))
+
+    if interrupted_move == :rename
+      # Matching contents at a misplaced directory must never grant the bind
+      # or write authority of the actual work placement.
+      misplaced = File.join(runner.workspace, 'misplaced-tracking')
+      File.rename(directory, misplaced)
+      File.symlink(misplaced, directory)
+      blocked = assert_raises(DevSession::Error, &revive)
+      assert_equal(2, bindings)
+      assert_equal("work directory is a symlink: #{directory}", blocked.message)
+      blocked = assert_raises(DevSession::Error) { runner.send(:finish_revive_tracking!, slug, journal) }
+      assert_equal("work directory is a symlink: #{directory}", blocked.message)
+      assert_equal(prepared, File.binread(journal_path))
+      assert_equal(state, File.binread(File.join(misplaced, 'state.md')))
+      assert_equal(archive_portal, File.binread(File.join(misplaced, 'portal.yml')))
+      File.unlink(directory)
+      File.rename(misplaced, directory)
+
+      misplaced_portal = File.join(runner.workspace, 'misplaced-portal.yml')
+      File.rename(portal_path, misplaced_portal)
+      File.symlink(misplaced_portal, portal_path)
+      blocked = assert_raises(DevSession::Error, &revive)
+      assert_equal("portal manifest is a symlink: #{portal_path}", blocked.message)
+      assert_equal(2, bindings)
+      assert_equal(prepared, File.binread(journal_path))
+      assert_equal(archive_portal, File.binread(misplaced_portal))
+      File.unlink(portal_path)
+      File.rename(misplaced_portal, portal_path)
+    end
+
+    File.write(preflight_hold, '')
+    held = assert_raises(DevSession::CommandError, &revive)
+    assert_equal(8, held.status.exitstatus, held.message)
+    assert_equal(2, bindings)
+    assert_equal(prepared, File.binread(journal_path))
+    assert_equal(state, File.binread(state_path))
+    assert_equal(archive_portal, File.binread(portal_path))
+    File.unlink(preflight_hold)
+    moved_calls = %w[revive-preflight-moved revive-preflight-moved revive-preflight-moved]
+    return moved_calls if interrupted_move == :state
+
+    assert_equal(journal.fetch('target_portal_sha256'), Digest::SHA256.hexdigest(target_portal))
+    File.binwrite(portal_path, target_portal)
+    prior_calls = File.binread(calls)
+    held = assert_raises(DevSession::Error, &revive)
+    assert_equal("invalid managed snajpagent revive tracking order: #{slug}", held.message)
+    assert_equal(2, bindings)
+    assert_equal(prior_calls, File.binread(calls))
+    assert_equal(prepared, File.binread(journal_path))
+    assert_equal(state, File.binread(state_path))
+    assert_equal(target_portal, File.binread(portal_path))
+    File.binwrite(portal_path, archive_portal)
+    moved_calls
   end
 
   def assert_sensitive_snajpagent_revive_holds(runner, revive, slug, archived_marker, calls:, preflight_hold:)

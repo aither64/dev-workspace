@@ -318,6 +318,7 @@ func TestPendingLifecycleProgressBindsManagedReviveArchive(t *testing.T) {
 		"schema": 7, "workspace": workspace, "slug": "example", "operation_id": strings.Repeat("c", 64),
 		"phase": "prepared", "lifecycle": "archived", "retained_thread_id": nil,
 		"archive_operation_id": archive, "snajpagent_archive_sha256": digest, "snajpagent_tracking_local": true,
+		"plan_sha256": digest, "target_state_sha256": digest, "target_portal_sha256": digest,
 	}
 	read := func() (*LifecycleProgress, error) {
 		t.Helper()
@@ -332,7 +333,8 @@ func TestPendingLifecycleProgressBindsManagedReviveArchive(t *testing.T) {
 	}
 	before, err := read()
 	if err != nil || before.ManagedRevive == nil ||
-		*before.ManagedRevive != (ManagedReviveOrigin{ArchiveOperation: archive, ArchiveSHA256: digest}) {
+		*before.ManagedRevive != (ManagedReviveOrigin{ArchiveOperation: archive, ArchiveSHA256: digest,
+			PlanSHA256: digest, TargetStateSHA256: digest, TargetPortalSHA256: digest}) {
 		t.Fatal("managed revive archive proof is missing", err)
 	}
 	journal["phase"] = "runtime_starting"
