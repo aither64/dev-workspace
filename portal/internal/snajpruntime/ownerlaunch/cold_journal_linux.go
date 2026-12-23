@@ -16,6 +16,22 @@ func DiscoverStoppedJournal(ctx context.Context, owner Owner, dotdir, executable
 	check func(context.Context) error,
 	read func(context.Context, StoppedJournalSnapshot) (sessionview.DirectWatermark, error),
 ) (*StoppedJournalPin, StoppedJournalSnapshot, error) {
+	return discoverStoppedJournal(ctx, owner, dotdir, executable, check, read, false)
+}
+
+// DiscoverReleasedStoppedJournal requires the existing recovery lock pair
+// under the same OFD before reading native EOF. It never recreates either name.
+func DiscoverReleasedStoppedJournal(ctx context.Context, owner Owner, dotdir, executable string,
+	check func(context.Context) error,
+	read func(context.Context, StoppedJournalSnapshot) (sessionview.DirectWatermark, error),
+) (*StoppedJournalPin, StoppedJournalSnapshot, error) {
+	return discoverStoppedJournal(ctx, owner, dotdir, executable, check, read, true)
+}
+
+func discoverStoppedJournal(ctx context.Context, owner Owner, dotdir, executable string,
+	check func(context.Context) error,
+	read func(context.Context, StoppedJournalSnapshot) (sessionview.DirectWatermark, error), released bool,
+) (*StoppedJournalPin, StoppedJournalSnapshot, error) {
 	var zero StoppedJournalSnapshot
 	if check == nil || read == nil || !nativeID(owner.SessionID) || !nativeID(owner.InstanceID) ||
 		owner.PID <= 0 || owner.StartTicks == 0 || owner.BootID == "" ||
@@ -53,6 +69,13 @@ func DiscoverStoppedJournal(ctx context.Context, owner Owner, dotdir, executable
 	if err := pin.open(); err != nil {
 		pin.Close()
 		return nil, zero, err
+	}
+	if released {
+		if !pin.matchesRecoveryLockPair() || check(ctx) != nil {
+			pin.Close()
+			return nil, zero, journalRefusal(ctx)
+		}
+		pin.legacyWritersFenced = true
 	}
 	bound, err := read(ctx, snapshot)
 	if err != nil || bound.Sequence == 0 || bound.Sequence > math.MaxInt64 || bound.End == 0 || bound.End > math.MaxInt64 ||
