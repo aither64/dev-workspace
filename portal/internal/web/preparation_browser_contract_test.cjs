@@ -111,6 +111,66 @@ module.exports = async () => {
     await assert.rejects(request.submit([],true),/storage/);assert.notEqual(request.draft.body,null);
     assert.notEqual(JSON.parse(saved.getItem(helpers.draftKey)).body,null);
   });
+  await test("only the unaccepted matching Pi digest rejection reopens the original draft", async () => {
+    const oldDigest = "b".repeat(64), currentDigest = "c".repeat(64);
+    for (const [provider, changes, httpStatus] of [
+      ["", {}, 409], ["codex-lb", {}, 409], ["openai", {}, 409],
+      ["openai", {requestId: otherID}, 409], ["openai", {piProviderDigest: currentDigest}, 409],
+      ["openai", {piProviderDigest: undefined}, 409], ["openai", {}, 503],
+    ]) {
+      const saved = storage(), bodies = [];
+      const options = {storage: saved, randomUUID: () => id,
+        fields: {...fields, backend: "pi", provider, piProviderDigest: oldDigest, model: "fixture", effort: "high"},
+        fetch: async (_url, request) => {
+          if (request.method !== "POST") return response({}, 404);
+          bodies.push(request.body);
+          if (bodies.length === 1) return response({requestId: id, code: "preparation_pi_settings_stale",
+            piProviderDigest: oldDigest, ...changes}, httpStatus);
+          return response({...status, backend: "pi"}, 202);
+        }};
+      const original = helpers.createRequestDraft(options);
+      original.bindScope(scope);
+      if (provider === "openai") original.update({daybreak: "true"});
+      const exact = httpStatus === 409 && Object.keys(changes).length === 0;
+      await assert.rejects(original.submit([attachment], true), error => Boolean(error.piSettingsStale) === exact);
+      const reopened = helpers.createRequestDraft({...options, randomUUID: () => assert.fail("changed identity")});
+      assert.equal(reopened.draft.body, exact ? null : bodies[0]);
+      assert.equal(reopened.draft.piProviderDigest, oldDigest);
+      assert.deepEqual(reopened.draft.scope, scope);
+      if (exact) {
+        reopened.update({piProviderDigest: currentDigest});
+        await reopened.submit([attachment], true);
+        const expected = new URLSearchParams(bodies[0]);
+        expected.set("piProviderDigest", currentDigest);
+        assert.equal(bodies[1], expected.toString());
+      } else {
+        assert.throws(() => reopened.update({piProviderDigest: currentDigest}), /Recover the saved request/);
+        await reopened.submit();
+        assert.equal(bodies[1], bodies[0]);
+      }
+    }
+  });
+  for (const provider of ["openai", "fixture-gateway"]) {
+    await test(`Snajpagent enrollment refusal for ${provider} is editable only on a matching 409`, async () => {
+      const message = provider === "openai" ? "Sign in to Codex for Snajpagent, or choose the gateway." :
+        "Sign in to Codex for Snajpagent to start this session.";
+      for (const [requestId, code] of [[id, 409], [otherID, 409], [id, 503]]) {
+        const draft = helpers.createRequestDraft({storage: storage(), fields: {...fields, name: "fixture"},
+          randomUUID: () => id, fetch: async () => response({requestId, code: "preparation_provider_rejected",
+            error: message}, code)});
+        draft.selectBackend("snajpagent", {provider, model: "fixture", effort: "high"});
+        draft.bindScope(scope);
+        const exact = requestId === id && code === 409;
+        await assert.rejects(draft.submit([attachment], false, true), error =>
+          error.message === message && Boolean(error.providerRejected) === exact);
+        assert.equal(draft.draft.body === null, exact);
+        assert.equal(draft.draft.requestId, id);
+        assert.equal(draft.draft.provider, provider);
+        assert.equal(draft.draft.goal, fields.goal);
+        assert.deepEqual(draft.draft.scope, scope);
+      }
+    });
+  }
   await test("blank and custom names freeze before nonblocking POST", async () => {
     for (const name of ["", "Custom_name"]) {
       const saved = storage(); let posted;
@@ -519,6 +579,71 @@ module.exports = async () => {
     assert.equal(restored.draft.schema, 7); assert.equal(restored.draft.automaticGoals, automaticGoals);
     await restored.submit(); assert.deepEqual(bodies, [bodies[0], bodies[0]]);
   });
+  for (const backend of ["pi", "snajpagent"]) for (const daybreak of ["", "true"]) {
+    await test(`${backend} keeps direct selection and explicit Daybreak through retry`, async () => {
+      const saved = storage(), bodies = [], piProviderDigest = "b".repeat(64);
+      const options = {storage: saved, fields: {...fields, name: "direct", provider: "codex-lb"},
+        randomUUID: () => id, fetch: async (_url, request) => {
+          if (request.method !== "POST") return response({}, 404);
+          bodies.push(request.body);
+          if (bodies.length === 1) throw Error("lost reply");
+          return response({...status, backend}, 202);
+        }};
+      const draft = helpers.createRequestDraft(options);
+      draft.selectBackend(backend, {provider: "codex-lb", model: "fixture", effort: "high",
+        team: fields.team, catalogDigest: fields.catalogDigest, piProviderDigest});
+      assert.throws(() => draft.update({daybreak: "true"}), /draft is invalid/);
+      const directDigest = "c".repeat(64);
+      draft.update({provider: "openai", model: "fixture-subscription", effort: "low", daybreak,
+        ...(backend === "pi" ? {piProviderDigest: directDigest} : {})});
+      draft.bindScope(scope);
+      await assert.rejects(draft.submit([attachment], true, true), /lost reply/);
+      const body = new URLSearchParams(bodies[0]);
+      assert.deepEqual(body.getAll("provider"), ["openai"]);
+      assert.deepEqual(body.getAll("daybreak"), daybreak ? ["true"] : []);
+      assert.equal(body.get("piProviderDigest"), backend === "pi" ? directDigest : null);
+      assert.deepEqual(body.getAll("attachmentIds"), [attachment]);
+      const restored = helpers.createRequestDraft({...options, randomUUID: () => assert.fail("changed identity")});
+      assert.throws(() => restored.update({daybreak: ""}), /Recover the saved request/);
+      await restored.submit();
+      assert.deepEqual(bodies, [bodies[0], bodies[0]]);
+    });
+  }
+  await test("new default stays separate from saved inheritance and unsent provider settings", () => {
+    const saved = storage(), options = {storage: saved, fields: {...fields, provider: "codex-lb"}, randomUUID: () => id};
+    assert.equal(helpers.createRequestDraft(options).draft.provider, "codex-lb");
+    const legacy = {...fields};
+    saved.setItem(helpers.draftKey, JSON.stringify(legacy));
+    const inherited = helpers.createRequestDraft(options);
+    assert.equal(inherited.draft.provider, "");
+    inherited.update({provider: "openai", daybreak: "true", model: "fixture-direct", effort: "low"});
+    inherited.selectBackend("pi", {provider: "codex-lb", piProviderDigest: "b".repeat(64), model: "fixture-pi", effort: "high"});
+    const reopened = helpers.createRequestDraft({...options, randomUUID: () => assert.fail("changed identity")});
+    assert.equal(reopened.draft.daybreak, "");
+    const {codex} = reopened.draft.providerChoices;
+    assert.equal(codex.provider, "openai");
+    assert.deepEqual(codex.pairs.openai, {daybreak: "true", model: "fixture-direct", effort: "low"});
+    reopened.selectBackend("codex", {provider: codex.provider, ...codex.pairs[codex.provider]});
+    assert.equal(reopened.draft.daybreak, "true");
+    assert.equal(reopened.draft.model, "fixture-direct");
+  });
+  await test("only a matching unaccepted direct refusal unlocks the selected provider draft", async () => {
+    for (const requestId of [id, otherID]) {
+      const saved = storage(), provider = "openai";
+      const draft = helpers.createRequestDraft({storage: saved, fields: {...fields, provider},
+        randomUUID: () => id, fetch: async () => response({
+          requestId, code: "preparation_provider_rejected", error: "reviewer0: Codex model is unavailable",
+        }, 409)});
+      draft.bindScope(scope);
+      await assert.rejects(draft.submit([attachment], true), error =>
+        Boolean(error.providerRejected) === (requestId === id));
+      assert.equal(draft.draft.provider, provider);
+      assert.equal(draft.draft.requestId, id);
+      assert.deepEqual(draft.draft.scope, scope);
+      if (requestId === id) assert.equal(draft.draft.body, null);
+      else assert.deepEqual(new URLSearchParams(draft.draft.body).getAll("attachmentIds"), [attachment]);
+    }
+  });
   await test("old absent choice stays off and preserves exact frozen bytes and ID", async () => {
     const saved = storage();
     const old = helpers.createRequestDraft({storage: saved, fields, randomUUID: () => id, fetch: async () => {throw Error("lost");}});
@@ -563,22 +688,134 @@ module.exports = async () => {
     row.hidden = true; assert.deepEqual(automaticGoalsCreationFields(form), {});
     assert.deepEqual(automaticGoalsCreationFields({elements: {}}), {});
   });
-  await test("form reset treats schema6 as native and preserves absent predecessor consent", async () => {
+  const newManagedDraft = ({saved, fullTeam = false, fetch, goal = fields.goal}) => {
+    const draft = helpers.createRequestDraft({storage: saved, fields: {...fields, goal}, randomUUID: () => id, fetch});
+    draft.selectBackend("snajpagent", {provider: "codex-lb", model: "fixture-model", effort: "low",
+      ...(fullTeam ? {team: "delegated_4", catalogDigest: fields.catalogDigest} : {})});
+    return draft;
+  };
+  await test("managed Solo and Full name once, then recover the exact named body after a lost reply", async () => {
+    for (const fullTeam of [false, true]) {
+      const saved = storage(), calls = [];
+      const fetch = async (url, options) => {
+        calls.push([url, options.body]);
+        if (url === "/api/session-name") return response({requestId: id, name: "Generated_Name"});
+        const frozen = JSON.parse(saved.getItem(helpers.draftKey));
+        assert.equal(frozen.body, options.body);
+        assert.equal(frozen.name, "Generated_Name");
+        if (calls.length === 2) throw Error("lost named reply");
+        return response({...status, backend: "snajpagent"}, 202);
+      };
+      const request = newManagedDraft({saved, fullTeam, fetch});
+      request.bindScope(scope);
+      await assert.rejects(request.submit([attachment], fullTeam, true), /lost named reply/);
+      const suggestion = new URLSearchParams(calls[0][1]);
+      assert.deepEqual(suggestion.getAll("name"), [""]);
+      assert.deepEqual(suggestion.getAll("attachmentIds"), [attachment]);
+      assert.equal(suggestion.get("uploadScope"), scope.id);
+      assert.equal(suggestion.get("clientRequestId"), id);
+      assert.equal(suggestion.get("goal"), fields.goal);
+      assert.equal(suggestion.get("team"), fullTeam ? "delegated_4" : null);
+      suggestion.set("name", "Generated_Name");
+      assert.equal(calls[1][1], suggestion.toString());
+      const restored = helpers.createRequestDraft({storage: saved, fields,
+        randomUUID: () => assert.fail("changed identity"), fetch});
+      assert.equal(restored.draft.schema, fullTeam ? 9 : 8);
+      await restored.submit();
+      assert.deepEqual(calls.map(([url]) => url), ["/api/session-name", "/sessions", "/sessions"]);
+      assert.equal(calls[1][1], calls[2][1]);
+    }
+  });
+  await test("unconfirmed suggestions keep managed New editable and send no creation", async () => {
+    for (const reply of [response({requestId: otherID, name: "plausible"}), response({requestId: id, name: "../invalid"}),
+      response({requestId: id, name: "plausible"}, 202), response({}, 503)]) {
+      const saved = storage();
+      const request = newManagedDraft({saved, fetch: async url => { assert.equal(url, "/api/session-name"); return reply; }});
+      const before = saved.getItem(helpers.draftKey);
+      await assert.rejects(request.submit([], false), /Unable to name/);
+      assert.equal(saved.getItem(helpers.draftKey), before);
+      assert.equal(request.draft.body, null);
+    }
+    let release;
+    const pending = new Promise(resolve => { release = resolve; });
+    const changed = newManagedDraft({saved: storage(), fetch: async url => { assert.equal(url, "/api/session-name"); return pending; }});
+    const attempt = changed.submit([], false);
+    assert.equal(changed.submit([], false), attempt);
+    changed.update({goal: "Changed request"});
+    release(response({requestId: id, name: "stale"}));
+    await assert.rejects(attempt, /Unable to name/);
+    assert.equal(changed.draft.goal, "Changed request");
+    assert.equal(changed.draft.body, null);
+  });
+  await test("managed names require verified storage and files-only drafts require an explicit name", async () => {
+    const saved = storage(), write = saved.setItem, calls = [];
+    const request = newManagedDraft({saved, fetch: async url => {
+      calls.push(url);
+      return response({requestId: id, name: "valid-name"});
+    }});
+    saved.setItem = (key, value) => {
+      if (JSON.parse(value).body !== null) throw Error("blocked freeze");
+      write(key, value);
+    };
+    await assert.rejects(request.submit([], false), /verify browser storage/);
+    assert.deepEqual(calls, ["/api/session-name"]);
+    assert.equal(request.draft.body, null);
+    const files = newManagedDraft({saved: storage(), goal: "", fetch: async () => assert.fail("files-only request sent")});
+    files.bindScope(scope);
+    await assert.rejects(files.submit([attachment], false, true), /custom short name/);
+    assert.equal(files.draft.body, null);
+  });
+  await test("managed goal opt-in is frozen only when explicitly selected", async () => {
+    const saved = storage();
+    const draft = helpers.createRequestDraft({storage: saved, fields: {...fields, name: "managed-goals", automaticGoals: true},
+      randomUUID: () => id, fetch: async () => {throw Error("lost");}});
+    draft.selectBackend("snajpagent", {provider: "fixture-gateway", model: "fixture-model", effort: "low"});
+    assert.equal(Object.hasOwn(draft.draft, "automaticGoals"), false);
+    draft.update({automaticGoals: true});
+    await assert.rejects(draft.submit([], false), /lost/);
+    const frozen = draft.draft;
+    assert.equal(frozen.schema, 8);
+    assert.equal(new URLSearchParams(frozen.body).get("automaticGoals"), "true");
+    const reopened = helpers.createRequestDraft({storage: saved, fields,
+      randomUUID: () => assert.fail("new ID"), fetch: async () => assert.fail("restore network")});
+    assert.equal(reopened.draft.body, frozen.body);
+    assert.equal(reopened.draft.automaticGoals, true);
+  });
+  await test("form reset preserves absent goal consent and clears editable starting presets", async () => {
     const source = require("node:fs").readFileSync("static/app.js", "utf8"), vm = require("node:vm");
+    const settingsStart = source.indexOf("  const isPiCreation = ");
+    const settingsEnd = source.indexOf("  const startingModelRows = ", settingsStart);
     const begin = source.indexOf('      form.addEventListener("reset", event => {'), end = source.indexOf("      void initCreationUploads();", begin);
-    assert(begin > 0 && end > begin);
-    for (const draft of [{schema: 3, body: null}, {schema: 6, automaticGoals: false, body: null}, {schema: 5, body: null}, {schema: 6, automaticGoals: true, body: "frozen"}]) {
+    assert(settingsStart > 0 && settingsEnd > settingsStart && begin > settingsEnd && end > begin);
+    const settings = source.slice(settingsStart, settingsEnd);
+    for (const draft of [{schema: 3, body: null}, {schema: 6, automaticGoals: false, body: null}, {schema: 5, body: null}, {schema: 8, body: null}, {schema: 9, body: null}, {schema: 6, automaticGoals: true, body: "frozen"},
+      {schema: 10, daybreakPreset: "blue-v2", body: null}, {schema: 10, daybreakPreset: "blue-v2", body: "frozen"}]) {
       const field = {checked: false, defaultChecked: true, dataset: {}, closest: () => ({hidden: false})}, tasks = [], saved = [];
-      let handler, prevented = false;
-      const form = {elements: {automaticGoals: field}, addEventListener(_type, value) {handler = value;}};
+      const blue = draft.daybreakPreset === "blue-v2";
+      const daybreak = {value: blue ? "true" : "", dataset: {preset: draft.daybreakPreset || ""}};
+      const model = {dataset: {userEdited: String(blue)}};
+      const effort = {dataset: {userEdited: String(blue)}};
+      const team = {};
+      let handler, prevented = false, resetLead = 0;
+      const form = {id: "new-session-form", dataset: {codexDaybreakPolicy: blue ? "blue-v2" : ""},
+        elements: {automaticGoals: field, daybreak, model, effort, team}, addEventListener(_type, value) {handler = value;}};
       restoreAutomaticGoalsCreation(form, draft);
-      vm.runInNewContext(source.slice(begin, end), {form, savedRequest: {draft}, queueMicrotask: task => tasks.push(task),
-        restoreAutomaticGoalsCreation, saveCreationDraft: () => saved.push(automaticGoalsCreationFields(form))});
+      vm.runInNewContext(settings + source.slice(begin, end), {form, sessionPreparation: helpers, savedRequest: {draft},
+        queueMicrotask: task => tasks.push(task), restoreAutomaticGoalsCreation,
+        applyTeamLeadSettings(select, reset) {assert.equal(select, team); assert.equal(reset, true); resetLead++;},
+        saveCreationDraft: () => saved.push(automaticGoalsCreationFields(form))});
       handler({preventDefault() {prevented = true;}});
-      assert.equal(prevented, draft.schema === 5 || draft.body !== null);
+      assert.equal(prevented, [5, 8, 9].includes(draft.schema) || draft.body !== null);
       if (!prevented) {field.checked = true; tasks.forEach(task => task());}
       if (draft.schema === 3) {assert.equal(field.checked, false); assert.deepEqual(saved, [{}]);}
       if (draft.schema === 6 && draft.body === null) assert.deepEqual(saved, [{automaticGoals: true}]);
+      if (blue) {
+        assert.equal(resetLead, prevented ? 0 : 1);
+        assert.equal(daybreak.value, prevented ? "true" : "");
+        assert.equal(daybreak.dataset.preset, prevented ? "blue-v2" : "");
+        assert.equal(model.dataset.userEdited, String(prevented));
+        assert.equal(effort.dataset.userEdited, String(prevented));
+      }
     }
   });
   await test("destination choice survives plan drafts and member-source fork serialization", async () => {

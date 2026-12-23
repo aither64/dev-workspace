@@ -611,6 +611,12 @@ const baseURL = process.argv[2];
         if (operation==="activity") return route.fulfill({json:{currentState:"idle",workingMs:0,waitingMs:0,coverageComplete:true}});
         return route.continue();
       });
+      // Preserve the legacy unbound receipt and its explicit recovery controls.
+      await page.route(url => url.pathname === "/example/", async route => {
+        const response = await route.fetch();
+        const html = await response.text();
+        return route.fulfill({response, body: html.replace(/data-session-observation="[a-f0-9]{64}"/, 'data-session-observation=""')});
+      });
       await page.goto(baseURL+"/example/#codex",{waitUntil:"domcontentloaded"});
       await expect.poll(()=>Boolean(releaseAssets)).toBe(true);
       await expect(page.locator("#message-send")).toBeDisabled();

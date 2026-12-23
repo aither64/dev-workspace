@@ -13,6 +13,55 @@ const workerSelection = (providerId = "pool", revision = "revision-one") => ({re
   inherited:true, defaultProviderId:"pool", model:"source-model", reasoningEffort:"xhigh",
   choices:[{id:"openai",label:"Subscription"},{id:"pool",label:"Pool"}]});
 
+test("explicit Settings retains the exact request across reload and keeps a later CLI selection", async () => {
+  const {createExplicitWorkerProviderSettings} = await import(moduleURL);
+  const settings = revision => ({...workerSelection("pool", revision), inherited:false, defaultProviderId:""});
+  const id = "11111111-1111-4111-8111-111111111111";
+  let stored = null, broken = false, calls = [], view, observed = settings("first"), recovery;
+  const client = {
+    workerProvider: async () => {calls.push("state"); return observed;},
+    changeWorkerProvider: async intent => {calls.push(["write", structuredClone(intent)]); throw Error("lost");},
+    workerProviderOperation: async operationId => {calls.push(["receipt", operationId]); return recovery();},
+  };
+  const make = () => createExplicitWorkerProviderSettings({client, currentScope: () => true, randomUUID: () => id,
+    createAttemptStore: ({decode}) => ({
+      load: () => stored ? [decode(stored.id, JSON.parse(JSON.stringify(stored)))] : [],
+      store: value => {if (broken) return false; stored = structuredClone(value); return true;},
+      remove: () => {stored = null; return true;},
+    }), onChange: state => {view = state;}});
+  let dialog = make();
+  await dialog.open();
+  await dialog.change("openai", {model:"new-model"});
+  assert(view.pending);
+  const original = structuredClone(stored.intent);
+  assert(!Object.hasOwn(original, "reasoningEffort"));
+  dialog.close();
+
+  dialog = make(); calls = [];
+  recovery = () => {throw Object.assign(Error("miss"), {code:"operation_not_found"});};
+  await dialog.open();
+  await dialog.change("pool", {});
+  assert.deepEqual(calls, [["receipt", id]]);
+  assert.deepEqual(stored.intent, original);
+  recovery = () => ({operationId:id, state:"completed", requested:{...original, reasoningEffort:"xhigh"},
+    applied:{...settings("second"), providerId:"openai", model:"new-model"}});
+  await dialog.refresh();
+  assert(view.pending);
+  assert.deepEqual(stored.intent, original);
+  observed = settings("cli-newest");
+  recovery = () => ({operationId:id, state:"completed", requested:original,
+    applied:{...settings("second"), providerId:"openai", model:"new-model"}});
+  await dialog.refresh();
+  assert.equal(view.current.revision, "cli-newest");
+  assert.equal(view.receipt.applied.revision, "second");
+  assert.equal(stored, null);
+  assert.equal(view.message, "Settings change confirmed.");
+  assert.deepEqual(calls, [["receipt", id], ["receipt", id], ["receipt", id], "state"]);
+  broken = true;
+  await dialog.change("openai", {model:"different"});
+  assert.equal(calls.length, 4);
+});
+
 test("worker settings retire late reads/models for a different dialog worker", async () => {
   const {createWorkerProviderSettings} = await import(moduleURL);
   for (const fail of [false,true]) {
@@ -147,7 +196,7 @@ test("worker feedback names all-worker and exact-worker scope and never implies 
 test("the shipped settings popup submits provider and model drafts independently", async (t) => {
   const helpers = await import(moduleURL);
   const source = readFileSync(__dirname+"/static/app.js","utf8");
-  const start = source.indexOf("  const createSettingsPopup = "), end = source.indexOf("  const editButton = ",start);
+  const start = source.indexOf("  function createSettingsPopup("), end = source.indexOf("  const editButton = ",start);
   for (const submit of ["provider", "model", "model-error"]) await t.test(submit, async () => {
     const element = () => ({value:"",options:[],disabled:false,hidden:false,ownText:"",children:[],parentElement:{hidden:false},listeners:{},
       get textContent(){return this.ownText+this.children.map(child=>child.textContent||"").join("");},
@@ -207,9 +256,105 @@ test("the shipped settings popup submits provider and model drafts independently
   });
 });
 
+test("protected Settings opens the provider once for the current dialog", async t => {
+  const helpers = await import(moduleURL);
+  const source = readFileSync(__dirname + "/static/app.js", "utf8");
+  const start = source.indexOf("  function mountProtectedSettings(");
+  const end = source.indexOf("  const bindTeamForms = ", start);
+  const moduleImport = 'import("/static/codex-providers.js?v=14")';
+  const block = source.slice(start, end);
+  assert(block.includes(moduleImport));
+
+  for (const scenario of ["warm", "reopen while loading", "scope withdrawn", "read only"]) await t.test(scenario, async () => {
+    const element = () => ({
+      listeners: new Map(),
+      addEventListener(type, listener) {
+        const listeners = this.listeners.get(type) || [];
+        listeners.push(listener);
+        this.listeners.set(type, listeners);
+      },
+      async emit(type) {
+        for (const listener of this.listeners.get(type) || []) {
+          listener();
+          // A trusted event may run microtasks between its listeners.
+          await tick();
+        }
+      },
+      replaceChildren() {},
+      append() {},
+    });
+    const nodes = new Map([
+      "settings-open", "settings-dialog", "settings-provider", "settings-close", "settings-save",
+      "settings-check", "settings-status", "provider", "model", "effort", "provider-observations",
+    ].map(name => [`codex-${name}`, element()]));
+    const node = name => nodes.get(`codex-${name}`);
+    const dialog = node("settings-dialog");
+    const writable = scenario !== "read only";
+    dialog.dataset = {providerSettings: "exact-worker", providerWrite: String(writable)};
+    if (!writable) nodes.delete("codex-settings-save");
+    dialog.showModal = () => { dialog.open = true; };
+    dialog.close = () => { dialog.open = false; return dialog.emit("close"); };
+    const setup = Promise.withResolvers();
+    const make = vm.runInNewContext(block.replace(moduleImport, "loadProviderSettings()") + "\nmountProtectedSettings", {
+      loadProviderSettings: () => setup.promise,
+    });
+    let current = true, reads = 0, modelReads = 0;
+    make({
+      page: {getElementById: id => nodes.get(id), createElement: element},
+      browser: {}, current: () => current, slug: "example", scope: "exact-scope",
+      assets: {
+        createConversationClient: () => ({
+          workerProvider: async () => {
+            assert(dialog.open && current);
+            reads++;
+            return {...workerSelection(), inherited: false, defaultProviderId: ""};
+          },
+          workerProviderModels: async () => { modelReads++; return []; },
+        }),
+        createDurableAttemptStore: () => ({load: () => []}),
+      },
+    });
+
+    if (scenario === "warm" || !writable) {
+      setup.resolve(helpers);
+      await tick();
+    }
+    await node("settings-open").emit("click");
+    assert(dialog.open);
+    if (scenario === "reopen while loading") {
+      await dialog.close();
+      await node("settings-open").emit("click");
+    }
+    if (scenario === "scope withdrawn") current = false;
+    setup.resolve(helpers);
+    await tick();
+    const expected = scenario === "scope withdrawn" ? 0 : 1;
+    assert.equal(reads, expected);
+    assert.equal(modelReads, writable ? expected : 0);
+    if (!writable) assert(node("provider").disabled);
+    if (expected) assert.equal(node("settings-status").textContent, "");
+    await node("settings-open").emit("click");
+    await tick();
+    assert.equal(reads, expected, "an already open dialog must not read again");
+  });
+});
+
 function creationSelectionHelpers() {
   const source=readFileSync(__dirname+"/static/app.js","utf8");
-  const anchors=["  const isPiCreation = ","  const updateAutomaticGoalsCreation = ","  const creationSelectionEpochs = ",
+  const anchors=["  const isPiCreation = ","  const selectedCreationOption = ","  const textOnlyCreation = ",
+    "  const managedCreationAttachments = ","  const creationUploadsHeld = ",
+    "  const fixedCreationProvider = ","  const creationProviderProjections = ","  const creationProviderOptions = ",
+    "  const creationProviderProfile = ","  const piCreationDigest = ","  const creationProviderAllowed = ",
+    "  const creationDaybreakSupported = ","  const creationDaybreakEnabled = ","  const creationUsesSubscription = ",
+    "  const daybreakBluePreset = ","  const installedCreationDaybreakPreset = ",
+    "  const creationDaybreakPreset = ","  const creationLeadEdited = ","  const creationPresetLead = ",
+    "  const applyCreationPresetDraft = ","  const startingModelRows = ","  const renderCreationStartingPreset = ",
+    "  const fixedTeamOptions = ","  const defaultCreationTeam = ",
+    "  const creationTeamVisible = ","  const fixedPairAvailable = ","  const fixedTeamOption = ",
+    "  const fixedCreationLead = ",
+    "  const creationPresetModelOptions = ",
+    "  const supportsCreationPreview = ","  const applyFixedCreationProvider = ",
+    "  const renderCreationProviders = ","  const updateAutomaticGoalsCreation = ","  const creationSelectionEpochs = ",
     "  const creationSelectionEpoch = ","  const invalidateCreationSelection = ","  const piCreationModels = "];
   const offsets=anchors.map(anchor=>{
     const start=source.indexOf(anchor);
@@ -219,7 +364,11 @@ function creationSelectionHelpers() {
   assert(offsets.every((offset,index)=>index===0 || offset>offsets[index-1]));
   const block=source.slice(offsets[0],offsets.at(-1));
   assert.equal(block.match(/^  const /gm).length,anchors.length-1);
-  return vm.runInNewContext(block+'\n({isPiCreation,updateAutomaticGoalsCreation,creationSelectionEpoch,invalidateCreationSelection})');
+  const providerValue=source.indexOf("  const creationProviderValue = ");
+  const providerHelp=source.indexOf("  const updateCreationProviderHelp = ",providerValue);
+  assert(providerValue>0 && providerHelp>providerValue);
+  return vm.runInNewContext(block+source.slice(providerValue,providerHelp)+
+    '\n({isPiCreation,textOnlyCreation,fixedCreationProvider,fixedTeamOption,fixedCreationLead,creationProviderOptions,creationProviderProfile,creationProviderAllowed,installedCreationDaybreakPreset,creationPresetLead,applyCreationPresetDraft,updateAutomaticGoalsCreation,creationSelectionEpoch,invalidateCreationSelection})');
 }
 
 test("20 one-second ticks coalesce catalog reads; pause retires old success/error/finally", async () => {
@@ -710,7 +859,7 @@ test("plan and fork creation load destination catalogs independently of the sour
   const source={id:"conversation",dataset:{},elements:{}};
   const fork={id:"fork-form",dataset:{},elements:{}};
   const planModel=makeSelect(plan),sourceModel=makeSelect(source),forkModel=makeSelect(fork),calls=[];
-  const context={...creationSelectionHelpers(),piBackend:false,creationProviderValue:form=>form?.elements.provider?.dataset?.providerIntent??form?.elements.provider?.value??"",slug:"source",models:[],currentModel:"source-model",modelCatalogs:new Map(),selectModelCatalogs:new WeakMap(),selectModelURLs:new WeakMap(),
+  const context={...creationSelectionHelpers(),piBackend:false,creationProviderValue:form=>form?.elements.provider?.dataset?.providerIntent??form?.elements.provider?.value??"",slug:"source",models:[],currentModel:"source-model",modelCatalogs:new Map(),selectModelCatalogs:new WeakMap(),selectModelReads:new WeakMap(),
     document:{addEventListener(){},querySelectorAll:()=>[sourceModel,planModel,forkModel],createElement:()=>({})},
     request:async url=>{calls.push(url);return [{model:url.includes("provider=openai")?"daybreak":url.includes("session=source")?"source-model":"default-model",displayName:"Fixture",isDefault:true}];},
     selectCreationSetting:(select,value)=>{select.value=value;},populateEfforts(){},pairedEffortSelect(){},applyCurrentSettings(){},applyMemberDefaults(){},restoreManagedCreationDrafts(){}};
@@ -745,7 +894,8 @@ test("restoring a plan provider reloads its catalog and discards the outstanding
   model.closest=()=>form;
   let releaseDefault;
   const calls=[];
-  const context={...creationSelectionHelpers(),piBackend:false,creationProviderValue:form=>form?.elements.provider?.dataset?.providerIntent??form?.elements.provider?.value??"",slug:"source",models:[],currentModel:"",modelCatalogs:new Map(),selectModelCatalogs:new WeakMap(),selectModelURLs:new WeakMap(),
+  const context={...creationSelectionHelpers(),piBackend:false,creationProviderValue:form=>form?.elements.provider?.dataset?.providerIntent??form?.elements.provider?.value??"",slug:"source",models:[],currentModel:"",modelCatalogs:new Map(),selectModelCatalogs:new WeakMap(),selectModelReads:new WeakMap(),
+    sessionPreparation:require("./static/preparation.js"),
     document:{addEventListener(){},querySelectorAll:()=>[model],createElement:()=>({})},
     request:url=>{calls.push(url);return url==="/api/models"?new Promise(resolve=>{releaseDefault=resolve;}):Promise.resolve([{model:"daybreak",isDefault:true}]);},
     selectCreationSetting:(select,value)=>{select.value=value;},populateEfforts(){},pairedEffortSelect(){},applyCurrentSettings(){},applyMemberDefaults(){},restoreManagedCreationDrafts(){},
@@ -795,20 +945,23 @@ test("failed results are dismissible and canceled preparation retains feedback",
 
 
 // Exercise the creation initialization and event handlers from the shipped app.
-async function creationProviders({locked=false, fail=false}={}) {
+async function creationProviders({locked=false, fail=false, blue=false}={}) {
   const source=readFileSync(__dirname+"/static/app.js","utf8");
   const selection=creationSelectionHelpers();
   const listeners=new Map(),help={textContent:""};
   const select={value:"",dataset:{},disabled:true,options:[],
     addEventListener:(name,fn)=>listeners.set("select-"+name,fn),closest:()=>form,
     replaceChildren(...options){this.options=options;this.value=options.find(x=>x.defaultSelected)?.value||"";}};
-  const form={elements:{provider:select},dataset:{requestLocked:locked?"true":"false"},
+  const form={id:blue?"new-session-form":"",elements:{provider:select,model:{}},
+    dataset:{requestLocked:locked?"true":"false",codexDaybreakPolicy:blue?"blue-v2":""},
     querySelector:()=>help,addEventListener:(name,fn)=>listeners.set(name,fn)};
   let resolve,reject;const reads=new Promise((yes,no)=>{resolve=yes;reject=no;});
-  const reloads=[];
+  const reloads=[],cliRefreshes=[];
   let nextCatalog={...catalog,default:"openai"},readCount=0;
   const context={...selection,document:{addEventListener(){},querySelectorAll:()=>[form],createElement:()=>({})},request:()=>readCount++?Promise.resolve(nextCatalog):reads,
     queueMicrotask,loadModels:async f=>reloads.push(f),modelCatalogs:{clear(){}},
+    selectModelCatalogs:new WeakMap(),renderCreationBackend(){},updateManagedFormSubmitEligibility(){},
+    updateCreationCLI:()=>cliRefreshes.push(select.dataset.providerDefault),
     restoreDraftSelect:(target,value)=>{target.value=value;}};
   const start=source.indexOf("  const creationProviderValue = "),end=source.indexOf('  if (body.hasAttribute("data-index"))',start);
   const api=vm.runInNewContext(source.slice(start,end)+'\n({value:()=>creationProviderValue(form),refresh:()=>refreshCreationProvider(form)})',{...context,form});
@@ -816,7 +969,7 @@ async function creationProviders({locked=false, fail=false}={}) {
   vm.runInNewContext(source.slice(start,source.indexOf("  for (const form",start))+source.slice(changeStart,changeEnd),{...context,document:{addEventListener(){},querySelectorAll:()=>[select]}});
   if(fail)reject(new Error("offline"));else resolve({...catalog,default:"openai"});
   await tick();
-  return {select,form,help,reloads,value:api.value,changeDefault:async id=>{nextCatalog={...catalog,default:id,active:id};await api.refresh();},change:value=>{select.value=value;listeners.get("select-change")();},reset:async()=>{listeners.get("reset")();await tick();}};
+  return {select,form,help,reloads,cliRefreshes,value:api.value,changeDefault:async id=>{nextCatalog={...catalog,default:id,active:id};await api.refresh();},change:value=>{select.value=value;listeners.get("select-change")();},reset:async()=>{listeners.get("reset")();await tick();}};
 }
 
 test("creation separates workspace inheritance from every explicit provider",async()=>{
@@ -847,6 +1000,14 @@ test("creation refreshes the workspace-default label while preserving explicit d
   await inherited.changeDefault("openai");assert.equal(inherited.select.value,"openai");assert.equal(inherited.value(),"openai");
   const locked=await creationProviders({locked:true});locked.select.dataset.providerIntent="openai";
   await locked.changeDefault("pool");assert.equal(locked.select.disabled,true);assert.equal(locked.select.value,"openai");assert.equal(locked.value(),"openai");
+});
+
+test("Blue New refreshes its CLI preview when the inherited provider changes",async()=>{
+  const ui=await creationProviders({blue:true});
+  await ui.changeDefault("pool");
+  assert.equal(ui.value(),"");
+  assert.deepEqual(ui.cliRefreshes,["openai","pool"]);
+  assert.deepEqual(ui.reloads,[ui.form]);
 });
 
 test("structured waiting progress retains the concrete blocker",async()=>{
@@ -897,10 +1058,33 @@ test("scoped provider reads use the common optional client and retain identity w
 test("scoped credits reach both real renderers without losing zero or availability", async () => {
   const {createScopedProviderReader}=require("./static/app.js");
   const source=readFileSync(__dirname+"/static/app.js","utf8");
-  const slice=(from,to)=>{const a=source.indexOf(from),b=source.indexOf(to,a);assert(a>=0&&b>a);return source.slice(a,b);};
+  const {providerResetSummary}=await import(moduleURL);
+  const slice=(from,to)=>{
+    const a=source.indexOf(from),b=source.indexOf(to,a);
+    assert(a>=0&&b>a,`missing renderer bounds ${from.trim()} and ${to.trim()}`);
+    return source.slice(a,b);
+  };
+  const renderers=[
+    slice("\n  const formatLimitDate = ","\n  const mountProtectedLimits = "),
+    slice("\n    const creditFormatter = ","\n    const detailsButton = "),
+    slice("\n    const renderAccountDetails = ","\n    const content = limitsPanel.querySelector"),
+    slice("\n    const renderLimits = ","\n    const notice = "),
+  ].join("\n");
   const control=()=>({ownText:"",children:[],dataset:{},setAttribute(){},addEventListener(){},
     get textContent(){return this.ownText+this.children.map(c=>c.textContent??String(c)).join("");},
     set textContent(v){this.ownText=v;this.children=[];},append(...c){this.children.push(...c);},replaceChildren(...c){this.ownText="";this.children=c;}});
+  const mount=nativeControls=>{
+    const details=control(),content=control(),provider=control(),toggle=control();toggle.hidden=false;
+    const compactLabel=control(),compactValue=control();
+    toggle.querySelector=selector=>({"[data-limits-compact-label]":compactLabel,"[data-limits-compact-value]":compactValue})[selector];
+    const limitsPanel={dataset:{nativeControls:String(nativeControls)},
+      querySelector:selector=>({"[data-limits-content]":content,"[data-limits-provider]":provider})[selector]};
+    const context={providerResetSummary,details,toggle,limitsPanel,slug:"fixture",providers:null,limits:null,resetAction:null,limitsSnapshot:null,
+      document:{createElement:control},resetDetailContext:()=>"fixture-context"};
+    if(nativeControls)context.providers={state:()=>({catalog,snapshot:context.limitsSnapshot,selected:"route"})};
+    const render=vm.runInNewContext(renderers+"\n(s=>{limitsSnapshot=s;renderLimits(s,false);renderAccountDetails();})",context);
+    return {render,details,content,provider,toggle};
+  };
   for(const [credits,detail,compact] of [
     [{hasCredits:true,unlimited:false,balance:"17.25"},"Credits: 17","17 credits"],
     [{hasCredits:false,unlimited:false,balance:"0"},"Credits: 0","0 credits"],
@@ -909,16 +1093,10 @@ test("scoped credits reach both real renderers without losing zero or availabili
     [{hasCredits:false,unlimited:false,balance:null},"No credits",null],
     [undefined,null,null],
   ]) {
-    const details=control(),content=control(),provider=control(),toggle=control();toggle.hidden=false;
-    let context;
-    context={...(await import(moduleURL)),details,content,toggle,compactLabel:control(),compactValue:control(),slug:"fixture",providers:{state:()=>({catalog,snapshot:context.limitsSnapshot,selected:"route"})},resetAction:null,limitsSnapshot:null,
-      document:{createElement:control},limitsPanel:{dataset:{nativeControls:"true"},querySelector:()=>provider},resetDetailContext:()=>"fixture-context"};
-    const api=vm.runInNewContext(slice("    const creditFormatter = ","    const openDetails = ")+
-      slice("    const renderAccountDetails = ","    const content = ")+
-      slice("    const formatLimitDate = ","    const notice = ")+"\n({render:s=>{limitsSnapshot=s;renderLimits(s,false);renderAccountDetails();}})",context);
+    const {render,details,content,toggle}=mount(true);
     let info={threadId:"member",generation:"g1",providerId:"route",usage:{state:"available",metrics:{windows:[],...(credits?{credits}:{})}}};
     let snapshot;
-    const reader=createScopedProviderReader({provider:async()=>info},value=>{snapshot=value;api.render(value);},{threadId:"member",isCurrent:()=>true});
+    const reader=createScopedProviderReader({provider:async()=>info},value=>{snapshot=value;render(value);},{threadId:"member",isCurrent:()=>true});
     await reader.refresh(); assert.deepEqual(snapshot.credits,credits);
     assert.equal(toggle.hidden,false,"catalog limits render hid the compact overview opener");
     assert.equal(content.hidden,true,"session raw limits fallback remained visible beside the confirmed overview");
@@ -929,13 +1107,8 @@ test("scoped credits reach both real renderers without losing zero or availabili
     assert(!content.textContent.includes("0 credits"));reader.pause();
   }
   {
-    const details=control(),content=control(),provider=control(),toggle=control();
-    const context={...(await import(moduleURL)),details,content,toggle,compactLabel:control(),compactValue:control(),slug:"fixture",providers:null,resetAction:null,limitsSnapshot:null,
-      document:{createElement:control},limitsPanel:{dataset:{nativeControls:"false"},querySelector:()=>provider},resetDetailContext:()=>"fixture-context"};
-    const api=vm.runInNewContext(slice("    const creditFormatter = ","    const openDetails = ")+
-      slice("    const renderAccountDetails = ","    const content = ")+
-      slice("    const formatLimitDate = ","    const notice = ")+"\n({render:s=>{limitsSnapshot=s;renderLimits(s,false);}})",context);
-    api.render({provider:{id:"pi",label:"Pi provider"},providerInfo:{usage:{state:"unavailable"}},windows:[]});
+    const {render,provider,content}=mount(false);
+    render({provider:{id:"pi",label:"Pi provider"},providerInfo:{providerLabel:"Pi provider",usage:{state:"unavailable"}},windows:[]});
     assert.equal(provider.hidden,false,"Pi provider label was hidden without a native provider overview");
     assert.equal(content.hidden,false,"Pi provider usage was hidden without a native provider overview");
     assert.equal(provider.textContent,"Pi provider");assert.match(content.textContent,/Usage is unavailable/);

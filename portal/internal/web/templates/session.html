@@ -5,12 +5,123 @@
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
   <meta name="style-nonce" content="{{.StyleNonce}}">
+  {{if .ProtectedContinuity}}<meta name="protected-conversation-binding" content="{{.ProtectedContinuity}}" data-scope="{{.ConversationScope}}"{{if .ProtectedOriginalPrevious}} data-original-previous-primary{{end}}{{if .ProtectedSendLookupRenewal}} data-send-lookup-renewal{{end}}{{if .ProtectedDurableDelivery}} data-durable-delivery="2"{{end}}{{if .ProtectedDeliverySelection}} data-delivery-selection="{{.ProtectedDeliverySelection}}"{{end}}{{if .ProtectedReadSteps}} data-protected-read-steps="1"{{end}}>{{end}}
   <title>{{.Session.Slug}} · Workspace</title>
-  <link rel="stylesheet" href="/codex/assets/conversation.css?v=13">
-  <link rel="stylesheet" href="/static/style.css?v=41">
+  {{if or .ProtectedLead .HasConversation}}<link rel="modulepreload" href="/codex/assets/conversation.js?v=55">{{end}}
+  {{if and .HasConversation (eq .SessionBackend "codex") (not .ProtectedLead) (not .LifecycleOnly)}}
+  <link rel="modulepreload" href="/static/codex-providers.js?v=14">
+  <link rel="modulepreload" href="/static/reset-credits.js?v=1">
+  {{end}}
+  <link rel="stylesheet" href="/codex/assets/conversation.css?v=16">
+  <link rel="stylesheet" href="/static/style.css?v=161">
   <link rel="stylesheet" href="/codex/assets/uploads.css?v=3">
 </head>
-<body class="session-body" data-session="{{.Session.Slug}}" data-session-backend="{{.SessionBackend}}" data-conversation-scope="{{.ConversationScope}}" data-pi-team-scope="{{.PiTeamScope}}" data-pi-workflow="{{.PiWorkflow}}" data-session-observation="{{.Session.ObservationIdentity}}" data-thread-id="{{if .SelectedThreadID}}{{.SelectedThreadID}}{{else}}{{.Session.Codex.ThreadID}}{{end}}" data-root-thread-id="{{.Session.Codex.ThreadID}}" data-conversation-id="{{.ConversationID}}" data-selected-member="{{.SelectedMember}}" data-lifecycle-target-id="{{.LifecycleTargetID}}" data-target-identity-version="2" data-archived="{{.Session.Archived}}" data-interactive="{{.ConversationInteractive}}" data-execution-held="{{.ConversationHeld}}" data-lifecycle="{{.Session.Lifecycle}}" data-pending-lifecycle="{{.PendingLifecycle}}">
+<body class="session-body" data-session="{{.Session.Slug}}" data-session-backend="{{.SessionBackend}}" data-conversation-scope="{{.ConversationScope}}" data-pi-team-scope="{{.PiTeamScope}}" data-pi-workflow="{{.PiWorkflow}}" data-session-observation="{{.Session.ObservationIdentity}}" data-thread-id="{{if .SelectedThreadID}}{{.SelectedThreadID}}{{else}}{{.Session.Codex.ThreadID}}{{end}}" data-root-thread-id="{{.Session.Codex.ThreadID}}" data-conversation-id="{{.ConversationID}}" data-selected-member="{{.SelectedMember}}" data-lifecycle-target-id="{{.LifecycleTargetID}}" data-target-identity-version="2" data-archived="{{.Session.Archived}}" data-interactive="{{.ConversationInteractive}}" data-execution-held="{{.ConversationHeld}}" data-lifecycle="{{.Session.Lifecycle}}" data-pending-lifecycle="{{.PendingLifecycle}}"{{if .ProtectedLead}} data-protected-lead{{end}}{{if .ProtectedLifecycle}} data-protected-lifecycle{{end}}{{if .LifecycleOnly}} data-lifecycle-only{{end}}{{if .ProtectedNavigation}} data-protected-navigation="true"{{end}}{{if .ProtectedPaging}} data-protected-paging="true"{{end}}{{if .ProtectedTurns}} data-protected-turns="true"{{end}}{{if .ProtectedReadSteps}} data-protected-read-steps="1"{{end}}{{if .ProtectedComposer}} data-protected-composer="true"{{end}}{{if .ProtectedDirectKey}} data-protected-direct-key="{{.ProtectedDirectKey}}"{{end}}>
+  {{if .ProtectedLead}}
+  <div class="workspace-shell">
+    <aside class="workspace-sidebar">
+      <div class="sidebar-content">
+        <header class="sidebar-heading">
+          <div class="sidebar-toolbar"><a href="/" class="sidebar-home" title="Workspace" aria-label="Workspace"><span aria-hidden="true" class="rail-icon">⌂</span><span class="rail-label">Workspace</span></a></div>
+          <h1>{{.Session.Slug}}</h1>
+          {{if .Session.Sensitive}}<span class="badge sensitive">Sensitive</span>{{end}}
+        </header>
+        {{if not .LifecycleOnly}}
+        <nav class="tabs" role="tablist" aria-label="Session sections" aria-orientation="vertical">
+          <a id="session-tab-codex" class="tab active" href="#codex" role="tab" aria-selected="true" aria-controls="codex" data-session-tab="codex" title="Conversation"><span class="rail-icon" aria-hidden="true">◇</span><span class="rail-label">Conversation</span></a>
+          {{if .ProtectedNavigation}}{{template "session-tab-handoff" .}}{{end}}
+          {{if .ProtectedTeam}}{{template "session-tab-team" .}}{{end}}
+          {{if .ProtectedResources}}{{template "session-tab-resources" .}}{{end}}
+          {{if .ProtectedNavigation}}{{template "session-tab-repositories" .}}{{template "session-tab-files"}}{{end}}
+          {{template "session-tab-settings"}}
+        </nav>
+        {{end}}
+      </div>
+      {{if and .ProtectedNavigation (not .LifecycleOnly) (not .Session.Archived)}}{{template "codex-limits" .}}{{end}}
+      {{if or .ProtectedLifecycle .ForkAvailable}}
+      <div class="sidebar-actions">{{template "session-actions" .}}</div>
+      {{end}}
+    </aside>
+    <main class="page session-page">
+      {{if .ProtectedLifecycle}}{{template "session-lifecycle-status" .}}{{end}}
+      {{if not .LifecycleOnly}}
+      <div class="session-tabs">
+      <section id="codex" class="tab-panel chat-panel active" role="tabpanel" aria-labelledby="session-tab-codex">
+        <div class="chat-heading"><div class="codex-heading-title"><h2>Snajpagent</h2></div>
+          {{if .ProtectedTurns}}{{template "session-conversation-filters" .}}{{end}}
+          {{if .ProtectedTeam}}{{template "session-conversation-member" .}}{{end}}
+          {{if .ProtectedActivity}}<span id="codex-status" class="badge">Connecting</span>{{end}}
+          {{if not .ProtectedSend}}<div class="chat-heading-actions" data-protected-lead-only>
+            {{template "session-goal-strip" .}}{{template "session-goal-set" .}}
+            {{if or .ProtectedProviderSettings .ProtectedSettingsModel}}{{template "session-live-settings-trigger" .}}{{end}}
+          </div>{{end}}
+        </div>
+        {{if or .ProtectedProviderSettings .ProtectedSettingsModel}}{{template "session-settings-popup" .}}{{end}}
+        {{template "session-connection-notice"}}
+        {{if .ProtectedActivity}}{{template "session-conversation-duration" .}}{{end}}
+        <p id="protected-transcript-source" class="notice warning" role="status" hidden></p>
+        <div id="protected-room-closing" class="notice warning" hidden>
+          <span role="status">The team room is closing. Open Messages to check the selected worker’s conversation.</span>
+          <button type="button" class="quiet">Show Messages</button>
+        </div>
+        <div id="protected-history-handoff" hidden>
+          <span role="status" hidden>Couldn’t load the latest messages.</span>
+          <button type="button" class="quiet">Open Handoff</button>
+        </div>
+        {{if and .TeamOperatorScope .TeamIRCLookupGeneration}}
+        <div id="protected-irc-lookup" data-scope="{{.TeamOperatorScope}}" data-generation="{{.TeamIRCLookupGeneration}}" data-member="{{.TeamIRCLookupMember}}" hidden>
+          <p role="status">IRC message delivery could not be confirmed.</p>
+          <button type="button" class="quiet">Check IRC delivery</button>
+        </div>
+        {{end}}
+        <div class="transcript-history">
+          {{if or .ProtectedPaging .ProtectedTeam}}<div id="history-controls" class="history-controls" hidden><button id="load-older" type="button" class="quiet" hidden>Load older</button><button id="repair-history" type="button" class="quiet" hidden>Retry history</button></div>{{end}}
+          <div id="transcript" class="transcript"><div id="transcript-entries" role="log" aria-label="Conversation"><p class="empty">Loading conversation…</p></div></div>
+        </div>
+        {{template "session-composer-context" .}}
+        {{if or .ProtectedStop .ProtectedDirectKey}}{{template "session-composer" .}}{{end}}
+      </section>
+      {{if .ProtectedTeam}}
+      <section id="team" class="tab-panel" role="tabpanel" aria-labelledby="session-tab-team" data-protected-team="{{.TeamOperatorScope}}" data-protected-roster="{{.TeamManagement.RosterRevision}}"{{if and .TeamIRCAutomatic .TeamIRCGeneration}} data-team-irc="{{.TeamIRCGeneration}}" data-team-irc-automatic{{end}}{{if .TeamIRCClosing}} data-team-irc-closing{{end}}>
+        <div id="team-member-status">{{template "member-status" .}}</div>
+      </section>
+      {{end}}
+      {{if .ProtectedResources}}
+      <section id="resources" class="tab-panel" role="tabpanel" aria-labelledby="session-tab-resources">
+        {{template "session-resource-tabs" .}}
+        <section id="clusters" class="resource-panel" role="tabpanel" aria-labelledby="resource-tab-clusters">
+          <div class="section-heading"><h2>Development clusters</h2></div>
+          <p data-resource-status class="notice" role="status" hidden></p>
+          <div data-resource-inventory></div>
+          <section class="panel">
+            <div class="section-heading"><h2>Session usage</h2></div>
+            <p>These estimates cover the session’s local processes and visible scratch files. They exclude the portal, shared Nix builds, remote workloads, separate host services, worktree storage and deleted files that are still open. Scratch totals show usage only. They do not indicate a quota.</p>
+            <p id="session-resources-status" class="notice" role="status" hidden></p>
+            <div id="session-resource-sample"></div>
+          </section>
+        </section>
+        <section id="reservations" class="resource-panel" role="tabpanel" aria-labelledby="resource-tab-reservations" hidden>
+          {{template "session-reservations-heading"}}
+          <p data-resource-status class="notice" role="status" hidden></p>
+          <div data-resource-inventory></div>
+        </section>
+        {{template "session-monitors-panel"}}
+      </section>
+      {{end}}
+      {{if .ProtectedNavigation}}
+      {{template "session-handoff" .}}
+      <section id="repositories" class="tab-panel" role="tabpanel" aria-labelledby="session-tab-repositories">
+        {{if .RepositoryCount.Known}}{{template "repositories" .}}{{end}}
+      </section>
+      {{template "session-files-panel" .}}
+      {{end}}
+      {{template "protected-session-settings" .}}
+      </div>
+      {{end}}
+    </main>
+  </div>
+  {{if .ProtectedPlanGateway}}{{template "session-plan-dialog" .}}{{end}}
+  {{else}}
   <div class="workspace-shell">
   <aside class="workspace-sidebar">
   <div class="sidebar-content">
@@ -21,31 +132,18 @@
     {{if not .LifecycleOnly}}
       <nav class="tabs" role="tablist" aria-label="Session sections" aria-orientation="vertical">
         {{if .HasConversation}}<a id="session-tab-codex" class="tab active" href="#codex" role="tab" aria-selected="true" aria-controls="codex" data-session-tab="codex" title="{{if eq .SessionBackend "pi"}}Pi{{else}}Codex{{end}}" aria-label="{{if eq .SessionBackend "pi"}}Pi{{else}}Codex{{end}}"><span class="rail-icon" aria-hidden="true">◇<span id="codex-waiting-indicator" class="codex-waiting-indicator" hidden></span></span><span class="rail-label">{{if eq .SessionBackend "pi"}}Pi{{else}}Codex{{end}}</span></a>{{end}}
-        <a id="session-tab-handoff" class="tab {{if not .HasConversation}}active{{end}}" href="#handoff" role="tab" aria-selected="{{if .HasConversation}}false{{else}}true{{end}}" aria-controls="handoff" data-session-tab="handoff" title="Handoff" aria-label="Handoff"><span class="rail-icon" aria-hidden="true">↗</span><span class="rail-label">Handoff</span></a>
-        {{if .HasConversation}}<a id="session-tab-team" class="tab" href="#team" role="tab" aria-selected="false" aria-controls="team" data-session-tab="team" data-team-count-known="{{.TeamCount.Known}}" data-team-count-value="{{.TeamCount.Value}}" data-team-count-observed-at="{{.TeamCount.ObservedAt}}" title="Team ({{.TeamCount.Display}})" aria-label="Team ({{.TeamCount.Display}})"><span class="rail-icon" aria-hidden="true">♙</span><span class="rail-label">Team ({{.TeamCount.Display}})</span></a>{{end}}
-        <a id="session-tab-repositories" class="tab" href="#repositories" role="tab" aria-selected="false" aria-controls="repositories" data-session-tab="repositories" title="Repositories" aria-label="Repositories"><span class="rail-icon" aria-hidden="true">⌘</span><span class="rail-label">Repositories</span></a>
-        <a id="session-tab-resources" class="tab" href="#resources" role="tab" aria-selected="false" aria-controls="resources" data-session-tab="resources" title="Resources" aria-label="Resources. {{.ClusterCount.Description "Clusters"}}. Held machines: count unavailable. {{.ServiceCount.Description "Services"}}"><span class="rail-icon" aria-hidden="true">▦</span><span class="rail-label">Resources</span><span class="resource-counts">
-          <span data-resource-count="clusters" data-count-known="{{.ClusterCount.Known}}" data-count-value="{{.ClusterCount.Value}}" data-count-stale="{{.ClusterCount.Stale}}" data-count-observed-at="{{.ClusterCount.ObservedAt}}" title="{{.ClusterCount.Description "Clusters"}}" aria-label="{{.ClusterCount.Description "Clusters"}}"{{if .ClusterCount.Hidden}} hidden{{end}}><span aria-hidden="true">▦ </span><span data-count-text>{{.ClusterCount.Display}}</span></span>
-          <span data-resource-count="reservations" title="Held machines: count unavailable" aria-label="Held machines: count unavailable"><span aria-hidden="true">▣ </span><span data-count-text>?</span></span>
-          <span data-resource-count="services" data-count-known="{{.ServiceCount.Known}}" data-count-value="{{.ServiceCount.Value}}" data-count-observed-at="{{.ServiceCount.ObservedAt}}" title="{{.ServiceCount.Description "Services"}}" aria-label="{{.ServiceCount.Description "Services"}}"{{if .ServiceCount.Hidden}} hidden{{end}}><span aria-hidden="true">◉ </span><span data-count-text>{{.ServiceCount.Display}}</span></span>
-        </span></a>
-        <a id="session-tab-files" class="tab" href="#files" role="tab" aria-selected="false" aria-controls="files" data-session-tab="files" title="Files" aria-label="Files"><span class="rail-icon" aria-hidden="true">▤</span><span class="rail-label">Files</span></a>
-        <a id="session-tab-settings" class="tab" href="#settings" role="tab" aria-selected="false" aria-controls="settings" data-session-tab="settings" title="Settings" aria-label="Settings"><span class="rail-icon" aria-hidden="true">⚙</span><span class="rail-label">Settings</span></a>
+        {{template "session-tab-handoff" .}}
+        {{if .HasConversation}}{{template "session-tab-team" .}}{{end}}
+        {{template "session-tab-repositories" .}}
+        {{template "session-tab-resources" .}}
+        {{template "session-tab-files"}}
+        {{template "session-tab-settings"}}
       </nav>
     {{end}}
     </div>
     {{template "codex-limits" .}}
     <div class="sidebar-actions">
-      <div class="session-action-split">
-      <button id="archive-session-open" type="button" class="quiet session-action-primary" title="Archive session" aria-label="Archive session"{{if not (or (eq .PendingLifecycle "archive") (and (not .PendingLifecycle) (not .Session.Archived)))}} hidden{{end}}><span class="rail-icon" aria-hidden="true">▣</span><span class="rail-label">{{if eq .PendingLifecycle "archive"}}Retry archive{{else}}Archive session{{end}}</span></button>
-      <button id="revive-session-open" type="button" class="quiet session-action-primary" title="Revive session" aria-label="Revive session"{{if or .PendingLifecycle (not .Session.Archived)}} hidden{{end}}><span class="rail-icon" aria-hidden="true">↻</span><span class="rail-label">Revive session</span></button>
-      {{if eq .PendingLifecycle "revive"}}<button id="revive-session-retry" type="button" class="quiet session-action-primary" title="Retry revive" aria-label="Retry revive"><span class="rail-icon" aria-hidden="true">↻</span><span class="rail-label">Retry revive</span></button>{{end}}
-      <button id="session-actions-toggle" class="quiet session-action-more" type="button" popovertarget="session-actions" title="More session actions" aria-label="More session actions"><span aria-hidden="true">⌄</span></button>
-      </div>
-      <nav id="session-actions" class="sidebar-menu session-actions-popover" popover="auto" aria-label="Session actions">
-      {{if or .Session.Interactive .ForkAvailable}}<button id="fork-open" type="button" class="quiet" title="Fork session" aria-label="Fork session"><span class="rail-icon" aria-hidden="true"><svg viewBox="0 0 24 24" width="20" height="20" fill="none" stroke="currentColor" stroke-width="1.7"><circle cx="7" cy="5" r="2.5"/><circle cx="17" cy="5" r="2.5"/><circle cx="7" cy="19" r="2.5"/><path d="M7 7.5v9M17 7.5v1A4.5 4.5 0 0 1 12.5 13H7"/></svg></span><span class="rail-label">Fork session</span></button>{{end}}
-      <button id="delete-session-open" type="button" class="danger" title="Delete session" aria-label="Delete session"><span class="rail-icon" aria-hidden="true">×</span><span class="rail-label">{{if eq .PendingLifecycle "delete"}}Retry delete…{{else}}Delete session…{{end}}</span></button>
-      </nav>
+      {{template "session-actions" .}}
       {{if .Session.Sensitive}}<span class="badge">Sensitive</span>{{end}}
       <span class="badge {{if .PendingLifecycle}}warning{{else if .Session.Archived}}archived{{else if .ConversationInteractive}}active{{else}}warning{{end}}">{{if .PendingLifecycle}}{{.PendingLifecycle}} pending{{else if .Session.Archived}}Archived{{else if eq .Session.Lifecycle "complete"}}Complete · open{{else if eq .Session.Lifecycle "abandoned"}}Abandoned · open{{else if .ConversationInteractive}}Active{{else if or .ConversationReady .Session.PersistedThread}}Read-only{{else}}Creating{{end}}</span>
     </div>
@@ -62,11 +160,7 @@
     <p id="session-details-warning" class="notice warning full" role="status" hidden></p>
     {{if .MemberNotice}}<p class="notice warning full">{{.MemberNotice}}</p>{{end}}
     {{if .Error}}<p class="notice error full">{{.Error}}</p>{{end}}
-    <section id="lifecycle-operation-status" class="operation-status notice full" role="status" aria-live="polite" hidden>
-      <div><strong id="lifecycle-operation-title"></strong><span id="lifecycle-operation-detail"></span></div>
-      <button id="lifecycle-operation-retry" type="button" class="quiet" hidden>Retry</button>
-      <button id="archive-preparation-cancel" type="button" class="quiet" hidden>Cancel preparation</button>
-    </section>
+    {{template "session-lifecycle-status" .}}
     <details id="archive-preparation-details" hidden><summary>Archive preparation details</summary><pre></pre></details>
     <p id="archive-last-failure" class="notice warning full" role="status" hidden><span></span> <a href="#settings-automation">Technical details</a></p>
     {{if eq .PendingLifecycle "archive"}}<p class="notice full">Archiving is unfinished. This conversation is read-only until it finishes.</p>{{end}}
@@ -75,29 +169,16 @@
     {{else}}
     <section class="session-tabs">
       <section id="resources" class="tab-panel" role="tabpanel" aria-labelledby="session-tab-resources">
-        <div class="settings-tabs cluster-service-tabs" role="tablist" aria-label="Resource categories">
-          <button id="resource-tab-clusters" type="button" class="quiet active" role="tab" aria-controls="clusters" aria-selected="true" tabindex="0" data-resource-tab="clusters">Clusters <span class="badge" data-resource-count="clusters" data-count-known="{{.ClusterCount.Known}}" data-count-value="{{.ClusterCount.Value}}" data-count-stale="{{.ClusterCount.Stale}}" data-count-observed-at="{{.ClusterCount.ObservedAt}}" title="{{.ClusterCount.Description "Clusters"}}" aria-label="{{.ClusterCount.Description "Clusters"}}"><span data-count-text>{{.ClusterCount.Display}}</span></span></button>
-          <button id="resource-tab-reservations" type="button" class="quiet" role="tab" aria-controls="reservations" aria-selected="false" tabindex="-1" data-resource-tab="reservations">Reservations <span class="badge" data-resource-count="reservations" title="Held machines: count unavailable" aria-label="Held machines: count unavailable"><span data-count-text>?</span></span></button>
-          <button id="resource-tab-services" type="button" class="quiet" role="tab" aria-controls="services" aria-selected="false" tabindex="-1" data-resource-tab="services">Services <span class="badge" data-resource-count="services" data-count-known="{{.ServiceCount.Known}}" data-count-value="{{.ServiceCount.Value}}" data-count-stale="{{.ServiceCount.Stale}}" data-count-observed-at="{{.ServiceCount.ObservedAt}}" title="{{.ServiceCount.Description "Services"}}" aria-label="{{.ServiceCount.Description "Services"}}"><span data-count-text>{{.ServiceCount.Display}}</span></span></button>
-          <button id="resource-tab-monitors" type="button" class="quiet" role="tab" aria-controls="monitors" aria-selected="false" tabindex="-1" data-resource-tab="monitors">Monitors</button>
-        </div>
+        {{template "session-resource-tabs" .}}
         <section id="clusters" class="resource-panel" role="tabpanel" aria-labelledby="resource-tab-clusters">{{template "clusters" .}}</section>
       <section id="reservations" class="resource-panel" hidden role="tabpanel" aria-labelledby="resource-tab-reservations">
-        <div class="section-heading"><h2>Reservations</h2><a href="/operations">Workspace operations</a></div>
-        <p>Held machines are reserved by this session. Waiting requests do not reserve machines.</p>
+        {{template "session-reservations-heading"}}
         <p data-coordination-warning class="notice warning" role="status" hidden></p>
         <p class="muted" data-coordination-refreshed role="status"></p>
         <div data-coordination data-coordination-session="{{.Session.Slug}}" data-coordination-observation="{{.Session.ObservationIdentity}}" class="coordination-layout">Loading reservations…</div>
       </section>
         <section id="services" class="resource-panel" role="tabpanel" aria-labelledby="resource-tab-services" hidden>{{template "services" .}}</section>
-        <section id="monitors" class="resource-panel" role="tabpanel" aria-labelledby="resource-tab-monitors" hidden>
-          <div class="section-heading"><h2>Monitors</h2></div>
-          <p class="muted">See registered monitors, their results and notification status.</p>
-          <p data-monitor-warning class="notice warning" role="status" hidden></p>
-          <p data-monitor-status class="muted" role="status" hidden></p>
-          <div data-monitor-current class="table-scroll" hidden></div>
-          <details data-monitor-history hidden><summary data-monitor-history-label>Completed monitors</summary><div data-monitor-completed class="table-scroll"></div></details>
-        </section>
+        {{template "session-monitors-panel"}}
       </section>
       <section id="settings" class="tab-panel" role="tabpanel" aria-labelledby="session-tab-settings">
         <div class="section-heading"><h2>Settings</h2></div>
@@ -109,20 +190,9 @@
           <button id="settings-tab-communication" type="button" class="quiet" role="tab" aria-controls="communication" aria-selected="false" tabindex="-1" data-settings-tab="communication">Communication</button>
           {{end}}
         </div>
-        <section id="settings-general" class="settings-panel" role="tabpanel" aria-labelledby="settings-tab-general">
-        <section class="panel">
-          <h3>Session</h3>
-          <dl><dt>Sensitive</dt><dd data-session-sensitivity>{{if .Session.Sensitive}}Yes{{else}}No{{end}}</dd></dl>
-          <p class="muted">Sensitivity is set when the session is created.</p>
-        </section>
-
-        </section>
+        {{template "session-settings-general" .}}
         <section id="settings-automation" class="settings-panel" role="tabpanel" aria-labelledby="settings-tab-automation" hidden>
-        {{if .GoalPolicySupported}}<section id="goal-policy" class="panel" hidden>
-          <label class="settings-switch"><span><strong id="goal-policy-label">Manage goals automatically</strong><span id="goal-policy-hint" class="muted">Let the lead maintain a goal from requests in chat. You can change this setting while the conversation is idle.</span></span><input id="goal-policy-enabled" type="checkbox" role="switch" aria-labelledby="goal-policy-label" aria-describedby="goal-policy-hint goal-policy-status" disabled></label>
-          <p id="goal-policy-status" class="muted" role="status" hidden></p>
-          <button id="goal-policy-retry" type="button" class="quiet" hidden>Retry change</button>
-        </section>{{end}}
+        {{template "session-goal-policy" .}}
         {{if and .HasConversation (eq .SessionBackend "codex")}}
         <section id="session-retry-policy" class="panel" hidden>
           <h3>Automatic retries</h3>
@@ -161,34 +231,21 @@
         {{template "browser-notifications"}}
 
         </section>
-      {{if and .HasConversation (eq .SessionBackend "codex")}}<section id="communication" class="settings-panel" hidden role="tabpanel" aria-labelledby="settings-tab-communication">
-        <h2>Communication</h2>
-        <p>Allow this lead and another session's lead to exchange messages. Your approval here permits both directions until you revoke it or either session is archived.</p>
-        <p data-communication-warning class="notice warning" role="status" hidden></p>
-        <div class="communication-form"><label>Session <select aria-label="Session to communicate with"><option value="">Choose a session</option></select></label><button type="button" data-communication-allow>Allow communication</button></div>
-        <div data-communication-grants></div>
-        <p data-communication-counts class="muted">Loading message counts…</p>
-      </section>{{end}}
+      {{if and .HasConversation (eq .SessionBackend "codex")}}{{template "session-communication-panel" .}}{{end}}
 
       </section>
 
 
       {{if .HasConversation}}
       <section id="codex" class="tab-panel chat-panel active" role="tabpanel" aria-labelledby="session-tab-codex">
-        <div class="chat-heading"><div class="codex-heading-title"><h2>{{if eq .SessionBackend "pi"}}Pi{{else}}Codex{{end}}</h2><button id="progress-observer-warning-toggle" type="button" class="icon-button" title="Progress concern" aria-label="Progress concern" aria-controls="progress-observer-warning" aria-expanded="false" hidden><svg viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor" stroke-width="1.7" aria-hidden="true"><path d="M12 3 2 21h20L12 3Z"/><path d="M12 9v5m0 3v1"/></svg></button></div><div id="transcript-filters" class="transcript-filters" role="tablist" aria-label="Conversation view">
-          <button type="button" class="quiet" role="tab" aria-selected="false" data-transcript-filter="all">All</button>
-          <button type="button" class="quiet active" role="tab" aria-selected="true" data-transcript-filter="messages">Messages</button>
-          <button type="button" class="quiet" role="tab" aria-selected="false" data-transcript-filter="team">Team</button>
-          <button type="button" class="quiet" role="tab" aria-selected="false" data-transcript-filter="sessions">Sessions</button>
-          <button type="button" class="quiet" role="tab" aria-selected="false" data-transcript-filter="activity">Activity</button>
-        </div><label class="member-selector"><span>Member</span><select id="codex-member"><option value="lead">lead</option>{{range .ReadyMembers}}<option value="{{.Address}}"{{if eq .Address $.SelectedMember}} selected{{end}}>{{.Address}}</option>{{end}}</select></label>{{if eq .SessionBackend "codex"}}<span id="worker-daybreak-badge" class="badge" title="Daybreak is enabled for this worker" hidden>Daybreak</span>{{end}}<span id="codex-status" class="badge">Connecting</span></div>
+        <div class="chat-heading"><div class="codex-heading-title"><h2>{{if eq .SessionBackend "pi"}}Pi{{else}}Codex{{end}}</h2><button id="progress-observer-warning-toggle" type="button" class="icon-button" title="Progress concern" aria-label="Progress concern" aria-controls="progress-observer-warning" aria-expanded="false" hidden><svg viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor" stroke-width="1.7" aria-hidden="true"><path d="M12 3 2 21h20L12 3Z"/><path d="M12 9v5m0 3v1"/></svg></button></div>{{template "session-conversation-filters" .}}{{template "session-conversation-member" .}}{{if eq .SessionBackend "codex"}}<span id="worker-daybreak-badge" class="badge" title="Daybreak is enabled for this worker" hidden>Daybreak</span>{{end}}<span id="codex-status" class="badge">Connecting</span></div>
         <span id="progress-observer-announcement" class="visually-hidden" role="status" aria-live="polite"></span>
         <section id="progress-observer-warning" class="notice warning progress-concern" aria-labelledby="progress-observer-warning-title" hidden>
           <div class="progress-concern-heading"><h3 id="progress-observer-warning-title">Progress concern</h3><button id="progress-observer-warning-hide" type="button" class="quiet">Hide</button></div>
           <div id="progress-observer-warning-message" tabindex="0" role="region" aria-labelledby="progress-observer-warning-title"></div>
         </section>
-        <div id="conversation-connection" class="notice warning conversation-connection" role="status" hidden></div>
-        <div id="codex-duration" class="activity-summary" role="status">Loading timing…</div>
+        {{template "session-connection-notice"}}
+        {{template "session-conversation-duration" .}}
         <p id="session-communication-warning" class="notice warning" role="status" hidden></p>
         <div class="transcript-history">
           <div id="history-controls" class="history-controls" hidden><span id="history-status" role="status"></span><button id="repair-history" type="button" class="quiet" hidden>Retry history</button></div>
@@ -196,66 +253,15 @@
         </div>
         {{if and (eq .SessionBackend "codex") .ConversationReady (not .PendingLifecycle)}}<p id="pending-status" class="lane-status" role="status" hidden><span>Loading requests…</span> <button id="pending-retry" type="button" class="quiet" hidden>Retry</button></p><div id="pending" class="pending"></div>{{end}}
         <section id="optional-questions" class="codex-question-panel" aria-label="Optional questions" hidden></section>
-        <div class="composer-context">
+        {{template "session-composer-context" .}}
         {{if and .ConversationReady (not .PendingLifecycle)}}
-        <div id="message-receipts" class="message-receipts" hidden></div>
-        <section id="queue-panel" class="queue-panel" hidden>
-          <div class="queue-heading"><h3>Queued messages</h3><button id="queue-start" type="button" class="quiet">Start next</button></div>
-          <p id="queue-wait" class="lane-status"></p>
-          <ol id="queue-list"></ol>
-        </section>
-        {{if .ConversationInteractive}}<p id="queue-status" class="lane-status" role="status" hidden><span></span> <button id="queue-retry" type="button" class="quiet" hidden>Retry</button></p>{{end}}
-        {{end}}
-        <div id="codex-work" class="codex-work" aria-live="polite" hidden><span class="monitor-activity"><span id="codex-work-label">Working</span><span data-monitor-indicator class="monitor-indicator" hidden></span></span><span id="codex-work-counts"></span><time id="codex-work-elapsed"></time></div>
-        <button id="new-output" type="button" class="new-output" hidden>New output ↓</button>
-        {{if .ConversationInteractive}}
-        <section id="plan-actions" class="plan-actions" hidden>
-          <div class="plan-action-copy"><strong>Ready to implement this plan?</strong><p id="plan-help">Continue here or start a clean session with the exact plan.</p><p id="plan-status" role="status" hidden></p></div>
-          <div class="approval-actions"><button id="plan-implement-same" type="button">Implement here</button><button id="plan-implement-new" type="button" class="quiet">New session…</button><button id="plan-keep-planning" type="button" class="quiet">Keep planning</button></div>
-        </section>
-        {{end}}
-        </div>
-        {{if and .ConversationReady (not .PendingLifecycle)}}
-        <p id="message-input-status" class="notice warning" role="status" hidden></p>
-        <p id="message-submission-status" class="notice warning" role="status" hidden></p>
-        <p id="message-stop-status" class="notice warning" role="status" hidden></p>
-          <form id="message-form" class="chat-form">
-          {{if .GoalReadSupported}}<button id="goal-strip" type="button" class="quiet" data-goal-write="{{.GoalWriteSupported}}" aria-haspopup="dialog" aria-controls="goal-dialog" hidden>Goal: <span id="goal-summary"></span><span id="goal-warning" class="muted" hidden>· unavailable</span></button>{{end}}
-          <textarea name="message" required rows="3" maxlength="{{.MaxMessageBytes}}" placeholder="Send a message or steer the current turn…"></textarea>
-          <div id="message-uploads"></div>
-          <div class="chat-actions"><div class="composer-actions"><span id="message-upload-controls"></span><button id="message-send" type="submit" disabled>Send</button><button id="message-queue" type="button" class="quiet" hidden>Queue next</button>{{if and .GoalReadSupported .GoalWriteSupported}}<button id="goal-set" type="button" class="quiet" aria-haspopup="dialog" aria-controls="goal-dialog" hidden disabled>Set goal</button>{{end}}<div id="codex-mode" class="mode-toggle" aria-label="{{if eq .SessionBackend "pi"}}Pi{{else}}Codex{{end}} mode" hidden></div><span id="codex-mode-status" class="lane-status" role="status" hidden></span></div><div class="composer-controls"><div class="composer-settings"><span id="codex-settings-summary" class="settings-summary">Settings unavailable</span><button id="codex-settings-open" type="button" class="quiet icon-button" title="Edit {{if eq .SessionBackend "pi"}}Pi{{else}}Codex{{end}} settings" aria-label="Edit {{if eq .SessionBackend "pi"}}Pi{{else}}Codex{{end}} settings" aria-haspopup="dialog" aria-controls="codex-settings-dialog" disabled><svg viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="1.7" aria-hidden="true"><path d="m15 5 4 4M4 20l4-1L20 7a2.8 2.8 0 0 0-4-4L4 15z"/></svg></button></div><button id="interrupt" type="button" class="danger"{{if or (not .ConversationInteractive) .ConversationHeld}} disabled{{end}}>Stop</button></div></div>
-        </form>
-        <dialog id="codex-settings-dialog" aria-labelledby="codex-settings-title">
-          <div class="section-heading"><h2 id="codex-settings-title">{{if eq .SessionBackend "pi"}}Pi{{else}}Codex{{end}} settings</h2><button id="codex-settings-close" type="button" class="quiet" aria-label="Close settings">Close</button></div>
-          <div id="codex-worker-provider" hidden>
-            <label>Provider<select id="codex-provider" disabled></select></label>
-            <p id="codex-provider-confirmed" class="muted"></p>
-            <div id="codex-provider-status" class="lane-status" role="status" aria-live="polite"></div>
-            <button id="codex-provider-save" type="button" disabled>Change provider</button>
-          </div>
-          <label>Model<select id="codex-model" data-model-select data-existing-settings="true" required><option value="">Loading models…</option></select></label>
-          <label>Reasoning<select id="codex-effort" data-effort-select data-existing-settings="true"><option value="">Loading efforts…</option></select></label>
-          <p class="muted">{{.TeamManagement.SettingsHelp}}</p>
-          <button type="button" class="quiet" id="codex-daybreak" aria-describedby="codex-daybreak-help" hidden disabled>Enable Daybreak</button>
-          <p class="muted" id="codex-daybreak-help" hidden></p>
-          <p id="codex-settings-status" class="lane-status" role="status"></p>
-          <button id="codex-settings-save" type="button" disabled>Save model and reasoning</button>
-        </dialog>
+          {{template "session-composer" .}}
+          {{template "session-settings-popup" .}}
         {{end}}
       </section>
       {{end}}
 
-      <section id="handoff" class="tab-panel {{if not .HasConversation}}active{{end}}" role="tabpanel" aria-labelledby="session-tab-handoff">
-        <p><a href="/operations">View operations</a></p>
-        <div class="section-heading"><h2>Handoff</h2></div>
-        {{if not .HasConversation}}<p class="notice warning">This session has no shared Codex conversation. Start new sessions with <code>dev-session start &lt;short-name&gt;</code>.</p>{{end}}
-        {{if .Session.ForkedFrom}}<p>Forked from <a href="/{{.Session.ForkedFrom}}/">{{.Session.ForkedFrom}}</a>.</p>{{end}}
-        <label>Portal URL<div class="copy-row"><input readonly value="{{.BaseURL}}/{{.Session.Slug}}/"><button type="button" data-copy>Copy</button></div></label>
-        {{if and .Session.Interactive .Session.Tmux.SocketPath}}
-        <label>Attach from {{.HostLabel}}<div class="copy-row"><input readonly value="dev-session attach {{.Session.Slug}}"><button type="button" data-copy>Copy</button></div></label>
-        {{if .SSHHost}}<label>Attach over SSH<div class="copy-row"><input readonly value="ssh -t {{.SSHHost}} &quot;dev-session attach {{.Session.Slug}}&quot;"><button type="button" data-copy>Copy</button></div></label>{{end}}
-        {{end}}
-      </section>
+      {{template "session-handoff" .}}
 
       {{if .HasConversation}}
       <section id="team" class="tab-panel" role="tabpanel" aria-labelledby="session-tab-team">
@@ -290,79 +296,69 @@
         {{template "repositories" .}}
       </section>
 
-      <section id="files" class="tab-panel files-panel" role="tabpanel" aria-labelledby="session-tab-files">
-        <div class="section-heading"><h2>Files</h2><button id="files-refresh" type="button" class="quiet">Refresh</button></div>
-        <p id="files-status" class="notice" role="status" hidden></p>
-        <div class="files-layout">
-          <nav id="session-files" class="artifact-list" aria-label="Session files"></nav>
-          <section class="files-view" aria-labelledby="files-title">
-            <header class="files-heading">
-              <h3 id="files-title">Select a file</h3>
-              <div class="source-file-actions">
-                <button id="files-mode" type="button" class="quiet icon-button" title="Show preview" aria-label="Show preview" hidden>◉</button>
-                <button id="files-copy" type="button" class="quiet icon-button" title="Copy content" aria-label="Copy content" disabled>⧉</button>
-                <a id="files-download" class="button-link icon-button" title="Download file" aria-label="Download file" download hidden>↓</a>
-              </div>
-            </header>
-            <p id="files-content-status" class="notice" role="status" hidden></p>
-            <div id="files-content" class="file-content"></div>
-          </section>
-        </div>
-      </section>
+      {{template "session-files-panel" .}}
     </section>
     {{end}}
   </main>
   </div>
-  {{if or .Session.Interactive .ForkAvailable}}
-  <dialog id="fork-dialog">
-    <form id="fork-form" class="stack"{{if .ForkInheritsSettings}} data-inherits-settings="true"{{end}}>
-      <div><p class="eyebrow">New session</p><h2>Fork conversation</h2><p class="muted">{{if .ForkInheritsSettings}}The fork inherits each member’s provider, model, reasoning level, access and instructions. Worktrees, files and development clusters stay with this session.{{else}}The conversation and Codex settings are copied. Choose a provider for the new session. Worktrees, files, and development clusters stay with this session.{{end}}</p></div>
-      <input type="hidden" name="creationDate" value="{{.CreationDate}}">
-      {{if .ForkInheritsSettings}}<p class="muted">All started team members must be loaded and idle.</p>{{else}}
-      <label data-creation-provider-label>Provider<select name="provider" data-creation-provider disabled><option value="">Loading providers…</option></select></label>
-      <p class="muted" data-creation-provider-help></p>
-      {{end}}
-      <label class="checkbox"><input type="checkbox" name="sensitive" value="true"{{if .Session.Sensitive}} checked disabled{{end}}> Sensitive session (records stay local)</label>
-      <label class="checkbox"><input name="browserNotificationsEnabled" type="checkbox" checked> Browser notifications for this session</label>
-      {{if .CodexAutomaticGoalsSupported}}<div data-automatic-goals><label class="checkbox"><input name="automaticGoals" type="checkbox" checked> Manage goals automatically</label><p class="muted">Let the lead create and update a goal for work you request in chat.</p></div>{{end}}
-      <label>Short name<input name="name" required maxlength="48" pattern="[A-Za-z0-9][A-Za-z0-9_\-]*" placeholder="alternate-approach"></label>
-      {{if not .ForkInheritsSettings}}
-      <div class="field-grid">
-        <label>Model<select name="model" data-model-select required><option value="">Loading models…</option></select></label>
-        <label>Reasoning effort<select name="effort" data-effort-select><option value="">Loading efforts…</option></select></label>
+  {{template "session-fork-dialog" .}}
+  {{if .Session.Interactive}}{{template "session-plan-dialog" .}}{{end}}
+  {{end}}
+  {{if or (not .ProtectedLead) (not .LifecycleOnly)}}
+  <dialog id="chat-image-dialog" aria-label="Expand image">
+    <div class="message-image-actions">
+      <a class="button-link icon-button" title="Download image" aria-label="Download image" download><svg viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="1.7" aria-hidden="true"><path d="M12 3v12m-5-5 5 5 5-5M4 16v5h16v-5"/></svg></a>
+      <a class="button-link icon-button" title="Open original image in new tab" aria-label="Open original image in new tab" target="_blank" rel="noopener noreferrer"><svg viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="1.7" aria-hidden="true"><path d="M14 3h7v7m0-7L10 14M10 3H3v18h18v-7"/></svg></a>
+      <button type="button" class="quiet icon-button" title="Close image viewer" aria-label="Close image viewer" autofocus><svg viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor" stroke-width="1.7" aria-hidden="true"><path d="m6 6 12 12M18 6 6 18"/></svg></button>
+    </div>
+    <img alt="">
+  </dialog>
+  {{end}}
+  {{template "session-goal-dialog" .}}
+  {{if .ProtectedLead}}{{template "session-fork-dialog" .}}{{end}}
+  {{if or (not .ProtectedLead) .ProtectedLifecycle}}{{template "session-lifecycle-dialogs" .}}{{end}}
+  <script src="/static/app.js?v=1740" defer></script>
+  {{if not .ProtectedLead}}
+  <script src="/static/session-attention-store.js?v=4" defer></script>
+  <script src="/static/browser-notifications.js?v=6" defer></script>
+  <script src="/static/session-attention.js?v=3" defer></script>
+  <script src="/static/coordination.js?v=7" defer></script>
+  {{end}}
+  {{if or (not .ProtectedLead) .CommunicationScope}}<script src="/static/communication.js?v=158" defer></script>{{end}}
+</body>
+</html>
+{{end}}
+
+{{define "session-actions"}}
+      <div class="session-action-split">
+      {{if or (not .ProtectedLead) .ProtectedLifecycle}}{{template "session-lifecycle-primary" .}}{{end}}
+      <button id="session-actions-toggle" class="quiet session-action-more" type="button" popovertarget="session-actions" title="More session actions" aria-label="More session actions"><span aria-hidden="true">⌄</span></button>
       </div>
-      {{end}}
-      <p id="fork-progress" class="operation-progress" role="status" aria-live="polite" hidden></p>
-      <div class="dialog-actions"><button type="button" class="quiet" data-dialog-close>Cancel</button><button type="submit">Create fork</button></div>
-    </form>
-  </dialog>
-  {{end}}
-  {{if .Session.Interactive}}
-  <dialog id="plan-session-dialog">
-    <form id="plan-session-form" class="stack">
-      <div><p class="eyebrow">Approved plan</p><h2>Implement in a new session</h2><p class="muted">The new conversation starts with the exact plan.</p></div>
-      <input type="hidden" name="creationDate" value="{{.CreationDate}}">
-      <label data-creation-provider-label>Provider<select name="provider" data-creation-provider disabled><option value="">Loading providers…</option></select></label>
-      <p class="muted" data-creation-provider-help></p>
-      <label class="checkbox"><input type="checkbox" name="sensitive" value="true"{{if .Session.Sensitive}} checked disabled{{end}}> Sensitive session (records stay local)</label>
-      <label class="checkbox"><input name="browserNotificationsEnabled" type="checkbox" checked> Browser notifications for this session</label>
-      {{if .CodexAutomaticGoalsSupported}}<div data-automatic-goals><label class="checkbox"><input name="automaticGoals" type="checkbox" checked> Manage goals automatically</label><p class="muted">Let the lead create and update a goal for work you request in chat.</p></div>{{end}}
-      <label>Short name<input name="name" required maxlength="48" pattern="[A-Za-z0-9][A-Za-z0-9_\-]*" placeholder="implement-feature"></label>
-      {{if .AgentTeams.Managed}}
-      <input type="hidden" name="catalogDigest" value="{{.AgentTeams.CatalogDigest}}">
-      <label>Starting team<select name="team" data-team-select required>{{range .AgentTeams.Teams}}<option value="{{.Name}}"{{if eq .Name $.AgentTeams.DefaultTeam}} selected{{end}} title="{{.Description}}" data-description="{{.Description}}" data-roles="{{.RoleSummary}}" data-lead-model="{{.LeadModel}}" data-lead-effort="{{.LeadEffort}}" data-pi-lead-model="{{.PiLeadModel}}" data-pi-lead-effort="{{.PiLeadEffort}}">{{.Label}} ({{.MemberCount}}): {{.RoleSummary}}</option>{{end}}</select></label>
-      <p class="muted" data-team-description></p>
-      <p class="notice warning" data-team-catalog-changed role="status" aria-live="polite" hidden>Available teams changed since you saved this draft. Check the team and lead settings before creating the session.</p>
-      <label data-team-catalog-acknowledgement hidden><input type="checkbox" data-team-catalog-acknowledge> I checked the current team and lead settings.</label>
-      <div class="field-grid"><label>Lead model<select name="model" data-model-select required><option value="">Loading models…</option></select></label><label>Lead reasoning effort<select name="effort" data-effort-select required><option value="">Loading efforts…</option></select></label></div>
-      {{else}}
-      <div class="field-grid"><label>Lead model<select name="model" data-model-select required><option value="">Loading models…</option></select></label><label>Lead reasoning<select name="effort" data-effort-select required><option value="">Loading efforts…</option></select></label></div>
-      {{end}}
-      <p id="plan-session-progress" class="operation-progress" role="status" aria-live="polite" hidden></p>
-      <div class="dialog-actions"><button type="button" class="quiet" data-dialog-close>Cancel</button><button type="submit">Create session</button></div>
-    </form>
-  </dialog>
-  {{end}}
+      <nav id="session-actions" class="sidebar-menu session-actions-popover" popover="auto" aria-label="Session actions">
+      {{template "session-fork-action" .}}
+      {{if or (not .ProtectedLead) .ProtectedLifecycle}}{{template "session-delete-action" .}}{{end}}
+      </nav>
+{{end}}
+
+{{define "session-lifecycle-primary"}}
+      <button id="archive-session-open" type="button" class="quiet session-action-primary" title="Archive session" aria-label="Archive session"{{if not (or (eq .PendingLifecycle "archive") (and (not .PendingLifecycle) (not .Session.Archived)))}} hidden{{end}}{{if and .ProtectedLead .ProtectedLifecycle}} disabled{{end}}><span class="rail-icon" aria-hidden="true">▣</span><span class="rail-label">{{if eq .PendingLifecycle "archive"}}Retry archive{{else}}Archive session{{end}}</span></button>
+      <button id="revive-session-open" type="button" class="quiet session-action-primary" title="Revive session" aria-label="Revive session"{{if or .PendingLifecycle (not .Session.Archived)}} hidden{{end}}><span class="rail-icon" aria-hidden="true">↻</span><span class="rail-label">Revive session</span></button>
+      {{if eq .PendingLifecycle "revive"}}<button id="revive-session-retry" type="button" class="quiet session-action-primary" title="Retry revive" aria-label="Retry revive"><span class="rail-icon" aria-hidden="true">↻</span><span class="rail-label">Retry revive</span></button>{{end}}
+{{end}}
+
+{{define "session-delete-action"}}
+      <button id="delete-session-open" type="button" class="danger" title="Delete session" aria-label="Delete session"><span class="rail-icon" aria-hidden="true">×</span><span class="rail-label">{{if eq .PendingLifecycle "delete"}}Retry delete…{{else}}Delete session…{{end}}</span></button>
+{{end}}
+
+{{define "session-lifecycle-status"}}
+    <section id="lifecycle-operation-status" class="operation-status notice full" role="status" aria-live="polite" hidden>
+      <div><strong id="lifecycle-operation-title"></strong><span id="lifecycle-operation-detail"></span></div>
+      <button id="lifecycle-operation-retry" type="button" class="quiet" hidden>Retry</button>
+      <button id="archive-preparation-cancel" type="button" class="quiet" hidden>Cancel preparation</button>
+    </section>
+{{end}}
+
+{{define "session-lifecycle-dialogs"}}
   <dialog id="archive-session-dialog">
     <form id="archive-session-form" class="stack">
       <div><p class="eyebrow">Close session</p><h2>Archive session</h2><p>Archive stops active agents and registered temporary services, deletes uncommitted changes and build output, removes worktrees, and releases development clusters. Conversations and queued prompt records are kept.</p></div>
@@ -379,18 +375,124 @@
   <dialog id="delete-session-dialog">
     <form id="delete-session-form" class="stack">
       <div><p class="eyebrow danger-text">Destructive action</p><h2>Delete session</h2><p>This stops registered temporary services and removes the session, worktrees, cluster state, and browser and terminal runtime. Git branches are retained. Tracking is moved to private recovery storage.</p></div>
-      <label class="checkbox"><input name="force" type="checkbox"> Force deletion of dirty worktrees or an active Codex turn</label>
+      <label class="checkbox"><input name="force" type="checkbox"> Force deletion of dirty worktrees{{if not .ProtectedLead}} or an active Codex turn{{end}}</label>
       <div class="dialog-actions"><button type="button" class="quiet" data-dialog-close>Cancel</button><button type="submit" class="danger">Delete session</button></div>
     </form>
   </dialog>
-  <dialog id="chat-image-dialog" aria-label="Expand image">
-    <div class="message-image-actions">
-      <a class="button-link icon-button" title="Download image" aria-label="Download image" download><svg viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="1.7" aria-hidden="true"><path d="M12 3v12m-5-5 5 5 5-5M4 16v5h16v-5"/></svg></a>
-      <a class="button-link icon-button" title="Open original image in new tab" aria-label="Open original image in new tab" target="_blank" rel="noopener noreferrer"><svg viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="1.7" aria-hidden="true"><path d="M14 3h7v7m0-7L10 14M10 3H3v18h18v-7"/></svg></a>
-      <button type="button" class="quiet icon-button" title="Close image viewer" aria-label="Close image viewer" autofocus><svg viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor" stroke-width="1.7" aria-hidden="true"><path d="m6 6 12 12M18 6 6 18"/></svg></button>
-    </div>
-    <img alt="">
-  </dialog>
+{{end}}
+
+{{define "member-status"}}
+  <div class="section-heading"><h2>Team</h2><span>Independent conversations</span></div>
+  <p class="muted">{{.TeamManagement.Description}}</p>
+  {{if .TeamManagement.CanCreate}}
+  <form class="stack managed-team-form" data-direct-team-form data-action="preset">
+    <label>Start from a preset<select name="preset">{{range .TeamPresets}}<option value="{{.ID}}">{{.Name}} ({{.MemberCount}}): {{.RoleSummary}}</option>{{end}}</select></label>
+    <button type="submit">Create team</button><p class="operation-progress" role="status" aria-live="polite" hidden></p>
+  </form>
+  {{end}}
+  {{if .TeamManagement.CanAdd}}
+  <div id="team-role-defaults" hidden>{{range .TeamRoleDefaults}}<span data-role="{{.Role}}" data-model="{{.Model}}" data-effort="{{.Effort}}" data-source="{{.Source}}"></span>{{end}}</div>
+  <form class="stack managed-team-form" data-direct-team-form data-action="add">
+    <h3>Add member</h3><div class="field-grid team-add-fields"><label>Role<select name="role" required>{{range .TeamRoles}}<option value="{{.ID}}"{{if eq .ID "implementer"}} selected{{end}}>{{.Label}}</option>{{end}}</select></label>{{if not .ProtectedTeam}}<label>Model<select name="model" data-model-select required><option value="">Loading models…</option></select></label><label>Reasoning<select name="effort" data-effort-select required><option value="">Loading efforts…</option></select></label>{{end}}</div>
+    <button type="submit">Add member</button><p class="operation-progress" role="status" aria-live="polite" hidden></p>
+  </form>
+  {{end}}
+  {{if and .ProtectedTeam (not .TeamIRCAutomatic)}}
+  {{if .TeamManagement.CanAdd}}{{range .TeamManagement.Rows}}{{if eq .State "creating"}}
+  <form class="stack managed-team-form" data-direct-team-form data-action="assign">
+    <input type="hidden" name="to" value="{{.Address}}">
+    <label>First assignment · {{.Address}}<textarea name="message" required maxlength="{{$.MaxMessageBytes}}"></textarea></label>
+    <button type="submit">Send assignment</button><p class="operation-progress" role="status" aria-live="polite" hidden></p>
+  </form>
+  {{end}}{{end}}{{end}}
+  {{end}}
+  <h3>Members</h3>
+  {{if eq .TeamExecutionAccess "full_access"}}<p>Full access for every member. Saved role access below does not restrict command execution.</p>{{end}}
+  {{if not .ProtectedTeam}}<p class="muted">Messages count incoming prompts and outgoing replies. Working, waiting and idle are separate lifetime totals. Partial statistics mark unobserved time or incomplete history.</p>{{end}}
+  <div class="team-table-scroll"><table class="team-table" data-current-team>{{template "team-table-header"}}<tbody>
+  {{range .TeamManagement.Rows}}{{template "team-member-row" .}}{{end}}
+  </tbody></table></div>
+  {{if .TeamManagement.Removed}}<details class="removed-members"><summary>Removed members ({{len .TeamManagement.Removed}})</summary><div class="team-table-scroll"><table class="team-table">{{template "team-table-header"}}<tbody>{{range .TeamManagement.Removed}}{{template "team-member-row" .}}{{end}}</tbody></table></div></details>{{end}}
+  <p id="team-action-status" class="operation-progress" role="status" aria-live="polite" hidden></p>
+{{end}}
+
+{{define "session-connection-notice"}}<div id="conversation-connection" class="notice warning conversation-connection" role="status" hidden></div>{{end}}
+
+{{define "team-table-header"}}<thead><tr><th scope="col">Member</th><th scope="col">Activity</th><th scope="col" class="team-number">Sent</th><th scope="col" class="team-number">Received</th><th scope="col" class="team-number">Tools</th><th scope="col" class="team-number">Working</th><th scope="col" class="team-number">Waiting</th><th scope="col" class="team-number">Idle</th><th scope="col">Saved model/reasoning</th><th scope="col">Actions</th></tr></thead>{{end}}
+{{define "team-statistic-cells"}}<td><span data-team-metric="activity">Loading…</span><span data-monitor-indicator class="monitor-indicator" hidden></span><small class="team-coverage muted" tabindex="0" hidden>Partial</small></td><td class="team-number" data-team-metric="sent">-</td><td class="team-number" data-team-metric="received">-</td><td class="team-number" data-team-metric="tools">-</td><td class="team-number" data-team-metric="working">-</td><td class="team-number" data-team-metric="waiting">-</td><td class="team-number" data-team-metric="idle">-</td>{{end}}
+{{define "settings-edit-icon"}}<svg viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="1.7" aria-hidden="true"><path d="m15 5 4 4M4 20l4-1L20 7a2.8 2.8 0 0 0-4-4L4 15z"/></svg>{{end}}
+{{define "team-thread-id"}}{{if .}}<div class="team-thread"><code title="{{.}}">{{shortThread .}}</code><button type="button" class="quiet icon-button" data-copy data-copy-value="{{.}}" title="Copy thread ID" aria-label="Copy thread ID"><svg viewBox="0 0 24 24" width="14" height="14" fill="none" stroke="currentColor" stroke-width="1.7" aria-hidden="true"><rect x="8" y="8" width="12" height="12" rx="2"/><path d="M16 8V4H4v12h4"/></svg></button><span class="copy-feedback visually-hidden" role="status"></span></div>{{end}}{{end}}
+{{define "team-member-row"}}
+<tr{{if .Stats}} data-team-stats="{{.Address}}" data-monitor-thread="{{.Thread}}"{{end}}><td>{{if .URL}}<a href="{{.URL}}"><code>{{.Address}}</code></a>{{else}}<code>{{.Address}}</code>{{end}}<small class="team-member-detail muted">{{if .Role}}{{.Role}} · {{end}}{{.StateLabel}} · Saved: {{if eq .Access "workspace_write"}}Workspace write{{else if eq .Access "read_only"}}Read only{{else}}Access unrecorded{{end}}</small>{{template "team-thread-id" .Thread}}</td>{{if .Stats}}{{template "team-statistic-cells"}}{{else}}<td>—</td><td>—</td><td>—</td><td>—</td><td>—</td><td>—</td><td>—</td>{{end}}<td><div class="team-settings"><span><span data-team-settings-summary="{{.Address}}">{{if .Model}}{{.Model}} · {{.Effort}}{{else}}Loading settings…{{end}}</span><span class="badge" data-team-daybreak-badge="{{.Address}}" hidden>Daybreak</span><small class="team-member-detail muted" data-team-provider-summary="{{.Address}}"></small></span><button type="button" class="quiet icon-button" data-team-settings="{{.Address}}"{{if .DeferredModel}} data-deferred-model{{end}} data-model="{{.Model}}" data-effort="{{.Effort}}" data-conversation-scope="{{.Scope}}" data-generation="{{.Generation}}" aria-label="Edit {{.Address}} settings" title="{{if .CanSettings}}Edit {{.Address}} settings{{else}}{{.SettingsReason}}{{end}}" aria-haspopup="dialog" aria-controls="team-settings-dialog"{{if not .CanSettings}} disabled{{end}}>{{template "settings-edit-icon"}}</button></div></td><td>{{if .ProtectedHistory}}<button type="button" class="quiet team-action" data-team-member-history="{{.Address}}" data-team-member-scope="{{.Scope}}">Conversation</button>{{end}}{{if .CanRemove}}<button type="button" class="quiet team-action" data-team-remove="{{.Address}}">Remove</button>{{end}}{{if .CanRetry}}<button type="button" class="quiet team-action" data-team-retry="{{.Address}}">Retry</button>{{end}}</td></tr>
+{{end}}
+
+
+{{define "session-check-delivery"}}<button id="message-check-delivery" type="button" class="quiet" data-max-message-bytes="{{.MaxMessageBytes}}" data-protected-lead-only hidden>Check delivery</button>{{end}}
+
+{{define "session-stop-control"}}<button id="interrupt" type="button" class="danger"{{if or .ProtectedStop (not .ConversationInteractive) .ConversationHeld}} disabled{{end}}>Stop</button>{{end}}
+
+{{define "session-composer-context"}}
+        <div class="composer-context">
+          {{if and (not .ProtectedLead) .ConversationReady (not .PendingLifecycle)}}<div id="message-receipts" class="message-receipts" hidden></div>{{end}}
+          {{if or .ProtectedSend .ProtectedMemberSend .ProtectedComposer (and (not .ProtectedLead) .ConversationReady (not .PendingLifecycle))}}
+            {{template "session-queue-panel" .}}
+            {{if or .ProtectedComposer .ConversationInteractive}}{{template "session-queue-status" .}}{{end}}
+          {{end}}
+          {{if or (not .ProtectedLead) .ProtectedActivity}}{{template "session-work-indicator" .}}{{end}}
+          {{if or (not .ProtectedLead) .ProtectedPaging .ProtectedTeam}}{{template "session-new-output" .}}{{end}}
+          {{if or .ProtectedPlan (and (not .ProtectedLead) .ConversationInteractive)}}{{template "session-plan-actions" .}}{{end}}
+        </div>
+{{end}}
+
+{{define "session-composer"}}
+        {{if not .ProtectedLead}}<p id="message-input-status" class="notice warning" role="status" hidden></p>{{end}}
+        {{if or (not .ProtectedLead) .ProtectedDirectKey .ProtectedMemberSend}}<p id="message-submission-status" class="notice warning" role="status" hidden{{if .ProtectedLead}} data-protected-lead-only{{end}}></p>{{end}}
+        {{if or (not .ProtectedLead) .ProtectedStop}}<p id="message-stop-status" class="notice warning" role="status" hidden{{if .ProtectedLead}} data-protected-lead-only{{end}}></p>{{end}}
+        {{if or (not .ProtectedLead) .ProtectedSend .ProtectedMemberSend}}
+          {{template "session-message-form" .}}
+        {{else}}
+          {{if .ProtectedDirectKey}}{{template "session-check-delivery" .}}{{end}}
+          {{if .ProtectedStop}}<div class="chat-actions" data-protected-lead-only>{{template "session-stop-control" .}}</div>{{end}}
+        {{end}}
+{{end}}
+
+{{define "session-message-form"}}
+        {{$attachments := or (not .ProtectedLead) (and .ProtectedSend .ProtectedAttachments)}}
+        <form id="message-form" class="chat-form"{{if .ProtectedLead}} data-protected-lead-only{{end}}{{if and .ProtectedMemberSend (not .ProtectedSend)}} data-protected-member-form{{end}}>
+          {{template "session-goal-strip" .}}
+          <textarea name="message" required rows="3" maxlength="{{.MaxMessageBytes}}" aria-label="Message"{{if or (not .ProtectedLead) .ProtectedComposer}} placeholder="Send a message or steer the current turn…"{{end}}></textarea>
+          {{if $attachments}}<div id="message-uploads"></div>{{end}}
+          <div class="chat-actions">
+            <div class="composer-actions">
+              {{if $attachments}}<span id="message-upload-controls"></span>{{end}}
+              <button id="message-send" type="submit" disabled>Send</button>
+              {{if or (not .ProtectedLead) .ProtectedComposer}}<button id="message-queue" type="button" class="quiet" hidden>Queue next</button>{{end}}
+              {{template "session-goal-set" .}}
+              {{if .ProtectedLead}}
+                {{template "session-check-delivery" .}}
+              {{else}}
+                <div id="codex-mode" class="mode-toggle" aria-label="{{if eq .SessionBackend "pi"}}Pi{{else}}Codex{{end}} mode" hidden></div>
+                <span id="codex-mode-status" class="lane-status" role="status" hidden></span>
+              {{end}}
+            </div>
+            <div class="composer-controls">
+              {{if or (not .ProtectedLead) .ProtectedProviderSettings .ProtectedSettingsModel}}{{template "session-live-settings-trigger" .}}{{end}}
+              {{if or (not .ProtectedLead) .ProtectedStop}}{{template "session-stop-control" .}}{{end}}
+            </div>
+          </div>
+        </form>
+{{end}}
+
+{{define "session-resource-sample"}}
+<p>{{if .Historical}}Last observation before the session stopped{{else}}Observed at{{end}} <time datetime="{{.ObservedAt}}">{{.Timestamp}}</time></p>
+<dl>
+  {{range .Rows}}
+  <dt>{{.Name}}</dt><dd{{if .ExactBytes}} title="{{.ExactBytes}} bytes"{{end}}>{{if .Known}}{{.Value}}{{if .Partial}} (Partial){{end}}{{else}}Unavailable{{end}}</dd>
+  {{end}}
+</dl>
+{{end}}
+
+{{define "session-goal-dialog"}}
   {{if .GoalReadSupported}}<dialog id="goal-dialog" aria-labelledby="goal-title">
     <h2 id="goal-title">Goal</h2>
     <p id="goal-objective" class="goal-text"></p>
@@ -401,6 +503,7 @@
       <div><dt>Time spent</dt><dd id="goal-time"></dd></div>
     </dl>
     <p id="goal-status" class="notice warning" role="status" hidden></p>
+    {{if and .ProtectedLead .ProtectedGoalField}}<p id="goal-handoff-hint" class="muted" hidden>To check the lead’s goals in a private terminal, close Goals and open Handoff.</p>{{end}}
     <p id="goal-idle-hint" class="muted" hidden>Wait for the current turn to finish before editing. Pause and Clear leave it running.</p>
     <form id="goal-edit-form" hidden>
       <label for="goal-draft">Objective</label>
@@ -426,46 +529,274 @@
       <button id="goal-close" type="button" class="quiet" autofocus>Close</button>
     </div>
   </dialog>{{end}}
-  <script src="/static/app.js?v=118" defer></script>
-  <script src="/static/session-attention-store.js?v=4" defer></script>
-  <script src="/static/browser-notifications.js?v=6" defer></script>
-  <script src="/static/session-attention.js?v=3" defer></script>
-  <script src="/static/coordination.js?v=7" defer></script>
-  <script src="/static/communication.js?v=5" defer></script>
-</body>
-</html>
 {{end}}
 
-{{define "member-status"}}
-  <div class="section-heading"><h2>Team</h2><span>Independent conversations</span></div>
-  <p class="muted">{{.TeamManagement.Description}}</p>
-  {{if .TeamManagement.CanCreate}}
-  <form class="stack managed-team-form" data-direct-team-form data-action="preset">
-    <label>Start from a preset<select name="preset">{{range .TeamPresets}}<option value="{{.ID}}">{{.Name}} ({{.MemberCount}}): {{.RoleSummary}}</option>{{end}}</select></label>
-    <button type="submit">Create team</button><p class="operation-progress" role="status" aria-live="polite" hidden></p>
-  </form>
-  {{end}}
-  {{if .TeamManagement.CanAdd}}
-  <div id="team-role-defaults" hidden>{{range .TeamRoleDefaults}}<span data-role="{{.Role}}" data-model="{{.Model}}" data-effort="{{.Effort}}" data-source="{{.Source}}"></span>{{end}}</div>
-  <form class="stack managed-team-form" data-direct-team-form data-action="add">
-    <h3>Add member</h3><div class="field-grid team-add-fields"><label>Role<select name="role" required>{{range .TeamRoles}}<option value="{{.ID}}"{{if eq .ID "implementer"}} selected{{end}}>{{.Label}}</option>{{end}}</select></label><label>Model<select name="model" data-model-select required><option value="">Loading models…</option></select></label><label>Reasoning<select name="effort" data-effort-select required><option value="">Loading efforts…</option></select></label></div>
-    <button type="submit">Add member</button><p class="operation-progress" role="status" aria-live="polite" hidden></p>
-  </form>
-  {{end}}
-  <h3>Members</h3>
-  {{if eq .TeamExecutionAccess "full_access"}}<p>Full access for every member. Saved role access below does not restrict command execution.</p>{{end}}
-  <p class="muted">Messages count incoming prompts and outgoing replies. Working, waiting and idle are separate lifetime totals. Partial statistics mark unobserved time or incomplete history.</p>
-  <div class="team-table-scroll"><table class="team-table" data-current-team>{{template "team-table-header"}}<tbody>
-  {{range .TeamManagement.Rows}}{{template "team-member-row" .}}{{end}}
-  </tbody></table></div>
-  {{if .TeamManagement.Removed}}<details class="removed-members"><summary>Removed members ({{len .TeamManagement.Removed}})</summary><div class="team-table-scroll"><table class="team-table">{{template "team-table-header"}}<tbody>{{range .TeamManagement.Removed}}{{template "team-member-row" .}}{{end}}</tbody></table></div></details>{{end}}
-  <p id="team-action-status" class="operation-progress" role="status" aria-live="polite" hidden></p>
+{{define "session-goal-policy"}}
+        {{if .GoalPolicySupported}}<section id="goal-policy" class="panel" hidden>
+          <label class="settings-switch"><span><strong id="goal-policy-label">Manage goals automatically</strong><span id="goal-policy-hint" class="muted">Let the lead maintain a goal from requests in chat. You can change this setting while the conversation is idle.</span></span><input id="goal-policy-enabled" type="checkbox" role="switch" aria-labelledby="goal-policy-label" aria-describedby="goal-policy-hint goal-policy-status" disabled></label>
+          <p id="goal-policy-status" class="muted" role="status" hidden></p>
+          <button id="goal-policy-retry" type="button" class="quiet" hidden>Retry change</button>
+        </section>{{end}}
 {{end}}
 
-{{define "team-table-header"}}<thead><tr><th scope="col">Member</th><th scope="col">Activity</th><th scope="col" class="team-number">Sent</th><th scope="col" class="team-number">Received</th><th scope="col" class="team-number">Tools</th><th scope="col" class="team-number">Working</th><th scope="col" class="team-number">Waiting</th><th scope="col" class="team-number">Idle</th><th scope="col">Saved model/reasoning</th><th scope="col">Actions</th></tr></thead>{{end}}
-{{define "team-statistic-cells"}}<td><span data-team-metric="activity">Loading…</span><span data-monitor-indicator class="monitor-indicator" hidden></span><small class="team-coverage muted" tabindex="0" hidden>Partial</small></td><td class="team-number" data-team-metric="sent">-</td><td class="team-number" data-team-metric="received">-</td><td class="team-number" data-team-metric="tools">-</td><td class="team-number" data-team-metric="working">-</td><td class="team-number" data-team-metric="waiting">-</td><td class="team-number" data-team-metric="idle">-</td>{{end}}
-{{define "settings-edit-icon"}}<svg viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="1.7" aria-hidden="true"><path d="m15 5 4 4M4 20l4-1L20 7a2.8 2.8 0 0 0-4-4L4 15z"/></svg>{{end}}
-{{define "team-thread-id"}}{{if .}}<div class="team-thread"><code title="{{.}}">{{shortThread .}}</code><button type="button" class="quiet icon-button" data-copy data-copy-value="{{.}}" title="Copy thread ID" aria-label="Copy thread ID"><svg viewBox="0 0 24 24" width="14" height="14" fill="none" stroke="currentColor" stroke-width="1.7" aria-hidden="true"><rect x="8" y="8" width="12" height="12" rx="2"/><path d="M16 8V4H4v12h4"/></svg></button><span class="copy-feedback visually-hidden" role="status"></span></div>{{end}}{{end}}
-{{define "team-member-row"}}
-<tr{{if .Stats}} data-team-stats="{{.Address}}" data-monitor-thread="{{.Thread}}"{{end}}><td>{{if .URL}}<a href="{{.URL}}"><code>{{.Address}}</code></a>{{else}}<code>{{.Address}}</code>{{end}}<small class="team-member-detail muted">{{.StateLabel}} · Saved: {{if eq .Access "workspace_write"}}Workspace write{{else if eq .Access "read_only"}}Read only{{else}}Access unrecorded{{end}}</small>{{template "team-thread-id" .Thread}}</td>{{if .Stats}}{{template "team-statistic-cells"}}{{else}}<td>—</td><td>—</td><td>—</td><td>—</td><td>—</td><td>—</td><td>—</td>{{end}}<td><div class="team-settings"><span><span data-team-settings-summary="{{.Address}}">{{if .Model}}{{.Model}} · {{.Effort}}{{else}}Loading settings…{{end}}</span><span class="badge" data-team-daybreak-badge="{{.Address}}" hidden>Daybreak</span><small class="team-member-detail muted" data-team-provider-summary="{{.Address}}"></small></span><button type="button" class="quiet icon-button" data-team-settings="{{.Address}}"{{if .DeferredModel}} data-deferred-model{{end}} data-model="{{.Model}}" data-effort="{{.Effort}}" data-conversation-scope="{{.Scope}}" data-generation="{{.Generation}}" aria-label="Edit {{.Address}} settings" title="{{if .CanSettings}}Edit {{.Address}} settings{{else}}{{.SettingsReason}}{{end}}" aria-haspopup="dialog" aria-controls="team-settings-dialog"{{if not .CanSettings}} disabled{{end}}>{{template "settings-edit-icon"}}</button></div></td><td>{{if .CanRemove}}<button type="button" class="quiet team-action" data-team-remove="{{.Address}}">Remove</button>{{end}}{{if .CanRetry}}<button type="button" class="quiet team-action" data-team-retry="{{.Address}}">Retry</button>{{end}}</td></tr>
+{{define "session-settings-popup"}}
+  <dialog id="codex-settings-dialog" aria-labelledby="codex-settings-title"{{if .ProtectedProviderSettings}} data-provider-settings="{{.ProtectedProviderSettings}}" data-provider-write="{{.ProtectedProviderWrite}}"{{end}}>
+    <div class="section-heading"><h2 id="codex-settings-title">{{if .ProtectedLead}}Snajpagent settings{{else}}{{if eq .SessionBackend "pi"}}Pi{{else}}Codex{{end}} settings{{end}}</h2><button id="codex-settings-close" type="button" class="quiet" aria-label="Close settings">Close</button></div>
+    {{if .ProtectedProviderSettings}}<div id="codex-settings-provider">{{end}}
+    {{if or (not .ProtectedLead) .ProtectedProviderSettings}}
+      {{if .ProtectedLead}}<dl id="codex-provider-observations" hidden></dl>{{end}}
+      <div id="codex-worker-provider"{{if not .ProtectedLead}} hidden{{end}}>
+        <label>Provider<select id="codex-provider" disabled></select></label>
+        {{if not .ProtectedLead}}<p id="codex-provider-confirmed" class="muted"></p>
+        <div id="codex-provider-status" class="lane-status" role="status" aria-live="polite"></div>
+        <button id="codex-provider-save" type="button" disabled>Change provider</button>{{end}}
+      </div>
+    {{end}}
+    {{if or (not .ProtectedLead) .ProtectedProviderSettings .ProtectedSettingsModel}}
+      <label>Model<select id="codex-model"{{if not .ProtectedLead}} data-model-select data-existing-settings="true"{{end}} required{{if .ProtectedSettingsModel}} disabled{{end}}>{{if .ProtectedSettingsModel}}<option>{{.ProtectedSettingsModel}}</option>{{else}}<option value="">Loading models…</option>{{end}}</select></label>
+      <label>Reasoning<select id="codex-effort"{{if not .ProtectedLead}} data-effort-select data-existing-settings="true"{{end}}{{if .ProtectedSettingsEffort}} disabled{{end}}>{{if .ProtectedSettingsEffort}}<option>{{.ProtectedSettingsEffort}}</option>{{else}}<option value="">Loading efforts…</option>{{end}}</select></label>
+      {{if not .ProtectedLead}}<p class="muted">{{.TeamManagement.SettingsHelp}}</p>
+      <button type="button" class="quiet" id="codex-daybreak" aria-describedby="codex-daybreak-help" hidden disabled>Enable Daybreak</button>
+      <p class="muted" id="codex-daybreak-help" hidden></p>{{end}}
+      <p id="codex-settings-status" class="lane-status" role="status"></p>
+      {{if .ProtectedProviderSettings}}<button id="codex-settings-check" type="button" class="quiet" hidden>Check status</button>{{end}}
+      {{if or (not .ProtectedLead) .ProtectedProviderWrite}}<button id="codex-settings-save" type="button" disabled>{{if .ProtectedLead}}Save{{else}}Save model and reasoning{{end}}</button>{{end}}
+    {{end}}
+    {{if .ProtectedProviderSettings}}</div>{{end}}
+  </dialog>
+{{end}}
+
+{{define "session-communication-panel"}}
+  <section id="communication" class="settings-panel" hidden role="tabpanel" aria-labelledby="settings-tab-communication"{{if .CommunicationScope}} data-communication-scope="{{.CommunicationScope}}"{{end}}>
+    <h2>Communication</h2>
+    {{if .CommunicationScope}}<p data-communication-default-route>Allow the two leads to exchange messages over IRC. Either session can revoke access. Archiving or deleting either session ends access.</p>
+    {{else}}<p data-communication-default-route>Allow this lead and another session's lead to exchange messages. Your approval here permits both directions until you revoke it or either session is archived.</p>{{end}}
+    <p data-communication-report-route role="status" hidden></p>
+    <p data-communication-warning class="notice warning" role="status" hidden></p>
+    {{if .CommunicationScope}}<p data-communication-status class="notice" role="status" hidden></p>{{end}}
+    <div class="communication-form"><label>Session <select aria-label="Session to communicate with"><option value="">Choose a session</option></select></label><button type="button" data-communication-allow>Allow communication</button></div>
+    <div data-communication-grants></div>
+    {{if not .CommunicationScope}}<p data-communication-counts class="muted">Loading message counts…</p>{{end}}
+  </section>
+{{end}}
+
+{{define "session-fork-dialog"}}
+  {{if or .ForkAvailable (and (not .ProtectedLead) .Session.Interactive)}}
+  <dialog id="fork-dialog">
+    <form id="fork-form" class="stack"{{if .ForkInheritsSettings}} data-inherits-settings="true"{{end}}{{if .ForkWholeSession}} data-whole-session="true"{{end}}>
+      {{if .ForkWholeSession}}
+      <div><h2>Fork session</h2><p class="muted">Copy the lead and all team members to a new session. Each keeps their own verified conversation and settings. Wait until everyone is idle. Worktrees, files and development clusters stay with this session.</p></div>
+      {{else}}
+      <div><p class="eyebrow">New session</p><h2>Fork conversation</h2><p class="muted">{{if .ProtectedLead}}{{if .ProtectedGoalAccounting}}The fork copies the verified exchange and its goals. Unfinished goals start paused. Usage and turn counts start at zero. Worktrees, files and development clusters stay with this session.{{else}}The fork copies the verified exchange and the lead’s session settings. Worktrees, files and development clusters stay with this session.{{end}}{{else if .ForkInheritsSettings}}The fork inherits each member’s provider, model, reasoning level, access and instructions. Worktrees, files and development clusters stay with this session.{{else}}The conversation and Codex settings are copied. Choose a provider for the new session. Worktrees, files, and development clusters stay with this session.{{end}}</p></div>
+      {{end}}
+      <input type="hidden" name="creationDate" value="{{.CreationDate}}">
+      {{if and .ForkInheritsSettings (not .ProtectedLead)}}<p class="muted">All started team members must be loaded and idle.</p>{{else if not .ForkInheritsSettings}}
+      <label data-creation-provider-label>Provider<select name="provider" data-creation-provider disabled><option value="">Loading providers…</option></select></label>
+      <p class="muted" data-creation-provider-help></p>
+      {{end}}
+      <label class="checkbox"><input type="checkbox" name="sensitive" value="true"{{if .Session.Sensitive}} checked disabled{{end}}> Sensitive session (records stay local)</label>
+      <label class="checkbox"><input name="browserNotificationsEnabled" type="checkbox"{{if not .ForkNotificationsDisabled}} checked{{end}}> Browser notifications for this session</label>
+      {{if .CodexAutomaticGoalsSupported}}<div data-automatic-goals><label class="checkbox"><input name="automaticGoals" type="checkbox" checked> Manage goals automatically</label><p class="muted">Let the lead create and update a goal for work you request in chat.</p></div>{{end}}
+      <label>Short name<input name="name" required maxlength="48" pattern="[A-Za-z0-9][A-Za-z0-9_\-]*" placeholder="alternate-approach"></label>
+      {{if not .ForkInheritsSettings}}
+      <div class="field-grid">
+        <label>Model<select name="model" data-model-select required><option value="">Loading models…</option></select></label>
+        <label>Reasoning effort<select name="effort" data-effort-select><option value="">Loading efforts…</option></select></label>
+      </div>
+      {{end}}
+      <p id="fork-progress" class="operation-progress" role="status" aria-live="polite" hidden></p>
+      <div class="dialog-actions"><button type="button" class="quiet" data-dialog-close>Cancel</button><button type="submit">Create fork</button></div>
+    </form>
+  </dialog>
+  {{end}}
+{{end}}
+
+{{define "session-fork-action"}}
+  {{$enabled := or .ForkAvailable (and (not .ProtectedLead) .Session.Interactive)}}
+  {{if or $enabled (and .ProtectedLead .ProtectedLifecycle .ProtectedNavigation .ProtectedSend (not .LifecycleOnly) (not .Session.Archived))}}
+  <button{{if $enabled}} id="fork-open"{{end}} type="button" class="quiet"{{if $enabled}} title="Fork session" aria-label="Fork session"{{else}} disabled aria-describedby="fork-disabled-reason"{{end}}><span class="rail-icon" aria-hidden="true"><svg viewBox="0 0 24 24" width="20" height="20" fill="none" stroke="currentColor" stroke-width="1.7"><circle cx="7" cy="5" r="2.5"/><circle cx="17" cy="5" r="2.5"/><circle cx="7" cy="19" r="2.5"/><path d="M7 7.5v9M17 7.5v1A4.5 4.5 0 0 1 12.5 13H7"/></svg></span><span class="rail-label">Fork session</span></button>
+  {{if not $enabled}}<small id="fork-disabled-reason" class="muted">This conversation can’t be forked in its current state.</small>{{end}}
+  {{end}}
+{{end}}
+
+{{define "session-files-panel"}}
+      <section id="files" class="tab-panel files-panel" role="tabpanel" aria-labelledby="session-tab-files">
+        <div class="section-heading"><h2>Files</h2><button id="files-refresh" type="button" class="quiet">Refresh</button></div>
+        <p id="files-status" class="notice" role="status" hidden></p>
+        <div class="files-layout">
+          <nav id="session-files" class="artifact-list" aria-label="Session files"></nav>
+          <section class="files-view" aria-labelledby="files-title">
+            <header class="files-heading">
+              <h3 id="files-title">Select a file</h3>
+              <div class="source-file-actions">
+                <button id="files-mode" type="button" class="quiet icon-button" title="Show preview" aria-label="Show preview" hidden>◉</button>
+                <button id="files-copy" type="button" class="quiet icon-button" title="Copy content" aria-label="Copy content" disabled>⧉</button>
+                <a id="files-download" class="button-link icon-button" title="Download file" aria-label="Download file" download hidden>↓</a>
+              </div>
+            </header>
+            <p id="files-content-status" class="notice" role="status" hidden></p>
+            <div id="files-content" class="file-content"></div>
+          </section>
+        </div>
+      </section>
+{{end}}
+
+{{define "session-tab-handoff"}}
+<a id="session-tab-handoff" class="tab {{if not (or .HasConversation .ProtectedLead)}}active{{end}}" href="#handoff" role="tab" aria-selected="{{if or .HasConversation .ProtectedLead}}false{{else}}true{{end}}" aria-controls="handoff" data-session-tab="handoff" title="Handoff" aria-label="Handoff"><span class="rail-icon" aria-hidden="true">↗</span><span class="rail-label">Handoff</span></a>
+{{end}}
+
+{{define "session-handoff"}}
+      <section id="handoff" class="tab-panel {{if not (or .HasConversation .ProtectedLead)}}active{{end}}" role="tabpanel" aria-labelledby="session-tab-handoff">
+        <p><a href="/operations">View operations</a></p>
+        <div class="section-heading"><h2>Handoff</h2></div>
+        {{if not (or .HasConversation .ProtectedLead)}}<p class="notice warning">This session has no shared Codex conversation. Start new sessions with <code>dev-session start &lt;short-name&gt;</code>.</p>{{end}}
+        {{if and (not .ProtectedLead) .Session.ForkedFrom}}<p>Forked from <a href="/{{.Session.ForkedFrom}}/">{{.Session.ForkedFrom}}</a>.</p>{{end}}
+        <label>Portal URL<div class="copy-row"><input readonly value="{{.BaseURL}}/{{.Session.Slug}}/"><button type="button" data-copy>Copy</button></div></label>
+        {{$attach := ""}}
+        {{if .ProtectedLead}}
+          {{if and .ProtectedAttachCLI .ProtectedAttachWorkspace}}{{$attach = printf "%s --workspace %s attach --as-is %s" .ProtectedAttachCLI .ProtectedAttachWorkspace .Session.Slug}}{{end}}
+        {{else if and .Session.Interactive .Session.Tmux.SocketPath}}
+          {{$attach = printf "dev-session attach %s" .Session.Slug}}
+        {{end}}
+        {{if $attach}}
+        <label{{if .ProtectedLead}} data-protected-lead-attach{{end}}>Attach {{if .ProtectedLead}}to the lead {{end}}from {{.HostLabel}}<div class="copy-row"><input readonly value="{{$attach}}"><button type="button" data-copy>Copy</button></div></label>
+        {{if .SSHHost}}<label>Attach {{if .ProtectedLead}}to the lead {{end}}over SSH<div class="copy-row"><input readonly value="ssh -t {{.SSHHost}} &quot;{{$attach}}&quot;"><button type="button" data-copy>Copy</button></div></label>{{end}}
+        {{if .ProtectedLead}}
+        <p class="muted">Run the command in a private terminal. Attach takes exclusive control and can delay messages sent from the portal. Stop if the session is busy or refuses the connection.</p>
+        <p class="muted">At an empty prompt, enter <code>/goal</code> to see the lead’s goals and what’s blocking them. Use <code>/session detach</code> to disconnect and leave the lead running.</p>
+        {{end}}
+        {{end}}
+      </section>
+{{end}}
+
+{{define "session-tab-team"}}
+<a id="session-tab-team" class="tab" href="#team" role="tab" aria-selected="false" aria-controls="team" data-session-tab="team" data-team-count-known="{{.TeamCount.Known}}" data-team-count-value="{{.TeamCount.Value}}" data-team-count-observed-at="{{.TeamCount.ObservedAt}}" tabindex="-1" title="Team ({{.TeamCount.Display}})" aria-label="Team ({{.TeamCount.Display}})"><span class="rail-icon" aria-hidden="true">♙</span><span class="rail-label">Team ({{.TeamCount.Display}})</span></a>
+{{end}}
+
+{{define "session-tab-repositories"}}
+        <a id="session-tab-repositories" class="tab" href="#repositories" role="tab" aria-selected="false" aria-controls="repositories" data-session-tab="repositories"{{if .ProtectedLead}} data-repository-count-known="{{.RepositoryCount.Known}}" data-repository-count-value="{{.RepositoryCount.Value}}"{{end}} title="Repositories{{if .ProtectedLead}} ({{.RepositoryCount.Display}}){{end}}" aria-label="Repositories{{if .ProtectedLead}} ({{.RepositoryCount.Display}}){{end}}"><span class="rail-icon" aria-hidden="true">⌘</span><span class="rail-label">Repositories{{if .ProtectedLead}} ({{.RepositoryCount.Display}}){{end}}</span></a>
+{{end}}
+
+{{define "session-tab-files"}}
+        <a id="session-tab-files" class="tab" href="#files" role="tab" aria-selected="false" aria-controls="files" data-session-tab="files" title="Files" aria-label="Files"><span class="rail-icon" aria-hidden="true">▤</span><span class="rail-label">Files</span></a>
+{{end}}
+
+
+{{define "session-tab-resources"}}
+        <a id="session-tab-resources" class="tab" href="#resources" role="tab" aria-selected="false" aria-controls="resources" data-session-tab="resources" title="Resources" aria-label="Resources{{if not .ProtectedResources}}. {{.ClusterCount.Description "Clusters"}}. Held machines: count unavailable. {{.ServiceCount.Description "Services"}}{{end}}"><span class="rail-icon" aria-hidden="true">▦</span><span class="rail-label">Resources</span><span class="resource-counts">
+          <span data-resource-count="clusters"{{if .ProtectedResources}} data-count-unobserved hidden{{else}} data-count-known="{{.ClusterCount.Known}}" data-count-value="{{.ClusterCount.Value}}" data-count-stale="{{.ClusterCount.Stale}}" data-count-observed-at="{{.ClusterCount.ObservedAt}}" title="{{.ClusterCount.Description "Clusters"}}" aria-label="{{.ClusterCount.Description "Clusters"}}"{{if .ClusterCount.Hidden}} hidden{{end}}{{end}}><span aria-hidden="true">▦ </span><span data-count-text>{{if not .ProtectedResources}}{{.ClusterCount.Display}}{{end}}</span></span>
+          <span data-resource-count="reservations"{{if .ProtectedResources}} data-count-unobserved hidden{{else}} title="Held machines: count unavailable" aria-label="Held machines: count unavailable"{{end}}><span aria-hidden="true">▣ </span><span data-count-text>{{if not .ProtectedResources}}?{{end}}</span></span>
+          {{if not .ProtectedResources}}<span data-resource-count="services" data-count-known="{{.ServiceCount.Known}}" data-count-value="{{.ServiceCount.Value}}" data-count-observed-at="{{.ServiceCount.ObservedAt}}" title="{{.ServiceCount.Description "Services"}}" aria-label="{{.ServiceCount.Description "Services"}}"{{if .ServiceCount.Hidden}} hidden{{end}}><span aria-hidden="true">◉ </span><span data-count-text>{{.ServiceCount.Display}}</span></span>{{end}}
+        </span></a>
+{{end}}
+
+{{define "session-resource-tabs"}}
+        <div class="settings-tabs cluster-service-tabs" role="tablist" aria-label="Resource categories">
+          <button id="resource-tab-clusters" type="button" class="quiet active" role="tab" aria-controls="clusters" aria-selected="true" tabindex="0" data-resource-tab="clusters">Clusters <span class="badge" data-resource-count="clusters"{{if .ProtectedResources}} data-count-unobserved hidden{{else}} data-count-known="{{.ClusterCount.Known}}" data-count-value="{{.ClusterCount.Value}}" data-count-stale="{{.ClusterCount.Stale}}" data-count-observed-at="{{.ClusterCount.ObservedAt}}" title="{{.ClusterCount.Description "Clusters"}}" aria-label="{{.ClusterCount.Description "Clusters"}}"{{end}}><span data-count-text>{{if not .ProtectedResources}}{{.ClusterCount.Display}}{{end}}</span></span></button>
+          <button id="resource-tab-reservations" type="button" class="quiet" role="tab" aria-controls="reservations" aria-selected="false" tabindex="-1" data-resource-tab="reservations">Reservations <span class="badge" data-resource-count="reservations"{{if .ProtectedResources}} data-count-unobserved hidden{{else}} title="Held machines: count unavailable" aria-label="Held machines: count unavailable"{{end}}><span data-count-text>{{if not .ProtectedResources}}?{{end}}</span></span></button>
+          {{if not .ProtectedResources}}<button id="resource-tab-services" type="button" class="quiet" role="tab" aria-controls="services" aria-selected="false" tabindex="-1" data-resource-tab="services">Services <span class="badge" data-resource-count="services" data-count-known="{{.ServiceCount.Known}}" data-count-value="{{.ServiceCount.Value}}" data-count-stale="{{.ServiceCount.Stale}}" data-count-observed-at="{{.ServiceCount.ObservedAt}}" title="{{.ServiceCount.Description "Services"}}" aria-label="{{.ServiceCount.Description "Services"}}"><span data-count-text>{{.ServiceCount.Display}}</span></span></button>{{end}}
+          <button id="resource-tab-monitors" type="button" class="quiet" role="tab" aria-controls="monitors" aria-selected="false" tabindex="-1" data-resource-tab="monitors">Monitors</button>
+        </div>
+{{end}}
+
+{{define "session-reservations-heading"}}
+        <div class="section-heading"><h2>Reservations</h2><a href="/operations">Workspace operations</a></div>
+        <p>Held machines are reserved by this session. Waiting requests do not reserve machines.</p>
+{{end}}
+
+{{define "session-monitors-panel"}}
+        <section id="monitors" class="resource-panel" role="tabpanel" aria-labelledby="resource-tab-monitors" hidden>
+          <div class="section-heading"><h2>Monitors</h2></div>
+          <p class="muted">See registered monitors, their results and notification status.</p>
+          <p data-monitor-warning class="notice warning" role="status" hidden></p>
+          <p data-monitor-status class="muted" role="status" hidden></p>
+          <div data-monitor-current class="table-scroll" hidden></div>
+          <details data-monitor-history hidden><summary data-monitor-history-label>Completed monitors</summary><div data-monitor-completed class="table-scroll"></div></details>
+        </section>
+{{end}}
+
+{{define "session-plan-actions"}}
+<section id="plan-actions" class="plan-actions" hidden{{if .ProtectedLead}} data-protected-lead-only{{end}}>
+          <div class="plan-action-copy"{{if .ProtectedLead}} id="plan-review" hidden{{end}}><strong>Ready to implement this plan?</strong><p id="plan-help">Continue here or start a clean session with the exact plan.</p><p id="plan-status" role="status" hidden></p></div>
+          {{if .ProtectedLead}}<button id="plan-select" class="quiet" type="button">Use latest answer as plan</button>{{end}}
+          <div class="approval-actions"{{if .ProtectedLead}} id="plan-approved-actions" hidden{{end}}><button id="plan-implement-same" type="button">Implement here</button><button id="plan-implement-new" type="button" class="quiet"{{if .ProtectedLead}} hidden{{end}}>New session…</button><button id="plan-keep-planning" type="button" class="quiet">Keep planning</button></div>
+        </section>
+{{end}}
+
+{{define "session-plan-dialog"}}
+  <dialog id="plan-session-dialog">
+    <form id="plan-session-form" class="stack"{{if .ProtectedLead}} data-plan-gateway="{{.ProtectedPlanGateway}}"{{end}}>
+      <div><p class="eyebrow">Approved plan</p><h2>Implement in a new session</h2><p class="muted">The new conversation starts with the exact plan.</p></div>
+      {{if .ProtectedLead}}<pre id="plan-session-source" class="creation-request"></pre>{{end}}
+      <input type="hidden" name="creationDate" value="{{.CreationDate}}">
+      <label data-creation-provider-label>Provider<select name="provider" data-creation-provider disabled>{{if .ProtectedLead}}<option value="{{.ProtectedPlanGateway}}">{{.ProtectedPlanGateway}}</option>{{else}}<option value="">Loading providers…</option>{{end}}</select></label>
+      <p class="muted" data-creation-provider-help></p>
+      <label class="checkbox"><input type="checkbox" name="sensitive" value="true"{{if .Session.Sensitive}} checked disabled{{end}}> Sensitive session (records stay local)</label>
+      <label class="checkbox"><input name="browserNotificationsEnabled" type="checkbox" checked> Browser notifications for this session</label>
+      {{if .CodexAutomaticGoalsSupported}}<div data-automatic-goals><label class="checkbox"><input name="automaticGoals" type="checkbox" checked> Manage goals automatically</label><p class="muted">Let the lead create and update a goal for work you request in chat.</p></div>{{end}}
+      <label>Short name<input name="name" required maxlength="48" pattern="[A-Za-z0-9][A-Za-z0-9_\-]*" placeholder="implement-feature"></label>
+      {{if and .AgentTeams .AgentTeams.Managed}}
+      <input type="hidden" name="catalogDigest" value="{{.AgentTeams.CatalogDigest}}">
+      <label>Starting team<select name="team" data-team-select required>{{range .AgentTeams.Teams}}<option value="{{.Name}}"{{if eq .Name $.AgentTeams.DefaultTeam}} selected{{end}} title="{{.Description}}" data-description="{{.Description}}" data-roles="{{.RoleSummary}}" data-lead-model="{{.LeadModel}}" data-lead-effort="{{.LeadEffort}}" data-pi-lead-model="{{.PiLeadModel}}" data-pi-lead-effort="{{.PiLeadEffort}}">{{.Label}} ({{.MemberCount}}): {{.RoleSummary}}</option>{{end}}</select></label>
+      <p class="muted" data-team-description></p>
+      <p class="notice warning" data-team-catalog-changed role="status" aria-live="polite" hidden>Available teams changed since you saved this draft. Check the team and lead settings before creating the session.</p>
+      <label data-team-catalog-acknowledgement hidden><input type="checkbox" data-team-catalog-acknowledge> I checked the current team and lead settings.</label>
+      <div class="field-grid"><label>Lead model<select name="model" data-model-select required><option value="">Loading models…</option></select></label><label>Lead reasoning effort<select name="effort" data-effort-select required><option value="">Loading efforts…</option></select></label></div>
+      {{else}}
+      <div class="field-grid"><label>Lead model<select name="model" data-model-select required><option value="">Loading models…</option></select></label><label>Lead reasoning<select name="effort" data-effort-select required><option value="">Loading efforts…</option></select></label></div>
+      {{end}}
+      <p id="plan-session-progress" class="operation-progress" role="status" aria-live="polite" hidden></p>
+      <div class="dialog-actions"><button type="button" class="quiet" data-dialog-close>Cancel</button><button type="submit">Create session</button></div>
+    </form>
+  </dialog>
+{{end}}
+
+
+{{define "session-conversation-member"}}
+<label class="member-selector"{{if .ProtectedLead}} hidden{{end}}><span>Member</span><select id="codex-member">
+  <option value="lead">lead</option>
+  {{if .ProtectedLead}}
+    {{range .TeamView.Rows}}{{if and .ProtectedHistory .Scope}}<option value="{{.Address}}" data-member-scope="{{.Scope}}"{{if .DirectKey}} data-member-direct-key="{{.DirectKey}}"{{end}}>{{.Address}}</option>{{end}}{{end}}
+  {{else}}
+    {{range .ReadyMembers}}<option value="{{.Address}}"{{if eq .Address $.SelectedMember}} selected{{end}}>{{.Address}}</option>{{end}}
+  {{end}}
+</select></label>
+{{end}}
+
+{{define "session-conversation-filters"}}
+        <div id="transcript-filters" class="transcript-filters" role="tablist" aria-label="Conversation view">
+          <button type="button" class="quiet" role="tab" aria-selected="false" data-transcript-filter="all">All</button>
+          <button type="button" class="quiet active" role="tab" aria-selected="true" data-transcript-filter="messages">Messages</button>
+          <button type="button" class="quiet" role="tab" aria-selected="false" data-transcript-filter="team">Team</button>
+          <button type="button" class="quiet" role="tab" aria-selected="false" data-transcript-filter="sessions">Sessions</button>
+          <button type="button" class="quiet" role="tab" aria-selected="false" data-transcript-filter="activity">Activity</button>
+        </div>
+{{end}}
+
+{{define "session-conversation-duration"}}
+        <div id="codex-duration" class="activity-summary" role="status">Loading timing…</div>
+{{end}}
+
+{{define "session-work-indicator"}}
+        <div id="codex-work" class="codex-work" aria-live="polite" hidden><span class="monitor-activity"><span id="codex-work-label">Working</span><span data-monitor-indicator class="monitor-indicator" hidden></span></span><span id="codex-work-counts"></span><time id="codex-work-elapsed"></time></div>
+{{end}}
+
+{{define "session-new-output"}}
+        <button id="new-output" type="button" class="new-output" hidden>New output ↓</button>
+{{end}}
+
+{{define "session-queue-panel"}}
+        <section id="queue-panel" class="queue-panel" hidden>
+          <div class="queue-heading"><h3>{{if .ProtectedLead}}Message delivery{{else}}Queued messages{{end}}</h3>{{if not .ProtectedLead}}<button id="queue-start" type="button" class="quiet">Start next</button>{{end}}</div>
+          <p id="queue-wait" class="lane-status"></p>
+          <ol id="queue-list"></ol>
+        </section>
+{{end}}
+
+{{define "session-queue-status"}}
+        <p id="queue-status" class="lane-status" role="status" hidden{{if .ProtectedLead}} data-protected-lead-only{{end}}><span></span> <button id="queue-retry" type="button" class="quiet" hidden>Retry</button></p>
+{{end}}
+
+{{define "session-tab-settings"}}
+        <a id="session-tab-settings" class="tab" href="#settings" role="tab" aria-selected="false" aria-controls="settings" data-session-tab="settings" title="Settings" aria-label="Settings"><span class="rail-icon" aria-hidden="true">⚙</span><span class="rail-label">Settings</span></a>
 {{end}}

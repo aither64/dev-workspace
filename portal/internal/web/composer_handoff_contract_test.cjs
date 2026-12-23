@@ -21,25 +21,35 @@ function fixture(attachmentIds = [], saved = storage(), retained = {}) {
   const uploads = {values: [...attachmentIds], locked: false, count() {return this.values.length;},
     ready: () => true, ids() {return [...this.values];}, clear() {this.values = [];}, lock(value) {this.locked = value;}};
   const dispatch = action => (...args) => {
-    calls.push({action, args: json(args)}); return new Promise((resolve, reject) => held.push({resolve, reject, id: args[1]}));
+    calls.push({action, args: json(args)}); return new Promise((resolve, reject) => held.push({resolve, reject, id: action === "lookup" ? args[2] : args[1]}));
   };
   const context = vm.createContext({portalDeliverySupported:false, deliveryRetries: null, crypto: {randomUUID}, currentThreadId: retained.threadId || "thread-1", conversationID: "conversation", slug: "example",
     client: {message: dispatch("send"), queueMessage: dispatch("queue")}, interactive: true, executionHeld: false,
+    confirmCodexRecoveryOwner() {},
     canSubmitExplicitInput: () => context.interactive && !context.inputBlockedReason,
+    codexBackend: Boolean(retained.owner), isTerminalCodexSend: helpers.isTerminalCodexSend, isOwnerBoundCodexSend: helpers.isOwnerBoundCodexSend,
     piBackend: retained.pi === true, isTerminalPiSend: helpers.isTerminalPiSend, isPiDelivery: helpers.isPiDelivery, isPendingPiSend: helpers.isPendingPiSend, piReady: true,
     piInputDeliverySupported: retained.delivery === true, reconcilePiPendingMessages: null,
     piSendReady: () => !context.piBackend || context.piReady, consumePiIdle: () => { if (context.piBackend) context.piReady = false; },
     piDeliveryReady: () => context.piBackend && context.piInputDeliverySupported && context.piReady,
     piAttemptReady: () => !context.piBackend || context.piReady,
     composerUploadReady: true, liveSettingsSaving: false, threadActive: true, messageDispatchInFlight: false, planImplementationInFlight: false, messageDispatcher: null,
-    document: {hidden: false,dispatchEvent(){}},CustomEvent:class{},piWorkflows:null,goalView:null,goalPolicyView:null,invalidateGoalPage(){},resetMode(){},resetImageViewer(){},
+    body: {dataset: retained.owner ? {sessionObservation: retained.owner, conversationId: "conversation"} : {}}, document: {hidden: false,dispatchEvent(){}},CustomEvent:class{},piWorkflows:null,goalView:null,goalPolicyView:null,stopNotice:null,invalidateGoalPage(){},resetMode(){},resetImageViewer(){},
     selectedMemberProviderID:"",bindSelectedMemberProviderRoute(){context.selectedMemberProviderID="";return true;},
     requestInputDrafts:new Map(),promptStatuses:new Map(),answeredOffers:new Set(),transcriptHistory:null,piLiveEntries:[],historyError:"",historyFailure:null,
-    navigator: {onLine: true}, pageReads: {paused: false}, dispatchReadReady: true,
+    codexReadingPosition: null, latestThreadPayload: null, clearCodexChatModes() {},
+    navigator: {onLine: true}, pageReads: {paused: false}, dispatchReadReady: true, transcriptActivityRead: null, codexMemberReady: true,
     retryFailedMessage: null, discardFailedMessage: null, dropPendingMessage: null, replaceFailedWithDraft: null, enqueueMessageCopy: null, confirm: () => true, failedMessageDrafts: new Map(),
     form, textarea, composerUploads: uploads, pendingMessages, receiptEnquiries: new Set(), inFlightMessageIDs: new Set(),
     queueAttemptStorage: {}, sendAttemptStorage: Object.assign(saved, retained.pi ? {conversationScope:"fixture-pi"} : {}), createMessageDispatch: helpers.createMessageDispatch,
-    conversationAssets: {sameAttachments: (a = [], b = []) => JSON.stringify(a) === JSON.stringify(b)},
+    refreshPolicy: {retryInitialMs: 2000, retryMaxMs: 30_000}, AbortSignal,
+    conversationAssets: {createConversationClient: ({fetch}) => ({message: (...args) => {
+      context.fetch = async (_path, options) => {
+        const receipt = await dispatch("lookup")(options.headers["X-Workspace-Worker-Condition"], ...args);
+        return {ok: true, status: 202, receipt};
+      };
+      return fetch("/codex/conversations/example/message", {headers: {}}).then(response => response.receipt);
+    }}), sameAttachments: (a = [], b = []) => JSON.stringify(a) === JSON.stringify(b)},
     sameAttemptAttachments: (a = [], b = []) => JSON.stringify(a) === JSON.stringify(b), matchingSendAttempt: helpers.matchingSendAttempt,
     requireQueueAttempts: () => [...queues.values()], loadSendAttempts: () => [...records.values()],
     storeSendAttempt: (_store, _slug, thread, attempt) => {records.set(attempt.id, json(attempt)); return true;},
@@ -53,6 +63,9 @@ function fixture(attachmentIds = [], saved = storage(), retained = {}) {
     applyCurrentSettings() {}, acknowledgeTranscriptMessages() {},
   });
   const queueSaved = retained.queueSaved || storage();
+  vm.runInContext(section("  const messageMode =", "  const queuedMessageRow =") +
+    section("  const isCodexLookupOnly =", "  const isPendingPiSend =") +
+    section("  let codexReceiptCheck =", "  let deliveryRetries ="), context);
   if (retained.assets) {
     helpers.configureDurableAttemptStore(retained.assets.createDurableAttemptStore);
     context.queueAttemptStorage = Object.assign(queueSaved, retained.pi ? {conversationScope: "fixture-pi"} : {});
@@ -68,12 +81,182 @@ function fixture(attachmentIds = [], saved = storage(), retained = {}) {
   // Keep the extracted renderer out of the shared VM's collaborator bindings.
   vm.runInContext("(() => {"+section("  const renderThread = ", "    monitorView?.selectionChanged();")+"};\nglobalThis.observeThread=renderThread;})();",context);
   vm.runInContext("let draftGeneration = 0;\n" +
+    section("  const messageDispatchStorageKey =", "  // This tab owns dispatch order") +
     section("  const markMessageOutcomeUnknown =", "  const recoverPlanAttempts =") +
-    section("    const dispatchThreadID =", "    textarea.addEventListener(\"keydown\"") +
+    section("    const dispatchThreadID =", "    bindComposerActions(form, listen") +
     "\nglobalThis.submit = submitMessage; globalThis.retry = retryMessageReceipt; globalThis.resend = resendMessageReceipt;", context);
   return {context, textarea, uploads, calls, records, queues, pendingMessages, failures, saved, queueSaved, readWakes,
-    accept: async () => {const reply = held.shift(); reply.resolve({steered: true, clientUserMessageId: reply.id, turnId: "accepted"}); await settle();},
+    accept: async (route = {}) => {const reply = held.shift(); reply.resolve({steered: true, clientUserMessageId: reply.id, turnId: "accepted", ...route}); await settle();},
     lose: async error => {held.shift().reject(error || new Error("Lost response")); await settle();}};
+}
+async function codexRetryAfterFreshRead() {
+  const files = [randomUUID(), randomUUID()];
+  for (const drop of [false, true]) {
+    const f = fixture(files);
+    f.context.codexBackend = true;
+    const scheduled = new Set();
+    let policy;
+    f.context.conversationAssets.createDeliveryRetryScheduler = options => {
+      policy = options;
+      return {
+        schedule(id) { scheduled.add(id); },
+        stop(id) { scheduled.delete(id); },
+      };
+    };
+    vm.runInContext(section("  deliveryRetries = conversationAssets.createDeliveryRetryScheduler(", "  const planSessionDialog"), f.context);
+
+    await f.context.submit(false);
+    const original = f.calls[0].args;
+    f.context.dispatchReadReady = false;
+    await f.lose(Object.assign(new Error("Service unavailable"), {
+      status: 503, code: "message_not_sent", notSent: true, retryable: true,
+    }));
+    assert(scheduled.has(original[1]));
+    assert(policy.isCurrent(original[1]));
+    assert(!policy.canRetry(original[1]), "stale reads must defer the scheduled retry");
+    assert.equal(f.calls.length, 1);
+    if (!drop) {
+      f.textarea.value = "Send after the original";
+      await f.context.submit(false);
+      assert.equal(f.calls.length, 1, "the newer input cannot overtake the original");
+    }
+
+    const draft = "Keep the new draft";
+    const draftFiles = [randomUUID()];
+    f.textarea.value = draft;
+    f.uploads.values = draftFiles;
+    if (drop) {
+      f.context.dropPendingMessage(original[1]);
+      assert(!scheduled.has(original[1]), "Drop cancels the original retry");
+      assert(!policy.isCurrent(original[1]));
+    }
+    f.context.dispatchReadReady = true;
+
+    if (!drop) {
+      assert(policy.canRetry(original[1]));
+      const retry = policy.retry(original[1]);
+      await settle();
+      assert.deepEqual(f.calls[1].args, [original[0], original[1], true, files]);
+      await f.accept();
+      await retry;
+      assert.equal(f.calls.length, 3);
+      assert.equal(f.calls[2].args[0], "Send after the original");
+      assert.notEqual(f.calls[2].args[1], original[1]);
+      await f.accept();
+      assert.equal(f.calls.length, 3, "the newer input is released once");
+      assert(!scheduled.has(original[1]), "acceptance retires the retry");
+    } else assert.equal(f.calls.length, 1);
+
+    assert.equal(f.textarea.value, draft);
+    assert.deepEqual(f.uploads.ids(), draftFiles);
+  }
+}
+async function codexReceiptRecovery() {
+  const owner = "a".repeat(64), files = [randomUUID(), randomUUID()];
+  for (const phase of ["busy", "hidden", "offline", "regrant", "incompatible", "retired", "drop", "stored files changed", "stored order changed", "changed owner"]) {
+    const f = fixture(files, storage(), {owner});
+    const run = script => vm.runInContext(script, f.context);
+    let timer, now = 100;
+    f.context.Date = {now: () => now};
+    f.context.setTimeout = (callback, delay) => {
+      assert.equal(timer, undefined, "there must be only one pending check");
+      timer = {callback, delay};
+      return timer;
+    };
+    f.context.clearTimeout = id => { if (timer === id) timer = undefined; };
+    const fire = async delay => {
+      assert.equal(timer?.delay, delay);
+      const due = timer;
+      timer = undefined;
+      now += delay;
+      void due.callback();
+      await settle();
+    };
+    const read = () => {f.context.dispatchReadReady = true; run("checkCodexRecovery({})");};
+    await f.context.submit(false);
+    const [text, id] = f.calls[0].args;
+    await f.lose(Object.assign(new Error("unavailable"), {status: 503}));
+    assert.equal(f.failures.length, 0, "an eligible receipt carries its own state");
+    assert.equal(f.calls.length, 1);
+    const buttons = receiptButtons(f)[0];
+    assert.equal(buttons.label, "Checking delivery…");
+    assert.deepEqual(buttons.buttons, ["Drop message"]);
+    f.context.document.hidden = false;
+    f.textarea.value = text;
+    f.uploads.values = files.slice();
+    await f.context.submit(false);
+    await f.context.retry(id);
+    await f.context.enqueueMessageCopy(id, true);
+    assert.equal(f.context.messageDispatcher.entries.length, 1);
+    assert.equal(f.calls.length, 1, "equal draft and direct actions cannot replay the head");
+    read(); await fire(0);
+    const lookup = {action: "lookup", args: [`${owner}/thread-1`, text, id, true, files]};
+    assert.deepEqual(f.calls[1], lookup);
+    read(); read();
+    assert.equal(timer, undefined, "fresh reads cannot overlap the check");
+    const reply = phase === "regrant" ? {status: 403} : phase === "incompatible" ? {status: 412} :
+      phase === "retired" ? {status: 404, code: "conversation_scope_retired"} : {status: 409, code: "message_delivery_unknown"};
+    await f.lose(Object.assign(new Error("fixture miss"), reply));
+    if (["incompatible", "retired"].includes(phase)) {
+      run("resetCodexRecovery(403)"); read();
+      assert.equal(timer, undefined);
+      assert.deepEqual(receiptButtons(f)[0].buttons, ["Drop message"]);
+      assert.equal(receiptButtons(f)[0].label, "Delivery couldn’t be verified.");
+      continue;
+    }
+    if (phase === "drop") {
+      f.context.dropPendingMessage(id); run("checkCodexRecovery()");
+      assert.equal(timer, undefined);
+      assert.equal(f.records.get(id).dropped, true);
+      continue;
+    }
+    if (phase === "stored files changed") {
+      f.records.set(id, {...f.records.get(id), attachmentIds: files.toReversed()});
+      await fire(2000); read();
+      assert.equal(f.calls.length, 2);
+      assert.equal(timer, undefined);
+      continue;
+    }
+    if (phase === "regrant") {
+      assert.equal(timer, undefined);
+      f.context.dispatchReadReady = false;
+      run("resetCodexRecovery(403); checkCodexRecovery()");
+      assert.equal(timer, undefined);
+      read();
+    } else if (!["stored order changed", "changed owner"].includes(phase)) {
+      const [target, field, hold] = phase === "busy" ? [f.context, "liveSettingsSaving", true] :
+        phase === "hidden" ? [f.context.document, "hidden", true] : [f.context.navigator, "onLine", false];
+      target[field] = hold;
+      await fire(2000);
+      assert.equal(f.calls.length, 2);
+      target[field] = !hold;
+      run("checkCodexRecovery()");
+    }
+    await fire(["regrant", "stored order changed", "changed owner"].includes(phase) ? 2000 : 0);
+    assert.deepEqual(f.calls[2], lookup);
+    if (phase === "changed owner") {
+      f.context.body.dataset.sessionObservation = "b".repeat(64);
+      await f.accept(); read();
+      assert.equal(f.records.get(id).state, "unknown");
+      assert.equal(timer, undefined);
+      continue;
+    }
+    if (phase === "stored order changed") {
+      const key = "workspace-portal.message-dispatch.example.thread-1";
+      const stored = JSON.parse(f.saved.getItem(key));
+      stored.entries[0].attachmentIds.reverse();
+      f.saved.setItem(key, JSON.stringify(stored));
+      await f.accept();
+      assert.equal(f.records.get(id).state, "unknown");
+      assert.equal(timer, undefined);
+      continue;
+    }
+    await f.accept();
+    assert.equal(timer, undefined);
+    assert.equal(f.records.get(id).state, "accepted");
+    assert.equal(f.textarea.value, text);
+    assert.deepEqual(f.uploads.ids(), files);
+  }
 }
 function receiptButtons(f) {
   if (!f.context.testRenderReceipts) {
@@ -83,7 +266,8 @@ function receiptButtons(f) {
     f.context.document={activeElement:null,getElementById:()=>f.receiptContainer,createElement:element};
     f.context.messageReceiptLabel=helpers.messageReceiptLabel;
     f.context.messageReceiptDescription=helpers.messageReceiptDescription;
-    vm.runInContext(section("  const renderMessageReceipts =", "  loadMessageReceipts();")+
+    vm.runInContext(section("  const messageReceiptRow =", "  const messageReceiptDescription =")+
+      section("  const renderMessageReceipts =", "  loadMessageReceipts();")+
       "globalThis.testRenderReceipts=renderMessageReceipts;",f.context);
   }
   f.context.testRenderReceipts();
@@ -99,6 +283,23 @@ if (require.main === module) (async () => {
     await communicationPresentation(JSON.parse(fs.readFileSync(0, "utf8")));
     completed = true;
     return;
+  }
+  await codexReceiptRecovery();
+  await codexRetryAfterFreshRead();
+  for (const activeAtCapture of [false, true]) {
+    const f = fixture([], storage(), {owner: "a".repeat(64)});
+    f.context.threadActive = activeAtCapture;
+    await f.context.submit(false);
+    const id = f.calls[0].args[1], requestedMode = activeAtCapture ? "steer" : "send";
+    assert.equal(f.pendingMessages.get(id).requestedMode, requestedMode);
+    f.context.threadActive = !activeAtCapture;
+    await f.accept({steered: !activeAtCapture});
+    assert.equal(f.records.get(id).requestedMode, requestedMode);
+    assert.equal(f.records.get(id).confirmedMode, activeAtCapture ? "send" : "steer");
+    assert.equal(f.calls.length, 1);
+    const reopened = fixture([], f.saved, {owner: "a".repeat(64), records: f.records});
+    assert.equal(reopened.pendingMessages.get(id).requestedMode, requestedMode);
+    assert.deepEqual(reopened.calls, []);
   }
   assert.equal(helpers.messageReceiptLabel({state:"pending",delivery:"steer"},"pi"),"Steer pending");
   assert.equal(helpers.messageReceiptLabel({state:"pending",delivery:"followUp"},"pi"),"Follow-up queued");
@@ -197,16 +398,26 @@ if (require.main === module) (async () => {
   await blocked.context.submit(false);
   assert.equal(blocked.calls.length, 0); assert.equal(blocked.records.size, 0);
   assert.equal(blocked.textarea.value, "Original message"); assert.deepEqual(blocked.uploads.ids(), blockedFiles);
-  const refused = fixture(); refused.context.executionHeld = true;
-  await refused.context.submit(false); const refusedID = refused.calls[0].args[1];
-  await refused.lose(Object.assign(new Error("The mode could not be confirmed."), {
-    status: 503, code: "message_not_sent", notSent: true, retryable: false,
-  }));
-  assert.equal(refused.context.messageDispatcher.entries[0].state, "unsent");
-  assert.equal(refused.context.messageDispatcher.entries[0].retryable, false);
-  await refused.context.messageDispatcher.drain(); assert.equal(refused.calls.length, 1);
-  const explicitRetry = refused.context.retry(refusedID); await settle();
-  assert.equal(refused.calls[1].args[1], refusedID); await refused.accept(); await explicitRetry;
+  for (const retryable of [false, true, undefined]) {
+    const refused = fixture();
+    refused.context.codexBackend = true;
+    refused.context.executionHeld = true;
+    await refused.context.submit(false); const refusedID = refused.calls[0].args[1];
+    await refused.lose(Object.assign(new Error("The mode could not be confirmed."), {
+      status: 503, code: "message_not_sent", notSent: true, retryable,
+    }));
+    assert.equal(refused.context.messageDispatcher.entries[0].state, "unsent");
+    assert.equal(refused.context.messageDispatcher.entries[0].retryable, retryable);
+    await refused.context.messageDispatcher.drain(); assert.equal(refused.calls.length, 1);
+    const explicitRetry = refused.context.retry(refusedID); await settle();
+    if (retryable !== false) {
+      assert.equal(refused.calls[1].args[1], refusedID);
+      await refused.accept();
+    } else {
+      assert.equal(refused.calls.length, 1, "terminal Codex non-submission cannot retry explicitly");
+    }
+    await explicitRetry;
+  }
   for (const kind of ["text", "attachments", "both"]) {
     const ids = kind === "text" ? [] : [randomUUID()], f = fixture(ids);
     if (kind === "attachments") f.textarea.value = "";
@@ -829,10 +1040,10 @@ if (require.main === module) (async () => {
   }
   {
     // Display rendering is independent of this mounted admission callback.
-    const c = vm.createContext({piBackend: true, piPageScope: {current: () => true}, messageDispatchInFlight: false, isPiDelivery: helpers.isPiDelivery,
-      threadActive: false, transcriptReadFailed: false, transcriptActivityRead: null, AbortController, activityDisplayBinding: () => "fixture-binding",
+    const c = vm.createContext({codexBackend: false, latestThreadPayload: null, piBackend: true, piPageScope: {current: () => true}, messageDispatchInFlight: false, isPiDelivery: helpers.isPiDelivery,
+      threadActive: false, checkCodexRecovery() {}, resetCodexRecovery() {}, transcriptReadFailed: false, transcriptActivityRead: null, AbortController, activityDisplayBinding: () => "fixture-binding",
       updateCodexWork() {}, refreshActivityForTranscript() {}, renderThread() {}, piWorkflows: null, goalView: null, goalPolicyView: null, refreshPending() {}, refreshQueue() {},
-      scheduleHistoryRepair() {}, updateMessageActions() {}, messageDispatcher: {drain() {}}});
+      scheduleHistoryRepair() {}, scheduleCodexRecovery() {}, updateMessageActions() {}, messageDispatcher: {drain() {}}});
     vm.runInContext(section("  let piDispatchRevision =", "  let bindMessageComposer =") +
       "globalThis.ready=piSendReady; globalThis.consume=consumePiIdle; globalThis.read=()=>piDispatchRevision;" +
       "globalThis.callbacks=({" + section("    apply: (thread, {isCurrent}) => {", "    onPendingInvalidation:") + "});" +
@@ -940,7 +1151,7 @@ if (require.main === module) (async () => {
       const warning = element(), selector = element(), grants = element(), counters = element(), allow = element();
       const controls = {"[data-communication-warning]": warning, select: selector, "[data-communication-grants]": grants,
         "[data-communication-counts]": counters, "[data-communication-allow]": allow};
-      const panel = backend === "codex" ? {hidden: true, querySelector: name => controls[name]} : null;
+      const panel = backend === "codex" ? {hidden: true, dataset: {}, querySelector: name => controls[name]} : null;
       const scope = backend === "pi" ? "pi-workflow-v1:exact" : "exact-codex-observation";
       const document = {hidden: false, body: {dataset: {session: "current", sessionBackend: backend, selectedMember,
           conversationScope: scope, sessionObservation: scope}},
@@ -993,7 +1204,8 @@ async function communicationPresentation(input) {
     transcriptDisplayKey: helpers.legacyTranscriptEntryKey,
     conversationAssets: {createTranscriptActivity: () => null}, renderMessageMarkdown: helpers.renderMessageMarkdown,
     optionalQuestions: null});
-  vm.runInContext(section("  const appendMessage =", "  const renderTranscriptEntries =") + "globalThis.render = appendMessage;", renderContext);
+  vm.runInContext(section("  const wrapPlainMessageText =", "  const createProtectedLeadClient =") +
+    section("  const appendMessage =", "  const renderTranscriptEntries =") + "globalThis.render = appendMessage;", renderContext);
   const fixture = (html, respond) => {
     const body = /<body\b([^>]*)>/.exec(html); assert(body);
     const dataset = Object.fromEntries([...body[1].matchAll(/data-([a-z-]+)="([^"]*)"/g)].map(([, key, value]) =>

@@ -75,8 +75,10 @@ export async function mountSourceFile(root) {
   const download = document.getElementById("source-file-download");
   const toggle = document.getElementById("source-file-mode");
   const api = root.dataset.fileApi || `/api/sessions/${encodeURIComponent(root.dataset.slug)}/file`;
+  const scope = root.dataset.conversationScope;
+  let retired = false;
   let file = null, mode = "raw", renderer = null, generation = 0, read = null, leaving = false, needsRender = false;
-  const active = () => !document.hidden && !leaving;
+  const active = () => !document.hidden && !leaving && !retired && root.dataset.conversationScope === scope;
   const announce = text => { notice.textContent = text; notice.hidden = !text; };
   const completeText = () => file && !file.content.binary && !file.content.limited && typeof file.content.text === "string" ? file.content.text : null;
   const previewable = () => ["markdown", "image"].includes(file?.preview?.kind);
@@ -124,10 +126,14 @@ export async function mountSourceFile(root) {
     read = abort; const timeout = setTimeout(() => abort.abort(), 10000);
     announce("Loading file…"); controls();
     try {
-      const response = await fetch(`${api}${location.search}`, {credentials: "same-origin", signal: abort.signal});
+      const response = await fetch(`${api}${location.search}`, {credentials: "same-origin", signal: abort.signal,
+        ...(scope && {headers: {"X-Workspace-Conversation-Scope": scope}, mode: "same-origin", redirect: "error", cache: "no-store"})});
       const payload = await response.json().catch(() => ({}));
       if (ticket !== generation || !active()) return;
       if (abort.signal.aborted) throw new Error("The request timed out. Try again.");
+      if (scope && response.status === 404 && payload.code === "conversation_scope_retired") {
+        announce("Session navigation is unavailable."); retired = true; return;
+      }
       if (!response.ok) throw new Error(payload.error || "This file is unavailable. Check that the session and file still exist.");
       if (!payload.content || typeof payload.path !== "string") throw new Error("The file response is invalid.");
       file = payload;
@@ -141,7 +147,13 @@ export async function mountSourceFile(root) {
     } finally { clearTimeout(timeout); if (read === abort) read = null; }
   };
   addEventListener("hashchange", () => { mode = "raw"; announce(""); void render().catch(error => announce(error.message)); });
-  const pause = () => { ++generation; read?.abort(); read = null; };
+  const pause = () => {
+    ++generation; read?.abort(); read = null;
+    if (scope) {
+      renderer?.destroy(); renderer = file = null; content.replaceChildren(); download.hidden = true;
+      download.removeAttribute("href"); title.textContent = "File"; version.textContent = ""; controls();
+    }
+  };
   document.addEventListener("visibilitychange", () => {
     if (!active()) pause(); else if (!file) void load(); else if (needsRender) void render();
   });

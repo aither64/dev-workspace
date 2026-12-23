@@ -43,10 +43,14 @@ func TestGoalViewProjectionAndBrowser(t *testing.T) {
 		}
 		capable := r.URL.Query().Get("capable") == "true"
 		writable := capable && r.URL.Query().Get("write") != "false"
+		selectedMember, conversationID := "lead", "opaque:lead+fixture"
+		if r.URL.Query().Get("root") == "true" {
+			selectedMember, conversationID = "", "goal-fixture"
+		}
 		server.render(w, "session", pageData{
 			Session:        &session.Summary{Manifest: session.Manifest{Slug: "goal-fixture"}, Lifecycle: "active", Interactive: true},
 			SessionBackend: "codex", HasConversation: true, ConversationReady: true, ConversationInteractive: true,
-			SelectedThreadID: "thread-1", SelectedMember: "lead", ConversationID: "opaque:lead+fixture",
+			SelectedThreadID: "thread-1", SelectedMember: selectedMember, ConversationID: conversationID,
 			GoalReadSupported: capable, GoalWriteSupported: writable, GoalPolicySupported: capable && r.URL.Query().Get("policy") != "false", MaxMessageBytes: 16384,
 			CodexAutomaticGoalsSupported: capable,
 			AgentTeams:                   server.agentTeamsPage(),
@@ -117,7 +121,7 @@ func TestGoalViewProjectionAndBrowser(t *testing.T) {
 	// Use the same shipped-module fixture pattern as the existing browser API
 	// contract. The joined-read tests exercise the selected dependency's client.
 	moduleDirectory := t.TempDir()
-	for _, name := range []string{"conversation.js", "uploads.js", "sync.js", "refresh.js", "questions.js", "citations.js", "retry.js", "retry_activity.js", "delivery_retry.js", "deliveries.js"} {
+	for _, name := range []string{"conversation.js", "goal-ui.js", "uploads.js", "sync.js", "refresh.js", "questions.js", "citations.js", "retry.js", "retry_activity.js", "delivery_retry.js", "deliveries.js"} {
 		response := httptest.NewRecorder()
 		portal.ServeHTTP(response, httptest.NewRequest("GET", "/codex/assets/"+name, nil))
 		if response.Code != http.StatusOK {
@@ -139,5 +143,69 @@ func TestGoalViewProjectionAndBrowser(t *testing.T) {
 	}
 	if len(native.writes) != 1 || native.goal == nil || native.goal.Objective != "Create through the ordinary lead route" || native.goal.Status != codex.GoalActive || native.writes[0].Origin != codex.GoalOriginUser || native.writes[0].TokenBudget.Present {
 		t.Fatal("shipped manual creation did not reach exactly one scoped user/default-budget write", native.writes, native.goal)
+	}
+}
+
+func TestProtectedSettingsAndGoalPlacement(t *testing.T) {
+	s := newTestServer(t)
+	portal := s.Handler()
+	handler := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == "/codex/conversations/parity-fixture/goal" &&
+			r.URL.RawQuery == "view=directory&accounting=true&objective=auto" {
+			// The mounted abort cases let this request reach the wire.
+			w.Header().Set("Content-Type", "application/json")
+			w.Header().Set("Content-Length", "128")
+			_, _ = w.Write([]byte("{"))
+			_ = http.NewResponseController(w).Flush()
+			panic(http.ErrAbortHandler)
+		}
+		if r.URL.Path != "/parity-fixture/" {
+			portal.ServeHTTP(w, r)
+			return
+		}
+		mode := r.URL.Query().Get("mode")
+		goalFields := mode == "editable" || mode == "combined"
+		data := pageData{
+			Session:       &session.Summary{Manifest: session.Manifest{Slug: "parity-fixture"}, Lifecycle: "active"},
+			ProtectedLead: true, ProtectedPaging: true, ProtectedNavigation: true, ProtectedActivity: true,
+			SessionBackend: "snajpagent", ProtectedSend: true, ProtectedDirectKey: strings.Repeat("d", 64),
+			ProtectedComposer: goalFields,
+			ConversationScope: strings.Repeat("a", 64), MaxMessageBytes: session.MaxMessageBytes,
+			GoalReadSupported: true, GoalWriteSupported: mode != "readonly", GoalPolicySupported: mode != "readonly",
+			ProtectedGoalField: goalFields, ProtectedGoalAccounting: goalFields,
+			ProtectedGoalObjectiveAuto: mode == "combined",
+		}
+		switch mode {
+		case "editable":
+			data.ProtectedProviderSettings, data.ProtectedProviderWrite = strings.Repeat("b", 64), true
+		case "readonly":
+			data.ProtectedSettingsModel, data.ProtectedSettingsEffort = "fixed-model", "high"
+		}
+		s.render(w, "session", data)
+	})
+	for _, mode := range []string{"editable", "readonly", "policy"} {
+		w := httptest.NewRecorder()
+		handler.ServeHTTP(w, httptest.NewRequest(http.MethodGet, "/parity-fixture/?mode="+mode, nil))
+		markup := w.Body.String()
+		if w.Code != http.StatusOK || strings.Count(markup, `id="session-tab-settings"`) != 1 ||
+			strings.Count(markup, `id="goal-strip"`) != 1 ||
+			(strings.Count(markup, `id="goal-policy"`) == 1) != (mode != "readonly") ||
+			(strings.Count(markup, `id="codex-settings-dialog"`) == 1) != (mode != "policy") ||
+			(strings.Count(markup, `id="codex-settings-save"`) == 1) != (mode == "editable") {
+			t.Fatalf("protected settings or goal headers are misplaced in %s mode", mode)
+		}
+	}
+	if os.Getenv("PORTAL_BROWSER_TEST") != "1" {
+		return
+	}
+	browser := httptest.NewTLSServer(handler)
+	defer browser.Close()
+	cmd := exec.CommandContext(t.Context(), "node", "--test-name-pattern=protected (Settings and goal placement|Goals open using one authorized read|Goals expanded rows)",
+		"goal_browser_test.cjs", browser.URL)
+	cmd.Env = append(os.Environ(), "PORTAL_PROTECTED_GOAL_FIXTURE=1")
+	if output, err := cmd.CombinedOutput(); err != nil {
+		t.Fatalf("protected settings and goal browser check: %v\n%s", err, output)
+	} else {
+		t.Log(string(output))
 	}
 }

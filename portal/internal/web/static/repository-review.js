@@ -102,7 +102,7 @@ export function fullFileVersion(file, requested) {
 
 export const largeDiff = file => Number.isFinite(file.additions) && Number.isFinite(file.deletions) && file.additions + file.deletions > 2000;
 
-export function mount({slug, nonce, element, createCopyButton, onComparisonChange = () => {}}) {
+export function mount({slug, nonce, element, createCopyButton, requestReview = request, onComparisonChange = () => {}}) {
   if (!document.querySelector('link[data-repository-review-styles]')) {
     const sheet = node("link"); sheet.rel = "stylesheet"; sheet.href = "/static/repository-review.css?v=3";
     sheet.dataset.repositoryReviewStyles = "true"; document.head.append(sheet);
@@ -122,11 +122,11 @@ export function mount({slug, nonce, element, createCopyButton, onComparisonChang
     options.signal?.addEventListener("abort", cancel, {once: true});
     if (paused || destroyed || options.signal?.aborted) abort.abort();
     const timer = setTimeout(cancel, 15000);
-    try { return await request(path, {...options, signal: abort.signal}); }
+    try { return await requestReview(path, {...options, signal: abort.signal}); }
     finally { clearTimeout(timer); reads.delete(abort); options.signal?.removeEventListener("abort", cancel); }
   };
   let active = null, sequence = 0, checking = false, destroyed = false;
-  let opening = null;
+  let opening = null, latestCapture = null;
   let route = reviewRoute(location.href, readMode());
   const historyQueue = new Set();
   let historyScheduled = false, historyJobs = 0;
@@ -304,13 +304,30 @@ export function mount({slug, nonce, element, createCopyButton, onComparisonChang
     finally { loadingHistory(state, false); }
   };
   const captureWorktree = async (state, kind) => {
+    if (state.capture || states.get(state.id) !== state || paused || destroyed ||
+        document.hidden || !element.classList.contains("active")) return;
+    const capture = Symbol();
+    // A card owns its pending controls. Only the latest click can open a review.
+    state.capture = latestCapture = capture;
+    const source = route, generation = readGeneration, ticket = sequence, href = location.href;
+    const isCurrent = () => latestCapture === capture && !destroyed && !paused && !document.hidden && element.classList.contains("active") &&
+      readGeneration === generation && sequence === ticket && route === source && location.href === href &&
+      states.get(state.id) === state;
     const controls = [...state.card.querySelectorAll("[data-review-worktree]")];
     state.card.querySelector("[data-worktree-capture-error]")?.remove();
     controls.forEach(control => { control.disabled = true; });
     try {
       const payload = await read(url("comparison", state.id), {method: "POST", headers: {"Content-Type": "application/json"}, body: JSON.stringify({kind})});
-      navigate({repository: state.id, snapshot: payload.snapshot, kind, view: "diff", layout: readMode()});
+      if (!isCurrent()) return;
+      if (payload?.ephemeral !== true || payload.kind !== kind || typeof payload.snapshot !== "string" ||
+          !/^[0-9a-f]{32}$/.test(payload.snapshot) || !payload.pair || !payload.stats ||
+          !(payload.files === null || Array.isArray(payload.files))) {
+        throw new Error("Invalid worktree comparison.");
+      }
+      setRoute({repository: state.id, snapshot: payload.snapshot, review: "", commit: "", kind, view: "diff", layout: source.layout});
+      void openComparison(state, null, payload);
     } catch (error) {
+      if (!isCurrent()) return;
       if (review.hidden) {
         const notice = node("p", "notice warning", error.message);
         notice.dataset.worktreeCaptureError = "";
@@ -323,7 +340,13 @@ export function mount({slug, nonce, element, createCopyButton, onComparisonChang
         review.prepend(notice);
       }
     }
-    finally { controls.forEach(control => { control.disabled = false; }); }
+    finally {
+      if (latestCapture === capture) latestCapture = null;
+      if (state.capture === capture) {
+        state.capture = null;
+        controls.forEach(control => { control.disabled = false; });
+      }
+    }
   };
   const flushHistories = () => {
     historyScheduled = false;
@@ -680,7 +703,7 @@ export function mount({slug, nonce, element, createCopyButton, onComparisonChang
       title.append(identity);
     }
   };
-  const openComparison = async (state, hint = null) => {
+  const openComparison = async (state, hint = null, captured = null) => {
     const ticket = ++sequence;
     destroyEditors(); active = null;
     const requested = {...route};
@@ -690,7 +713,7 @@ export function mount({slug, nonce, element, createCopyButton, onComparisonChang
     initialTitle.append(node("h2", "", comparisonTitle(state, hint)));
     review.replaceChildren(button("← Repositories", () => closeReview()), initialTitle, node("p", "muted", "Loading comparison…"));
     try {
-      const payload = await read(url("comparison", state.id, {review: requested.review, snapshot: requested.snapshot, commit: requested.commit, file: requested.file}), {signal: abort.signal});
+      const payload = captured ?? await read(url("comparison", state.id, {review: requested.review, snapshot: requested.snapshot, commit: requested.commit, file: requested.file}), {signal: abort.signal});
       if (ticket !== sequence || destroyed) return;
       const files = payload.files ?? [];
       if (!Array.isArray(files)) throw new Error("Invalid comparison files.");
