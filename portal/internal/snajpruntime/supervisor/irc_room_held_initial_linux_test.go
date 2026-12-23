@@ -6,6 +6,9 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"io"
+	"net"
+	"os"
 	"strings"
 	"sync/atomic"
 	"testing"
@@ -15,12 +18,43 @@ import (
 )
 
 func TestIRCRoomHeldInitialAdmissionStaysOnTheRequest(t *testing.T) {
-	for _, mode := range []string{"complete", "wait before prepare", "crossed grant", "loss before latch"} {
+	for _, mode := range []string{"complete", "wait before prepare", "crossed grant", "loss before latch",
+		"disconnect before prepare", "disconnect before latch"} {
 		t.Run(mode, func(t *testing.T) {
 			team, cancel := context.WithCancel(t.Context())
 			defer cancel()
-			type callerKey struct{}
-			ctx := context.WithValue(team, callerKey{}, true)
+			fds, err := unix.Socketpair(unix.AF_UNIX, unix.SOCK_STREAM|unix.SOCK_CLOEXEC, 0)
+			if err != nil {
+				t.Fatal(err)
+			}
+			var ends [2]*net.UnixConn
+			for i, fd := range fds {
+				file := os.NewFile(uintptr(fd), "Room request")
+				conn, err := net.FileConn(file)
+				file.Close()
+				if err != nil {
+					t.Fatal(err)
+				}
+				t.Cleanup(func() { conn.Close() })
+				ends[i] = conn.(*net.UnixConn)
+			}
+			caller, accepted := ends[0], ends[1]
+			if err := caller.CloseWrite(); err != nil {
+				t.Fatal(err)
+			}
+			// servePeer requires EOF after the complete request frame.
+			if _, err := accepted.Read(make([]byte, 1)); !errors.Is(err, io.EOF) {
+				t.Fatalf("normal write-half close: %v", err)
+			}
+			peer := sameUIDPeer(accepted)
+			if peer == nil {
+				t.Fatal("expected same-UID Unix request")
+			}
+			ctx := context.WithValue(team, recoveryRequestPeerKey{}, recoveryRequestPeer{accepted, *peer})
+			driver, err := RecoveryRequestDriver(ctx)
+			if err != nil || driver.PID != int32(os.Getpid()) {
+				t.Fatalf("expected live fixture peer: PID=%d, err=%v", driver.PID, err)
+			}
 			server := &workerServer{teamContext: team, ircWriters: make(map[string]*ircWriter)}
 			server.scope.Host.Descriptor.ReplacesRequestID = "00000000-0000-4000-8000-000000000001"
 			grant := IRCRoomGrant{Endpoint: "team/" + strings.Repeat("a", 32), RecoveryEpoch: 1}
@@ -50,11 +84,20 @@ func TestIRCRoomHeldInitialAdmissionStaysOnTheRequest(t *testing.T) {
 					current := grant
 					if req.Operation == IRCRoomAttach {
 						current.HeldInitialAdmit = func(ctx context.Context, issue func(IRCRoomGrant) error) error {
-							if ctx.Value(callerKey{}) != true {
+							if current, err := RecoveryRequestDriver(ctx); err != nil || current != driver {
 								t.Error("held admission escaped the original request")
 								return ErrIdentity
 							}
 							borrowed++
+							if mode == "disconnect before prepare" && borrowed == 1 ||
+								mode == "disconnect before latch" && borrowed == len(grant.Owners)+1 {
+								if err := caller.Close(); err != nil {
+									t.Fatal(err)
+								}
+								if current, err := RecoveryRequestDriver(ctx); err != nil || current != driver {
+									t.Fatalf("disconnect did not leave the authenticated peer alive: %v", err)
+								}
+							}
 							if mode == "wait before prepare" {
 								return ErrIRCRoomRecoveryWait
 							}
@@ -126,12 +169,26 @@ func TestIRCRoomHeldInitialAdmissionStaysOnTheRequest(t *testing.T) {
 			defer room.cutStreams()
 			if mode != "complete" {
 				wantEffects, wantAdmits := 0, 1
-				if mode == "loss before latch" {
+				if mode == "loss before latch" || mode == "disconnect before latch" {
 					wantEffects, wantAdmits = 9, 10
 				}
 				if reply.Outcome != "held" || effects != wantEffects || borrowed != wantAdmits ||
 					room.running || room.latch.enabled || ordinary.Load() != 0 {
 					t.Fatalf("refused activation: outcome=%q effects=%d borrowed=%d ordinary=%d", reply.Outcome, effects, borrowed, ordinary.Load())
+				}
+				if mode == "wait before prepare" && room.recoveryBlocked {
+					t.Fatal("live admission wait became an unexplained cut")
+				}
+				if strings.HasPrefix(mode, "disconnect") {
+					if !room.recoveryBlocked {
+						t.Fatal("disconnected activation allowed background recovery")
+					}
+					status := request
+					status.Operation, status.Member = IRCRoomStatus, ""
+					if got := server.handleIRCRoomRequest(team, status, prove); got.Outcome != "held" ||
+						effects != wantEffects || borrowed != wantAdmits || ordinary.Load() != 0 {
+						t.Fatalf("passive Status advanced the disconnected attempt: %q", got.Outcome)
+					}
 				}
 				return
 			}

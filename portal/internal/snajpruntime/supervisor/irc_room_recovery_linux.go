@@ -191,7 +191,15 @@ func (s *workerServer) activateInitialIRCRoomEpoch(ctx context.Context, request 
 	if heldInitial != nil {
 		// The held callback has the current request peer and cannot be
 		// used by the watch, a later epoch, or the ordinary retry task.
-		admit := s.guardIRCRoomRecovery(room, false, heldInitial)
+		guard := s.guardIRCRoomRecovery(room, false, heldInitial)
+		admit := func(ctx context.Context, issue func() error) error {
+			return guard(ctx, func() error {
+				if err := checkRecoveryRequestConnection(ctx); err != nil {
+					return err
+				}
+				return issue()
+			})
+		}
 		return room, s.restoreIRCRoomEpochAdmitted(ctx, room, authority, admit, false)
 	}
 	// A replacement can still borrow the synchronous caller's authority.
