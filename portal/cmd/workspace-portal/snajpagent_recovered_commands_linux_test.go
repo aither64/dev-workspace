@@ -40,6 +40,28 @@ func TestSnajpagentRecoveredCommandRoles(t *testing.T) {
 	}
 }
 
+func TestSnajpagentRecoveredDurableSendChecksOnlyTheSelectedPair(t *testing.T) {
+	checks := 0
+	pair := snajpagentCommandRecovery{selection: &portalServingSelection{
+		recoveryPackage: "/recovery", recoveryReader: "/passive/bin/snajpagent",
+		check: func() error {
+			checks++
+			return errPortalServingSelection
+		},
+	}}
+	for _, crossed := range [][2]string{
+		{"/ordinary", "/passive/bin/snajpagent"}, {"/recovery", "/own/bin/snajpagent"},
+		{"", "/passive/bin/snajpagent"}, {"/recovery", ""},
+	} {
+		if pair.checkDurableSend(t.Context(), crossed[0], crossed[1]) == nil || checks != 0 {
+			t.Fatal("an unselected pair reached the installed authority check")
+		}
+	}
+	if pair.checkDurableSend(t.Context(), "/recovery", "/passive/bin/snajpagent") == nil || checks != 1 {
+		t.Fatal("the selected pair bypassed the withdrawn installed authority")
+	}
+}
+
 func TestSnajpagentRecoveredCommandRejectsBeforeFinish(t *testing.T) {
 	scope := portalweb.SnajpagentReceiptScope{Workspace: "/fixture/workspace", WorkspaceName: "fixture", UserStateRoot: "/fixture/state"}
 	pair := snajpagentCommandRecovery{
