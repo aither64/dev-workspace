@@ -23,12 +23,24 @@ type settledEOFRequest struct {
 // ReadSettledEOF calls the qualified writer's passive cold evidence operation.
 // The caller retains the old owner, host loss and stopped OFD proof throughout.
 func ReadSettledEOF(ctx context.Context, source ownerlaunch.StoppedJournalSnapshot) (sessionview.DirectWatermark, string, error) {
+	return readStoppedEOF(ctx, source, source.Executable, "settled_eof")
+}
+
+// ReadUpdateEOF uses the independently qualified target verifier while
+// retaining the original producer and its exact stopped files in source.
+// It verifies stopped custody, the startup chain, physical EOF and decoded
+// eligibility. Protected history and native restore require separate proof.
+func ReadUpdateEOF(ctx context.Context, source ownerlaunch.StoppedJournalSnapshot, verifier string) (sessionview.DirectWatermark, string, error) {
+	return readStoppedEOF(ctx, source, verifier, "update_eof")
+}
+
+func readStoppedEOF(ctx context.Context, source ownerlaunch.StoppedJournalSnapshot, verifier, operation string) (sessionview.DirectWatermark, string, error) {
 	var zero sessionview.DirectWatermark
-	if !absoluteEvidencePath(source.Executable) || !absoluteEvidencePath(source.Dotdir) ||
+	if !absoluteEvidencePath(source.Executable) || !absoluteEvidencePath(source.Dotdir) || !absoluteEvidencePath(verifier) ||
 		!lowerHex(source.Owner.SessionID, 32) || !lowerHex(source.Owner.InstanceID, 32) {
 		return zero, "", ErrConflict
 	}
-	req := settledEOFRequest{Operation: "settled_eof", InstanceID: source.Owner.InstanceID,
+	req := settledEOFRequest{Operation: operation, InstanceID: source.Owner.InstanceID,
 		Directory: evidenceIdentity(source.Directory), Lock: evidenceIdentity(source.Lock), Journal: evidenceIdentity(source.Journal)}
 	input, err := json.Marshal(req)
 	if err != nil {
@@ -37,7 +49,7 @@ func ReadSettledEOF(ctx context.Context, source ownerlaunch.StoppedJournalSnapsh
 	ctx, cancel := context.WithTimeout(ctx, evidenceTimeout)
 	defer cancel()
 	var output evidenceFrame
-	cmd := exec.CommandContext(ctx, source.Executable, "--internal-stop-evidence-v1", source.Dotdir, source.Owner.SessionID)
+	cmd := exec.CommandContext(ctx, verifier, "--internal-stop-evidence-v1", source.Dotdir, source.Owner.SessionID)
 	cmd.Dir, cmd.Env = "/", []string{}
 	cmd.Stdin, cmd.Stdout = bytes.NewReader(input), &output
 	cmd.WaitDelay = evidencePipeDelay
@@ -57,7 +69,7 @@ func decodeSettledEOF(frame []byte, sessionID string, req settledEOFRequest) (se
 		return zero, "", ErrConflict
 	}
 	fields := evidenceObject(frame)
-	if evidenceValue[string](fields["type"]) != "settled_eof" || evidenceValue[string](fields["session_id"]) != sessionID ||
+	if evidenceValue[string](fields["type"]) != req.Operation || evidenceValue[string](fields["session_id"]) != sessionID ||
 		evidenceValue[string](fields["instance_id"]) != req.InstanceID || !sameEvidenceIdentity(fields["directory"], req.Directory) ||
 		!sameEvidenceIdentity(fields["lock"], req.Lock) || !sameEvidenceIdentity(fields["journal"], req.Journal) {
 		return zero, "", ErrConflict

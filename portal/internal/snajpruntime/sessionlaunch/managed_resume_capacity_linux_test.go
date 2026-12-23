@@ -216,3 +216,51 @@ func TestManagedColdFullCapacityMatchesCanonicalLimit(t *testing.T) {
 		}
 	}
 }
+
+func TestManagedUpdateCapacityUsesLargeLimitOnlyForLinkedFixedFull(t *testing.T) {
+	_, spec, peer := fixture(t)
+	spec.Worker.FixedPrimarySelection = true
+	record := continuation{Schema: 1, Spec: spec, Phase: InputProved, Host: &peer.host.RequestRef,
+		Running: &peer.host, Supervisor: &peer.supervisor, Worker: &peer.worker, Owner: &peer.owner}
+	operation := strings.Repeat("a", 64)
+	request := ManagedResumeSpec{OperationID: operation, Spec: spec,
+		Update: &ManagedUpdateResumeLink{OperationID: operation, SourceSHA256: strings.Repeat("b", 64)},
+		Cohort: &ManagedResumeCohort{Members: make([]ManagedResumeMemberSpec, 8)}}
+	request.Spec.Descriptor.AppStorePath += "-successor"
+	request.Spec.Worker.HostContext = "x"
+	request.Spec.Worker.ManagedResume.Predecessor.Host.Descriptor = spec.Descriptor
+	request.Spec.Worker.ManagedResume.UpdateOperationID = operation
+	shape := record
+	shape.Schema = 6
+	next := peer.supervisor
+	next.Descriptor = request.Spec.Descriptor
+	shape.Resume = &ManagedResumeRecord{Phase: Ready, Request: request, Host: record.Host, Running: record.Running,
+		Supervisor: &next, Worker: record.Worker, Owner: record.Owner}
+	raw, err := encode(shape)
+	if err != nil {
+		t.Fatal(err)
+	}
+	request.Spec.Worker.HostContext += strings.Repeat("x", ContinuationReadLimit-len(raw)-4096-2048*request.memberCount())
+	if err := reserveResumeCapacity(&record, request); err != nil {
+		t.Fatalf("fixed linked Full reserve: %v", err)
+	}
+	for _, control := range []struct {
+		name string
+		edit func(*ManagedResumeSpec)
+	}{
+		{"past 128 KiB", func(r *ManagedResumeSpec) { r.Spec.Worker.HostContext += "x" }},
+		{"Solo", func(r *ManagedResumeSpec) { r.Cohort = nil }},
+		{"unfixed target", func(r *ManagedResumeSpec) { r.Spec.Worker.FixedPrimarySelection = false }},
+		{"missing worker operation", func(r *ManagedResumeSpec) { r.Spec.Worker.ManagedResume.UpdateOperationID = "" }},
+		{"same package", func(r *ManagedResumeSpec) { r.Spec.Descriptor.AppStorePath = spec.Descriptor.AppStorePath }},
+		{"crossed transfer arms", func(r *ManagedResumeSpec) { r.Cold = &ManagedColdResumeLink{} }},
+	} {
+		t.Run(control.name, func(t *testing.T) {
+			changed := request
+			control.edit(&changed)
+			if err := reserveResumeCapacity(&record, changed); !errors.Is(err, ErrHeld) {
+				t.Fatalf("nonqualifying large reserve: %v", err)
+			}
+		})
+	}
+}

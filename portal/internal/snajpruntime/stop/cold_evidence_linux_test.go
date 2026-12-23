@@ -32,6 +32,19 @@ func TestSettledEOFReplyRequiresExactOwnerFilesAndFrame(t *testing.T) {
 	if err := decode(t, frame, true); err != nil {
 		t.Fatal(err)
 	}
+	frame["type"] = "update_eof"
+	if err := decode(t, frame, true); err == nil {
+		t.Fatal("Cold accepted Update proof")
+	}
+	request.Operation = "update_eof"
+	if err := decode(t, frame, true); err != nil {
+		t.Fatalf("exact Update proof refused: %v", err)
+	}
+	frame["type"] = "settled_eof"
+	if err := decode(t, frame, true); err == nil {
+		t.Fatal("Update accepted Cold proof")
+	}
+	request.Operation = "settled_eof"
 	if err := decode(t, frame, false); err == nil {
 		t.Fatal("missing final newline accepted")
 	}

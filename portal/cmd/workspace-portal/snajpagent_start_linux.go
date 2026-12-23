@@ -163,16 +163,59 @@ func handleSnajpagentStart(args []string) error {
 }
 
 func openSnajpagentStart(ctx context.Context, o snajpagentStartOptions, input snajpagentStartInput) (*http.Client, func(), url.Values, error) {
+	var form url.Values
+	client, cleanup, err := openSelectedSnajpagentPortal(ctx, o, func() error {
+		authority, err := loadInstalledSnajpagentNewAuthority()
+		if err != nil || authority.OwnerUID != os.Geteuid() || authority.WorkspaceName != o.install.workspaceName ||
+			authority.WorkspaceRoot != o.install.workspace || authority.GatewayTurns != string(portalweb.GatewayTurnsWrite) {
+			return errSnajpagentStartPeer
+		}
+		installed, err := agentteams.LoadInstalled(o.install.packageRoot)
+		if err != nil || !installed.Managed || installed.Catalog == nil {
+			return errSnajpagentStartPeer
+		}
+		provider := input.Provider
+		if provider == "" {
+			provider = authority.GatewayProvider
+		}
+		if provider != authority.GatewayProvider && provider != "openai" || input.Daybreak && provider != "openai" {
+			return errSnajpagentStartInput
+		}
+		var menu *providerconfig.LaunchMenu
+		if provider == "openai" {
+			var menus snajpagentCompanionMenus
+			menus, err = loadSnajpagentCompanionMenus(authority)
+			menu = menus.Direct
+		} else {
+			menu, err = resolveSnajpagentSelectionMenu(authority)
+		}
+		if err != nil || menu == nil {
+			return errSnajpagentStartPeer
+		}
+		var daybreakPreset string
+		if input.Daybreak {
+			daybreakPreset, err = teamruntime.LoadDaybreakStartingPreset(o.install.packageRoot)
+			if err != nil || daybreakPreset != "" && daybreakPreset != "gpt-6-sol" {
+				return errSnajpagentStartPeer
+			}
+		}
+		form, err = snajpagentStartForm(input, *installed.Catalog, provider, menu, daybreakPreset)
+		return err
+	})
+	return client, cleanup, form, err
+}
+
+func openSelectedSnajpagentPortal(ctx context.Context, o snajpagentStartOptions, prepare func() error) (*http.Client, func(), error) {
 	install := o.install
 	group, err := processCgroup(os.Getpid())
 	if err != nil || !canonicalAbsolutePath(group) || isManagedOperatorPeerGroup(group) {
-		return nil, nil, nil, errSnajpagentStartPeer
+		return nil, nil, errSnajpagentStartPeer
 	}
 	instance := workspaceRuntimeInstance(install.workspaceName)
 	if instance == "" || install.unixSocket != filepath.Join(instance, "portal.sock") ||
 		install.authorityDir != filepath.Join(instance, "authority") ||
 		install.transitionLock != filepath.Join(install.userStateRoot, "transition.lock") {
-		return nil, nil, nil, errSnajpagentStartPeer
+		return nil, nil, errSnajpagentStartPeer
 	}
 	register := workspaceRegistrationCheckMatching(o.registry, func(binding workspaceBinding) bool {
 		return install.baseURL == "https://"+binding.Hostname &&
@@ -198,52 +241,19 @@ func openSnajpagentStart(ctx context.Context, o snajpagentStartOptions, input sn
 	}
 
 	var selection *portalServingSelection
-	var form url.Values
 	err = withAdmission(ctx, func() error {
 		var err error
 		selection, err = openFreshPortalServingSelection(install)
 		if err != nil || !selection.hasSeparatePrimary() {
 			return errSnajpagentStartPeer
 		}
-		authority, err := loadInstalledSnajpagentNewAuthority()
-		if err != nil || authority.OwnerUID != os.Geteuid() || authority.WorkspaceName != install.workspaceName ||
-			authority.WorkspaceRoot != install.workspace || authority.GatewayTurns != string(portalweb.GatewayTurnsWrite) {
-			return errSnajpagentStartPeer
+		if prepare != nil {
+			return prepare()
 		}
-		installed, err := agentteams.LoadInstalled(install.packageRoot)
-		if err != nil || !installed.Managed || installed.Catalog == nil {
-			return errSnajpagentStartPeer
-		}
-		provider := input.Provider
-		if provider == "" {
-			provider = authority.GatewayProvider
-		}
-		if provider != authority.GatewayProvider && provider != "openai" || input.Daybreak && provider != "openai" {
-			return errSnajpagentStartInput
-		}
-		var menu *providerconfig.LaunchMenu
-		if provider == "openai" {
-			var menus snajpagentCompanionMenus
-			menus, err = loadSnajpagentCompanionMenus(authority)
-			menu = menus.Direct
-		} else {
-			menu, err = resolveSnajpagentSelectionMenu(authority)
-		}
-		if err != nil || menu == nil {
-			return errSnajpagentStartPeer
-		}
-		var daybreakPreset string
-		if input.Daybreak {
-			daybreakPreset, err = teamruntime.LoadDaybreakStartingPreset(install.packageRoot)
-			if err != nil || daybreakPreset != "" && daybreakPreset != "gpt-6-sol" {
-				return errSnajpagentStartPeer
-			}
-		}
-		form, err = snajpagentStartForm(input, *installed.Catalog, provider, menu, daybreakPreset)
-		return err
+		return nil
 	})
 	if err != nil {
-		return nil, nil, nil, err
+		return nil, nil, err
 	}
 	// The admission lock is local to each dial. Discovery and receipt
 	// polling run without the client's transition lock.
@@ -266,9 +276,9 @@ func openSnajpagentStart(ctx context.Context, o snajpagentStartOptions, input sn
 		return conn, err
 	})
 	if err != nil {
-		return nil, nil, nil, err
+		return nil, nil, err
 	}
-	return client, closeClient, form, nil
+	return client, closeClient, nil
 }
 
 func dialSnajpagentStartPortal(ctx context.Context, socket string, allow func(operatorPeer) bool) (net.Conn, error) {

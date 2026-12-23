@@ -5,8 +5,6 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
-	"github.com/aither64/dev-workspace/portal/internal/session"
-	"github.com/aither64/dev-workspace/portal/internal/userstate"
 	"io"
 	"os"
 	"path/filepath"
@@ -14,6 +12,9 @@ import (
 	"strings"
 	"syscall"
 	"time"
+
+	"github.com/aither64/dev-workspace/portal/internal/session"
+	"github.com/aither64/dev-workspace/portal/internal/userstate"
 )
 
 const (
@@ -23,9 +24,10 @@ const (
 )
 
 type lifecycleOperationStore struct {
-	workspace string
-	directory string
-	path      string
+	workspace      string
+	directory      string
+	path           string
+	restartUpdates bool
 }
 
 type lifecycleOperationStorePayload struct {
@@ -168,6 +170,57 @@ func newLifecycleOperationStore(workspace, configuredStateRoot string) (*lifecyc
 	}, nil
 }
 
+func (store *lifecycleOperationStore) restartUpdateStore() *lifecycleOperationStore {
+	return &lifecycleOperationStore{
+		workspace: store.workspace, directory: store.directory,
+		path: filepath.Join(store.directory, "restart-update-operations.json"), restartUpdates: true,
+	}
+}
+
+func readSnajpagentUpdateReceipt(scope SnajpagentReceiptScope) (lifecycleOperation, bool, error) {
+	if !scope.valid() {
+		return lifecycleOperation{}, false, errors.New("invalid restart update receipt scope")
+	}
+	store, err := newLifecycleOperationStore(scope.Workspace, scope.UserStateRoot)
+	if err != nil {
+		return lifecycleOperation{}, false, err
+	}
+	// The native worker must see the exact durable running acceptance.
+	operations, err := store.restartUpdateStore().loadWithRunningProjection(false, false)
+	op, exists := operations[scope.Slug]
+	return op, exists, err
+}
+
+func (store *lifecycleOperationStore) validateOperation(operation lifecycleOperation) error {
+	if (operation.Kind == restartUpdateKind) != store.restartUpdates {
+		return errors.New("lifecycle receipt is in the wrong store")
+	}
+	return validateLifecycleOperation(operation)
+}
+
+// Keep each store independent, including terminal rows temporarily shadowed
+// by a newer operation from the other store for the same slug.
+func (store *lifecycleOperationStore) saveOperation(slug string, next *lifecycleOperation) error {
+	records, err := store.loadWithRunningProjection(true, false)
+	if err != nil {
+		return err
+	}
+	if next == nil {
+		delete(records, slug)
+	} else {
+		records[slug] = *next
+	}
+	return store.save(records)
+}
+
+func (store *lifecycleOperationStore) reserveOperation(slug string, next lifecycleOperation) error {
+	records, err := store.loadWithRunningProjection(true, false)
+	if err != nil {
+		return err
+	}
+	return store.canPersistTerminalOutcomes(records, slug, next)
+}
+
 func (store *lifecycleOperationStore) load() (map[string]lifecycleOperation, error) {
 	return store.loadWithDirectoryRepair(true)
 }
@@ -257,7 +310,7 @@ func (store *lifecycleOperationStore) loadWithRunningProjection(repair, projectR
 	}
 	operations := make(map[string]lifecycleOperation, len(payload.Operations))
 	for _, operation := range payload.Operations {
-		if err := validateLifecycleOperation(operation); err != nil {
+		if err := store.validateOperation(operation); err != nil {
 			return nil, fmt.Errorf("validate lifecycle operation state: %w", err)
 		}
 		if _, duplicate := operations[operation.Slug]; duplicate {
@@ -265,8 +318,11 @@ func (store *lifecycleOperationStore) loadWithRunningProjection(repair, projectR
 		}
 		// A process-local goroutine cannot survive a portal restart. Journal
 		// reconciliation will either keep this paused or prove it completed.
-		if projectRunning && operation.State == "running" {
-			operation.State = "paused"
+		if projectRunning {
+			if operation.State == "running" {
+				operation.State = "paused"
+			}
+			operation.UpdateRetryable = false
 		}
 		operations[operation.Slug] = operation
 	}
@@ -335,7 +391,7 @@ func (store *lifecycleOperationStore) encode(operations map[string]lifecycleOper
 		Operations: make([]lifecycleOperation, 0, len(operations)),
 	}
 	for _, operation := range operations {
-		if err := validateLifecycleOperation(operation); err != nil {
+		if err := store.validateOperation(operation); err != nil {
 			return nil, fmt.Errorf("validate lifecycle operation state: %w", err)
 		}
 		payload.Operations = append(payload.Operations, operation)
@@ -360,17 +416,26 @@ func (store *lifecycleOperationStore) canPersistTerminalOutcomes(
 	candidates := make(map[string]lifecycleOperation, len(operations)+1)
 	for key, operation := range operations {
 		if operation.State == "running" {
-			operation.State = "failed"
-			operation.Error = strings.Repeat("x", maxLifecycleOperationErrorBytes)
+			operation = reserveLifecycleTerminalOutcome(operation)
 		}
 		candidates[key] = operation
 	}
-	started.State = "failed"
-	started.FinishedAt = time.Now().UTC().Format(time.RFC3339Nano)
-	started.Error = strings.Repeat("x", maxLifecycleOperationErrorBytes)
-	candidates[slug] = started
+	candidates[slug] = reserveLifecycleTerminalOutcome(started)
 	_, err := store.encode(candidates)
 	return err
+}
+
+func reserveLifecycleTerminalOutcome(operation lifecycleOperation) lifecycleOperation {
+	operation.State = "failed"
+	operation.FinishedAt = time.Now().UTC().Format(time.RFC3339Nano)
+	operation.Error = strings.Repeat("x", maxLifecycleOperationErrorBytes)
+	if operation.Kind == restartUpdateKind {
+		operation.State, operation.Phase = "paused", "stopping"
+		operation.Options.JournalExpected = true
+		operation.Options.JournalEvidence = strings.Repeat("a", 64)
+		operation.UpdateRetryable = true
+	}
+	return operation
 }
 
 func (store *lifecycleOperationStore) open() (*os.File, error) {

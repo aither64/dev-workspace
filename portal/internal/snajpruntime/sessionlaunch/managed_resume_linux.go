@@ -29,6 +29,7 @@ type ManagedResumeSpec struct {
 	Archive     *ManagedResumeLink         `json:"archive,omitempty"`
 	Cold        *ManagedColdResumeLink     `json:"cold,omitempty"`
 	Recovery    *ManagedRecoveryResumeLink `json:"recovery,omitempty"`
+	Update      *ManagedUpdateResumeLink   `json:"update,omitempty"`
 }
 
 // ManagedResumeLink selects one immutable drained archive in the admitted
@@ -72,6 +73,8 @@ func (r ManagedResumeSpec) continuationSchema() int {
 	switch {
 	case r.Recovery != nil:
 		return 7
+	case r.Update != nil:
+		return 6
 	case r.Cold != nil:
 		return 5
 	case r.Archive != nil:
@@ -94,15 +97,18 @@ func (r ManagedResumeSpec) validateShape(original Spec) error {
 	next, old := r.Spec, original
 	d, w := next.Descriptor, next.Worker
 	projection := w.ManagedResume
-	recovering := r.Recovery != nil
+	recovering, updating := r.Recovery != nil, r.Update != nil
 	if !hex64.MatchString(r.OperationID) || r.Archive != nil &&
 		(!r.Archive.Valid() || r.Archive.ArchiveOperation == r.OperationID) ||
 		r.Cold != nil && (r.Archive != nil || !r.Cold.Valid() || r.Cold.OperationID != r.OperationID) ||
-		recovering && (r.Archive != nil || r.Cold != nil || !r.Recovery.Valid() ||
+		recovering && (r.Archive != nil || r.Cold != nil || updating || !r.Recovery.Valid() ||
 			r.Recovery.OperationID != r.OperationID || !hex32.MatchString(projection.RecoveryOperation) ||
 			!ValidRecoveryMemberCount(r.memberCount()) || !old.Worker.FixedPrimarySelection || !absolute(d.AppStorePath)) ||
 		!recovering && projection.RecoveryOperation != "" ||
-		recovering != (d.AppStorePath != projection.Predecessor.Host.Descriptor.AppStorePath) ||
+		updating && (original.isFork() || r.Archive != nil || r.Cold != nil || !r.Update.Valid() ||
+			r.Update.OperationID != r.OperationID || projection.UpdateOperationID != r.OperationID || !absolute(d.AppStorePath)) ||
+		!updating && projection.UpdateOperationID != "" ||
+		(recovering || updating) != (d.AppStorePath != projection.Predecessor.Host.Descriptor.AppStorePath) ||
 		!uuid.MatchString(d.RequestID) || d.RequestID == d.ReplacesRequestID ||
 		d.ReplacesRequestID != projection.Predecessor.Host.Descriptor.RequestID ||
 		next.PackageRoot != filepath.Join(next.InstanceDirectory, "requests", d.RequestID, "package-root") ||
@@ -131,7 +137,7 @@ func (r ManagedResumeSpec) validateShape(original Spec) error {
 	// A later linked lifecycle arm stays on its actual predecessor's
 	// effective package. The ordered source resolver still has to prove
 	// that predecessor, including the earlier recovery transfer.
-	if recovering || r.Archive != nil || r.Cold != nil {
+	if recovering || updating || r.Archive != nil || r.Cold != nil {
 		next.Descriptor.AppStorePath = old.Descriptor.AppStorePath
 	}
 	if original.isWholeTeamFork() {
@@ -193,7 +199,7 @@ func (r ManagedResumeRecord) validate(original continuation) error {
 	prior := r.Request.Spec.Worker.ManagedResume
 	if original.Owner == nil || prior.Owner.SessionID != original.Owner.SessionID ||
 		!ownerMatches(prior.Owner, prior.Predecessor.Host) ||
-		r.Request.Archive == nil && r.Request.Cold == nil && r.Request.Recovery == nil &&
+		r.Request.Archive == nil && r.Request.Cold == nil && r.Request.Recovery == nil && r.Request.Update == nil &&
 			r.Request.validateIdentity(original.Spec, original.custody()) != nil {
 		return ErrConflict
 	}
@@ -259,11 +265,11 @@ func (c *Controller) InspectManagedResume(ctx context.Context, predecessor LeadC
 	if len(links) == 1 {
 		link = &links[0]
 	}
-	return c.inspectManagedResume(ctx, predecessor, operationID, link, nil, nil)
+	return c.inspectManagedResume(ctx, predecessor, operationID, link, nil, nil, nil)
 }
 
 func (c *Controller) inspectManagedResume(ctx context.Context, predecessor LeadCustody, operationID string,
-	archive *ManagedResumeLink, cold *ManagedColdResumeLink, recovery *ManagedRecoveryResumeLink,
+	archive *ManagedResumeLink, cold *ManagedColdResumeLink, update *ManagedUpdateResumeLink, recovery *ManagedRecoveryResumeLink,
 ) (ManagedResumeProgress, bool, error) {
 	var zero ManagedResumeProgress
 	if _, _, err := predecessor.Origin(); err != nil || !hex64.MatchString(operationID) {
@@ -280,7 +286,7 @@ func (c *Controller) inspectManagedResume(ctx context.Context, predecessor LeadC
 	if err != nil {
 		return zero, false, err
 	}
-	source, err := c.resumeSource(ctx, record, binding, predecessor, archive, cold, recovery)
+	source, err := c.resumeSource(ctx, record, binding, predecessor, archive, cold, update, recovery)
 	if err != nil {
 		return zero, false, err
 	}
@@ -292,9 +298,9 @@ func (c *Controller) inspectManagedResume(ctx context.Context, predecessor LeadC
 	}
 	request := record.Resume.Request
 	if request.OperationID != operationID ||
-		!reflect.DeepEqual(request.Cold, cold) || !reflect.DeepEqual(request.Recovery, recovery) ||
+		!reflect.DeepEqual(request.Cold, cold) || !reflect.DeepEqual(request.Recovery, recovery) || !reflect.DeepEqual(request.Update, update) ||
 		request.Archive != nil && !reflect.DeepEqual(request.Archive, archive) ||
-		request.Archive == nil && request.Cold == nil && request.Recovery == nil && source.completed() != nil ||
+		request.Archive == nil && request.Cold == nil && request.Recovery == nil && request.Update == nil && source.completed() != nil ||
 		!source.matchesSuccessor(record.Resume.Running) ||
 		checkResumeRequest(request, record.Spec, predecessor, source) != nil {
 		return zero, false, ErrConflict
@@ -329,7 +335,7 @@ func (r ManagedResumeRecord) Progress() ManagedResumeProgress {
 func (c *Controller) ResumeManaged(ctx context.Context, predecessor LeadCustody, request ManagedResumeSpec,
 	releaseStopped func() error,
 ) (LeadCustody, error) {
-	if request.Cold != nil || request.Recovery != nil {
+	if request.Cold != nil || request.Recovery != nil || request.Update != nil {
 		return LeadCustody{}, ErrConflict
 	}
 	return c.beginManagedResume(ctx, predecessor, request, releaseStopped, nil)
@@ -382,7 +388,7 @@ func (c *Controller) resumeManaged(ctx context.Context, predecessor LeadCustody,
 	if err != nil {
 		return LeadCustody{}, err
 	}
-	source, err := c.resumeSource(ctx, record, binding, predecessor, request.Archive, request.Cold, request.Recovery)
+	source, err := c.resumeSource(ctx, record, binding, predecessor, request.Archive, request.Cold, request.Update, request.Recovery)
 	if err != nil {
 		return LeadCustody{}, err
 	}
@@ -405,6 +411,11 @@ func (c *Controller) resumeManaged(ctx context.Context, predecessor LeadCustody,
 		if request.Recovery != nil {
 			host, ok := c.Host.(recoveryResumeHost)
 			if !ok || host.CheckRecoveryHelper(ctx) != nil {
+				return LeadCustody{}, ErrHeld
+			}
+		}
+		if source.update != nil {
+			if _, ok := c.Host.(updateResumeHost); !ok {
 				return LeadCustody{}, ErrHeld
 			}
 		}
@@ -473,9 +484,9 @@ func (c *Controller) resumeManaged(ctx context.Context, predecessor LeadCustody,
 }
 
 func (c *Controller) resumeSource(ctx context.Context, record *continuation, binding session.BackendBinding,
-	predecessor LeadCustody, archive *ManagedResumeLink, cold *ManagedColdResumeLink, recovery *ManagedRecoveryResumeLink,
+	predecessor LeadCustody, archive *ManagedResumeLink, cold *ManagedColdResumeLink, update *ManagedUpdateResumeLink, recovery *ManagedRecoveryResumeLink,
 ) (managedResumeSource, error) {
-	source, err := c.loadResumeSource(ctx, archive, cold, recovery)
+	source, err := c.loadResumeSource(ctx, archive, cold, update, recovery)
 	if err != nil {
 		return managedResumeSource{}, err
 	}
@@ -490,7 +501,7 @@ func checkResumeRequest(request ManagedResumeSpec, original Spec, predecessor Le
 	if err := request.validate(original, predecessor); err != nil {
 		return err
 	}
-	if !source.matchesRecoveryRequest(request) {
+	if !source.matchesRecoveryRequest(request) || !source.matchesRequest(request) {
 		return ErrConflict
 	}
 	sequence, operation, err := predecessor.Origin()
@@ -498,7 +509,7 @@ func checkResumeRequest(request ManagedResumeSpec, original Spec, predecessor Le
 		return err
 	}
 	cut, err := managedCut(request.Spec.Worker.ManagedResume, original, sequence, operation, nil, "")
-	if err != nil || (request.Archive != nil || request.Cold != nil || request.Recovery != nil) &&
+	if err != nil || (request.Archive != nil || request.Cold != nil || request.Recovery != nil || request.Update != nil) &&
 		(source.cut == nil || !source.cut.matches(request, predecessor.Binding, cut, sequence, operation)) {
 		return ErrConflict
 	}
@@ -593,16 +604,20 @@ func (c *Controller) continueManagedResumeHost(ctx context.Context, record *cont
 		default:
 			startCtx, cancel := context.WithTimeout(ctx, hostcontroller.HelperTimeout)
 			defer cancel()
-			running, err = c.Host.Start(startCtx, spec.Descriptor, ref, &predecessor.Running.InvocationRef)
+			if source.update != nil {
+				host, ok := c.Host.(updateResumeHost)
+				if !ok {
+					return running, supervisor.Observation{}, ErrHeld
+				}
+				running, err = host.StartUpdate(startCtx, spec.Descriptor, ref, source.update.Predecessor)
+			} else {
+				running, err = c.Host.Start(startCtx, spec.Descriptor, ref, &predecessor.Running.InvocationRef)
+			}
 			if err == nil && startingMatches(running, ref) {
-				if err := c.admission(startCtx, record.Spec); err != nil {
+				running, err = c.inspectManagedResumeStarting(startCtx, record.Spec, ref, running)
+				if err != nil {
 					return running, supervisor.Observation{}, err
 				}
-				observed, inspectErr := c.Host.Inspect(startCtx, ref)
-				if inspectErr != nil || !runningFollowsStarting(running, observed) {
-					return observed, supervisor.Observation{}, fmt.Errorf("%w: successor host inspection", ErrHeld)
-				}
-				running = observed
 			}
 		}
 	} else {
@@ -615,6 +630,31 @@ func (c *Controller) continueManagedResumeHost(ctx context.Context, record *cont
 			}
 		}
 		running, err = c.Host.Inspect(ctx, *r.Host)
+		// An exact missing ledger entry permits the add-on to check for
+		// the split. Only the add-on can prove that it is safe to issue.
+		absent := hostcontroller.HostObservation{
+			InvocationRef: hostcontroller.InvocationRef{RequestRef: *r.Host},
+			Outcome:       hostcontroller.Rejected,
+			ErrorCode:     "unknown_request",
+		}
+		if source.update != nil && r.Phase == HostIssued && err == nil && running == absent {
+			repair, ok := c.Host.(updateRepairHost)
+			if !ok {
+				return running, supervisor.Observation{}, ErrHeld
+			}
+			repairCtx, cancel := context.WithTimeout(ctx, hostcontroller.HelperTimeout)
+			defer cancel()
+			if err := c.admission(repairCtx, record.Spec); err != nil {
+				return running, supervisor.Observation{}, err
+			}
+			running, err = repair.RepairUpdate(repairCtx, spec.Descriptor, *r.Host, source.update.Predecessor)
+			if err == nil && startingMatches(running, *r.Host) {
+				running, err = c.inspectManagedResumeStarting(repairCtx, record.Spec, *r.Host, running)
+				if err != nil {
+					return running, supervisor.Observation{}, err
+				}
+			}
+		}
 	}
 	if linkedPending {
 		if err == nil && r.Phase == HostIssued && startingMatches(running, *r.Host) {
@@ -628,7 +668,7 @@ func (c *Controller) continueManagedResumeHost(ctx context.Context, record *cont
 		}
 	}
 	if err != nil || r.Host == nil || running.RequestRef != *r.Host || !runningMatches(running, *r.Host) ||
-		boot != "" && running.BootID != boot || linkedPending && running.InvocationID == earlierInvocation {
+		!source.matchesSuccessor(&running) || boot != "" && running.BootID != boot || linkedPending && running.InvocationID == earlierInvocation {
 		return running, supervisor.Observation{}, fmt.Errorf("%w: successor host unavailable", ErrHeld)
 	}
 	if r.Phase == HostIssued {
@@ -679,6 +719,19 @@ func (c *Controller) continueManagedResumeHost(ctx context.Context, record *cont
 		return running, ready, ErrConflict
 	}
 	return running, ready, nil
+}
+
+func (c *Controller) inspectManagedResumeStarting(ctx context.Context, original Spec, ref hostcontroller.RequestRef,
+	starting hostcontroller.HostObservation,
+) (hostcontroller.HostObservation, error) {
+	if err := c.admission(ctx, original); err != nil {
+		return starting, err
+	}
+	observed, err := c.Host.Inspect(ctx, ref)
+	if err != nil || !runningFollowsStarting(starting, observed) {
+		return observed, fmt.Errorf("%w: successor host inspection", ErrHeld)
+	}
+	return observed, nil
 }
 
 // waitLinkedStartingHost observes only the staged successor under the existing

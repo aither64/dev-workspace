@@ -80,12 +80,14 @@ func TestIRCRoomInitialReplacementAttachAdmissions(t *testing.T) {
 	for _, tc := range []struct {
 		name        string
 		replacement bool
+		crossUpdate bool
 		refuseAt    int
 		loseAck     bool
 		watchLoss   bool
 		want        int
 	}{
 		{name: "replacement", replacement: true, want: 6},
+		{name: "crossed update", replacement: true, crossUpdate: true, want: 1},
 		{name: "original", want: 7},
 		{name: "first offer refused", replacement: true, refuseAt: 2, want: 2},
 		{name: "second offer refused", replacement: true, refuseAt: 3, want: 3},
@@ -102,6 +104,10 @@ func TestIRCRoomInitialReplacementAttachAdmissions(t *testing.T) {
 			defer cancel()
 			lead, leadPeer := rejoinTestWriter(t, int32(os.Getpid()), "a")
 			member, memberPeer := rejoinTestWriter(t, int32(os.Getpid())+1, "b")
+			if tc.crossUpdate {
+				lead.updateResume.OperationID = strings.Repeat("c", 32)
+				member.updateResume.OperationID = strings.Repeat("d", 32)
+			}
 			defer rejoinTestStartClient(t, team, lead, leadPeer)()
 			if !tc.loseAck {
 				defer rejoinTestStartClient(t, team, member, memberPeer)()
@@ -196,7 +202,7 @@ func TestIRCRoomInitialReplacementAttachAdmissions(t *testing.T) {
 					t.Fatalf("writer step outside the original control window: %v", limit)
 				}
 			}
-			held := tc.refuseAt != 0 || tc.loseAck
+			held := tc.crossUpdate || tc.refuseAt != 0 || tc.loseAck
 			fenced := tc.refuseAt >= 3 || tc.loseAck
 			if held {
 				if reply.Outcome != "held" || (fences != 0) != fenced || (fenced && fences != 1) {
@@ -258,10 +264,10 @@ func TestIRCRoomRequiresBothJoinedRoles(t *testing.T) {
 		{"mixed generations", []sessionview.IRCObservation{agent, wrongGeneration}, true, false},
 	} {
 		t.Run(c.name, func(t *testing.T) {
-			if got := joinedIRCRoom(c.routes, false); got != c.want {
+			if got := JoinedIRCRoom(c.routes, false); got != c.want {
 				t.Fatalf("joined = %v, want %v", got, c.want)
 			}
-			if got := joinedIRCRoom(c.routes, true); got != c.wantResumed {
+			if got := JoinedIRCRoom(c.routes, true); got != c.wantResumed {
 				t.Fatalf("resumed joined = %v, want %v", got, c.wantResumed)
 			}
 		})

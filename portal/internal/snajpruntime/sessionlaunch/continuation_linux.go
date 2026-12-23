@@ -42,15 +42,23 @@ type continuation struct {
 func (r continuation) sizeLimit() int {
 	if r.Resume != nil && (r.Phase == InputProved || r.Phase == ForkProved && r.Spec.isWholeTeamFork()) {
 		request := r.Resume.Request
-		linked := r.Schema == 4 && request.Recovery == nil && request.Cold == nil && request.Archive != nil && request.Archive.Valid() ||
-			r.Schema == 5 && request.Recovery == nil && request.Archive == nil && request.Cold != nil &&
+		linked := r.Schema == 4 && request.Recovery == nil && request.Cold == nil && request.Update == nil && request.Archive != nil && request.Archive.Valid() ||
+			r.Schema == 5 && request.Recovery == nil && request.Archive == nil && request.Update == nil && request.Cold != nil &&
 				request.Cold.Valid() && request.Cold.OperationID == request.OperationID ||
-			r.Schema == 7 && request.Archive == nil && request.Cold == nil && request.Recovery != nil &&
+			r.Schema == 6 && r.Phase == InputProved && !r.Spec.isFork() &&
+				request.Recovery == nil && request.Archive == nil && request.Cold == nil && request.Update != nil &&
+				request.Update.Valid() && request.Update.OperationID == request.OperationID &&
+				request.Spec.Worker.ManagedResume.UpdateOperationID == request.OperationID &&
+				request.Spec.Worker.ManagedResume.Predecessor.Host.Descriptor.AppStorePath != "" &&
+				request.Spec.Worker.ManagedResume.Predecessor.Host.Descriptor.AppStorePath != request.Spec.Descriptor.AppStorePath ||
+			r.Schema == 7 && request.Archive == nil && request.Cold == nil && request.Update == nil && request.Recovery != nil &&
 				request.Recovery.Valid() && request.Recovery.OperationID == request.OperationID && request.memberCount() == 8
 		peers := request.memberCount()
 		if linked && peers >= 5 && peers <= 9 &&
 			r.Spec.Worker.FixedPrimarySelection && request.Spec.Worker.FixedPrimarySelection &&
-			(r.Spec.Descriptor.AppStorePath == request.Spec.Descriptor.AppStorePath || request.Recovery != nil) {
+			(request.Update != nil || request.Recovery != nil || r.Spec.Descriptor.AppStorePath == request.Spec.Descriptor.AppStorePath ||
+				(r.Schema == 4 || r.Schema == 5) && !r.Spec.isFork() &&
+					request.Spec.Worker.ManagedResume.Predecessor.Host.Descriptor.AppStorePath == request.Spec.Descriptor.AppStorePath) {
 			return ContinuationReadLimit
 		}
 	}

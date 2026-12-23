@@ -191,12 +191,16 @@ type lifecycleOperation struct {
 	Attempt               int                         `json:"attempt,omitempty"`
 	CurrentTarget         *lifecycleTargetSnapshot    `json:"currentTarget,omitempty"`
 	ErrorCode             string                      `json:"code,omitempty"`
+	UpdateRetryable       bool                        `json:"updateRetryable,omitempty"`
 	Options               lifecycleOperationOptions   `json:"options,omitempty"`
 }
 
 type lifecycleOperationOptions struct {
 	CodexTargets          *session.CodexTargets `json:"codex_targets,omitempty"`
 	Mode                  string                `json:"mode,omitempty"`
+	SourceVersion         string                `json:"sourceVersion,omitempty"`
+	TargetVersion         string                `json:"targetVersion,omitempty"`
+	SessionTargetID       string                `json:"sessionTargetId,omitempty"`
 	AllowAbandoned        bool                  `json:"allowAbandoned,omitempty"`
 	Force                 bool                  `json:"force,omitempty"`
 	TargetID              string                `json:"targetId,omitempty"`
@@ -285,6 +289,7 @@ type Server struct {
 	creationStopped        map[string]string
 	namingSlots            chan struct{}
 	operations             map[string]lifecycleOperation
+	restartGoalNotices     map[string]restartUpdateGoalNotice
 	operationStore         *lifecycleOperationStore
 	operationContext       context.Context
 	cancelOperations       context.CancelFunc
@@ -392,6 +397,7 @@ type pageData struct {
 	Artifacts                    []session.Artifact
 	PendingLifecycle             string
 	LifecycleOnly                bool
+	RestartUpdateAvailable       bool
 	LifecycleTargetID            string
 	ProtectedLifecycle           bool
 	AgentTeams                   *agentTeamsPage
@@ -674,6 +680,13 @@ func NewContext(ctx context.Context, config Config) (*Server, error) {
 		return nil, err
 	}
 	operations, err := operationStore.load()
+	if err == nil {
+		var updates map[string]lifecycleOperation
+		updates, err = operationStore.restartUpdateStore().load()
+		if err == nil {
+			err = mergeRestartUpdateReceipts(operations, updates)
+		}
+	}
 	if err != nil {
 		cancelOperations()
 		return nil, err
@@ -2794,6 +2807,10 @@ func (s *Server) sessionAPI(w http.ResponseWriter, r *http.Request) {
 		http.NotFound(w, r)
 		return
 	}
+	if len(parts) == 2 && parts[1] == restartUpdateKind {
+		s.snajpagentRestartUpdateAPI(w, r, parts[0])
+		return
+	}
 	if s.dispatchSnajpagentArchivedTeamRead(w, r, parts) {
 		return
 	}
@@ -2826,7 +2843,7 @@ func (s *Server) sessionAPI(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	if len(parts) == 2 && r.Method == http.MethodGet && parts[1] == "operation" {
-		s.lifecycleStatus(w, parts[0])
+		s.lifecycleStatus(w, parts[0], r)
 		return
 	}
 	if len(parts) == 2 && r.Method == http.MethodDelete && parts[1] == "operation" {
@@ -4065,6 +4082,11 @@ func (s *Server) startLifecycleOperation(
 		s.writeLifecycleError(w, errors.New("The lifecycle receipt changed. Review the current operation before confirming again."))
 		return
 	}
+	if exists && restartUpdateUnresolved(operation) {
+		s.operationMu.Unlock()
+		s.writeJSON(w, http.StatusConflict, map[string]string{"error": "This session has an unfinished update."})
+		return
+	}
 	if exists && operation.State == "running" {
 		s.operationMu.Unlock()
 		if operation.Kind != kind || operation.Options.TargetID != options.TargetID ||
@@ -4190,7 +4212,7 @@ func (s *Server) startLifecycleOperation(
 		s.writeJSON(w, http.StatusConflict, map[string]string{"error": "The lifecycle operation changed. Review its current status before retrying."})
 		return
 	}
-	if err := s.operationStore.canPersistTerminalOutcomes(s.operations, slug, operation); err != nil {
+	if err := s.operationStore.reserveOperation(slug, operation); err != nil {
 		s.operationMu.Unlock()
 		s.writeJSON(w, http.StatusInsufficientStorage, map[string]string{
 			"error": "lifecycle operation history is full; dismiss finished operations and retry",
@@ -4418,7 +4440,7 @@ func (s *Server) executeLifecycleOperation(
 	return nil
 }
 
-func (s *Server) lifecycleStatus(w http.ResponseWriter, slug string) {
+func (s *Server) lifecycleStatus(w http.ResponseWriter, slug string, request ...*http.Request) {
 	// GET demand coalesces ordinary discovery/target refreshes. The worker's
 	// independent running-only cadence supplies fast progress between them.
 	s.requestDisplayRefresh(true)
@@ -4428,6 +4450,30 @@ func (s *Server) lifecycleStatus(w http.ResponseWriter, slug string) {
 	s.operationSnapshotMu.RUnlock()
 	if !exists {
 		snapshot.operation = lifecycleOperation{State: "idle"}
+	}
+	if len(request) == 1 {
+		r := request[0]
+		_, cli := managedNewCLI(r.Context())
+		if cli || snapshot.operation.Kind == restartUpdateKind {
+			if !s.snajpagentRestartUpdateStatusAllowed(r, slug, snapshot.operation) {
+				http.NotFound(w, r)
+				return
+			}
+			if !exists && cli {
+				snapshot.operation.Slug = slug
+			}
+		}
+	}
+	if snapshot.operation.Kind == restartUpdateKind {
+		if len(request) == 1 && snapshot.operation.State == "paused" && snapshot.checkedAt.IsZero() {
+			snapshot.operation = s.refreshRestartUpdateStatus(request[0].Context(), snapshot.operation)
+		}
+		if len(request) == 1 {
+			s.writeJSON(w, http.StatusOK, s.restartUpdateStatusProjection(snapshot.operation))
+		} else {
+			s.writeJSON(w, http.StatusOK, snapshot.operation)
+		}
+		return
 	}
 	if status, err := session.ReadTrackingSync(s.config.Workspace, s.config.UserStateRoot, slug); err == nil {
 		snapshot.operation.TrackingSync = status
@@ -4586,6 +4632,10 @@ func (s *Server) dismissLifecycleOperation(w http.ResponseWriter, r *http.Reques
 		w.WriteHeader(http.StatusNoContent)
 		return
 	}
+	if restartUpdateUnresolved(operation) {
+		s.writeJSON(w, http.StatusConflict, map[string]string{"error": "You can’t dismiss an unfinished update."})
+		return
+	}
 	if operation.State != "failed" && operation.State != "complete" {
 		s.writeJSON(w, http.StatusConflict, map[string]string{
 			"error": "running or paused lifecycle operations cannot be dismissed",
@@ -4600,6 +4650,10 @@ func (s *Server) dismissLifecycleOperation(w http.ResponseWriter, r *http.Reques
 		s.writeJSON(w, http.StatusConflict, map[string]string{
 			"error": "The lifecycle operation changed. Reload the page before dismissing it.",
 		})
+		return
+	}
+	if restartUpdateUnresolved(current) {
+		s.writeJSON(w, http.StatusConflict, map[string]string{"error": "You can’t dismiss an unfinished update."})
 		return
 	}
 	if current.State != "failed" && current.State != "complete" {

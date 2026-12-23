@@ -45,7 +45,7 @@ func (c *Controller) prepareStoppedStart(ctx context.Context, instance string, p
 		return err
 	}
 	if parent.Uid != uid || parent.Mode != unix.S_IFDIR|0o700 {
-		return fmt.Errorf("%w: cold instance directory", ErrIdentity)
+		return fmt.Errorf("%w: stopped instance directory", ErrIdentity)
 	}
 	if err := unix.Fstatat(dir, socket, &before, unix.AT_SYMLINK_NOFOLLOW); err != nil {
 		if errors.Is(err, unix.ENOENT) {
@@ -54,7 +54,7 @@ func (c *Controller) prepareStoppedStart(ctx context.Context, instance string, p
 		return err
 	}
 	if before.Uid != uid || before.Mode != unix.S_IFSOCK|0o600 || before.Nlink != 1 {
-		return fmt.Errorf("%w: cold supervisor socket", ErrIdentity)
+		return fmt.Errorf("%w: stopped supervisor socket", ErrIdentity)
 	}
 
 	if err := proveStopped(ctx); err != nil {
@@ -97,7 +97,7 @@ func (c *Controller) prepareStoppedStart(ctx context.Context, instance string, p
 		return err
 	}
 	if err := unix.Fstatat(dir, socket, &namedSocket, unix.AT_SYMLINK_NOFOLLOW); !errors.Is(err, unix.ENOENT) {
-		return fmt.Errorf("%w: supervisor socket appeared before cold issue", ErrUnavailable)
+		return fmt.Errorf("%w: supervisor socket appeared before start", ErrUnavailable)
 	}
 	return ctx.Err()
 }

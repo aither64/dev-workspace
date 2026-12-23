@@ -38,6 +38,18 @@ class DevSessionTest < Minitest::Test
     end
   end
 
+  def test_snajpagent_delete_after_update_preserves_completed_arm
+    assert_managed_delete_retains_selectors(cohort: true, resumed: :update)
+    assert_managed_delete_retains_selectors(cohort: false, archived: true, resumed: :update)
+  end
+
+  def test_snajpagent_delete_rejects_crossed_update_and_legacy_schema
+    %i[cold_crossed_operation cold_bad_digest cold_extra_key cold_both_links cold_old_schema cold_changed_source].each do |invalid|
+      assert_managed_delete_retains_selectors(cohort: false, archived: true, resumed: :update, invalid:)
+    end
+    assert_managed_delete_retains_selectors(cohort: false, kind: 'fork', archived: true, resumed: :update, invalid: :update_fork)
+  end
+
   def test_failed_creation_recovery_skips_large_managed_removal_for_same_slug
     assert_managed_delete_retains_selectors(cohort: true, resumed: true, archive_width: 68_875) do |runner, workspace, slug, recovery|
       managed_path = File.join(recovery, 'recovery.json')
@@ -254,12 +266,13 @@ class DevSessionTest < Minitest::Test
             resume_request['cohort']['members'] = [{'request' => peer, 'first_input' => {'RequestID' => '', 'Status' => '', 'Sequence' => 0, 'Event' => ''}}]
           end
         end
-        if resumed == :cold
+        source_kind = resumed == :update ? 'update' : 'cold'
+        if %i[cold update].include?(resumed)
           link = {'operation_id' => resume_request.fetch('operation_id'), 'source_sha256' => 'e' * 64}
           link['operation_id'] = 'f' * 64 if invalid == :cold_crossed_operation
           link['source_sha256'] = 'E' * 64 if invalid == :cold_bad_digest
           link['extra'] = 'f' * 64 if invalid == :cold_extra_key
-          resume_request['cold'] = link
+          resume_request[source_kind] = link
         end
         if resumed == true || invalid == :cold_both_links
           resume_request['archive'] = {'archive_operation' => 'c' * 64, 'archive_sha256' => 'd' * 64}
@@ -274,12 +287,13 @@ class DevSessionTest < Minitest::Test
         continuation['schema'] = cohort ? 3 : 2
         continuation['schema'] = 4 if resume_request.key?('archive')
         continuation['schema'] = 5 if resume_request.key?('cold')
+        continuation['schema'] = 6 if resume_request.key?('update')
         continuation['resume'] = completed_resume.dup
         case invalid
         when :stale_resume
           continuation['resume']['request'] = resume_request.merge('operation_id' => 'f' * 64)
         when :cold_changed_source
-          continuation['resume']['request'] = resume_request.merge('cold' => link.merge('source_sha256' => 'f' * 64))
+          continuation['resume']['request'] = resume_request.merge(source_kind => link.merge('source_sha256' => 'f' * 64))
         when :cold_old_schema
           continuation['schema'] = 4
         when :pending_resume

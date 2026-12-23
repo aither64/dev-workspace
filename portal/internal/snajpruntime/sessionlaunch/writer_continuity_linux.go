@@ -64,6 +64,10 @@ type WriterInterval struct {
 	Incoming         *ownerlaunch.StoppedJournalSnapshot
 	Outgoing         *ownerlaunch.StoppedJournalSnapshot
 	RecoveryBoundary *sessionview.DirectWatermark
+
+	// An approved update keeps the predecessor's seal unchanged. Only its
+	// incoming identity in the next interval uses the successor executable.
+	incomingExecutable string
 }
 
 // Contains reports whether a sequence belongs to this issuer. Only a live
@@ -129,7 +133,8 @@ func (p WriterContinuity) Through(pin ownerlaunch.JournalSnapshot) bool {
 		}
 		return pin.Sequence >= p.FirstInput.Sequence
 	}
-	return sameJournal(p.Incoming.JournalSnapshot, pin) && advancesJournal(p.Incoming.JournalSnapshot, pin)
+	incoming := p.Intervals[len(p.Intervals)-1].incomingJournal()
+	return sameJournal(incoming, pin) && advancesJournal(incoming, pin)
 }
 
 func (p WriterContinuity) Seal(final ownerlaunch.StoppedJournalSnapshot) (WriterContinuity, error) {
@@ -139,6 +144,21 @@ func (p WriterContinuity) Seal(final ownerlaunch.StoppedJournalSnapshot) (Writer
 	p.Intervals = append([]WriterInterval(nil), p.Intervals...)
 	p.Intervals[len(p.Intervals)-1].Outgoing = &final
 	return p, nil
+}
+
+func (i WriterInterval) incomingJournal() ownerlaunch.JournalSnapshot {
+	journal := i.Incoming.JournalSnapshot
+	if i.incomingExecutable != "" {
+		journal.Executable = i.incomingExecutable
+	}
+	return journal
+}
+
+func (s managedResumeSource) incomingExecutable(successor supervisor.Observation) string {
+	if s.update != nil {
+		return filepath.Join(successor.Descriptor.AppStorePath, "bin", "snajpagent")
+	}
+	return ""
 }
 
 func sameJournal(a, b ownerlaunch.JournalSnapshot) bool {
@@ -220,7 +240,10 @@ func (r ManagedResumeRecord) memberCount() int {
 func (r ManagedResumeRecord) custody(previous LeadCustody, binding session.BackendBinding) LeadCustody {
 	proof := LeadCustody{Spec: r.Request.Spec, Phase: previous.Phase, Binding: binding,
 		Host: *r.Host, Running: *r.Running, Supervisor: *r.Supervisor, Worker: *r.Worker, Owner: *r.Owner,
-		Input: previous.Input, forkOrigin: previous.forkOrigin}
+		Input: previous.Input, forkOrigin: previous.forkOrigin, originalApp: previous.originalApp}
+	if proof.originalApp == "" && previous.Spec.Descriptor.AppStorePath != r.Request.Spec.Descriptor.AppStorePath {
+		proof.originalApp = previous.Spec.Descriptor.AppStorePath
+	}
 	for i, m := range r.Members {
 		proof.Members = append(proof.Members, ManagedResumeMemberCustody{Spec: r.Request.Cohort.Members[i], Worker: m.Worker, Ready: *m.Ready})
 	}
@@ -275,12 +298,14 @@ func (c *Controller) resolveResumeChain(ctx context.Context, original continuati
 			key = "cold:" + arm.Request.Cold.OperationID
 		case arm.Request.Recovery != nil:
 			key = "recovery:" + arm.Request.Recovery.OperationID
+		case arm.Request.Update != nil:
+			key = "update:" + arm.Request.Update.OperationID
 		}
 		if key != "" && seen[key] {
 			return zero, empty, nil, ErrHeld
 		}
 		seen[key] = true
-		source, err := c.loadResumeSource(ctx, arm.Request.Archive, arm.Request.Cold, arm.Request.Recovery)
+		source, err := c.loadResumeSource(ctx, arm.Request.Archive, arm.Request.Cold, arm.Request.Update, arm.Request.Recovery)
 		if err != nil {
 			return zero, empty, nil, err
 		}
@@ -303,7 +328,7 @@ func (c *Controller) resolveResumeChain(ctx context.Context, original continuati
 			return zero, empty, nil, ErrConflict
 		}
 		lead.Binding = prefix
-		if r.Request.validate(original.Spec, lead) != nil || !step.Source.matchesRecoveryRequest(r.Request) || !step.Source.matchesPredecessor(lead) ||
+		if checkResumeRequest(r.Request, original.Spec, lead, step.Source) != nil || !step.Source.matchesPredecessor(lead) ||
 			!step.Source.matchesSuccessor(r.Running) {
 			return zero, empty, nil, ErrConflict
 		}
@@ -317,7 +342,7 @@ func (c *Controller) resolveResumeChain(ctx context.Context, original continuati
 		}
 		projection := r.Request.Spec.Worker.ManagedResume
 		cut, err := managedCut(projection, original.Spec, originSequence, originOperation, nil, "")
-		if err != nil || step.Source.cut != nil && !step.Source.cut.matches(r.Request, prefix, cut, originSequence, originOperation) {
+		if err != nil {
 			return zero, empty, nil, ErrConflict
 		}
 		if step.Source.recovery != nil && c.VerifyRecovery != nil {
@@ -326,7 +351,7 @@ func (c *Controller) resolveResumeChain(ctx context.Context, original continuati
 			}
 		}
 		current := &writer.Intervals[len(writer.Intervals)-1]
-		if current.Incoming != nil && (!sameJournal(current.Incoming.JournalSnapshot, cut.JournalSnapshot) ||
+		if current.Incoming != nil && (!sameJournal(current.incomingJournal(), cut.JournalSnapshot) ||
 			current.Incoming.Lock != cut.Lock || !advancesJournal(current.Incoming.JournalSnapshot, cut.JournalSnapshot)) {
 			return zero, empty, nil, ErrConflict
 		}
@@ -339,7 +364,8 @@ func (c *Controller) resolveResumeChain(ctx context.Context, original continuati
 		}
 		writer.Owner, writer.Incoming = lead.Owner, &incoming
 		writer.Intervals = append(writer.Intervals, WriterInterval{Owner: lead.Owner, Worker: lead.Worker,
-			ControlGroup: lead.Supervisor.ControlGroup, Supervisor: lead.Supervisor, FromRevision: prefix.Revision, Binding: prefix, Incoming: &incoming})
+			ControlGroup: lead.Supervisor.ControlGroup, Supervisor: lead.Supervisor, FromRevision: prefix.Revision, Binding: prefix, Incoming: &incoming,
+			incomingExecutable: step.Source.incomingExecutable(lead.Supervisor)})
 		transfers = append(transfers, step)
 	}
 	lead.Binding = binding
@@ -561,6 +587,7 @@ func (c *Controller) readMemberWriterContinuity(ctx context.Context, lead LeadCu
 		return zero, ErrConflict
 	}
 	proof := WriterContinuity{FirstOwner: first.Owner, FirstInput: input, Startup: startup, ForkOrigin: fork}
+	interval := WriterInterval{}
 	ready, ref := first, firstRef
 	host := *record.Supervisor
 	fromRevision := readyRevision
@@ -582,18 +609,20 @@ func (c *Controller) readMemberWriterContinuity(ctx context.Context, lead LeadCu
 					m.Request.MemberIncarnation != firstRef.MemberIncarnation || prior.Predecessor.Worker != ref ||
 					prior.Owner != ready.Owner || prior.Predecessor.Host != host || ready.Owner.BootID != host.BootID ||
 					prior.ReadySHA256 != digest(ref, ready) || readyRevision > prefix.Revision ||
-					seenOwners[next.Ready.Owner.InstanceID] || proof.Incoming != nil &&
-					(!sameJournal(proof.Incoming.JournalSnapshot, cut.JournalSnapshot) || proof.Incoming.Lock != cut.Lock ||
-						!advancesJournal(proof.Incoming.JournalSnapshot, cut.JournalSnapshot)) {
+					seenOwners[next.Ready.Owner.InstanceID] || interval.Incoming != nil &&
+					(!sameJournal(interval.incomingJournal(), cut.JournalSnapshot) || interval.Incoming.Lock != cut.Lock ||
+						!advancesJournal(interval.Incoming.JournalSnapshot, cut.JournalSnapshot)) {
 					return zero, ErrConflict
 				}
-				proof.Intervals = append(proof.Intervals, WriterInterval{Owner: ready.Owner, Worker: ref,
-					ControlGroup: host.ControlGroup, Supervisor: host, FromRevision: fromRevision, Binding: prefix, Incoming: proof.Incoming, Outgoing: &cut})
+				interval.Owner, interval.Worker = ready.Owner, ref
+				interval.ControlGroup, interval.Supervisor = host.ControlGroup, host
+				interval.FromRevision, interval.Binding, interval.Outgoing = fromRevision, prefix, &cut
+				proof.Intervals = append(proof.Intervals, interval)
 				incoming, err := step.incoming(cut)
 				if err != nil {
 					return zero, err
 				}
-				proof.Incoming = &incoming
+				interval = WriterInterval{Incoming: &incoming, incomingExecutable: step.Source.incomingExecutable(*r.Supervisor)}
 				fromRevision = prefix.Revision
 				ready, ref = *next.Ready, next.Worker
 				seenOwners[ready.Owner.InstanceID] = true
@@ -606,9 +635,11 @@ func (c *Controller) readMemberWriterContinuity(ctx context.Context, lead LeadCu
 		len(proof.Intervals) == 0 && len(transfers) > 0 && readyRevision <= 3+uint64(transfers[len(transfers)-1].Resume.memberCount())*2 {
 		return zero, ErrConflict
 	}
-	proof.Owner = ready.Owner
-	proof.Intervals = append(proof.Intervals, WriterInterval{Owner: ready.Owner, Worker: ref,
-		ControlGroup: host.ControlGroup, Supervisor: host, FromRevision: fromRevision, Binding: lead.Binding, Incoming: proof.Incoming})
+	proof.Owner, proof.Incoming = ready.Owner, interval.Incoming
+	interval.Owner, interval.Worker = ready.Owner, ref
+	interval.ControlGroup, interval.Supervisor = host.ControlGroup, host
+	interval.FromRevision, interval.Binding = fromRevision, lead.Binding
+	proof.Intervals = append(proof.Intervals, interval)
 	if boundaries != nil {
 		if err := boundaries.bind(&proof); err != nil {
 			return zero, err

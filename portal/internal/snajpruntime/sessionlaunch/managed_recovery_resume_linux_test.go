@@ -57,7 +57,7 @@ func TestManagedRecoveryResumeShapeRequiresExactSeparateFullArm(t *testing.T) {
 	if record.sizeLimit() != ContinuationReadLimit {
 		t.Fatal("fixed Full recovery did not reserve the linked capacity")
 	}
-	for _, mode := range []string{"mixed Cold", "ordinary arm", "same package", "unsupported size", "crossed ninth operation"} {
+	for _, mode := range []string{"mixed Cold", "mixed Update", "ordinary arm", "same package", "unsupported size", "crossed ninth operation"} {
 		t.Run(mode, func(t *testing.T) {
 			bad, cohort := request, *request.Cohort
 			cohort.Members = slices.Clone(cohort.Members)
@@ -65,6 +65,9 @@ func TestManagedRecoveryResumeShapeRequiresExactSeparateFullArm(t *testing.T) {
 			switch mode {
 			case "mixed Cold":
 				bad.Cold = &ManagedColdResumeLink{OperationID: link.OperationID, SourceSHA256: link.SourceSHA256}
+			case "mixed Update":
+				bad.Update = &ManagedUpdateResumeLink{OperationID: link.OperationID, SourceSHA256: link.SourceSHA256}
+				bad.Spec.Worker.ManagedResume.UpdateOperationID = link.OperationID
 			case "ordinary arm":
 				bad.Recovery = nil
 			case "same package":
@@ -82,7 +85,7 @@ func TestManagedRecoveryResumeShapeRequiresExactSeparateFullArm(t *testing.T) {
 	if _, err := c.ResumeManaged(t.Context(), LeadCustody{}, request, func() error { return nil }); !errors.Is(err, ErrConflict) {
 		t.Fatalf("ordinary Resume consumed the recovery arm: %v", err)
 	}
-	if _, err := c.loadResumeSource(t.Context(), nil, nil, &link); !errors.Is(err, ErrHeld) {
+	if _, err := c.loadResumeSource(t.Context(), nil, nil, nil, &link); !errors.Is(err, ErrHeld) {
 		t.Fatalf("recovery link supplied authority without a reader: %v", err)
 	}
 }

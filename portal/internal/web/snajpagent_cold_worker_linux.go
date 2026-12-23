@@ -21,12 +21,21 @@ import (
 func admitSnajpagentColdWorker(ctx context.Context, config SnajpagentTeamConfig, transition *os.File,
 	host supervisor.Observation, request supervisor.WorkerRequest, wire *supervisor.WorkerWireRequest,
 ) (proof supervisor.MemberLaunchAdmission, result error) {
+	return admitSnajpagentTransferWorker(ctx, config, transition, host, request, wire, "")
+}
+
+// The update uses the same worker issue and stopped-source checks as Cold.
+// Only the exact pending update selects that continuation instead of Cold.
+func admitSnajpagentTransferWorker(ctx context.Context, config SnajpagentTeamConfig, transition *os.File,
+	host supervisor.Observation, request supervisor.WorkerRequest, wire *supervisor.WorkerWireRequest, updateID string,
+) (proof supervisor.MemberLaunchAdmission, result error) {
 	scope := config.Scope
 	scope.Slug = host.Descriptor.Slug
 	if !scope.valid() || transition == nil || config.Check == nil || request.ManagedResume.IsZero() ||
-		request.Action != supervisor.WorkerResume || request.ManagedResume.Owner.BootID == host.BootID ||
+		request.Action != supervisor.WorkerResume || updateID != "" && config.ReleasedColdSupervisor || updateID == "" && request.ManagedResume.Owner.BootID == host.BootID ||
 		host.Descriptor.Workspace != scope.Workspace || host.Descriptor.AppStorePath != config.PackageRoot ||
-		!request.IRCControl || host.Descriptor.ReplacesRequestID == "" {
+		updateID == "" && !request.IRCControl || request.ManagedResume.UpdateOperationID != updateID ||
+		host.Descriptor.ReplacesRequestID == "" {
 		return proof, sessionlaunch.ErrHeld
 	}
 	base := filepath.Join(config.AuthorityDir, scope.Slug)
@@ -60,7 +69,12 @@ func admitSnajpagentColdWorker(ctx context.Context, config SnajpagentTeamConfig,
 		}
 		return ctx.Err()
 	}
-	a, err := openSnajpagentColdCommandAdmission(ctx, scope, check, config.CheckReleasedRecovery)
+	var a *snajpagentColdAdmission
+	if updateID == "" {
+		a, err = openSnajpagentColdCommandAdmission(ctx, scope, check, config.CheckReleasedRecovery)
+	} else {
+		a, err = openSnajpagentTransferAdmission(ctx, scope, updateID, check)
+	}
 	if err != nil {
 		return proof, err
 	}
@@ -75,15 +89,56 @@ func admitSnajpagentColdWorker(ctx context.Context, config SnajpagentTeamConfig,
 		closeLocks := release
 		release = func() { unlock(); closeLocks() }
 	}
-	link, _, found, err := a.controller.CurrentColdLink(ctx, a.original)
-	if err != nil || !found {
-		return proof, sessionlaunch.ErrHeld
-	}
-	source, prior, err := a.openSource(ctx, link)
-	if err != nil || source.Source.Host.CurrentBootID != host.BootID || a.roster != nil &&
-		!reflect.DeepEqual(a.roster.RoomIRC, source.Room) ||
-		(source.Released != nil) != config.ReleasedColdSupervisor {
-		return proof, sessionlaunch.ErrHeld
+	var prior sessionlaunch.LeadCustody
+	var source snajpagentColdSource
+	var coldLink sessionlaunch.ManagedColdResumeLink
+	var cuts sessionlaunch.ManagedResumeCutProof
+	var rosterDigest string
+	var inspectSaved func(context.Context) (sessionlaunch.ManagedResumeProgress, bool, error)
+	if updateID == "" {
+		link, _, found, err := a.controller.CurrentColdLink(ctx, a.original)
+		if err != nil || !found {
+			return proof, sessionlaunch.ErrHeld
+		}
+		saved, predecessor, err := a.openSource(ctx, link)
+		if err != nil || saved.Source.Host.CurrentBootID != host.BootID || a.roster != nil &&
+			!reflect.DeepEqual(a.roster.RoomIRC, saved.Room) || (saved.Released != nil) != config.ReleasedColdSupervisor {
+			return proof, sessionlaunch.ErrHeld
+		}
+		source, coldLink = saved, link
+		prior, cuts, rosterDigest = predecessor, saved.Source.Cut, saved.RosterSHA256
+		inspectSaved = func(ctx context.Context) (sessionlaunch.ManagedResumeProgress, bool, error) {
+			return a.controller.InspectManagedColdResume(ctx, prior, link)
+		}
+	} else {
+		link, _, found, err := a.controller.CurrentUpdateLink(ctx, a.original)
+		if err != nil || !found || link.OperationID != updateID {
+			return proof, sessionlaunch.ErrHeld
+		}
+		saved, predecessor, err := a.openUpdateSource(ctx, link)
+		if err != nil || saved.Update == nil || saved.Update.TargetApp != host.Descriptor.AppStorePath {
+			return proof, sessionlaunch.ErrHeld
+		}
+		operation, exists, err := readSnajpagentUpdateReceipt(scope)
+		if err != nil || !exists || !restartUpdateUnresolved(operation) || operation.Phase != "stopping" ||
+			operation.Options.JournalID != link.OperationID || operation.Options.TargetID != saved.UpdateTargetID {
+			return proof, sessionlaunch.ErrHeld
+		}
+		if a.roster != nil {
+			if saved.Room == nil {
+				return proof, sessionlaunch.ErrHeld
+			}
+			closing := *saved.Room
+			closing.State = "closing"
+			if !reflect.DeepEqual(a.roster.RoomIRC, saved.Room) && !reflect.DeepEqual(a.roster.RoomIRC, &closing) {
+				return proof, sessionlaunch.ErrHeld
+			}
+		}
+		prior = predecessor
+		cuts, rosterDigest = *saved.cut(), saved.RosterSHA256
+		inspectSaved = func(ctx context.Context) (sessionlaunch.ManagedResumeProgress, bool, error) {
+			return a.controller.InspectManagedUpdateResume(ctx, prior, link)
+		}
 	}
 	a.boundaries = snajpagentCommandBoundaries(config.RecoveryWriterBoundaries, scope, a.proof.ExpectedReceiptSHA256, a.check)
 	checkSource := func(ctx context.Context) error {
@@ -93,7 +148,7 @@ func admitSnajpagentColdWorker(ctx context.Context, config SnajpagentTeamConfig,
 		if source.Released == nil {
 			return ctx.Err()
 		}
-		current, err := readSnajpagentColdSource(ctx, scope, link)
+		current, err := readSnajpagentColdSource(ctx, scope, coldLink)
 		if err != nil || !reflect.DeepEqual(current, source) || config.CheckRecoveryCommandPackage == nil ||
 			config.CheckRecoveryCommandPackage(ctx, prior.Spec.Descriptor.AppStorePath) != nil {
 			return sessionlaunch.ErrHeld
@@ -105,9 +160,9 @@ func admitSnajpagentColdWorker(ctx context.Context, config SnajpagentTeamConfig,
 		return ctx.Err()
 	}
 	inspect := func(ctx context.Context) (sessionlaunch.ManagedResumeProgress, error) {
-		current, found, err := a.controller.InspectManagedColdResume(ctx, prior, link)
+		current, found, err := inspectSaved(ctx)
 		if err != nil || !found || current.Supervisor != host || current.Request.Spec.Descriptor != host.Descriptor ||
-			current.Request.Cohort != nil && current.Request.Cohort.RosterSHA256 != source.RosterSHA256 {
+			current.Request.Cohort != nil && current.Request.Cohort.RosterSHA256 != rosterDigest {
 			return sessionlaunch.ManagedResumeProgress{}, sessionlaunch.ErrHeld
 		}
 		return current, checkSource(ctx)
@@ -134,8 +189,8 @@ func admitSnajpagentColdWorker(ctx context.Context, config SnajpagentTeamConfig,
 	if request.Member == "lead" {
 		ref, err := supervisor.LeadStageRef(host, request)
 		if err != nil || wire != nil || current.Phase != sessionlaunch.WorkerIssued || current.Worker != ref ||
-			current.Request.Spec.Worker != request || request.ManagedResume.Owner != source.Source.Cut.Lead.Journal.Owner ||
-			request.ManagedResume.Predecessor != source.Source.Cut.Lead.Worker {
+			current.Request.Spec.Worker != request || request.ManagedResume.Owner != cuts.Lead.Journal.Owner ||
+			request.ManagedResume.Predecessor != cuts.Lead.Worker {
 			return proof, sessionlaunch.ErrHeld
 		}
 		if source.Released == nil {
@@ -151,14 +206,14 @@ func admitSnajpagentColdWorker(ctx context.Context, config SnajpagentTeamConfig,
 	if wire == nil || a.roster == nil || current.Request.Cohort == nil ||
 		wire.Host != host.WorkerHost() || wire.Operation != supervisor.WorkerWireResume && wire.Operation != supervisor.WorkerWireInspect ||
 		current.Phase != sessionlaunch.LeadProved && (wire.Operation != supervisor.WorkerWireInspect || current.Phase != sessionlaunch.Ready) ||
-		len(current.Members) > len(a.roster.Members) || len(source.Source.Cut.Members) != len(a.roster.Members) {
+		len(current.Members) > len(a.roster.Members) || len(cuts.Members) != len(a.roster.Members) {
 		return proof, sessionlaunch.ErrHeld
 	}
 	for i, m := range a.roster.Members[:len(current.Members)] {
 		if m.Selection.Address != request.Member {
 			continue
 		}
-		seal, staged := source.Source.Cut.Members[i], current.Request.Cohort.Members[i]
+		seal, staged := cuts.Members[i], current.Request.Cohort.Members[i]
 		ref, err := supervisor.MemberStageRef(host, request)
 		if err != nil || ref != current.Members[i] || ref != wire.Worker || request != staged.Request ||
 			request.ManagedResume.Owner != seal.Journal.Owner || request.ManagedResume.Predecessor != seal.Worker ||

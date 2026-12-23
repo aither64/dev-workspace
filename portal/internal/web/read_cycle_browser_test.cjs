@@ -1085,7 +1085,7 @@ test("verified Codex member removal uses the existing lead navigation", async t 
   assert.deepEqual(h.navigations, ["https://example.test/example/#codex"]);
 });
 
-function lifecycleDetails(pendingLifecycle = "", protectedSession = false) {
+function lifecycleDetails(pendingLifecycle = "", protectedSession = false, update = false, sessionStorage) {
   const h=lane("details"), elements=new Map(), navigations=[], revivals=[];
   const node=()=>({hidden:false,textContent:"",dataset:{},listeners:{},
     addEventListener(name,handler){this.listeners[name]=handler;},
@@ -1098,6 +1098,15 @@ function lifecycleDetails(pendingLifecycle = "", protectedSession = false) {
   dialog.querySelector=selector=>selector==="form"?form:dialog.summary;
   form.prepend=summary=>{dialog.summary=summary;};form.querySelectorAll=()=>[submit];
   elements.set("revive-session-dialog",dialog);elements.set("revive-session-form",form);
+  if (update) {
+    for (const id of ["restart-update-open", "restart-update-form", "restart-update-versions",
+      "restart-update-passive-notice", "restart-update-interrupt-notice",
+      "restart-update-goals-paused", "restart-update-goal-resume"]) elements.set(id, node());
+    const updateDialog = node();
+    updateDialog.showModal = () => { updateDialog.open = true; };
+    updateDialog.close = () => { updateDialog.open = false; };
+    elements.set("restart-update-dialog", updateDialog);
+  }
   const target={targetIdentityVersion:2,targetId:"archived-target",slug:"example",archived:true,
     lifecycle:"archived",location:"archive",threadId:"thread-1"};
   const operation={kind:"archive",state:"complete",phase:"complete",receiptId:"archive-receipt",
@@ -1106,7 +1115,7 @@ function lifecycleDetails(pendingLifecycle = "", protectedSession = false) {
     options:{targetId:target.targetId,journalId:"b".repeat(64)}};
   const initialRead = deferred();
   let operationReads = 0;
-  const context={...h.context,createLifecycleTargetState,lifecycleOperationMatches,lifecyclePresentation,lifecycleRecoveryAction,protectedSession,
+  const context={...h.context,createLifecycleTargetState,lifecycleOperationMatches,lifecyclePresentation,lifecycleRecoveryAction,protectedSession,sessionStorage,
     setControlLabel:(element,label)=>{element.textContent=label;},
     body:{dataset:{session:target.slug,pendingLifecycle,lifecycleTargetId:target.targetId,lifecycle:target.lifecycle,
       archived:"true",rootThreadId:target.threadId}},
@@ -1125,10 +1134,230 @@ function lifecycleDetails(pendingLifecycle = "", protectedSession = false) {
     "\nconst lifecycle = mountSessionLifecycle({body, client, pageReads: protectedSession ? undefined : pageReads, protectedSession});\n"+
     appSection(detailsStart, detailsEnd);
   const api=vm.runInNewContext(script+"\n({...lifecycle,refresh:refreshSessionDetails,pending:()=>body.dataset.pendingLifecycle})",context);
-  return {...h,api,context,dialog,form,submit,target,operation,accepted,initialRead,navigations,revivals,
+  return {...h,api,context,dialog,form,submit,target,operation,accepted,initialRead,navigations,revivals,elements,
     cancel:elements.get("archive-preparation-cancel"),detail:elements.get("lifecycle-operation-detail"),
     title:elements.get("lifecycle-operation-title"),open:elements.get("revive-session-open")};
 }
+
+test("restart update confirms the displayed pair and monitors the exact receipt", async t => {
+  const template = fs.readFileSync(__dirname + "/templates/session.html", "utf8");
+  const dialog = template.match(/<dialog id="restart-update-dialog">([\s\S]*?)<\/dialog>/)[1];
+  assert.ok(dialog.includes("Agents have up to five minutes to finish their work. If the portal can’t verify a safe restart by then, the session keeps running. You may lose unsaved terminal input or media. If recovery fails after shutdown, the session may stay stopped."));
+  assert.ok(dialog.includes("After 4 minutes 45 seconds, the portal can interrupt work that’s still running. Commands may already have taken effect. If the portal can’t verify a safe restart within five minutes, the session keeps running."));
+  assert.ok(dialog.includes("Active goals stay paused even if the restart fails."));
+  assert.ok(dialog.includes("After a successful restart, the update may resume one eligible goal it paused between turns. Other paused goals stay paused."));
+  const h = lifecycleDetails("", true, true);
+  t.after(() => h.context.pageReads.pause());
+  const id = "a".repeat(64), calls = [];
+  const offer = {slug: "example", targetId: id, sessionTargetId: h.target.targetId, sourceVersion: "1.0", targetVersion: "2.0", interruptAvailable: true};
+  const accepted = {kind: "restart-update", slug: offer.slug, receiptId: "receipt", state: "running",
+    phase: "starting", attempt: 1, options: {...offer, journalId: "journal"}};
+  h.context.client.restartUpdateOffer = async () => ({...offer});
+  h.context.client.restartUpdate = async (...args) => { calls.push(args); return accepted; };
+  h.initialRead.resolve({state: "idle"});
+  await tick();
+  await h.elements.get("restart-update-open").listeners.click();
+  assert.equal(h.elements.get("restart-update-dialog").open, true);
+  assert.equal(h.elements.get("restart-update-versions").textContent, "Snajpagent 1.0 → 2.0");
+  assert.equal(h.elements.get("restart-update-passive-notice").hidden, true);
+  assert.equal(h.elements.get("restart-update-interrupt-notice").hidden, false);
+  assert.deepEqual(calls, []);
+  h.elements.get("restart-update-form").listeners.submit({preventDefault() {}});
+  await tick();
+  assert.deepEqual(calls, [[id, undefined, true, false]]);
+  assert.equal(h.title.textContent, "Updating Snajpagent");
+  assert.equal(h.detail.textContent, "Snajpagent 1.0 → 2.0 Waiting for work to finish and checking whether the session can restart safely.");
+  // An unrelated completed receipt cannot cause navigation or show Retry.
+  h.context.client.operation = async () => ({...accepted, state: "complete", options: {...accepted.options, journalId: "other"}});
+  const timer = [...h.timers.values()].find(item => item.delay === 1200);
+  await timer.fn();
+  assert.deepEqual(h.navigations, []);
+  assert.match(h.detail.textContent, /The lifecycle operation changed/);
+  assert.doesNotMatch(h.detail.textContent, /before shutdown|session may be stopped|before the session stopped/);
+  assert.equal(h.elements.get("lifecycle-operation-retry").hidden, true);
+});
+
+test("restart update carries goal consent only in its first capable submit", async t => {
+  const h = lifecycleDetails("", true, true);
+  t.after(() => h.context.pageReads.pause());
+  const offer = {slug: "example", targetId: "target", sessionTargetId: h.target.targetId,
+    sourceVersion: "1.0", targetVersion: "2.0", interruptAvailable: true, goalResumeAvailable: true};
+  const accepted = {kind: "restart-update", slug: offer.slug, receiptId: "receipt", state: "running",
+    phase: "starting", attempt: 1, goalResumeOutcome: "pending", options: {...offer, journalId: "journal"}};
+  const calls = [];
+  h.context.client.restartUpdateOffer = async () => ({...offer});
+  h.context.client.restartUpdate = async (...args) => { calls.push(args); return accepted; };
+  h.initialRead.resolve({state: "idle"});
+  await tick();
+  await h.elements.get("restart-update-open").listeners.click();
+  assert.equal(h.elements.get("restart-update-goal-resume").hidden, false);
+  assert.equal(h.elements.get("restart-update-goals-paused").hidden, true);
+  h.elements.get("restart-update-form").listeners.submit({preventDefault() {}});
+  await tick();
+  assert.deepEqual(calls, [["target", undefined, true, true]]);
+  h.context.client.operation = async () => ({...accepted, state: "paused", goalResumeOutcome: undefined,
+    updateRetryable: true, error: "The update may have interrupted work. Commands may already have taken effect. Active goals that were paused stay paused."});
+  await [...h.timers.values()].find(item => item.delay === 1200).fn();
+  assert.match(h.detail.textContent, /paused before shutdown/);
+  assert.match(h.detail.textContent, /Commands may already have taken effect/);
+  assert.match(h.detail.textContent, /The update could not confirm that the goal resumed/);
+  assert.doesNotMatch(h.detail.textContent, /that were paused stay paused/);
+});
+
+test("restart goal notice survives the existing reload for the exact receipt", async t => {
+  const values = new Map(), storage = {
+    getItem: key => values.get(key) ?? null,
+    setItem: (key, value) => values.set(key, value),
+    removeItem: key => values.delete(key),
+  };
+  const h = lifecycleDetails("", true, true, storage);
+  t.after(() => h.context.pageReads.pause());
+  const offer = {slug: "example", targetId: "target", sessionTargetId: h.target.targetId,
+    sourceVersion: "1.0", targetVersion: "2.0", interruptAvailable: true, goalResumeAvailable: true};
+  const accepted = {kind: "restart-update", slug: offer.slug, receiptId: "receipt", state: "running",
+    phase: "starting", attempt: 1, goalResumeOutcome: "pending", options: {...offer, journalId: "journal"}};
+  h.context.client.restartUpdateOffer = async () => ({...offer});
+  h.context.client.restartUpdate = async () => accepted;
+  h.initialRead.resolve({state: "idle"});
+  await tick();
+  await h.elements.get("restart-update-open").listeners.click();
+  h.elements.get("restart-update-form").listeners.submit({preventDefault() {}});
+  await tick();
+  const success = {...accepted, state: "complete", phase: "complete", goalResumeOutcome: "resumed"};
+  h.context.client.operation = async () => success;
+  await [...h.timers.values()].find(item => item.delay === 1200).fn();
+  assert.deepEqual(h.navigations, ["reload"]);
+
+  const crossed = lifecycleDetails("", true, true, storage);
+  t.after(() => crossed.context.pageReads.pause());
+  crossed.initialRead.resolve({...success, receiptId: "different", goalResumeOutcome: undefined});
+  await tick();
+  assert.doesNotMatch(crossed.detail.textContent, /goal resumed|could not confirm/);
+
+  const reloaded = lifecycleDetails("", true, true, storage);
+  t.after(() => reloaded.context.pageReads.pause());
+  reloaded.initialRead.resolve({...success, goalResumeOutcome: "unconfirmed"});
+  await tick();
+  assert.equal(reloaded.title.textContent, "This session is now running Snajpagent 2.0.");
+  assert.equal(reloaded.detail.textContent, "The goal resumed.");
+  assert.equal(values.size, 0);
+});
+
+test("fresh restart status reports possible effects and unconfirmed continuation", async t => {
+  for (const [state, phase, title] of [
+    ["paused", "stopping", "Update and restart"],
+    ["complete", "complete", "This session is now running Snajpagent 2.0."],
+  ]) {
+    const h = lifecycleDetails("", true, true);
+    t.after(() => h.context.pageReads.pause());
+    h.initialRead.resolve({kind: "restart-update", slug: "example", state, phase, receiptId: "receipt", attempt: 1,
+      options: {targetId: "target", journalId: "journal", journalExpected: true,
+        sessionTargetId: h.target.targetId, targetVersion: "2.0"},
+      error: "The update may have interrupted work. Commands may already have taken effect.",
+      goalResumeOutcome: "unconfirmed"});
+    await tick();
+    assert.equal(h.title.textContent, title);
+    assert.match(h.detail.textContent, /Commands may already have taken effect/);
+    assert.match(h.detail.textContent, /The update could not confirm that the goal resumed/);
+    assert.doesNotMatch(h.detail.textContent, /goals that were paused stay paused/);
+  }
+});
+
+test("restart disposition and observed goal outcome are separate", () => {
+  const operation = {kind: "restart-update", state: "complete", options: {targetVersion: "2.0"}};
+  for (const [outcome, detail] of [
+    ["resumed", "The goal resumed."],
+    ["unconfirmed", "The update could not confirm that the goal resumed."],
+    ["not_needed", ""],
+    [undefined, ""],
+  ]) {
+    const presentation = lifecyclePresentation({...operation, goalResumeOutcome: outcome});
+    assert.equal(presentation.title, "This session is now running Snajpagent 2.0.");
+    assert.equal(presentation.detail, detail);
+    assert.equal(presentation.retry, false);
+  }
+});
+
+test("restart update observes a lost reply and does not submit again", async t => {
+  const h = lifecycleDetails("", true, true);
+  t.after(() => h.context.pageReads.pause());
+  const offer = {slug: "example", targetId: "target", sessionTargetId: h.target.targetId,
+    sourceVersion: "1.0", targetVersion: "2.0"};
+  const accepted = {kind: "restart-update", slug: offer.slug, receiptId: "receipt", state: "running",
+    attempt: 1, options: {...offer, journalId: "journal"}};
+  const submissions = [];
+  let reads = 0;
+  h.context.client.restartUpdateOffer = async () => offer;
+  h.context.client.restartUpdate = async (...args) => { submissions.push(args); throw new TypeError("disconnected"); };
+  h.initialRead.resolve({state: "idle"});
+  await tick();
+  h.context.client.operation = async () => {
+    reads++;
+    return accepted;
+  };
+  await h.elements.get("restart-update-open").listeners.click();
+  assert.equal(h.elements.get("restart-update-passive-notice").hidden, false);
+  assert.equal(h.elements.get("restart-update-interrupt-notice").hidden, true);
+  h.elements.get("restart-update-form").listeners.submit({preventDefault() {}});
+  await tick();
+  assert.deepEqual(submissions, [["target", undefined, false, false]]);
+  assert.equal(reads, 1);
+  assert.equal(h.title.textContent, "Updating Snajpagent");
+  assert.equal(h.detail.textContent, "Snajpagent 1.0 → 2.0");
+  assert.deepEqual(h.navigations, []);
+});
+
+test("restart update shows only proved pre-shutdown outcomes from the monitor", async t => {
+  for (const [state, phase, outcome] of [
+    ["paused", "starting", "The update paused before shutdown."],
+    ["failed", "not_started", "The update ended before the session stopped."],
+  ]) {
+    await t.test(state, async t => {
+      const h = lifecycleDetails("", true, true);
+      t.after(() => h.context.pageReads.pause());
+      const running = {kind: "restart-update", slug: "example", receiptId: "receipt", state: "running",
+        phase: "starting", attempt: 1, options: {targetId: "target", sessionTargetId: h.target.targetId,
+          journalId: "journal", sourceVersion: "1.0", targetVersion: "2.0"}};
+      h.initialRead.resolve(running);
+      await tick();
+      h.context.client.operation = async () => ({...running, state, phase, error: "The readiness check did not pass."});
+      await [...h.timers.values()].find(item => item.delay === 1200).fn();
+      assert.equal(h.detail.textContent, `Snajpagent 1.0 → 2.0 ${outcome} The readiness check did not pass.`);
+      assert.equal(h.elements.get("lifecycle-operation-retry").hidden, true);
+      assert.deepEqual(h.navigations, []);
+    });
+  }
+});
+
+test("stopped update retries only with its matching receipt and reloads the same page", async t => {
+  const h = lifecycleDetails("restart-update", true);
+  t.after(() => h.context.pageReads.pause());
+  const options = {targetId: "target", sessionTargetId: h.target.targetId,
+    journalId: "journal", sourceVersion: "1.0", targetVersion: "2.0"};
+  const paused = {kind: "restart-update", slug: "example", receiptId: "receipt", state: "paused",
+    phase: "stopping", attempt: 1, options: {...options, journalExpected: true}};
+  const calls = [];
+  h.context.client.restartUpdate = async (...args) => { calls.push(args); return {...paused, attempt: 2, state: "running"}; };
+  h.initialRead.resolve({...paused, updateRetryable: false});
+  await tick();
+  const retry = h.elements.get("lifecycle-operation-retry");
+  assert.equal(retry.hidden, true);
+  assert.equal(h.detail.textContent, "Snajpagent 1.0 → 2.0 The update paused. The session may be stopped.");
+  retry.listeners.click();
+  assert.deepEqual(calls, []);
+  h.api.show({...paused, updateRetryable: true});
+  assert.equal(retry.hidden, false);
+  assert.equal(retry.textContent, "Retry update");
+  assert.equal(h.detail.textContent, "Snajpagent 1.0 → 2.0 The update paused. The session may be stopped. Choose Retry update to continue with the original deadline.");
+  retry.listeners.click();
+  await tick();
+  assert.deepEqual(calls, [["target", "receipt", false, false]]);
+  assert.equal(h.detail.textContent, "Stopping the session and verifying recovery.");
+  h.context.client.operation = async () => ({...paused, attempt: 2, state: "complete"});
+  const timer = [...h.timers.values()].find(item => item.delay === 1200);
+  await timer.fn();
+  assert.deepEqual(h.navigations, ["reload"]);
+});
 
 test("the operation list cancels the displayed archive attempt through the session client",async()=>{
   const {createSessionClient,cleanupCompletedDeleteStorage}=require("./static/app.js");

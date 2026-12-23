@@ -100,6 +100,19 @@ func TestPublicArgumentsAndWorkingRoot(t *testing.T) {
 	if args := req.command().Args; !slices.Equal(args, wantManaged) {
 		t.Fatalf("managed resume args %q", args)
 	}
+	update := req
+	update.UpdateOperationID = strings.Repeat("f", 32)
+	if err := update.validate(); err != nil {
+		t.Fatalf("exact managed update: %v", err)
+	}
+	wantUpdate := append(slices.Clone(wantManaged[:len(wantManaged)-1]), "--update-resume", update.UpdateOperationID, "--allow-primary-selection")
+	if args := update.command().Args; !slices.Equal(args, wantUpdate) {
+		t.Fatalf("held update args %q", args)
+	}
+	update.SessionID = ""
+	if err := update.validate(); err == nil {
+		t.Fatal("fresh launch admitted a held update")
+	}
 	req.ResumeCut = cut + ":" + strings.Repeat("f", 32) + ".7.8.9.10"
 	if err := req.validate(); err != nil {
 		t.Fatalf("mixed managed resume cut: %v", err)

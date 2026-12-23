@@ -97,18 +97,28 @@ type ManagedResumeProjection struct {
 	ReadySHA256       string                   `json:"ready_sha256"`
 	Cut               string                   `json:"cut"`
 	RecoveryOperation string                   `json:"recovery_operation,omitempty"`
+	UpdateOperationID string                   `json:"update_operation_id,omitempty"`
 }
 
 func (p ManagedResumeProjection) IsZero() bool {
 	return p == (ManagedResumeProjection{})
 }
 
+// NativeUpdateOperationID is the wire form of the saved lifecycle ID. The
+// full ID remains part of the authenticated worker stage and continuation.
+func (p ManagedResumeProjection) NativeUpdateOperationID() string {
+	if !digestPattern.MatchString(p.UpdateOperationID) {
+		return ""
+	}
+	return p.UpdateOperationID[:32]
+}
+
 func (p ManagedResumeProjection) valid() bool {
 	return p.Predecessor.Valid() &&
 		completeWorkerOwner(p.Owner, p.Predecessor.Host.BootID) &&
 		digestPattern.MatchString(p.ReadySHA256) &&
-		(p.RecoveryOperation == "" || invocationPattern.MatchString(p.RecoveryOperation)) &&
-		ownerlaunch.ValidResumeCut(p.Cut)
+		(p.RecoveryOperation == "" || invocationPattern.MatchString(p.RecoveryOperation) && p.UpdateOperationID == "") &&
+		(p.UpdateOperationID == "" || digestPattern.MatchString(p.UpdateOperationID)) && ownerlaunch.ValidResumeCut(p.Cut)
 }
 
 // WorkerRequest binds a member and native settings to a durable operation ID.
@@ -339,6 +349,7 @@ func launchWorker(ctx context.Context, scope WorkerScope, request WorkerRequest,
 			native.RecoveryOperation = request.ManagedResume.RecoveryOperation
 			native.RecoveryPredecessor = request.ManagedResume.Owner.InstanceID
 		}
+		native.UpdateOperationID = request.ManagedResume.NativeUpdateOperationID()
 		native.AllowPrimarySelection = request.AllowPrimarySelection
 		native.FixedPrimarySelection = request.FixedPrimarySelection
 		native.GoalPolicyV1 = request.GoalPolicyV1
@@ -365,7 +376,7 @@ func managedResumeBinding(scope WorkerScope, current workerBinding, projection M
 	recovering := projection.RecoveryOperation != ""
 	crossesApp := oldDescriptor.AppStorePath != nextDescriptor.AppStorePath
 	if !projection.valid() || nextDescriptor.ReplacesRequestID != oldDescriptor.RequestID ||
-		recovering != crossesApp || recovering && (next.BootID != old.BootID || next.InvocationID == old.InvocationID) ||
+		(recovering || projection.UpdateOperationID != "") != crossesApp || recovering && (next.BootID != old.BootID || next.InvocationID == old.InvocationID) ||
 		oldDescriptor.InstanceID != nextDescriptor.InstanceID || oldDescriptor.InstanceID != filepath.Base(scope.InstanceDirectory) ||
 		oldDescriptor.Workspace != nextDescriptor.Workspace || oldDescriptor.Slug != nextDescriptor.Slug ||
 		oldDescriptor.Incarnation != nextDescriptor.Incarnation || oldDescriptor.BindingRevision != nextDescriptor.BindingRevision ||
@@ -373,6 +384,8 @@ func managedResumeBinding(scope WorkerScope, current workerBinding, projection M
 		current.Executable != filepath.Join(nextDescriptor.AppStorePath, "bin", "snajpagent") {
 		return workerBinding{}, ErrIdentity
 	}
+	// The host can replace an app only through its drained update admission.
+	// Reopen the old Ready record under its own descriptor and executable.
 	return workerBinding{Observation: old, InstanceDirectory: scope.InstanceDirectory,
 		Executable: filepath.Join(oldDescriptor.AppStorePath, "bin", "snajpagent"), AuthDirectory: current.AuthDirectory,
 		EnvironmentDigest: projection.Predecessor.EnvironmentDigest}, nil

@@ -121,6 +121,13 @@ type SnajpagentNewServices struct {
 	SavedRWriter *SnajpagentPairedWriter
 	// SavedOrdinaryWriters keep their own receipts and commands without fresh intake.
 	SavedOrdinaryWriters []*SnajpagentPairedWriter
+	// UpdateWriter is the independently qualified writer for an explicit
+	// drained update. CheckUpdate validates the installed pair without a host
+	// exchange. Explicit preflight uses CheckUpdateHelper before permitting Stop.
+	UpdateWriter *SnajpagentPairedWriter
+	CheckUpdate  func(context.Context, string, string) error
+	// UpdateHostHelper is optional and is never used for ordinary host operations.
+	UpdateHostHelper string
 	// A display successor can supply an attach client for its admitted B pair.
 	AttachCLI string
 	// RecoveredAttachCLI is the checked viewer's public command for a

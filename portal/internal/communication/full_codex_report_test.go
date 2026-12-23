@@ -24,11 +24,11 @@ func reportFixture(t *testing.T) (Service, map[string]EndpointRecord, *testTrans
 	}}
 	endpoints["full"] = source
 	s.Snajpagent = &retainedSnajpagentLookup{}
-	s.HoldReportRequest = func(_ context.Context, _, _ EndpointRecord, _ Request) (func(context.Context) error, func(), error) {
-		return func(context.Context) error { return nil }, func() {}, nil
+	s.HoldReportRequest = func(_ context.Context, _, _ EndpointRecord, _ Request) (ReportCheck, func(), error) {
+		return func(context.Context, time.Time) (time.Time, error) { return time.Time{}, nil }, func() {}, nil
 	}
-	s.HoldReportEndpoint = func(_ context.Context, _ EndpointRecord) (func(context.Context) error, func(), error) {
-		return func(context.Context) error { return nil }, func() {}, nil
+	s.HoldReportEndpoint = func(_ context.Context, _ EndpointRecord) (ReportCheck, func(), error) {
+		return func(context.Context, time.Time) (time.Time, error) { return time.Time{}, nil }, func() {}, nil
 	}
 	legacy := PiGrantRecord{ID: "44444444-4444-4444-4444-444444444444", A: source, B: endpoints["a"],
 		ApprovedBy: "full", Approval: "chat/old: earlier synthetic approval", CreatedAt: time.Now().UTC()}
@@ -141,14 +141,14 @@ func TestFullCodexReportDeliveryAdmissionAndRecovery(t *testing.T) {
 		t.Fatal("reverse route was accepted")
 	}
 	withdrawn := s
-	withdrawn.HoldReportRequest = func(context.Context, EndpointRecord, EndpointRecord, Request) (func(context.Context) error, func(), error) {
+	withdrawn.HoldReportRequest = func(context.Context, EndpointRecord, EndpointRecord, Request) (ReportCheck, func(), error) {
 		checks := 0
-		return func(context.Context) error {
+		return func(context.Context, time.Time) (time.Time, error) {
 			checks++
 			if checks > 1 {
-				return piruntime.ErrScope
+				return time.Time{}, piruntime.ErrScope
 			}
-			return nil
+			return time.Time{}, nil
 		}, func() {}, nil
 	}
 	if _, err := withdrawn.RunEndpoint(ctx, ids["full"], send); !errors.Is(err, piruntime.ErrScope) {
@@ -201,6 +201,71 @@ func TestFullCodexReportDeliveryAdmissionAndRecovery(t *testing.T) {
 	result, err := s.ReadEndpoint(ctx, ids["a"])
 	if err != nil || len(result.Messages) != 2 || result.Messages[1].Status != "delivered" {
 		t.Fatalf("original outcome was not reconciled: %#v %v", result, err)
+	}
+}
+
+func TestFullCodexReportUsesPriorGrantThroughSubmissionAndDispatch(t *testing.T) {
+	s, ids, native, _, _ := reportFixture(t)
+	ctx := t.Context()
+	allow := reportChatApproval(s, ids["full"], ids["a"], "chat/before-update: synthetic approval")
+	view, err := s.RunEndpoint(ctx, ids["full"], allow)
+	if err != nil {
+		t.Fatal(err)
+	}
+	grant := view.Grants[1]
+	send := Request{Action: "send", Peer: "a", GrantID: grant.ID, MessageID: newID(), Message: "finishing report"}
+	started := grant.CreatedAt.Add(time.Nanosecond)
+	stopping := false
+	check := func(_ context.Context, grantAt time.Time) (time.Time, error) {
+		if stopping || grantAt.IsZero() || !grantAt.Before(started) {
+			return time.Time{}, piruntime.ErrScope
+		}
+		if !grantAt.Equal(grant.CreatedAt) {
+			t.Fatal("Report used a different grant")
+		}
+		return time.Time{}, nil
+	}
+	s.HoldReportRequest = func(context.Context, EndpointRecord, EndpointRecord, Request) (ReportCheck, func(), error) {
+		return check, func() {}, nil
+	}
+	s.HoldReportEndpoint = func(context.Context, EndpointRecord) (ReportCheck, func(), error) {
+		return check, func() {}, nil
+	}
+	during := reportChatApproval(s, ids["full"], ids["b"], "chat/during-update: synthetic approval")
+	if _, err := s.RunEndpoint(ctx, ids["full"], during); !errors.Is(err, piruntime.ErrScope) {
+		t.Fatalf("new approval during Update: %v", err)
+	}
+	started = grant.CreatedAt
+	if _, err := s.RunEndpoint(ctx, ids["full"], send); !errors.Is(err, piruntime.ErrScope) {
+		t.Fatalf("later approval authorized submission: %v", err)
+	}
+	started = grant.CreatedAt.Add(time.Nanosecond)
+	if _, err := s.RunEndpoint(ctx, ids["full"], send); err != nil {
+		t.Fatalf("admitted turn could not save its report: %v", err)
+	}
+	native.lost = true
+	if err := s.Dispatch(ctx, send.MessageID); err != nil || native.sends != 1 {
+		t.Fatalf("saved report did not issue in grace: %d, %v", native.sends, err)
+	}
+	pending := send
+	pending.MessageID = newID()
+	if _, err := s.RunEndpoint(ctx, ids["full"], pending); err != nil {
+		t.Fatal(err)
+	}
+	stopping = true
+	if err := s.Dispatch(ctx, pending.MessageID); err != nil || native.sends != 1 {
+		t.Fatalf("report issued with Stop pending: %d, %v", native.sends, err)
+	}
+	if err := s.Dispatch(ctx, send.MessageID); err != nil || native.sends != 1 {
+		t.Fatalf("lost reply led to a new issue: %d, %v", native.sends, err)
+	}
+	view, err = s.ReadEndpoint(ctx, ids["full"])
+	if err != nil || len(view.Messages) != 3 || view.Messages[1].Status != "delivered" || view.Messages[2].Status != "held" {
+		t.Fatalf("expected passive reconciliation and a held fresh send: %v", err)
+	}
+	cut, err := s.Store.ReadSnajpagentLifecycle(ctx, ids["full"].Conversation())
+	if err != nil || !cut.Active {
+		t.Fatalf("dispatch cleared the active-approval handoff veto: %v", err)
 	}
 }
 

@@ -12,6 +12,7 @@ import (
 	"os"
 	"path/filepath"
 	"reflect"
+	"strings"
 	"testing"
 	"time"
 
@@ -125,6 +126,65 @@ func TestReleasedColdSourceBindsJoinedDesireAndCompletedArm(t *testing.T) {
 			change(&bad)
 			if bad.matches(scope, bad.operationID()) {
 				t.Fatal("Cold source lost exact effective arm or aware desire")
+			}
+		})
+	}
+}
+
+func TestSnajpagentUpdateSourceRequiresExactSchemaAndCustody(t *testing.T) {
+	f := newArchiveFixture(t, "/nix/store/"+strings.Repeat("a", 32)+"-fixture")
+	ctx, scope := t.Context(), f.audience.receipt
+	target := "/nix/store/" + strings.Repeat("b", 32) + "-successor"
+	source := sessionlaunch.ManagedUpdateResumeSource{
+		SourceApp: f.lead.Spec.Descriptor.AppStorePath, TargetApp: target,
+		Predecessor: f.lead.Running.InvocationRef,
+		Cut: sessionlaunch.ManagedResumeCutProof{
+			BindingRevision: f.lead.Binding.Revision, BindingSHA256: inputdelivery.Digest(f.lead.Binding),
+			OriginSequence: f.lead.Input.Sequence, OriginOperation: f.lead.Input.RequestID,
+			Lead: sessionlaunch.SealedResumeWriter{Worker: f.worker, Journal: f.stopped, ReadySHA256: inputdelivery.Digest(f.lead)},
+		},
+	}
+	record := snajpagentColdSource{Schema: 2, Session: f.request.Creation.Session,
+		ReceiptID: f.admitted.ExpectedReceiptID, ReceiptSHA256: f.admitted.ExpectedReceiptSHA256,
+		DeliveriesSHA256: planDigest("settled fixture deliveries"),
+		Update:           &source, UpdateOperationID: planDigest("exact update operation"), UpdateTargetID: planDigest("exact update target")}
+	saved, err := publishSnajpagentColdSource(ctx, scope, record)
+	if err != nil {
+		t.Fatal(err)
+	}
+	link := sessionlaunch.ManagedUpdateResumeLink{OperationID: saved.OperationID, SourceSHA256: saved.SourceSHA256}
+	if got, err := readSnajpagentUpdateSource(ctx, scope, link); err != nil || !reflect.DeepEqual(got, source) {
+		t.Fatalf("exact update source refused: %v", err)
+	}
+	if _, err := readSnajpagentColdSource(ctx, scope, saved); !errors.Is(err, sessionlaunch.ErrHeld) {
+		t.Fatalf("Cold reader accepted schema 2: %v", err)
+	}
+	crossed := link
+	crossed.SourceSHA256 = planDigest("alternate source bytes")
+	if _, err := readSnajpagentUpdateSource(ctx, scope, crossed); !errors.Is(err, sessionlaunch.ErrHeld) {
+		t.Fatalf("alternate digest accepted: %v", err)
+	}
+	for _, control := range []struct {
+		name string
+		edit func(*snajpagentColdSource)
+	}{
+		{"old schema", func(r *snajpagentColdSource) { r.Schema = 1 }},
+		{"dual arm", func(r *snajpagentColdSource) { r.Source.Cut = r.Update.Cut }},
+		{"mixed assisted evidence", func(r *snajpagentColdSource) {
+			r.Released = &sessionlaunch.ManagedRecoveryResumeLink{OperationID: r.UpdateOperationID,
+				SourceSHA256: planDigest("assisted source"), StoppedSHA256: planDigest("assisted stop")}
+		}},
+		{"same package", func(r *snajpagentColdSource) { r.Update.TargetApp = r.Update.SourceApp }},
+		{"crossed predecessor", func(r *snajpagentColdSource) { r.Update.Predecessor.Digest = planDigest("other invocation") }},
+		{"changed source bytes", func(r *snajpagentColdSource) { r.DeliveriesSHA256 = planDigest("other deliveries") }},
+	} {
+		t.Run(control.name, func(t *testing.T) {
+			changed := record
+			update := source
+			changed.Update = &update
+			control.edit(&changed)
+			if _, err := publishSnajpagentColdSource(ctx, scope, changed); !errors.Is(err, sessionlaunch.ErrHeld) {
+				t.Fatalf("nonmatching source accepted: %v", err)
 			}
 		})
 	}
@@ -249,5 +309,47 @@ func TestSnajpagentColdAdmissionHoldsUnfinishedBrowserLifecycleReceipt(t *testin
 				t.Fatalf("cold open: held=%v, err=%v", tc.held, err)
 			}
 		})
+	}
+}
+
+func TestSnajpagentColdAdmissionFencesSelectedRestartBeforeSource(t *testing.T) {
+	f := newArchiveFixture(t)
+	scope, ctx := f.audience.receipt, t.Context()
+	check := func(ctx context.Context) error { return ctx.Err() }
+	ordinary, err := openSnajpagentColdAdmission(ctx, scope, check)
+	if err != nil {
+		t.Fatal(err)
+	}
+	store, err := newLifecycleOperationStore(scope.Workspace, scope.UserStateRoot)
+	if err != nil {
+		t.Fatal(err)
+	}
+	store = store.restartUpdateStore()
+	accepted := restartUpdateFixtureOperation(scope.Slug)
+	if err := store.saveOperation(scope.Slug, &accepted); err != nil {
+		t.Fatal(err)
+	}
+	if err := ordinary.check(ctx); !errors.Is(err, sessionlaunch.ErrHeld) {
+		t.Fatalf("reboot recovery recheck after acceptance: %v", err)
+	}
+	if _, err := openSnajpagentColdAdmission(ctx, scope, check); !errors.Is(err, sessionlaunch.ErrHeld) {
+		t.Fatalf("reboot recovery opened during acceptance: %v", err)
+	}
+	if _, err := openSnajpagentTransferAdmission(ctx, scope, strings.Repeat("f", 64), check); !errors.Is(err, sessionlaunch.ErrHeld) {
+		t.Fatalf("different restart borrowed the selected admission: %v", err)
+	}
+	selected, err := openSnajpagentTransferAdmission(ctx, scope, accepted.Options.JournalID, check)
+	if err != nil {
+		t.Fatalf("exact accepted restart held before source publication: %v", err)
+	}
+	accepted.State, accepted.Phase = "failed", "not_started"
+	if err := store.saveOperation(scope.Slug, &accepted); err != nil {
+		t.Fatal(err)
+	}
+	if err := selected.check(ctx); !errors.Is(err, sessionlaunch.ErrHeld) {
+		t.Fatalf("retired restart could still act: %v", err)
+	}
+	if err := ordinary.check(ctx); err != nil {
+		t.Fatalf("pre-effect refusal blocked ordinary recovery: %v", err)
 	}
 }

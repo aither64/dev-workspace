@@ -72,7 +72,8 @@ func (s *Server) withSnajpagentDeliveryClaim(ctx context.Context, transition *os
 		if selected, err := filepath.EvalSymlinks(s.config.HostProfile); err != nil || selected != s.config.PackageRoot {
 			return SnajpagentReceiptAdmission{}, sessionlaunch.ErrHeld
 		}
-		if pending, err := session.PendingLifecycle(scope.Workspace, scope.Slug); err != nil || pending != "" {
+		if pending, err := session.PendingLifecycle(scope.Workspace, scope.Slug); err != nil || pending != "" ||
+			requireNoSnajpagentUpdate(scope) != nil {
 			return SnajpagentReceiptAdmission{}, sessionlaunch.ErrHeld
 		}
 		proof, err := admit(ctx, selected)

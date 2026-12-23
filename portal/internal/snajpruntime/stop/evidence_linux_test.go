@@ -510,12 +510,21 @@ func TestEvidenceTransferChainKeepsOneCurrentAdmission(t *testing.T) {
 	if f.calls != ([3]int{2, 3, 3}) {
 		t.Fatalf("unchanged terminal cut repeated a helper call: %v", f.calls)
 	}
-	seals[0].Lock.Inode++
+	seals[0].Executable = filepath.Join(f.root, "predecessor")
+	if err := reader.VerifyTransferChain(t.Context(), f.target, f.from, seals, f.through); !errors.Is(err, ErrConflict) {
+		t.Fatalf("unadmitted predecessor executable accepted: %v", err)
+	}
+	verified := seals[0]
+	reader.AdmitPredecessor = func(seal ownerlaunch.StoppedJournalSnapshot) bool { return seal == verified }
+	if err := reader.VerifyTransferChain(t.Context(), f.target, f.from, seals, f.through); err != nil {
+		t.Fatalf("verified predecessor on the same journal held: %v", err)
+	}
+	seals[1].Lock.Inode++
 	if err := reader.VerifyTransferChain(t.Context(), f.target, f.from, seals, f.through); !errors.Is(err, ErrConflict) {
 		t.Fatalf("wrong writer lock accepted: %v", err)
 	}
-	if f.calls != ([3]int{3, 3, 3}) {
-		t.Fatalf("a mismatched source reached the helper: %v", f.calls)
+	if f.calls != ([3]int{5, 6, 6}) {
+		t.Fatalf("a mismatched source reached more than the independently verified segment: %v", f.calls)
 	}
 	f.assertClosed()
 }

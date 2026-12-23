@@ -83,12 +83,15 @@ func TestIRCAuthorityWatchExistingTeamLockIsReadOnly(t *testing.T) {
 }
 
 func TestFullIRCRoomWatchTransitionContention(t *testing.T) {
-	const noisyRelease = "release with sibling traffic"
-	for _, name := range []string{noisyRelease, "prolonged", "delayed recheck", "lifecycle", "control", "maintenance", "restored", "canceled", "startup", "authority"} {
+	const (
+		noisyRelease    = "release with sibling traffic"
+		additiveInstall = "additive update helper"
+	)
+	for _, name := range []string{noisyRelease, additiveInstall, "prolonged", "delayed recheck", "lifecycle", "control", "maintenance", "restored", "canceled", "startup", "authority"} {
 		t.Run(name, func(t *testing.T) {
 			t.Parallel()
 			mode := name
-			if name == noisyRelease {
+			if name == noisyRelease || name == additiveInstall {
 				mode = "prolonged"
 			}
 			ctx, cancel := context.WithCancel(t.Context())
@@ -211,6 +214,14 @@ func TestFullIRCRoomWatchTransitionContention(t *testing.T) {
 			awaitPairedNewSplit(t, locked) // Initial check.
 			if mode != "authority" {
 				takeTransition()
+			}
+			if name == additiveInstall {
+				// Add the new policy beside the old authority. The incumbent
+				// process continues to watch the original files and paths.
+				sibling := filepath.Join(state, "snajpagent-update-policy.json")
+				if err := os.WriteFile(sibling, []byte(`{"schema":1}`), 0600); err != nil {
+					t.Fatal(err)
+				}
 			}
 			if name == noisyRelease || mode == "lifecycle" {
 				// Wake the watch before the first recheck is due and keep

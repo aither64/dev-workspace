@@ -48,7 +48,8 @@ func PreflightSnajpagentArchivedResume(ctx context.Context, options SnajpagentAr
 	}
 	scope := SnajpagentReceiptScope{WorkspaceName: options.Config.WorkspaceName, Workspace: options.Config.Workspace,
 		UserStateRoot: options.Config.UserStateRoot, Slug: options.Slug}
-	if err := proveSnajpagentUnissuedArchiveResume(ctx, scope, record); err != nil {
+	predecessor, err := proveSnajpagentUnissuedArchiveResume(ctx, scope, record)
+	if err != nil {
 		return "", err
 	}
 	sample := record.LeadCut()
@@ -72,11 +73,11 @@ func PreflightSnajpagentArchivedResume(ctx context.Context, options SnajpagentAr
 			return "", err
 		}
 	}
-	if err := server.checkSnajpagentResumeLaunch(ctx, scope, sample, launch); err != nil {
+	if err := server.checkSnajpagentResumeLaunch(ctx, scope, sample, launch, predecessor.OriginalApp()); err != nil {
 		return "", err
 	}
 	if record.Cohort != nil {
-		if _, err := server.readSnajpagentResumeTeam(ctx, scope, record, 0); err != nil {
+		if _, err := server.readSnajpagentResumeTeam(ctx, scope, record, 0, predecessor.OriginalApp()); err != nil {
 			return "", err
 		}
 	}
@@ -89,17 +90,17 @@ func PreflightSnajpagentArchivedResume(ctx context.Context, options SnajpagentAr
 // The archived caller already proved the selected terminal record under
 // lifecycle exclusion. Tracking may be restored only while that same whole
 // arm is still current and no successor issue has been reserved.
-func proveSnajpagentUnissuedArchiveResume(ctx context.Context, scope SnajpagentReceiptScope, record SnajpagentArchiveRecord) error {
+func proveSnajpagentUnissuedArchiveResume(ctx context.Context, scope SnajpagentReceiptScope, record SnajpagentArchiveRecord) (sessionlaunch.LeadCustody, error) {
 	controller := snajpagentContinuityReadController(scope)
 	var verify sessionlaunch.TeamBindingRead
 	if record.Cohort != nil {
 		teams, err := teamruntime.NewStore(scope.UserStateRoot, scope.Workspace)
 		if err != nil {
-			return err
+			return sessionlaunch.LeadCustody{}, err
 		}
 		roster, err := teams.LoadSnajpagent(scope.Slug)
 		if err != nil || !record.Cohort.matchesTerminalRoster(roster) {
-			return sessionlaunch.ErrHeld
+			return sessionlaunch.LeadCustody{}, sessionlaunch.ErrHeld
 		}
 		verify = func(ctx context.Context, original, current session.BackendBinding) error {
 			return errors.Join(ctx.Err(), roster.VerifyBinding(original, current))
@@ -107,27 +108,27 @@ func proveSnajpagentUnissuedArchiveResume(ctx context.Context, scope SnajpagentR
 	}
 	original, err := sessionlaunch.InspectRetained(ctx, controller.Bindings, scope.Slug, verify)
 	if err != nil || original.Spec.ReceiptID != record.Sample.ReceiptID {
-		return sessionlaunch.ErrHeld
+		return sessionlaunch.LeadCustody{}, sessionlaunch.ErrHeld
 	}
 	lead, err := controller.ArchivedLead(ctx, original, record.resumeArchive())
 	if err != nil {
-		return err
+		return sessionlaunch.LeadCustody{}, err
 	}
 	completed, err := controller.CompletedResume(ctx, lead)
 	if err != nil || !reflect.DeepEqual(completed, record.CompletedResume) {
-		return sessionlaunch.ErrHeld
+		return sessionlaunch.LeadCustody{}, sessionlaunch.ErrHeld
 	}
-	return nil
+	return lead, nil
 }
 
 func (s *Server) checkSnajpagentResumeLaunch(ctx context.Context, scope SnajpagentReceiptScope, sample SnajpagentArchiveSample,
-	launch supervisor.WorkerLaunchProjection,
+	launch supervisor.WorkerLaunchProjection, originalApp string,
 ) error {
-	return s.checkSnajpagentRetainedLaunch(ctx, scope, sample, launch, false, false, nil)
+	return s.checkSnajpagentRetainedLaunch(ctx, scope, sample, launch, originalApp, false, false, nil)
 }
 
 func (s *Server) checkSnajpagentRetainedLaunch(ctx context.Context, scope SnajpagentReceiptScope, sample SnajpagentArchiveSample,
-	launch supervisor.WorkerLaunchProjection, initialFilesProved, cold bool, trace *snajpagentColdSourceTrace,
+	launch supervisor.WorkerLaunchProjection, originalApp string, initialFilesProved, cold bool, trace *snajpagentColdSourceTrace,
 ) error {
 	installed := s.config.SnajpagentNew
 	if installed == nil || installed.CheckHistoryPair == nil || installed.CheckHistoryPair(ctx) != nil ||
@@ -171,7 +172,7 @@ func (s *Server) checkSnajpagentRetainedLaunch(ctx context.Context, scope Snajpa
 	if fork := receipt.Request.WholeFork; fork != nil {
 		role := fork.role("lead")
 		if sample.InitialSequence != 2 || role == nil || role.Ref.Child != launch.Owner.SessionID ||
-			fork.DestinationApp != launch.Predecessor.Host.Descriptor.AppStorePath ||
+			fork.DestinationApp != originalApp ||
 			!worker.Fork.IsZero() ||
 			!(worker.Action == supervisor.WorkerStart && worker.ForkRole == role.Ref ||
 				worker.Action == supervisor.WorkerResume && worker.ForkRole.IsZero()) {
@@ -481,7 +482,7 @@ func ResumeSnajpagentArchivedLead(ctx context.Context, options SnajpagentManaged
 		request.Archive = &link
 	}
 	if teamRead != nil {
-		plan, err := server.readSnajpagentResumeTeam(ctx, scope, record, len(resume.Members))
+		plan, err := server.readSnajpagentResumeTeam(ctx, scope, record, len(resume.Members), predecessor.OriginalApp())
 		if err != nil || !reflect.DeepEqual(plan.roster, teamRead.roster) {
 			return zero, errors.Join(err, sessionlaunch.ErrHeld)
 		}
@@ -508,7 +509,7 @@ func ResumeSnajpagentArchivedLead(ctx context.Context, options SnajpagentManaged
 			launch.Owner != sample.Owner || launch.Native.ConfigDigest != predecessor.Spec.Worker.ConfigDigest {
 			return zero, sessionlaunch.ErrHeld
 		}
-		if err := server.checkSnajpagentResumeLaunch(ctx, scope, sample, launch); err != nil {
+		if err := server.checkSnajpagentResumeLaunch(ctx, scope, sample, launch, predecessor.OriginalApp()); err != nil {
 			return zero, err
 		}
 		runtime := snajpagentNewRuntime{AppStorePath: predecessor.Spec.Descriptor.AppStorePath,

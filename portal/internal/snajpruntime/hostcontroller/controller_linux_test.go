@@ -10,8 +10,10 @@ import (
 	"os"
 	"path/filepath"
 	"reflect"
+	"slices"
 	"strings"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/aither64/dev-workspace/portal/internal/session"
@@ -21,11 +23,12 @@ import (
 )
 
 const (
-	instance = "11111111-2222-4333-8444-555555555555"
-	request  = "11111111-2222-4333-8444-aaaaaaaaaaaa"
-	previous = "11111111-2222-4333-8444-bbbbbbbbbbbb"
-	boot     = "11111111-2222-4333-8444-cccccccccccc"
-	group    = "/system.slice/workspace-snajpagent-session@" + instance + ".service"
+	instance         = "11111111-2222-4333-8444-555555555555"
+	request          = "11111111-2222-4333-8444-aaaaaaaaaaaa"
+	previous         = "11111111-2222-4333-8444-bbbbbbbbbbbb"
+	boot             = "11111111-2222-4333-8444-cccccccccccc"
+	group            = "/system.slice/workspace-snajpagent-session@" + instance + ".service"
+	updateHelperPath = "/nix/store/aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa-addon/bin/workspace-snajpagent-update-host"
 )
 
 func testLayout(t *testing.T) (*Controller, supervisor.Descriptor, string) {
@@ -513,6 +516,129 @@ func TestStartColdUsesOneFencedIssueAndPassiveReconciliation(t *testing.T) {
 	}
 }
 
+func TestStartUpdateUsesExactStoppedPredecessorAndFencesIssue(t *testing.T) {
+	c, descriptor, _ := testLayout(t)
+	descriptor.ReplacesRequestID = previous
+	ref := testPrepare(t, c, descriptor)
+	old := invocation(RequestRef{instance, previous, strings.Repeat("a", 64)})
+	stopped := HostObservation{InvocationRef: old, Outcome: Stopped}
+	running := HostObservation{InvocationRef: InvocationRef{ref, instance, strings.Repeat("2", 32), group},
+		Outcome: Running, MainPID: 42}
+	inspect := []string{"inspect-current", "--instance", instance, "--request", previous,
+		"--digest", old.Digest, "--boot-id", boot, "--invocation-id", old.InvocationID}
+	issue := []string{"start-update", "--instance", instance, "--request", request, "--digest", ref.Digest,
+		"--boot-id", boot, "--invocation-id", old.InvocationID, "--predecessor-request", previous, "--predecessor-digest", old.Digest}
+	var calls []string
+	stillRunning := HostObservation{InvocationRef: old, Outcome: Running, MainPID: 42}
+	observed := stillRunning
+	c.run = func(_ context.Context, helper string, args []string) ([]byte, int, error) {
+		calls = append(calls, args[0])
+		switch args[0] {
+		case "inspect-current":
+			if helper != c.helper || !reflect.DeepEqual(args, inspect) {
+				t.Fatalf("inspect-current = %v", args)
+			}
+			return wire(t, observed), 0, nil
+		case "start-update":
+			if helper != updateHelperPath || !reflect.DeepEqual(args, issue) {
+				t.Fatalf("start-update = %v", args)
+			}
+			return nil, 0, errors.New("lost start response")
+		case "inspect":
+			if helper != c.helper {
+				t.Fatal("successor read used the additive helper")
+			}
+			return wire(t, running), 0, nil
+		default:
+			t.Fatalf("unplanned helper call %v", args)
+			return nil, 0, nil
+		}
+	}
+	refused := errors.New("caller fence withdrawn")
+	var admissionErr error
+	bound, err := c.WithStartAdmission(func(context.Context) error { return admissionErr })
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := bound.StartUpdate(t.Context(), descriptor, ref, old); !errors.Is(err, ErrUnavailable) || len(calls) != 0 {
+		t.Fatalf("missing additive helper: %v, %v", err, calls)
+	}
+	bound, err = bound.WithRecoveryHelper("/nix/store/bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb-fixture/bin/workspace-snajpagent-update-host")
+	if err != nil {
+		t.Fatal(err)
+	}
+	bound, err = bound.WithUpdateHelper(updateHelperPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := bound.StartUpdate(t.Context(), descriptor, ref, invocation(ref)); !errors.Is(err, ErrIdentity) || len(calls) != 0 {
+		t.Fatalf("crossed predecessor: %v, %v", err, calls)
+	}
+	if _, err := bound.StartUpdate(t.Context(), descriptor, ref, old); !errors.Is(err, ErrUnavailable) ||
+		!slices.Equal(calls, []string{"inspect-current"}) {
+		t.Fatalf("running predecessor: %v, %v", err, calls)
+	}
+	observed, admissionErr = stopped, refused
+	if _, err := bound.StartUpdate(t.Context(), descriptor, ref, old); !errors.Is(err, refused) ||
+		!slices.Equal(calls, []string{"inspect-current", "inspect-current"}) {
+		t.Fatalf("withdrawn authority: %v, %v", err, calls)
+	}
+	admissionErr = nil
+	if _, err := bound.StartUpdate(t.Context(), descriptor, ref, old); !errors.Is(err, ErrUnavailable) ||
+		!slices.Equal(calls, []string{"inspect-current", "inspect-current", "inspect-current", "start-update"}) {
+		t.Fatalf("lost response: %v, %v", err, calls)
+	}
+	if out, err := bound.Inspect(t.Context(), ref); out != running || err != nil {
+		t.Fatalf("exact successor inspect: %+v, %v", out, err)
+	}
+	issue = append(issue, "--repair-snapshot")
+	socket := filepath.Join(c.stateRoot, "instances", instance, "control.sock")
+	if err := os.WriteFile(socket, nil, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	calls = nil
+	if _, err := bound.RepairUpdate(t.Context(), descriptor, ref, old); !errors.Is(err, ErrUnavailable) ||
+		!slices.Equal(calls, []string{"inspect-current"}) {
+		t.Fatalf("repair with a socket should hold before the helper: %v, %v", calls, err)
+	}
+	if err := os.Remove(socket); err != nil {
+		t.Fatalf("repair altered the socket: %v", err)
+	}
+	if _, err := bound.RepairUpdate(t.Context(), descriptor, ref, old); !errors.Is(err, ErrUnavailable) ||
+		!slices.Equal(calls, []string{"inspect-current", "inspect-current", "start-update"}) {
+		t.Fatalf("repair should send the exact guarded invocation once: %v, %v", calls, err)
+	}
+}
+
+func TestUpdateHelperReadinessRequiresExactPrivilegedReply(t *testing.T) {
+	c, _, _ := testLayout(t)
+	c, err := c.WithUpdateHelper(updateHelperPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, response := range []struct {
+		data string
+		exit int
+		ok   bool
+	}{
+		{`{"schema":2,"outcome":"update_ready"}`, 0, true},
+		{`{"schema":1,"outcome":"update_ready"}`, 0, false},
+		{`{"schema":1,"outcome":"invalid_host_request"}`, 1, false},
+		{`{"schema":2,"outcome":"update_ready","request_id":"unexpected"}`, 0, false},
+		{"", 1, false},
+	} {
+		c.run = func(_ context.Context, helper string, args []string) ([]byte, int, error) {
+			if helper != updateHelperPath || !slices.Equal(args, []string{"start-update"}) {
+				t.Fatalf("readiness may not address an instance: %s %v", helper, args)
+			}
+			return []byte(response.data), response.exit, nil
+		}
+		if err := c.CheckUpdateHelper(t.Context()); (err == nil) != response.ok {
+			t.Fatalf("readiness for %q/%d: %v", response.data, response.exit, err)
+		}
+	}
+}
+
 func TestHostReplyRefusesMalformedOrUnboundResult(t *testing.T) {
 	ref := RequestRef{instance, request, strings.Repeat("a", 64)}
 	active := HostObservation{InvocationRef: invocation(ref), Outcome: Running, MainPID: 42}
@@ -737,5 +863,144 @@ func TestBoundHostStartRechecksAtHelperRunner(t *testing.T) {
 	if _, err := bound.Start(t.Context(), d, ref, nil); !errors.Is(err, admissionDenied) ||
 		len(calls) != 4 || checkCount != 4 {
 		t.Fatalf("earlier withdrawal reached the helper: calls=%v checks=%d err=%v", calls, checkCount, err)
+	}
+}
+
+func TestUpdateStopChecksExactInvocationBeforeIssue(t *testing.T) {
+	c, d, _ := testLayout(t)
+	ref := invocation(testPrepare(t, c, d))
+	running := HostObservation{InvocationRef: ref, Outcome: Running, MainPID: 42}
+	lost := errors.New("lost Stop reply")
+	failedWrite := errors.New("could not establish durable Stop intent")
+	for _, tc := range []struct {
+		name      string
+		admitErr  error
+		cancel    bool
+		stopCalls int
+		want      error
+	}{
+		{name: "could not publish", admitErr: failedWrite, want: failedWrite},
+		{name: "canceled after durable publication", cancel: true, want: context.Canceled},
+		{name: "lost reply after possible issue", stopCalls: 1, want: ErrUnavailable},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			ctx, cancel := context.WithCancel(t.Context())
+			defer cancel()
+			var calls []string
+			c.run = func(_ context.Context, helper string, args []string) ([]byte, int, error) {
+				if helper != c.helper || !reflect.DeepEqual(args, hostArgs(args[0], ref.RequestRef, &ref)) {
+					t.Fatalf("changed conditional Stop reference: %v", args)
+				}
+				calls = append(calls, args[0])
+				if args[0] == "inspect-current" {
+					return wire(t, running), 0, nil
+				}
+				return nil, 0, lost
+			}
+			admitted := 0
+			_, err := c.StopChecked(ctx, t.Context(), ref, func(_ context.Context, got HostObservation) error {
+				admitted++
+				if !reflect.DeepEqual(calls, []string{"inspect-current"}) || got != running {
+					t.Fatalf("admission ran without fresh exact inspection: %v", calls)
+				}
+				if tc.cancel {
+					cancel()
+				}
+				return tc.admitErr
+			})
+			if admitted != 1 || !errors.Is(err, tc.want) || len(calls) != 1+tc.stopCalls ||
+				tc.stopCalls == 1 && calls[1] != "stop" {
+				t.Fatalf("admission=%d, calls=%v, error=%v", admitted, calls, err)
+			}
+		})
+	}
+}
+
+type pendingStopDeadline struct {
+	context.Context
+	deadline time.Time
+}
+
+func (c pendingStopDeadline) Deadline() (time.Time, bool) { return c.deadline, true }
+
+func TestUpdateStopFencesDeadlineBeforeTimerDelivery(t *testing.T) {
+	c, d, _ := testLayout(t)
+	ref := invocation(testPrepare(t, c, d))
+	expired := pendingStopDeadline{Context: t.Context(), deadline: time.Now()}
+	c.run = func(context.Context, string, []string) ([]byte, int, error) {
+		t.Fatal("expired admission reached the installed helper")
+		return nil, 1, nil
+	}
+	_, err := c.StopChecked(expired, t.Context(), ref, func(context.Context, HostObservation) error {
+		t.Fatal("expired admission reached Stop intent publication")
+		return nil
+	})
+	if !errors.Is(err, context.DeadlineExceeded) {
+		t.Fatalf("expired admission = %v", err)
+	}
+}
+
+func TestUpdateStopAdmissionClock(t *testing.T) {
+	c, d, _ := testLayout(t)
+	ref := invocation(testPrepare(t, c, d))
+	running := HostObservation{InvocationRef: ref, Outcome: Running, MainPID: 42}
+	stopped := HostObservation{InvocationRef: ref, Outcome: Stopped}
+	for _, tc := range []struct {
+		name                                      string
+		fromStart, inspect, publication, teardown time.Duration
+		admissions, issues                        int
+		want                                      error
+	}{
+		{name: "natural early", fromStart: 2 * time.Second, admissions: 1, issues: 1},
+		{name: "late permitted issue completes after cap", fromStart: 299 * time.Second,
+			teardown: 2 * time.Second, admissions: 1, issues: 1},
+		{name: "exact hard cap", fromStart: 300 * time.Second, want: context.DeadlineExceeded},
+		{name: "Inspect crosses cap", fromStart: 285 * time.Second,
+			inspect: 15 * time.Second, want: context.DeadlineExceeded},
+		{name: "publication crosses cap", fromStart: 285 * time.Second,
+			publication: 15 * time.Second, admissions: 1, want: context.DeadlineExceeded},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				admission, cancel := context.WithDeadline(t.Context(), time.Now().Add(300*time.Second))
+				defer cancel()
+				time.Sleep(tc.fromStart)
+				admissions, issues := 0, 0
+				c.run = func(ctx context.Context, helper string, args []string) ([]byte, int, error) {
+					if helper != c.helper || !slices.Equal(args, hostArgs(args[0], ref.RequestRef, &ref)) {
+						t.Fatal("conditional Stop changed helper or invocation")
+					}
+					switch args[0] {
+					case "inspect-current":
+						time.Sleep(tc.inspect)
+						return wire(t, running), 0, nil
+					case "stop":
+						if admission.Err() != nil {
+							t.Fatal("expired live Stop reached the runner")
+						}
+						issues++
+						time.Sleep(tc.teardown)
+						if ctx.Err() != nil {
+							t.Fatal("admission deadline canceled admitted teardown")
+						}
+						return wire(t, stopped), 0, nil
+					default:
+						t.Fatal("unexpected helper")
+						return nil, 1, nil
+					}
+				}
+				_, err := c.StopChecked(admission, t.Context(), ref, func(ctx context.Context, got HostObservation) error {
+					if ctx != admission || got != running {
+						t.Fatal("publication received a different context or host")
+					}
+					admissions++
+					time.Sleep(tc.publication)
+					return nil
+				})
+				if !errors.Is(err, tc.want) || admissions != tc.admissions || issues != tc.issues {
+					t.Fatalf("admissions=%d issues=%d err=%v", admissions, issues, err)
+				}
+			})
+		})
 	}
 }

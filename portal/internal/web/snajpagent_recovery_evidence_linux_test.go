@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"os"
 	"path/filepath"
@@ -16,6 +17,7 @@ import (
 	"github.com/aither64/dev-workspace/portal/internal/snajpruntime/ownerlaunch"
 	"github.com/aither64/dev-workspace/portal/internal/snajpruntime/sessionlaunch"
 	"github.com/aither64/dev-workspace/portal/internal/snajpruntime/sessionview"
+	"github.com/aither64/dev-workspace/portal/internal/userstate"
 )
 
 func TestSnajpagentRecoveryStoppedEvidence(t *testing.T) {
@@ -171,6 +173,55 @@ func checkFixedRecoverySource(t *testing.T, directory *os.File, digest string,
 	if err != nil || !reflect.DeepEqual(loaded, source) || link.StoppedSHA256 != digest {
 		t.Fatalf("canonical recovery source: %v", err)
 	}
+	t.Run("dormant Update inventory", func(t *testing.T) {
+		scan := func() (bool, error) {
+			inv := retainedInventory{ctx: t.Context(), SnajpagentInventoryScope: inventoryFixtureScope(fixture.server),
+				seal: make(map[string]inventoryStamp), facts: map[string]*retainedSession{
+					scope.Slug: {lead: &fixture.lead, binding: &fixture.lead.Binding},
+				}}
+			inv.portalTransit = inv.namespace("portal")
+			err := inv.inspectRestartUpdateDependencies()
+			if err == nil && !inv.unchanged() {
+				t.Fatal("inventory changed the sealed source")
+			}
+			return inv.updateDependent, err
+		}
+		if dependent, err := scan(); err != nil || dependent {
+			t.Fatalf("ordinary Update inventory refused or classified the exact assisted source: dependency=%t, err=%v",
+				dependent, err)
+		}
+		raw, err := json.Marshal(source)
+		if err != nil {
+			t.Fatal(err)
+		}
+		path := filepath.Join(userstate.WorkspaceDirectory(scope.UserStateRoot, "snajpagent", scope.Workspace), "recovery", link.OperationID+".json")
+		for _, tc := range []struct {
+			name        string
+			old, edited string
+		}{
+			{"unknown schema", `"schema":1`, `"schema":99`},
+			{"assisted as ordinary Update", `"schema":1`, `"schema":2`},
+			{"mixed receipt identities", `"receipt_sha256":`, `"receipt_id":"` + fixture.admitted.ExpectedReceiptID + `","receipt_sha256":`},
+			{"assisted as Cold", `"receipt_sha256":`, `"receipt_id":`},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				changed := bytes.Replace(raw, []byte(tc.old), []byte(tc.edited), 1)
+				if bytes.Equal(changed, raw) {
+					t.Fatal("the test did not change the stored source")
+				}
+				if err := os.WriteFile(path, append(changed, '\n'), 0600); err != nil {
+					t.Fatal(err)
+				}
+				if dependent, err := scan(); !errors.Is(err, retainedInventoryUnsafe) || dependent {
+					t.Fatalf("unknown or crossed source accepted: dependency=%t, err=%v", dependent, err)
+				}
+			})
+		}
+		if err := os.WriteFile(path, append(raw, '\n'), 0600); err != nil {
+			t.Fatal(err)
+		}
+	})
+
 	controller := snajpagentContinuityController(scope)
 	if controller.ResumeRecovery != nil || controller.VerifyRecovery != nil {
 		t.Fatal("ordinary continuity obtained a released recovery reader")

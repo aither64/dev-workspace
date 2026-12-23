@@ -186,6 +186,8 @@ func (s *Server) refreshDisplaySnapshots(ctx context.Context, full bool) (result
 	for slug := range pending {
 		slugs[slug] = true
 	}
+	updateProof, cancelUpdateProof := context.WithTimeout(ctx, time.Second)
+	defer cancelUpdateProof()
 	for slug := range slugs {
 		if err := ctx.Err(); err != nil {
 			return err
@@ -200,7 +202,7 @@ func (s *Server) refreshDisplaySnapshots(ctx context.Context, full bool) (result
 		} else {
 			progress, proofErr = session.PendingLifecycleProgress(s.config.Workspace, slug)
 		}
-		operation, exists, err := s.proposeLifecycleOperation(slug, original, existed, progress, proofErr, time.Now().UTC())
+		operation, exists, err := s.proposeLifecycleOperation(updateProof, slug, original, existed, progress, proofErr, time.Now().UTC())
 		if err != nil {
 			return err
 		}
@@ -236,7 +238,7 @@ func validateLifecycleOperation(operation lifecycleOperation) error {
 	if !session.ValidSlug(operation.Slug) {
 		return errors.New("invalid session slug")
 	}
-	if operation.Kind != "archive" && operation.Kind != "delete" && operation.Kind != "revive" {
+	if operation.Kind != "archive" && operation.Kind != "delete" && operation.Kind != "revive" && operation.Kind != restartUpdateKind {
 		return errors.New("invalid operation kind")
 	}
 	if operation.State != "running" && operation.State != "paused" &&
@@ -307,7 +309,26 @@ func validateLifecycleOperation(operation lifecycleOperation) error {
 	if operation.Redirect != "/" && operation.Redirect != "/"+operation.Slug+"/" {
 		return errors.New("invalid operation redirect")
 	}
+	if operation.Kind != restartUpdateKind && (operation.Options.SourceVersion != "" ||
+		operation.Options.TargetVersion != "" || operation.Options.SessionTargetID != "" || operation.UpdateRetryable) {
+		return errors.New("invalid restart update options")
+	}
 	switch operation.Kind {
+	case restartUpdateKind:
+		if !operation.Managed || operation.ReceiptID == "" || operation.Attempt < 1 ||
+			targetID == "" || journalID != operation.ReceiptID || !messageDigestPattern.MatchString(operation.Options.SessionTargetID) ||
+			operation.TargetIdentityVersion != 0 ||
+			!validRestartUpdateVersion(operation.Options.SourceVersion) ||
+			!validRestartUpdateVersion(operation.Options.TargetVersion) ||
+			operation.Redirect != "/"+operation.Slug+"/" || operation.Options.CodexTargets != nil ||
+			operation.Options.Mode != "" || operation.Options.AllowAbandoned || operation.Options.Force ||
+			operation.Options.DeletedThreadID != "" || operation.Options.TargetLocation != "" ||
+			operation.Options.JournalEvidence != "" && !operation.Options.JournalExpected || operation.Options.JournalTargetID != "" ||
+			operation.Options.JournalTargetLocation != "" ||
+			operation.UpdateRetryable && operation.State != "paused" ||
+			!validRestartUpdatePhase(operation) {
+			return errors.New("invalid restart update receipt")
+		}
 	case "archive":
 		if operation.Options.Mode != "complete" && operation.Options.Mode != "abandoned" && operation.Options.Mode != "archived" ||
 			operation.Options.DeletedThreadID != "" {
@@ -401,7 +422,7 @@ func (s *Server) reconcileLifecycleOperation(ctx context.Context, slug string,
 			}
 		}
 		progress, proofErr := session.PendingLifecycleProgress(s.config.Workspace, slug)
-		operation, exists, err := s.proposeLifecycleOperation(slug, original, existed, progress, proofErr, time.Now().UTC())
+		operation, exists, err := s.proposeLifecycleOperation(ctx, slug, original, existed, progress, proofErr, time.Now().UTC())
 		view := s.lifecycleOperationView(slug, operation)
 		if contextErr := ctx.Err(); contextErr != nil {
 			return original, existed, errors.Join(err, contextErr)
@@ -427,9 +448,22 @@ func (s *Server) captureLifecycleOperation(slug string) (lifecycleOperation, boo
 	return operation.clone(), exists, s.operationRevisions[slug]
 }
 
-func (s *Server) proposeLifecycleOperation(slug string, operation lifecycleOperation, exists bool,
+func (s *Server) proposeLifecycleOperation(ctx context.Context, slug string, operation lifecycleOperation, exists bool,
 	progress *session.LifecycleProgress, progressErr error, now time.Time,
 ) (lifecycleOperation, bool, error) {
+	if exists && operation.Kind == restartUpdateKind && (progress == nil || restartUpdateUnresolved(operation)) {
+		if progressErr != nil || progress != nil {
+			return operation, true, errors.Join(progressErr, errors.New("Conflicting session lifecycle state."))
+		}
+		operation = s.observeRestartUpdate(ctx, operation)
+		if operation.State == "complete" {
+			updated, err := time.Parse(time.RFC3339Nano, operation.UpdatedAt)
+			if err == nil && now.Sub(updated) >= lifecycleOperationSuccessRetention {
+				return operation, false, nil
+			}
+		}
+		return operation, true, nil
+	}
 	p, ok := s.archivePreparationFor(slug)
 	preparing := exists && ok && p.matches(operation)
 	if preparing && p.active() {
@@ -522,6 +556,9 @@ func (s *Server) proposeLifecycleOperation(slug string, operation lifecycleOpera
 // Copy target data only after native/tracking proof, outside both display and
 // receipt mutexes. This response-only view never changes receipt authority.
 func (s *Server) lifecycleOperationView(slug string, operation lifecycleOperation) lifecycleOperation {
+	if operation.Kind == restartUpdateKind {
+		return operation // Its confirmation digest is not a tracking-directory identity.
+	}
 	if p, ok := s.archivePreparationFor(slug); ok && p.matches(operation) && p.active() {
 		operation.Phase = p.State
 		if p.Error != "" {
@@ -650,13 +687,20 @@ func (s *Server) lifecycleOperations() ([]lifecycleOperation, error) {
 func (s *Server) replaceLifecycleOperationLocked(slug string, operation lifecycleOperation) error {
 	previous, existed := s.operations[slug]
 	s.operations[slug] = operation.clone()
-	if err := s.operationStore.save(s.operations); err != nil {
+	store := s.operationStore
+	if operation.Kind == restartUpdateKind {
+		store = store.restartUpdateStore()
+	}
+	if err := store.saveOperation(slug, &operation); err != nil {
 		if existed {
 			s.operations[slug] = previous
 		} else {
 			delete(s.operations, slug)
 		}
 		return err
+	}
+	if !existed || !sameLifecycleRequest(previous, operation) {
+		delete(s.restartGoalNotices, slug)
 	}
 	s.operationRevisions[slug]++
 	s.publishLifecycleSnapshot(slug, operation, time.Time{})
@@ -669,10 +713,15 @@ func (s *Server) removeLifecycleOperationLocked(slug string) error {
 		return nil
 	}
 	delete(s.operations, slug)
-	if err := s.operationStore.save(s.operations); err != nil {
+	store := s.operationStore
+	if previous.Kind == restartUpdateKind {
+		store = store.restartUpdateStore()
+	}
+	if err := store.saveOperation(slug, nil); err != nil {
 		s.operations[slug] = previous
 		return err
 	}
+	delete(s.restartGoalNotices, slug)
 	s.operationRevisions[slug]++
 	s.operationSnapshotMu.Lock()
 	delete(s.operationSnapshots, slug)

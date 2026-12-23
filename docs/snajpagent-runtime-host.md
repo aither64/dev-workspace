@@ -273,6 +273,94 @@ Retry the original exact stop on the same boot to record drain after an
 asynchronous stop. A stored terminal reply can be replayed after a later
 request without stopping the later unit.
 
+**Update and restart** uses conditional whole-unit Stop for one selected
+managed session. The portal saves the exact accepted request in
+`restart-update-operations.json` before dispatch and records Stop intent there
+before calling the helper. It checks the drained invocation and stopped
+conversation files, then reuses Cold recovery for the declared successor.
+The selected successor must prove Ready and restore the previously enabled
+Room before the portal reports completion. When proof is missing, the stopped
+session and its original files remain available for the same request to
+recover.
+
+The portal gives admitted work one five-minute window to finish. A retry uses
+that operation's original deadline. Every owner must advertise SV/1
+`update_drain_v1` and SnapshotReady. The portal reserves a dedicated
+unbound socket per owner after confirmation. The reservation lets admitted
+work finish and prevents new turns. Closing the socket releases its hold.
+Each reservation must match the same operation and native owner at final
+admission and immediately before Stop. An unavailable or partly reserved
+cohort cannot proceed. Offer and admission require the provisioned delivery
+store, no durable intake head in the session incarnation, and an empty,
+disarmed native Queue at each owner's current watermark.
+
+If every owner also advertises SV/1 `update_interrupt_v1`, the first
+confirmation can authorize an interruption at 4 minutes 45 seconds. The
+portal rechecks the exact operation, authority, owners, Room and Queue
+before sending the observed turn and goal revision once per affected owner
+on its existing reservation. The original owner pauses active goals and
+can interrupt the admitted turn. Commands may already have taken effect.
+The existing receipt retains the possible-effect warning if the portal
+loses its reply or exits. An acknowledgement alone grants no Stop authority.
+A retry keeps the original deadline and carries no interruption consent.
+
+If the outgoing lead advertises `update_goal_pause_v1` and you can edit
+goals, the first confirmation can authorize one Resume. The lead must be
+between turns, have one active goal and be the only agent the update needs
+to interrupt. The portal checks that the pause matches the sealed journal.
+
+The original release controller can resume the goal once all agents have
+been released and, for a Full Team, the Room is back in RUN. The new lead
+must advertise `update_goal_resume_v1`. The goal must remain eligible and
+unchanged under the restored policy. When the new lead commits Resume,
+its journal must still match the exact point the portal verified. If the
+reply is lost, the portal looks up the original receipt without repeating
+Resume.
+
+The update receipt stores neither consent nor proof of the pause. If the
+portal exits after recording the decision to stop an interrupted session
+but before reporting the goal outcome, the restart can succeed even if
+the portal cannot confirm that the goal resumed. Web and CLI status show
+the restart progress and warn that commands may already have taken effect.
+Retry and recovery can finish a restart but cannot resume a goal. Other
+paused goals need an explicit Resume.
+
+Before Stop, every agent must independently prove a protected boundary
+between turns on its current writer, with an empty disarmed Queue and no
+active goals. The scheduling reservation itself leaves policy, goals and
+Queue state intact. The current Full lead can send a Report to Codex
+during grace from its active turn using an approval recorded before the
+update began. A saved Report can finish dispatch after that turn ends.
+The original grace deadline also applies at Codex write admission.
+A subsequent lookup can still confirm an earlier delivery.
+New approvals stay fenced. Stop still requires a clear Communication
+census, including the absence of active approvals. After interruption,
+the original writer must prove a protected close before the same
+five-minute deadline. Missing proof keeps
+the service running with any effects from the interruption intact.
+Original D and H writers cannot meet the reservation and protected
+readiness requirements. A reader upgrade cannot add that
+method to a running writer. An open turn at the end of the window or
+missing evidence keeps the session running. If the boundary changes
+during shutdown, recovery checks the final cut and holds when it cannot
+prove that cut. The stopped EOF check and the protected history check
+must both pass before recovery can start.
+
+The restart operation writes Stop intent and its exact cut at the
+conditional issue boundary, after a fresh host inspection and final
+all-seat proof on the retained reservations. An exact starting receipt
+without Stop intent proves service Stop was unissued. A stopping receipt means Stop may have been issued, including
+if the portal exits immediately after writing it. A retry can acknowledge
+the original Stop only after proving the exact invocation terminal with
+an empty group, or continue from its verified successor. A live or
+unproved predecessor holds. An earlier interruption cannot be carried
+to a new reservation.
+
+The unit sends TERM and kills any remaining members of the control
+group after 15 seconds. This shutdown bound follows the separate work
+grace. A paused starting receipt with no Stop intent ends at the original
+deadline. The receipt retains any interruption warning.
+
 Use `inspect-current` with the same arguments as `stop` to check whether the
 original request is still current. The helper rejects a superseded request
 even after its successor stops. To report a stopped invocation, the helper
@@ -321,6 +409,58 @@ request record.
 
 Use a runtime-host package that records Stop intent and supports both cold
 verbs, with a compatible managed caller.
+
+### Changing the application of a drained instance
+
+The ordinary Update client requires one independently qualified Update-only
+package and an ordinary host add-on. The current serving selection leaves
+that pair unset. Its assisted Room recovery helper has a separate policy
+and cannot run an ordinary Update. The ordinary add-on authorizes exactly one workspace,
+incumbent helper, source application and target application. Keep the
+source, target and approved passive reader rooted through recovery.
+Authorize only the exact add-on executable for noninteractive sudo.
+The incumbent helper retains Inspect, Stop, ordinary Start and Cold,
+and the existing unit retains its startup authority. The ordinary add-on
+packages `libexec/workspace-snajpagent-update-host.rb` separately. The
+incumbent and assisted recovery recipes keep their own sources.
+
+The operand-free `start-update` reports `{"schema":2,"outcome":"update_ready"}`
+after checking the installed incumbent authority and the target's
+schema-2 `snajpagent-update.json`. The marker must name the same source
+and the qualified passive reader. This check opens no instance.
+
+A live conditional Stop must reach the helper runner before the
+original five-minute admission deadline. After dispatch, the service's
+shutdown and drain verification use their own bounds. If the Stop
+outcome is uncertain, reconcile the original request. A retry can
+acknowledge the same terminal invocation with an empty cgroup.
+A live predecessor remains held.
+
+After the caller proves the exact durable drain and records its
+successor request, `start-update` uses the ordinary start flags plus
+`--predecessor-request`, `--predecessor-digest`, `--boot-id` and
+`--invocation-id`. Under the incumbent instance lock, the add-on
+checks the current predecessor, saved launch snapshot, both package
+root links, workspace and session binding, and terminal unit with an
+empty cgroup. After a boot change it also requires a recorded drain
+and an empty unit with no invocation. It records the successor before
+requesting one systemd start. If the reply is lost, inspect that exact
+successor request with the incumbent helper.
+
+If publication stops after the new credential snapshot is saved but before
+the host request ledger is updated, the incumbent's `inspect` reports
+`unknown_request` for the successor. A compatible managed caller can
+continue the saved Update with `--repair-snapshot` on the same add-on. The
+helper checks that the snapshot belongs to that exact successor and that the
+ledger still names its drained predecessor. It verifies the original launch
+bytes against the predecessor's recorded digest, then saves the successor
+entry before asking systemd to start it.
+
+An existing successor entry is reconciled by inspection. If the helper
+cannot prove the snapshot, predecessor or empty unit, the Update stays held.
+Keep both request directories, package roots and host records for recovery.
+Use the saved Update for recovery. Leave host records intact and avoid
+manual Start or Stop.
 
 ## Compatible portal serving
 

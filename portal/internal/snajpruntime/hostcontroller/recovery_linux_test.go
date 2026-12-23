@@ -72,6 +72,10 @@ func TestStartRecoveryRequiresExactSameBootAndRetirement(t *testing.T) {
 			if err != nil || bound.CheckRecoveryHelper(t.Context()) != nil {
 				t.Fatalf("qualified additive helper: %v", err)
 			}
+			bound, err = bound.WithUpdateHelper("/nix/store/bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb-fixture/bin/workspace-snajpagent-update-host")
+			if err != nil {
+				t.Fatal(err)
+			}
 			bound, err = bound.WithStartAdmission(func(ctx context.Context) error {
 				if mode == "denied" {
 					return ErrIdentity

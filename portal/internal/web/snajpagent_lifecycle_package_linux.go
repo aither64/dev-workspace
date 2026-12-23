@@ -46,6 +46,9 @@ func ResolveSnajpagentLifecyclePackage(ctx context.Context, scope SnajpagentRece
 		if selected != scope || check(ctx) != nil {
 			return SnajpagentReceiptAdmission{}, sessionlaunch.ErrHeld
 		}
+		if requireNoSnajpagentUpdate(scope) != nil {
+			return SnajpagentReceiptAdmission{}, sessionlaunch.ErrHeld
+		}
 		history, err := session.CompletedRemovalHistory(scope.Workspace, scope.Slug, scope.UserStateRoot)
 		return SnajpagentReceiptAdmission{DeletionHistorySHA256: history}, err
 	}
@@ -313,4 +316,13 @@ func checkSnajpagentMovedRevivePreparation(scope SnajpagentReceiptScope, receipt
 		return nil, sessionlaunch.ErrHeld
 	}
 	return progress, nil
+}
+
+// The browser can reserve a restart before the operation journal exists.
+func requireNoSnajpagentUpdate(scope SnajpagentReceiptScope) error {
+	operation, exists, err := readSnajpagentUpdateReceipt(scope)
+	if err != nil || exists && restartUpdateUnresolved(operation) {
+		return sessionlaunch.ErrHeld
+	}
+	return nil
 }

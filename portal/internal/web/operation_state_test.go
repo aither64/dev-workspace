@@ -1472,7 +1472,7 @@ func TestLifecycleFreshOwnerReconciliationRetriesProgressConflict(t *testing.T) 
 		t.Fatal(err)
 	}
 	captured, existed, revision := server.captureLifecycleOperation("example")
-	preparedA, exists, err := server.proposeLifecycleOperation("example", captured, existed, progressA, nil, time.Now().UTC())
+	preparedA, exists, err := server.proposeLifecycleOperation(t.Context(), "example", captured, existed, progressA, nil, time.Now().UTC())
 	if err != nil || !exists || preparedA.Phase != "prepared" {
 		t.Fatalf("A proposal = %#v, %t, %v", preparedA, exists, err)
 	}

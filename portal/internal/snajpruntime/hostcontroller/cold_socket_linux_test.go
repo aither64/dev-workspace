@@ -183,3 +183,78 @@ func TestStartColdPreservesUnprovedControlSocket(t *testing.T) {
 		})
 	}
 }
+
+func TestStartUpdateCleansOnlyExactStoppedSocket(t *testing.T) {
+	for _, fixture := range []string{"abandoned", "live", "replaced", "drain-lost"} {
+		t.Run(fixture, func(t *testing.T) {
+			c, descriptor, ref, cold, path := coldSocketFixture(t)
+			c, err := c.WithUpdateHelper(updateHelperPath)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if fixture == "live" {
+				observeSocket(t, path, 0o600)
+			} else {
+				abandonControlSocket(t, path, 0o600)
+			}
+			original, err := os.Lstat(path)
+			if err != nil {
+				t.Fatal(err)
+			}
+			samples, issues, checks := 0, 0, 0
+			c.admitStart = func(context.Context) error {
+				checks++
+				if fixture == "replaced" && checks == 2 {
+					if err := os.Rename(path, path+".old"); err != nil {
+						return err
+					}
+					abandonControlSocket(t, path, 0o600)
+					original, err = os.Lstat(path)
+					return err
+				}
+				return nil
+			}
+			expected := HostObservation{InvocationRef: InvocationRef{ref, boot, strings.Repeat("2", 32), group},
+				Outcome: Running, MainPID: 42}
+			c.run = func(_ context.Context, helper string, args []string) ([]byte, int, error) {
+				switch args[0] {
+				case "inspect-current":
+					if helper != c.helper {
+						t.Fatal("stop proof used the addon")
+					}
+					samples++
+					prior := HostObservation{InvocationRef: cold.Predecessor, Outcome: Stopped}
+					if samples == 2 && fixture == "drain-lost" {
+						prior.Outcome, prior.MainPID = Running, 42
+					}
+					return wire(t, prior), 0, nil
+				case "start-update":
+					if helper != updateHelperPath {
+						t.Fatal("update used the incumbent")
+					}
+					issues++
+					if _, err := os.Lstat(path); !errors.Is(err, os.ErrNotExist) {
+						t.Fatalf("abandoned socket still present before update: %v", err)
+					}
+					return wire(t, expected), 0, nil
+				default:
+					t.Fatalf("unexpected helper call: %v", args)
+					return nil, 1, nil
+				}
+			}
+			got, err := c.StartUpdate(t.Context(), descriptor, ref, cold.Predecessor)
+			if fixture == "abandoned" {
+				if err != nil || got != expected || samples != 2 || issues != 1 {
+					t.Fatalf("exact stopped update did not start: %v %v (samples %d, issues %d)", got, err, samples, issues)
+				}
+				return
+			}
+			if err == nil || issues != 0 {
+				t.Fatalf("unproved stopped update: %v %v, %d issues", got, err, issues)
+			}
+			if after, err := os.Lstat(path); err != nil || !os.SameFile(original, after) {
+				t.Fatalf("unproved update replaced the socket: %v", err)
+			}
+		})
+	}
+}

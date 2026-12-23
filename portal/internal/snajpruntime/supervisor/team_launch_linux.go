@@ -9,6 +9,7 @@ import (
 	"path/filepath"
 
 	"github.com/aither64/dev-workspace/portal/internal/snajpruntime/ownerlaunch"
+	"github.com/aither64/dev-workspace/portal/internal/snajpruntime/sessionview"
 	"golang.org/x/sys/unix"
 )
 
@@ -138,22 +139,24 @@ func pollWriterFDs(fds []unix.PollFd, poll func([]unix.PollFd, int) (int, error)
 
 func (s *workerServer) launchRequest(ctx context.Context, request WorkerRequest, proof MemberLaunchAdmission) (WorkerReceipt, startedWriterChannels, error) {
 	var channels startedWriterChannels
-	if request.HostToolSHA256 == "" && !request.IRCControl {
+	updatedLead := request.Member == "lead" && request.ManagedResume.UpdateOperationID != ""
+	if request.HostToolSHA256 == "" && !request.IRCControl && !updatedLead {
 		receipt, err := s.launch(ctx, s.scope, request)
 		return receipt, channels, err
 	}
+	checkAdmission := updatedLead || request.IRCControl && request.HostContextSHA256 == ""
 	if s.team == nil ||
 		request.HostContextSHA256 != "" && s.team.RoomIRC.Admit == nil ||
-		request.IRCControl && request.HostContextSHA256 == "" && s.team.IRC == nil {
+		checkAdmission && s.team.IRC == nil {
 		return WorkerReceipt{}, channels, ErrIdentity
 	}
-	if request.IRCControl && request.HostContextSHA256 == "" {
+	if checkAdmission {
 		if err := s.team.IRC(ctx, s.scope.Host, request); err != nil {
 			return WorkerReceipt{}, channels, err
 		}
 	}
 	receipt, err := launchWorker(ctx, s.scopeForRequest(request), request, func(ctx context.Context, native ownerlaunch.Request) (ownerlaunch.Owner, error) {
-		if request.IRCControl && request.Action == WorkerResume && request.HostContextSHA256 == "" {
+		if checkAdmission && request.Action == WorkerResume {
 			if err := s.team.IRC(ctx, s.scope.Host, request); err != nil {
 				return ownerlaunch.Owner{}, err
 			}
@@ -230,10 +233,22 @@ func (s *workerServer) retainWriterChannels(ctx context.Context, witness workerO
 			version = 2
 		}
 		var resumeRoomCut uint64
+		var updateResume sessionview.UpdateResumeTarget
 		if version == 2 && request.Action == WorkerResume && request.ManagedResume.RecoveryOperation == "" {
-			resumeRoomCut = ownerlaunch.ResumeCutSequence(request.ManagedResume.Cut)
-			if resumeRoomCut == 0 {
+			cut := ownerlaunch.ResumeCutWatermark(request.ManagedResume.Cut)
+			if cut.Sequence == 0 {
 				return witness, ErrWorkerHeld
+			}
+			resumeRoomCut = cut.Sequence
+			if request.ManagedResume.UpdateOperationID != "" {
+				operation := request.ManagedResume.NativeUpdateOperationID()
+				if operation == "" {
+					return witness, ErrWorkerHeld
+				}
+				updateResume = sessionview.UpdateResumeTarget{
+					Owner:       sessionview.Identity{SessionID: receipt.Owner.SessionID, InstanceID: receipt.Owner.InstanceID},
+					OperationID: operation, Cut: cut,
+				}
 			}
 		}
 		writer, err := registerIRCWriterVersion(ctx, channels.irc, receipt.Owner, recheck, version)
@@ -244,6 +259,7 @@ func (s *workerServer) retainWriterChannels(ctx context.Context, witness workerO
 		} else {
 			writer.resumeRoomCut = resumeRoomCut
 			writer.recoveryOperation = request.ManagedResume.RecoveryOperation
+			writer.updateResume = updateResume
 			writer.nativeTeamFallback = request.NativeTeamFallback
 			writer.nativeDirect = request.NativeDirect
 			writer.primaryDaybreak = request.PrimaryDaybreak

@@ -24,7 +24,8 @@ func sameLifecycleRequest(a, b lifecycleOperation) bool {
 	x, y := a.Options, b.Options
 	return a.Slug == b.Slug && a.Kind == b.Kind && a.ReceiptID == b.ReceiptID && a.Attempt == b.Attempt && a.StartedAt == b.StartedAt &&
 		a.TargetIdentityVersion == b.TargetIdentityVersion && x.Mode == y.Mode && x.AllowAbandoned == y.AllowAbandoned && x.Force == y.Force &&
-		x.TargetID == y.TargetID && x.DeletedThreadID == y.DeletedThreadID && x.JournalID == y.JournalID && x.TargetLocation == y.TargetLocation &&
+		x.TargetID == y.TargetID && x.SourceVersion == y.SourceVersion && x.TargetVersion == y.TargetVersion &&
+		x.SessionTargetID == y.SessionTargetID && x.DeletedThreadID == y.DeletedThreadID && x.JournalID == y.JournalID && x.TargetLocation == y.TargetLocation &&
 		session.SameCodexTargets(x.CodexTargets, y.CodexTargets)
 }
 

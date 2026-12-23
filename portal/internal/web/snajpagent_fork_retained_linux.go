@@ -76,7 +76,7 @@ func (startup snajpagentForkPeerStartup) matches(receipt snajpagentCreationRecei
 
 func matchesWholeForkLead(receipt snajpagentCreationReceipt, lead sessionlaunch.LeadCustody) bool {
 	fork := receipt.Request.WholeFork
-	if fork == nil || fork.DestinationApp != lead.Spec.Descriptor.AppStorePath ||
+	if fork == nil || fork.DestinationApp != lead.OriginalApp() ||
 		!matchesWholeForkBinding(fork, lead.Binding, false) {
 		return false
 	}
@@ -116,7 +116,7 @@ func wholeForkMemberRole(ctx context.Context, store *inputdelivery.ManagedStore,
 	role := fork.role(address)
 	if role == nil || role.Ref.Child != first.Worker.Owner.SessionID || first.Startup == nil || !first.Startup.Valid() ||
 		first.FirstInput != (sessionview.Receipt{}) || fork.DestinationApp != member.PackageRoot ||
-		member.PackageRoot != lead.Spec.Descriptor.AppStorePath || first.Caller.Session.Incarnation != lead.Binding.SessionIncarnation {
+		member.PackageRoot != lead.OriginalApp() || first.Caller.Session.Incarnation != lead.Binding.SessionIncarnation {
 		return nil, sessionlaunch.ErrHeld
 	}
 	row, err := store.Load(ctx, teamruntime.SnajpagentPeerStartupKey(first.Caller.Session, address))

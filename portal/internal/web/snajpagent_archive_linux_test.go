@@ -2695,7 +2695,7 @@ func TestSnajpagentArchivedUploadRemainsColdOnly(t *testing.T) {
 	if _, err := snajpagentManagedResumeCut(record, supervisor.WorkerRequest{}); err != nil {
 		t.Fatal("upload refusal fixture did not otherwise carry positive coverage", err)
 	}
-	if err := s.checkSnajpagentResumeLaunch(ctx, scope, record.Sample, supervisor.WorkerLaunchProjection{Config: ini.INI, Request: spec.Worker}); !errors.Is(err, sessionlaunch.ErrHeld) {
+	if err := s.checkSnajpagentResumeLaunch(ctx, scope, record.Sample, supervisor.WorkerLaunchProjection{Config: ini.INI, Request: spec.Worker}, spec.Descriptor.AppStorePath); !errors.Is(err, sessionlaunch.ErrHeld) {
 		t.Fatalf("annotated origin was eligible for replacement: %v", err)
 	}
 	installed.ManagedSessionV1 = false

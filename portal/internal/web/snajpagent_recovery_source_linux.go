@@ -247,14 +247,22 @@ func readSnajpagentLinkedRecoverySource(ctx context.Context, scope SnajpagentRec
 	defer folder.Close()
 	raw, err := readRecoveryProof(folder, link.OperationID+".json", link.SourceSHA256)
 	var source snajpagentRecoverySource
-	if err != nil || json.Unmarshal(raw, &source) != nil || !source.matches(scope, link) {
-		return zero, sessionlaunch.ErrHeld
-	}
-	canonical, err := json.Marshal(source)
-	if err != nil || !bytes.Equal(raw, append(canonical, '\n')) {
+	if err != nil || json.Unmarshal(raw, &source) != nil || !source.matchesLinkedBytes(raw, scope, link) {
 		return zero, sessionlaunch.ErrHeld
 	}
 	return source, ctx.Err()
+}
+
+// This is a format check. Authority and the released handback proof are
+// obtained through the typed continuation reader.
+func (r snajpagentRecoverySource) matchesLinkedBytes(raw []byte, scope SnajpagentReceiptScope,
+	link sessionlaunch.ManagedRecoveryResumeLink,
+) bool {
+	if !scope.valid() || !link.Valid() || !r.matches(scope, link) {
+		return false
+	}
+	canonical, err := json.Marshal(r)
+	return err == nil && bytes.Equal(raw, append(canonical, '\n'))
 }
 
 // Pin every original before the first worker issue. Under retained admission

@@ -132,6 +132,7 @@ func projectWorkerLaunch(directory string, host Observation, ref WorkerRequestRe
 		Name:          record.Request.Name, SessionID: record.Request.SessionID,
 		ManagedNewV1: record.Request.ManagedNewV1, ConfigDigest: record.Request.ConfigDigest,
 		Cgroup: host.ControlGroup, ResumeCut: record.Request.ManagedResume.Cut,
+		UpdateOperationID:     record.Request.ManagedResume.NativeUpdateOperationID(),
 		AllowPrimarySelection: record.Request.AllowPrimarySelection, Fork: record.Request.Fork,
 		ForkRole:          record.Request.ForkRole,
 		GoalPolicyV1:      record.Request.GoalPolicyV1,

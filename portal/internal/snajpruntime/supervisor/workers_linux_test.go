@@ -482,6 +482,12 @@ func TestManagedForkPersistsExactSeedBeforeSingleLaunch(t *testing.T) {
 }
 
 func TestManagedResumeReplacesExactStoppedPredecessorOnce(t *testing.T) {
+	t.Run("same app", func(t *testing.T) { testManagedResumePredecessor(t, false) })
+	t.Run("admitted update", func(t *testing.T) { testManagedResumePredecessor(t, true) })
+}
+
+func testManagedResumePredecessor(t *testing.T, update bool) {
+	t.Helper()
 	scope, request, directory := workerFixture(t)
 	scope.Executable = filepath.Join(scope.Host.Descriptor.AppStorePath, "bin", "snajpagent")
 	scope.managedNew = true
@@ -507,6 +513,10 @@ func TestManagedResumeReplacesExactStoppedPredecessorOnce(t *testing.T) {
 
 	next := scope
 	next.Host.Descriptor.RequestID = resumeID
+	if update {
+		next.Host.Descriptor.AppStorePath = filepath.Join(filepath.Dir(scope.Host.Descriptor.AppStorePath), strings.Repeat("9", 32)+"-workspace-successor")
+		next.Executable = filepath.Join(next.Host.Descriptor.AppStorePath, "bin", "snajpagent")
+	}
 	next.Host.Descriptor.ReplacesRequestID = scope.Host.Descriptor.RequestID
 	next.Host.Digest = strings.Repeat("e", 64)
 	next.Host.InvocationID = strings.Repeat("f", 32)
@@ -518,6 +528,20 @@ func TestManagedResumeReplacesExactStoppedPredecessorOnce(t *testing.T) {
 		ManagedResume: ManagedResumeProjection{
 			Predecessor: old.Predecessor, Owner: oldOwner, ReadySHA256: strings.Repeat("b", 64), Cut: cut,
 		},
+	}
+	// The package pair and held stage must agree. Neither a same-app
+	// staged marker nor an unheld cross-app stage can reach native startup.
+	invalid := resume
+	if update {
+		resume.ManagedResume.UpdateOperationID = strings.Repeat("a", 64)
+	} else {
+		invalid.ManagedResume.UpdateOperationID = strings.Repeat("a", 64)
+	}
+	if _, err := launchWorker(t.Context(), next, invalid, func(context.Context, ownerlaunch.Request) (ownerlaunch.Owner, error) {
+		t.Fatal("foreign held-stage mode reached native startup")
+		return ownerlaunch.Owner{}, nil
+	}, prohibitVerify(t)); !errors.Is(err, ErrIdentity) {
+		t.Fatalf("mismatched held update and package pair: %v", err)
 	}
 	newRef, err := StageWorker(next.InstanceDirectory, next.Host, resume)
 	if err != nil {
@@ -537,7 +561,8 @@ func TestManagedResumeReplacesExactStoppedPredecessorOnce(t *testing.T) {
 	receipt, err := launchWorker(t.Context(), next, resume, func(_ context.Context, native ownerlaunch.Request) (ownerlaunch.Owner, error) {
 		starts++
 		if native.SessionID != oldOwner.SessionID || native.ResumeCut != cut || native.ManagedNewV1 != request.ManagedNewV1 ||
-			native.ConfigPath != configSnapshot(directory, resume.ID) || !native.AllowPrimarySelection {
+			native.UpdateOperationID != resume.ManagedResume.NativeUpdateOperationID() ||
+			native.Executable != next.Executable || native.ConfigPath != configSnapshot(directory, resume.ID) || !native.AllowPrimarySelection {
 			t.Fatalf("managed successor launch = %+v", native)
 		}
 		if retained, err := os.ReadFile(native.ConfigPath); err != nil || sumHex(retained) != request.ConfigDigest {
@@ -556,7 +581,8 @@ func TestManagedResumeReplacesExactStoppedPredecessorOnce(t *testing.T) {
 		t.Fatalf("managed successor retry = %+v, starts=%d, %v", repeated, starts, err)
 	}
 	projection, err := ReadWorkerLaunch(next.InstanceDirectory, next.Host, newRef, newOwner, next.Executable, next.AuthDirectory)
-	if err != nil || projection.Native.ResumeCut != cut || projection.Predecessor.Worker != newRef || projection.Request != resume {
+	if err != nil || projection.Native.ResumeCut != cut || projection.Native.UpdateOperationID != resume.ManagedResume.NativeUpdateOperationID() ||
+		projection.Predecessor.Worker != newRef || projection.Request != resume {
 		t.Fatalf("successor projection = %+v, %v", projection, err)
 	}
 }

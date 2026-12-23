@@ -773,6 +773,8 @@ func run(args []string) error {
 		return handlePiRuntime(args[1:])
 	case "snajpagent-start":
 		return handleSnajpagentStart(args[1:])
+	case "snajpagent-restart-update":
+		return handleSnajpagentRestartUpdate(args[1:])
 	case "snajpagent-runtime":
 		return handleSnajpagentRuntime(args[1:])
 	case "portal-serving-check":

@@ -60,7 +60,16 @@ type LeadCustody struct {
 	Input      sessionview.Receipt
 	Members    []ManagedResumeMemberCustody `json:",omitempty"`
 
-	forkOrigin ForkWriterOrigin
+	forkOrigin  ForkWriterOrigin
+	originalApp string
+}
+
+// OriginalApp is the app that produced the immutable launch receipt and seed.
+func (lead LeadCustody) OriginalApp() string {
+	if lead.originalApp != "" {
+		return lead.originalApp
+	}
+	return lead.Spec.Descriptor.AppStorePath
 }
 
 // ForkWriterOrigin identifies the original seed without carrying its payload.

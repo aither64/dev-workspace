@@ -99,6 +99,7 @@ type SnajpagentTeamConfig struct {
 	requireSavedFullRoster     bool
 	liveRoomGeneration         string
 	liveRoomRecovery           *SnajpagentNewServices
+	reportDuringUpdateGrace    bool
 	// CheckIRCRoomWatch can only withdraw an armed Full Room. It does not
 	// establish the transition lock ownership required by Check.
 	CheckIRCRoomWatch func(context.Context, *os.File) error
@@ -149,6 +150,7 @@ type SnajpagentTeamScope struct {
 	write              bool
 	partialReady       *teamruntime.SnajpagentRoster
 	partialPeerAdd     bool
+	reportGrace        snajpagentUpdateReportGrace
 }
 
 // OpenSnajpagentTeamScope opens an independently qualified Team operation.
@@ -163,7 +165,7 @@ func openSnajpagentTeamScope(ctx context.Context, config SnajpagentTeamConfig, w
 ) (_ *SnajpagentTeamScope, resultErr error) {
 	scope := config.Scope
 	if !scope.valid() || config.Check == nil || !config.Catalog.FullExecutionAccess() ||
-		config.PackageRoot == "" || config.HostStateRoot == "" || config.AuthorityDir == "" {
+		config.PackageRoot == "" || config.HostStateRoot == "" || config.AuthorityDir == "" || config.reportDuringUpdateGrace {
 		return nil, teamruntime.ErrSnajpagentTeamUnavailable
 	}
 	transitionPath := filepath.Join(scope.UserStateRoot, "transition.lock")
@@ -211,7 +213,8 @@ func openSnajpagentTeamScopeLocked(ctx context.Context, config SnajpagentTeamCon
 ) (_ *SnajpagentTeamScope, resultErr error) {
 	scope := config.Scope
 	if !scope.valid() || config.Check == nil || !config.Catalog.FullExecutionAccess() ||
-		config.PackageRoot == "" || config.HostStateRoot == "" || config.AuthorityDir == "" || transition == nil || lock == nil {
+		config.PackageRoot == "" || config.HostStateRoot == "" || config.AuthorityDir == "" || transition == nil || lock == nil ||
+		config.reportDuringUpdateGrace && (write || exclusive || addID != "" || assignment != nil || startupAddress != "") {
 		return nil, teamruntime.ErrSnajpagentTeamUnavailable
 	}
 	file, err := lock.DuplicateForChild()
@@ -369,6 +372,13 @@ func (s *SnajpagentTeamScope) checkAuthority(ctx context.Context) error {
 	}
 	if err := s.config.Check(ctx, s.transition, s.write); err != nil {
 		return err
+	}
+	if s.config.reportDuringUpdateGrace {
+		if err := s.reportGrace.check(scope); err != nil {
+			return err
+		}
+	} else if requireNoSnajpagentUpdate(scope) != nil {
+		return teamruntime.ErrSnajpagentTeamHeld
 	}
 	if lifecycle, err := session.PendingLifecycle(scope.Workspace, scope.Slug); err != nil || lifecycle != "" ||
 		session.RequireNoPendingRemoval(scope.Workspace, scope.Slug, scope.UserStateRoot) != nil {

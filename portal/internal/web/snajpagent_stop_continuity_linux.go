@@ -146,7 +146,8 @@ func verifySnajpagentTransferredStop(ctx context.Context, continuity sessionlaun
 		return stop.ErrHeld
 	}
 	latest := continuity.Intervals[len(continuity.Intervals)-1]
-	if latest.Owner != target.Owner || latest.Outgoing != nil || latest.ControlGroup != group {
+	if latest.Owner != target.Owner || latest.Outgoing != nil || latest.ControlGroup != group ||
+		filepath.Join(latest.Supervisor.Descriptor.AppStorePath, "bin", "snajpagent") != executable {
 		return stop.ErrHeld
 	}
 	original := continuity.Intervals[0].Binding
@@ -154,6 +155,7 @@ func verifySnajpagentTransferredStop(ctx context.Context, continuity sessionlaun
 		return stop.ErrHeld
 	}
 	var seals []ownerlaunch.StoppedJournalSnapshot
+	verified := make(map[ownerlaunch.Owner]ownerlaunch.StoppedJournalSnapshot)
 	for i, interval := range continuity.Intervals[:len(continuity.Intervals)-1] {
 		if len(seals) == 0 {
 			if interval.Owner != prior.Target.Owner {
@@ -166,10 +168,12 @@ func verifySnajpagentTransferredStop(ctx context.Context, continuity sessionlaun
 			}
 		}
 		if interval.Outgoing == nil || interval.Outgoing.Owner != interval.Owner ||
+			interval.Outgoing.Executable != filepath.Join(interval.Supervisor.Descriptor.AppStorePath, "bin", "snajpagent") ||
 			continuity.Intervals[i+1].Incoming == nil || *continuity.Intervals[i+1].Incoming != *interval.Outgoing {
 			return stop.ErrHeld
 		}
 		seals = append(seals, *interval.Outgoing)
+		verified[interval.Owner] = *interval.Outgoing
 	}
 	if len(seals) == 0 {
 		return stop.ErrHeld
@@ -185,6 +189,10 @@ func verifySnajpagentTransferredStop(ctx context.Context, continuity sessionlaun
 	reader := snajpagentStopChainReader(target, dotdir, executable, group, func(live sessionview.State) bool {
 		return state == nil || matchesSnajpagentStopObservation(live, *state)
 	}, read)
+	reader.AdmitPredecessor = func(seal ownerlaunch.StoppedJournalSnapshot) bool {
+		expected, ok := verified[seal.Owner]
+		return ok && expected == seal
+	}
 	return reader.VerifyTransferChain(ctx, target, prior.FinalIdle, seals, through)
 }
 

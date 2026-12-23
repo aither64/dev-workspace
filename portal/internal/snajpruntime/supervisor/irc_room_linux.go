@@ -314,7 +314,8 @@ func (s *workerServer) matchesIRCRoom(grant IRCRoomGrant) bool {
 		writer := s.ircWriters[address]
 		if writer == nil || writer.version != 2 || writer.owner != owner.Owner ||
 			writer.nativeTeamFallback != leadWriter.nativeTeamFallback ||
-			writer.nativeDirect != leadWriter.nativeDirect || writer.primaryDaybreak != leadWriter.primaryDaybreak {
+			writer.nativeDirect != leadWriter.nativeDirect || writer.primaryDaybreak != leadWriter.primaryDaybreak ||
+			writer.updateResume.OperationID != leadWriter.updateResume.OperationID {
 			return false
 		}
 		if address == "lead" {
@@ -669,6 +670,20 @@ func (s *workerServer) proveIRCWriterJoinsAfter(ctx context.Context, endpoint st
 		if err != nil {
 			return sessionview.ManagedAuthDirectory{}, err
 		}
+		update := state.UpdateResume
+		if update.Status != "" || writer.updateResume.OperationID != "" {
+			// Only the exact staged successor can bind a post-cut join.
+			// An initial RUN requires every seat to still be latched.
+			if !update.Matches(writer.updateResume) || update.Status == sessionview.UpdateResumeReleased && wait {
+				return sessionview.ManagedAuthDirectory{}, ErrIdentity
+			}
+			if update.Status == sessionview.UpdateResumeHeld {
+				if wait {
+					continue
+				}
+				return sessionview.ManagedAuthDirectory{}, ErrIdentity
+			}
+		}
 		var routes []sessionview.IRCObservation
 		if cut != 0 {
 			routes, err = view.ResumedRoomRoutes(ctx, endpoint, cut)
@@ -681,7 +696,7 @@ func (s *workerServer) proveIRCWriterJoinsAfter(ctx context.Context, endpoint st
 		if recovery != "" && state.ContextRecovery.Operation != recovery {
 			return sessionview.ManagedAuthDirectory{}, ErrIdentity
 		}
-		if joinedIRCRoom(routes, cut != 0 || recovery != "") &&
+		if JoinedIRCRoom(routes, cut != 0 || recovery != "") &&
 			(recovery == "" || state.ContextRecovery.Status == "joining" || state.ContextRecovery.Status == "released") {
 			return state.AuthDirectory, peer(ctx)
 		}
@@ -705,7 +720,8 @@ func (s *workerServer) proveIRCRoomRejoinIdle(ctx context.Context, owner IRCRoom
 	return ctx.Err()
 }
 
-func joinedIRCRoom(routes []sessionview.IRCObservation, samePair bool) bool {
+// JoinedIRCRoom verifies both participant joins on the selected endpoint.
+func JoinedIRCRoom(routes []sessionview.IRCObservation, samePair bool) bool {
 	var agent, operator sessionview.IRCRoute
 	for _, route := range routes {
 		if route.Route.Room != "#team" || !route.Connected || !route.Joined {

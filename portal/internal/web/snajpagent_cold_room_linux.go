@@ -8,6 +8,7 @@ import (
 	"reflect"
 
 	"github.com/aither64/dev-workspace/portal/internal/inputdelivery"
+	"github.com/aither64/dev-workspace/portal/internal/session"
 	"github.com/aither64/dev-workspace/portal/internal/snajpruntime/sessionlaunch"
 	"github.com/aither64/dev-workspace/portal/internal/snajpruntime/supervisor"
 	"github.com/aither64/dev-workspace/portal/internal/teamruntime"
@@ -17,8 +18,8 @@ import (
 // finishSnajpagentColdRoom retains the caller's creation and runtime fences.
 // check revalidates the frozen source and admitted roster. Hold the Team lock
 // for the CAS and drop it so the supervisor can independently admit its effects.
-func (s *Server) finishSnajpagentColdRoom(ctx context.Context, transition *os.File, a *snajpagentColdAdmission,
-	source snajpagentColdSource, link sessionlaunch.ManagedColdResumeLink, successor sessionlaunch.LeadCustody,
+func (s *Server) finishSnajpagentTransferRoom(ctx context.Context, transition *os.File, a *snajpagentColdAdmission,
+	source snajpagentColdSource, digest string, successor sessionlaunch.LeadCustody, statusOnly bool,
 	check func(context.Context) error,
 ) error {
 	installed := s.config.SnajpagentNew
@@ -46,11 +47,11 @@ func (s *Server) finishSnajpagentColdRoom(ctx context.Context, transition *os.Fi
 			return zero, err
 		}
 		defer unlock()
-		saved, _, err := a.openSource(ctx, link)
-		if err != nil || !reflect.DeepEqual(saved, source) || authority(ctx) != nil {
+		saved, err := readSnajpagentTransferSource(ctx, a.scope, source.operationID(), digest, source.Update != nil)
+		if err != nil || !reflect.DeepEqual(saved, source) || !source.matchesRoster(a.roster) || authority(ctx) != nil {
 			return zero, sessionlaunch.ErrHeld
 		}
-		next, grant, err := proveSnajpagentColdRoom(ctx, a, source, link, successor, nil, authority)
+		next, grant, err := proveSnajpagentTransferRoom(ctx, a, source, digest, successor, nil, authority)
 		if err != nil {
 			return zero, err
 		}
@@ -79,11 +80,17 @@ func (s *Server) finishSnajpagentColdRoom(ctx context.Context, transition *os.Fi
 					}
 					return ctx.Err()
 				}
-				if err := restoreSnajpagentReleasedColdGoalPolicy(ctx, a, source, link, successor, beforePolicy, installed.CheckGoalPolicy); err != nil {
+				if err := restoreSnajpagentReleasedColdGoalPolicy(ctx, a, source, sessionlaunch.ManagedColdResumeLink{OperationID: source.operationID(), SourceSHA256: digest}, successor, beforePolicy, installed.CheckGoalPolicy); err != nil {
 					return zero, err
 				}
 			}
 			return publishSnajpagentReleasedColdRoom(ctx, a, source, next, check)
+		}
+		if statusOnly {
+			if !reflect.DeepEqual(a.roster.RoomIRC, &next) {
+				return zero, sessionlaunch.ErrHeld
+			}
+			return next, nil
 		}
 		return next, publishSnajpagentColdRoom(ctx, a.teams, a.roster, *source.Room, next, authority)
 	}()
@@ -91,9 +98,10 @@ func (s *Server) finishSnajpagentColdRoom(ctx context.Context, transition *os.Fi
 		return err
 	}
 	config := SnajpagentTeamConfig{Scope: a.scope, HostStateRoot: installed.HostStateRoot}
-	return reconcileSnajpagentColdRoom(ctx, authority, func(statusOnly bool) error {
-		return exchangeSnajpagentIRCRoom(ctx, config, installed.HostHelper, successor, room, statusOnly)
-	})
+	exchange := func(status bool) error {
+		return exchangeSnajpagentIRCRoom(ctx, config, installed.HostHelper, successor, room, status)
+	}
+	return reconcileSnajpagentTransferRoom(ctx, statusOnly, authority, exchange)
 }
 
 func publishSnajpagentColdRoom(ctx context.Context, store *teamruntime.Store, roster *teamruntime.SnajpagentRoster,
@@ -136,11 +144,19 @@ func snajpagentColdRoomSteps(old, current, next teamruntime.SnajpagentIRCRoom) (
 }
 
 func reconcileSnajpagentColdRoom(ctx context.Context, check func(context.Context) error, exchange func(statusOnly bool) error) error {
+	return reconcileSnajpagentTransferRoom(ctx, false, check, exchange)
+}
+
+func reconcileSnajpagentTransferRoom(ctx context.Context, statusOnly bool, check func(context.Context) error, exchange func(statusOnly bool) error) error {
 	if err := check(ctx); err != nil {
 		return err
 	}
 	if err := exchange(true); err == nil {
 		return check(ctx)
+	} else if statusOnly {
+		// Released seats may already be working. Only the exact existing
+		// Room RUN can authorize releasing the remaining seats.
+		return err
 	}
 	if err := check(ctx); err != nil {
 		return err
@@ -163,13 +179,19 @@ func reconcileSnajpagentColdRoom(ctx context.Context, check func(context.Context
 func proveSnajpagentColdRoom(ctx context.Context, a *snajpagentColdAdmission, source snajpagentColdSource,
 	link sessionlaunch.ManagedColdResumeLink, successor sessionlaunch.LeadCustody, resume *sessionlaunch.ManagedResumeRecord, check func(context.Context) error,
 ) (teamruntime.SnajpagentIRCRoom, supervisor.IRCRoomGrant, error) {
+	if source.Update != nil || source.operationID() != link.OperationID {
+		return teamruntime.SnajpagentIRCRoom{}, supervisor.IRCRoomGrant{}, sessionlaunch.ErrHeld
+	}
+	return proveSnajpagentTransferRoom(ctx, a, source, link.SourceSHA256, successor, resume, check)
+}
+
+func proveSnajpagentTransferRoom(ctx context.Context, a *snajpagentColdAdmission, source snajpagentColdSource,
+	digest string, successor sessionlaunch.LeadCustody, resume *sessionlaunch.ManagedResumeRecord, check func(context.Context) error,
+) (teamruntime.SnajpagentIRCRoom, supervisor.IRCRoomGrant, error) {
 	var zero teamruntime.SnajpagentIRCRoom
 	var empty supervisor.IRCRoomGrant
 	if a.roster == nil || source.Room == nil || !source.matchesRoster(a.roster) ||
-		!snajpagentFixedIRCWorker(successor.Spec.Worker) || successor.Supervisor.BootID != source.Source.Host.CurrentBootID ||
-		successor.Running.BootID != source.Source.Host.CurrentBootID ||
-		successor.Supervisor.Descriptor.ReplacesRequestID != source.Source.Host.Predecessor.RequestID ||
-		source.Source.Host.Predecessor.BootID == source.Source.Host.CurrentBootID || check(ctx) != nil {
+		!snajpagentFixedIRCWorker(successor.Spec.Worker) || check(ctx) != nil {
 		return zero, empty, sessionlaunch.ErrHeld
 	}
 	if resume == nil {
@@ -179,10 +201,30 @@ func proveSnajpagentColdRoom(ctx context.Context, a *snajpagentColdAdmission, so
 			return zero, empty, sessionlaunch.ErrHeld
 		}
 	}
-	if resume == nil || resume.Phase != sessionlaunch.Ready || resume.Request.Cold == nil ||
-		*resume.Request.Cold != link || resume.Request.Cohort == nil ||
+	if resume == nil || resume.Phase != sessionlaunch.Ready || resume.Request.Cohort == nil ||
 		resume.Request.Cohort.RosterSHA256 != source.RosterSHA256 ||
-		resume.Request.Cohort.BindingSHA256 != source.Source.Cut.BindingSHA256 {
+		resume.Request.Cohort.BindingSHA256 != source.cut().BindingSHA256 {
+		return zero, empty, sessionlaunch.ErrHeld
+	}
+	predecessor := source.Source.Host.Predecessor
+	if source.Update != nil {
+		predecessor = source.Update.Predecessor
+		link := sessionlaunch.ManagedUpdateResumeLink{OperationID: source.operationID(), SourceSHA256: digest}
+		if resume.Request.Update == nil || *resume.Request.Update != link ||
+			successor.Spec.Descriptor.AppStorePath != source.Update.TargetApp {
+			return zero, empty, sessionlaunch.ErrHeld
+		}
+	} else {
+		link := sessionlaunch.ManagedColdResumeLink{OperationID: source.operationID(), SourceSHA256: digest}
+		if resume.Request.Cold == nil || *resume.Request.Cold != link ||
+			successor.Supervisor.BootID != source.Source.Host.CurrentBootID ||
+			successor.Running.BootID != source.Source.Host.CurrentBootID ||
+			predecessor.BootID == source.Source.Host.CurrentBootID {
+			return zero, empty, sessionlaunch.ErrHeld
+		}
+	}
+	if successor.Supervisor.Descriptor.ReplacesRequestID != predecessor.RequestID ||
+		successor.Running.InvocationID == predecessor.InvocationID {
 		return zero, empty, sessionlaunch.ErrHeld
 	}
 	var grant supervisor.IRCRoomGrant
@@ -209,7 +251,16 @@ func trySnajpagentColdRoom(ctx context.Context, config SnajpagentTeamConfig, hos
 		return false, nil
 	}
 	found := false
-	err := withSnajpagentColdRoomFence(ctx, config, host, wire, func(scope SnajpagentReceiptScope, check func(context.Context) error) error {
+	scope := config.Scope
+	scope.Slug = host.Descriptor.Slug
+	update, target, err := readSnajpagentUpdatePending(scope)
+	if err != nil {
+		return true, err
+	}
+	if update != "" {
+		return true, admitSnajpagentUpdateRoom(ctx, config, host, wire, update, target, issue)
+	}
+	err = withSnajpagentColdRoomFence(ctx, config, host, wire, func(scope SnajpagentReceiptScope, check func(context.Context) error) error {
 		store, err := teamruntime.NewStore(scope.UserStateRoot, scope.Workspace)
 		if err != nil {
 			return err
@@ -270,6 +321,75 @@ func trySnajpagentColdRoom(ctx context.Context, config SnajpagentTeamConfig, hos
 		return issue(grant)
 	})
 	return found, err
+}
+
+func admitSnajpagentUpdateRoom(ctx context.Context, config SnajpagentTeamConfig, host supervisor.Observation,
+	wire supervisor.IRCWireRequest, operation, target string, issue func(supervisor.IRCRoomGrant) error,
+) error {
+	run := func(scope SnajpagentReceiptScope, authority func(context.Context) error) error {
+		check := func(ctx context.Context) error {
+			op, exists, err := readSnajpagentUpdateReceipt(scope)
+			if err != nil || !exists || !restartUpdateUnresolved(op) || op.Phase != "stopping" ||
+				op.Options.JournalID != operation || op.Options.TargetID != target || !op.Options.JournalExpected ||
+				wire.Operation != supervisor.IRCRoomStatus && op.State != "running" {
+				return sessionlaunch.ErrHeld
+			}
+			return authority(ctx)
+		}
+		a, err := openSnajpagentTransferAdmission(ctx, scope, operation, check)
+		if err != nil {
+			return err
+		}
+		release, err := a.teams.LockOperationShared(ctx, scope.Slug)
+		if err != nil {
+			return err
+		}
+		defer release()
+		if a.roster == nil || a.receipt.Request.Team == nil ||
+			a.receipt.Request.Team.Preset.CatalogDigest != config.Catalog.CatalogDigest || a.check(ctx) != nil {
+			return sessionlaunch.ErrHeld
+		}
+		link, phase, found, err := a.controller.CurrentUpdateLink(ctx, a.original)
+		if err != nil || !found || phase != sessionlaunch.Ready || link.OperationID != operation {
+			return sessionlaunch.ErrHeld
+		}
+		source, _, err := a.openUpdateSource(ctx, link)
+		if err != nil || source.UpdateTargetID != target || source.Update.TargetApp != host.Descriptor.AppStorePath {
+			return sessionlaunch.ErrHeld
+		}
+		successor, err := a.openLead(ctx, a.original.Binding, false)
+		if err != nil || successor.Supervisor != host {
+			return sessionlaunch.ErrHeld
+		}
+		room, grant, err := proveSnajpagentTransferRoom(ctx, a, source, link.SourceSHA256, successor, nil, a.check)
+		if err != nil || !reflect.DeepEqual(a.roster.RoomIRC, &room) || !matchesSnajpagentColdRoomWire(room, wire) {
+			return sessionlaunch.ErrHeld
+		}
+		if wire.Operation == supervisor.IRCRoomRun && successor.Spec.Worker.NativeDirect &&
+			(config.CheckDirectProviderMenu == nil || config.CheckDirectProviderMenu(ctx) != nil) {
+			return sessionlaunch.ErrHeld
+		}
+		if err := a.check(ctx); err != nil {
+			return err
+		}
+		return issue(grant)
+	}
+	if wire.Operation != supervisor.IRCRoomStatus {
+		return withSnajpagentColdRoomFence(ctx, config, host, wire, run)
+	}
+	// The executor already holds both exclusive locks. Later read-only
+	// reconciliation owns runtime SH and never admits Attach or RUN.
+	return withSnajpagentLifecycleRoom(ctx, config, host, wire, false, false, func(scope SnajpagentReceiptScope, check func(context.Context) error) error {
+		runtime, err := session.TryLockExistingRuntimeShared(config.AuthorityDir, scope.Slug)
+		if errors.Is(err, unix.EWOULDBLOCK) {
+			return withSnajpagentColdRoomFence(ctx, config, host, wire, run)
+		}
+		if err != nil {
+			return err
+		}
+		defer runtime.Close()
+		return run(scope, check)
+	})
 }
 
 func withSnajpagentColdRoomFence(ctx context.Context, config SnajpagentTeamConfig, host supervisor.Observation,

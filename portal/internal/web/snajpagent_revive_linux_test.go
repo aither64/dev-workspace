@@ -532,32 +532,32 @@ func TestSnajpagentResumeBindsQualifiedLeadIRCToFrozenProviderMenu(t *testing.T)
 			launch := supervisor.WorkerLaunchProjection{Config: ini, Request: supervisor.WorkerRequest{
 				Member: "lead", ManagedNewV1: commitment, ConfigDigest: receipt.Snajpagent.ConfigDigest,
 				IRCControl: true, AllowPrimarySelection: tc.selectable}}
-			if err := server.checkSnajpagentResumeLaunch(t.Context(), scope, sample, launch); err != nil {
+			if err := server.checkSnajpagentResumeLaunch(t.Context(), scope, sample, launch, launch.Predecessor.Host.Descriptor.AppStorePath); err != nil {
 				t.Fatal("the qualified original lead launch was held", err)
 			}
 			changed := launch
 			changed.Request.AllowPrimarySelection = !tc.selectable
-			if err := server.checkSnajpagentResumeLaunch(t.Context(), scope, sample, changed); !errors.Is(err, sessionlaunch.ErrHeld) {
+			if err := server.checkSnajpagentResumeLaunch(t.Context(), scope, sample, changed, launch.Predecessor.Host.Descriptor.AppStorePath); !errors.Is(err, sessionlaunch.ErrHeld) {
 				t.Fatal("a replacement switched its original proof lane", err)
 			}
 			changed = launch
 			changed.Config = base
-			if err := server.checkSnajpagentResumeLaunch(t.Context(), scope, sample, changed); !errors.Is(err, sessionlaunch.ErrHeld) {
+			if err := server.checkSnajpagentResumeLaunch(t.Context(), scope, sample, changed, launch.Predecessor.Host.Descriptor.AppStorePath); !errors.Is(err, sessionlaunch.ErrHeld) {
 				t.Fatal("a replacement dropped the frozen IRC configuration", err)
 			}
 			changed = launch
 			changed.Request.ManagedNewV1 = strings.Repeat("a", 64)
-			if err := server.checkSnajpagentResumeLaunch(t.Context(), scope, sample, changed); !errors.Is(err, sessionlaunch.ErrHeld) {
+			if err := server.checkSnajpagentResumeLaunch(t.Context(), scope, sample, changed, launch.Predecessor.Host.Descriptor.AppStorePath); !errors.Is(err, sessionlaunch.ErrHeld) {
 				t.Fatal("a replacement changed the original input commitment", err)
 			}
 			if tc.selectable {
 				installed.CheckSubscriptionEnrollment = func(context.Context) (EnrollmentState, error) { return EnrollmentExpired, nil }
-				if err := server.checkSnajpagentResumeLaunch(t.Context(), scope, sample, launch); !errors.Is(err, sessionlaunch.ErrHeld) {
+				if err := server.checkSnajpagentResumeLaunch(t.Context(), scope, sample, launch, launch.Predecessor.Host.Descriptor.AppStorePath); !errors.Is(err, sessionlaunch.ErrHeld) {
 					t.Fatal("selectable replacement passed without current enrollment", err)
 				}
 			}
 			installed.CheckTeam = nil
-			if err := server.checkSnajpagentResumeLaunch(t.Context(), scope, sample, launch); !errors.Is(err, sessionlaunch.ErrHeld) {
+			if err := server.checkSnajpagentResumeLaunch(t.Context(), scope, sample, launch, launch.Predecessor.Host.Descriptor.AppStorePath); !errors.Is(err, sessionlaunch.ErrHeld) {
 				t.Fatal("an unqualified pair admitted the IRC descriptor", err)
 			}
 		})
@@ -601,7 +601,7 @@ func TestSnajpagentColdFixedGatewayEnrollment(t *testing.T) {
 			}
 			var logs bytes.Buffer
 			trace := snajpagentColdSourceTrace{stage: "lead_launch_admission"}
-			err := s.checkSnajpagentRetainedLaunch(t.Context(), scope, sample, launch, false, true, &trace)
+			err := s.checkSnajpagentRetainedLaunch(t.Context(), scope, sample, launch, launch.Predecessor.Host.Descriptor.AppStorePath, false, true, &trace)
 			if (err == nil) != tc.cold {
 				t.Fatalf("changed-boot admission = %v", err)
 			}
@@ -613,7 +613,7 @@ func TestSnajpagentColdFixedGatewayEnrollment(t *testing.T) {
 			if logs.String() != want {
 				t.Fatal("native time verdict did not record the expected diagnostic")
 			}
-			if err := s.checkSnajpagentResumeLaunch(t.Context(), scope, sample, launch); (err == nil) != tc.revive {
+			if err := s.checkSnajpagentResumeLaunch(t.Context(), scope, sample, launch, launch.Predecessor.Host.Descriptor.AppStorePath); (err == nil) != tc.revive {
 				t.Fatalf("ordinary Revive admission = %v", err)
 			}
 		})
@@ -623,7 +623,7 @@ func TestSnajpagentColdFixedGatewayEnrollment(t *testing.T) {
 	}
 	trace := snajpagentColdSourceTrace{stage: "lead_launch_admission"}
 	var logs bytes.Buffer
-	err = s.checkSnajpagentRetainedLaunch(t.Context(), scope, sample, launch, false, true, &trace)
+	err = s.checkSnajpagentRetainedLaunch(t.Context(), scope, sample, launch, launch.Predecessor.Host.Descriptor.AppStorePath, false, true, &trace)
 	trace.logFailure(log.New(&logs, "", 0), time.Second, err)
 	if !errors.Is(err, sessionlaunch.ErrHeld) ||
 		logs.String() != "snajpagent_cold_source stage=lead_enrollment_observation class=held elapsed_ms=1000\n" {
@@ -636,7 +636,7 @@ func TestSnajpagentColdFixedGatewayEnrollment(t *testing.T) {
 		t.Fatal(err)
 	}
 	trace = snajpagentColdSourceTrace{stage: "lead_launch_admission"}
-	if err := s.checkSnajpagentRetainedLaunch(t.Context(), scope, sample, launch, false, true, &trace); err == nil {
+	if err := s.checkSnajpagentRetainedLaunch(t.Context(), scope, sample, launch, launch.Predecessor.Host.Descriptor.AppStorePath, false, true, &trace); err == nil {
 		t.Fatal("an unreadable gateway key qualified the expired team for discovery")
 	}
 	if trace.stage != "lead_gateway" {

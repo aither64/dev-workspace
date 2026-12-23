@@ -17,6 +17,9 @@ import (
 func snajpagentContinuityController(scope SnajpagentReceiptScope) sessionlaunch.Controller {
 	return sessionlaunch.Controller{
 		Bindings: session.BackendBindingStore{Root: scope.UserStateRoot, Workspace: scope.Workspace},
+		ResumeUpdate: func(ctx context.Context, link sessionlaunch.ManagedUpdateResumeLink) (sessionlaunch.ManagedUpdateResumeSource, error) {
+			return readSnajpagentUpdateSource(ctx, scope, link)
+		},
 		ResumeCold: func(ctx context.Context, link sessionlaunch.ManagedColdResumeLink) (sessionlaunch.ManagedColdResumeSource, error) {
 			record, err := readSnajpagentColdSource(ctx, scope, link)
 			return record.Source, err
@@ -39,6 +42,18 @@ func snajpagentContinuityController(scope SnajpagentReceiptScope) sessionlaunch.
 // Cache only validated immutable transfer sources within one held inventory read.
 func snajpagentContinuityReadController(scope SnajpagentReceiptScope) sessionlaunch.Controller {
 	controller := snajpagentContinuityController(scope)
+	updateSource := controller.ResumeUpdate
+	updateReads := make(map[sessionlaunch.ManagedUpdateResumeLink]sessionlaunch.ManagedUpdateResumeSource)
+	controller.ResumeUpdate = func(ctx context.Context, link sessionlaunch.ManagedUpdateResumeLink) (sessionlaunch.ManagedUpdateResumeSource, error) {
+		if record, ok := updateReads[link]; ok {
+			return record, ctx.Err()
+		}
+		record, err := updateSource(ctx, link)
+		if err == nil {
+			updateReads[link] = record
+		}
+		return record, err
+	}
 	coldSource := controller.ResumeCold
 	coldReads := make(map[sessionlaunch.ManagedColdResumeLink]sessionlaunch.ManagedColdResumeSource)
 	controller.ResumeCold = func(ctx context.Context, link sessionlaunch.ManagedColdResumeLink) (sessionlaunch.ManagedColdResumeSource, error) {

@@ -98,7 +98,12 @@ func OpenSnajpagentReadyLead(ctx context.Context, scope SnajpagentReceiptScope, 
 func OpenSnajpagentAttachLead(ctx context.Context, scope SnajpagentReceiptScope, binding session.BackendBinding,
 	admit SnajpagentReceiptAdmit, qualified bool,
 ) (sessionlaunch.LeadCustody, error) {
-	return openSnajpagentLeadCustody(ctx, scope, binding, admit, false, nil, func(receipt snajpagentCreationReceipt) bool {
+	return openSnajpagentLeadCustody(ctx, scope, binding, func(ctx context.Context, selected SnajpagentReceiptScope) (SnajpagentReceiptAdmission, error) {
+		if selected != scope || admit == nil || requireNoSnajpagentUpdate(scope) != nil {
+			return SnajpagentReceiptAdmission{}, sessionlaunch.ErrHeld
+		}
+		return admit(ctx, selected)
+	}, false, nil, func(receipt snajpagentCreationReceipt) bool {
 		return receipt.Schema == snajpagentNewReceiptSchema || qualified
 	})
 }

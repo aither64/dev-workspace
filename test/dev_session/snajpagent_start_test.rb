@@ -119,6 +119,129 @@ class DevSessionTest < Minitest::Test
     end
   end
 
+  def test_snajpagent_restart_confirms_exact_pair_and_does_not_hold_transition
+    with_snajpagent_start_cli do |run, capture, _goal_file, _fixture|
+      args = [SNAJPAGENT_START_TEST_SLUG, '--backend', 'snajpagent', '--update']
+      status, out, err = run.call(args, command: 'restart', terminal: true, input_text: "y\n")
+      assert_equal 0, status, err
+      assert_includes out, 'This session is now running Snajpagent 2.0.'
+      assert_includes err, 'Snajpagent 1.0 → 2.0'
+      assert_includes err, 'Agents have up to five minutes to finish their work. ' \
+                           'If the portal can’t verify a safe restart by then, the session keeps running. ' \
+                           'You may lose unsaved terminal input or media. ' \
+                           'If recovery fails after shutdown, the session may stay stopped.'
+      calls = File.readlines(capture).map { |line| JSON.parse(line) }
+      assert_equal ['snajpagent-restart-update'] * 2, calls.map { |call| call.fetch('argv').first }
+      assert_equal [
+        {'action' => 'offer', 'slug' => SNAJPAGENT_START_TEST_SLUG},
+        {'action' => 'submit', 'slug' => SNAJPAGENT_START_TEST_SLUG, 'targetId' => 'c' * 64}
+      ], calls.map { |call| call.fetch('request') }
+    end
+  end
+
+  def test_snajpagent_restart_interrupts_only_from_its_first_confirmed_offer
+    with_snajpagent_start_cli do |run, capture, _goal_file, fixture|
+      File.write(File.join(fixture, 'mode'), 'interrupt')
+      args = [SNAJPAGENT_START_TEST_SLUG, '--backend', 'snajpagent', '--update']
+      status, _, err = run.call(args, command: 'restart', terminal: true, input_text: "y\n")
+      assert_equal 0, status, err
+      assert_includes err, 'Snajpagent 1.0 → 2.0'
+      assert_includes err, 'After 4 minutes 45 seconds, the portal can interrupt work that’s still running. ' \
+                           'Commands may already have taken effect. If the portal can’t verify a safe restart within five minutes, ' \
+                           'the session keeps running. Active goals stay paused even if the restart fails. ' \
+                           'You may lose unsaved terminal input or media. ' \
+                           'If recovery fails after shutdown, the session may stay stopped.'
+      assert_equal({
+        'action' => 'submit', 'slug' => SNAJPAGENT_START_TEST_SLUG, 'targetId' => 'c' * 64, 'allowInterrupt' => true
+      }, JSON.parse(File.readlines(capture).last).fetch('request'))
+      status, _, err = run.call([*args, '--retry', 'a' * 64], command: 'restart', terminal: true, input_text: "y\n")
+      assert_equal 0, status, err
+      assert_includes err, 'Retrying uses the original deadline.'
+      refute_includes err, 'the portal can interrupt work'
+      assert_equal({
+        'action' => 'submit', 'slug' => SNAJPAGENT_START_TEST_SLUG, 'targetId' => 'c' * 64, 'receiptId' => 'a' * 64
+      }, JSON.parse(File.readlines(capture).last).fetch('request'))
+    end
+  end
+
+  def test_snajpagent_restart_goal_notice_keeps_restart_and_resume_results_separate
+    with_snajpagent_start_cli do |run, capture, _goal_file, fixture|
+      args = [SNAJPAGENT_START_TEST_SLUG, '--backend', 'snajpagent', '--update']
+      %w[resumed lost_goal].each do |mode|
+        File.write(File.join(fixture, 'mode'), mode)
+        status, out, err = run.call(args, command: 'restart', terminal: true, input_text: "y\n")
+        assert_equal 0, status, err
+        assert_includes out, 'This session is now running Snajpagent 2.0.'
+        assert_includes out, mode == 'resumed' ? 'The goal resumed.' : 'The update could not confirm that the goal resumed.'
+        assert_includes err, 'After a successful restart, the update may resume one eligible goal it paused between turns. Other paused goals stay paused.'
+        assert_equal({
+          'action' => 'submit', 'slug' => SNAJPAGENT_START_TEST_SLUG, 'targetId' => 'c' * 64,
+          'allowInterrupt' => true, 'allowGoalResume' => true
+        }, JSON.parse(File.readlines(capture).last).fetch('request'))
+      end
+    end
+  end
+
+  def test_snajpagent_restart_cli_status_reports_uncertainty_without_submitting
+    with_snajpagent_start_cli do |run, capture, _goal_file, fixture|
+      args = [SNAJPAGENT_START_TEST_SLUG, '--backend', 'snajpagent', '--update', '--status']
+      %w[held_goal complete_goal].each do |mode|
+        File.write(File.join(fixture, 'mode'), mode)
+        status, out, err = run.call(args, command: 'restart', terminal: false)
+        assert_equal 0, status, err
+        result = JSON.parse(out)
+        assert_equal(mode == 'held_goal' ? 'paused' : 'complete', result['state'])
+        assert_equal 'unconfirmed', result['goalResumeOutcome']
+        assert_includes result['error'], 'Commands may already have taken effect.'
+        refute_includes result['error'], 'stay paused'
+      end
+      assert_equal %w[status status], File.readlines(capture).map { |line| JSON.parse(line).fetch('request').fetch('action') }
+    end
+  end
+
+  def test_snajpagent_restart_requires_confirmation_and_explicit_matching_retry
+    with_snajpagent_start_cli do |run, capture, _goal_file, _fixture|
+      args = [SNAJPAGENT_START_TEST_SLUG, '--backend', 'snajpagent', '--update']
+      result, _, reason = run.call(args, command: 'restart', terminal: true, input_text: "n\n")
+      assert_equal 1, result
+      assert_includes reason, 'was not confirmed'
+      result, _, reason = run.call([*args, '--retry', 'b' * 64], command: 'restart', terminal: true)
+      assert_equal 1, result
+      assert_includes reason, 'does not match'
+      result, _, reason = run.call([*args, '--rollback'], command: 'restart', terminal: true)
+      assert_equal 1, result
+      assert_includes reason, 'Invalid restart option'
+      calls = File.readlines(capture).map { |line| JSON.parse(line).fetch('request') }
+      assert_equal %w[offer status], calls.map { |call| call.fetch('action') }
+      result, out, reason = run.call([*args, '--retry', 'a' * 64], command: 'restart', terminal: true, input_text: "y\n")
+      assert_equal 0, result, reason
+      assert_includes out, 'This session is now running Snajpagent 2.0.'
+      assert_includes reason, 'Snajpagent 1.0 → 2.0'
+      assert_includes reason, 'Retrying uses the original deadline. You may lose unsaved terminal input or media. ' \
+                              'If recovery fails after shutdown, the session may stay stopped.'
+      refute_includes reason, 'Agents have up to five minutes'
+      refute_includes reason, 'the session keeps running'
+      assert_equal({
+        'action' => 'submit', 'slug' => SNAJPAGENT_START_TEST_SLUG, 'targetId' => 'c' * 64,
+        'receiptId' => 'a' * 64
+      }, JSON.parse(File.readlines(capture).last).fetch('request'))
+    end
+  end
+
+  def test_snajpagent_restart_refuses_unqualified_or_crossed_offers_without_submit
+    with_snajpagent_start_cli do |run, capture, _goal_file, fixture|
+      args = [SNAJPAGENT_START_TEST_SLUG, '--backend', 'snajpagent', '--update']
+      %w[unsupported crossed].each do |mode|
+        File.write(File.join(fixture, 'mode'), mode)
+        result, out, reason = run.call(args, command: 'restart', terminal: true)
+        assert_equal 1, result
+        assert_empty out
+        refute_includes reason, '[y/N]'
+      end
+      assert_equal %w[offer offer], File.readlines(capture).map { |line| JSON.parse(line).dig('request', 'action') }
+    end
+  end
+
   private
 
   def with_snajpagent_start_cli
@@ -143,6 +266,35 @@ class DevSessionTest < Minitest::Test
         File.open(#{capture.inspect}, 'a') { |file| file.puts JSON.generate(argv: ARGV, request: request) }
         mode = File.join(#{fixture.inspect}, 'mode')
         mode = File.read(mode) if File.file?(mode)
+        if ARGV.first == 'snajpagent-restart-update'
+          slug = mode == 'crossed' ? '2026-12-19-other' : request.fetch('slug')
+          result = {slug: slug}
+          if mode == 'unsupported'
+            puts JSON.generate(result.merge(error: 'There’s no compatible update for this session.'))
+            exit
+          end
+          target = {targetId: 'c' * 64, sourceVersion: '1.0', targetVersion: '2.0'}
+          if %w[interrupt resumed lost_goal].include?(mode)
+            result[:interruptAvailable] = true
+          end
+          result[:goalResumeAvailable] = true if %w[resumed lost_goal].include?(mode)
+          if request.fetch('action') == 'offer'
+            puts JSON.generate(result.merge(target))
+          else
+            state = request['action'] == 'submit' || mode == 'complete_goal' ? 'complete' : 'paused'
+            if %w[held_goal complete_goal].include?(mode)
+              result[:goalResumeOutcome] = 'unconfirmed'
+              result[:error] = 'The update may have interrupted work. Commands may already have taken effect.'
+            end
+            if request['allowGoalResume']
+              result[:goalResumeOutcome] = 'resumed' if mode == 'resumed'
+              result[:goalResumeOutcome] = 'unconfirmed' if mode == 'lost_goal'
+            end
+            puts JSON.generate(result.merge(kind: 'restart-update', state: state, receiptId: 'a' * 64,
+                                            updateRetryable: state == 'paused', options: target))
+          end
+          exit
+        end
         abort request.fetch('goal') if mode == 'lost'
         id, slug = request.values_at('requestId', 'slug')
         slug = '2026-12-19-crossed' if mode == 'crossed'
@@ -161,11 +313,11 @@ class DevSessionTest < Minitest::Test
                  '--codex-command', RbConfig.ruby, '--portal-command', portal]
       env = { 'DEV_WORKSPACE_NAME' => 'fixture', 'DEV_WORKSPACES_CONFIG' => File.join(fixture, 'registry'),
               'DEV_WORKSPACES_STATE' => fixture }
-      run = lambda do |args, terminal: false|
-        input, out, err = StringIO.new("synthetic private goal\n"), StringIO.new, StringIO.new
+      run = lambda do |args, terminal: false, command: 'start', input_text: "synthetic private goal\n"|
+        input, out, err = StringIO.new(input_text), StringIO.new, StringIO.new
         input.define_singleton_method(:tty?) { terminal }
         out.define_singleton_method(:tty?) { terminal }
-        cli = DevSession::CLI.new([*globals, '--', 'start', *args], input:, out:, err:, env:)
+        cli = DevSession::CLI.new([*globals, '--', command, *args], input:, out:, err:, env:)
         [cli.run, out.string, err.string]
       end
       yield run, capture, goal_file, fixture

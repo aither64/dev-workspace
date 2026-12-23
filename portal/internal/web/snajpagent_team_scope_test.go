@@ -31,6 +31,72 @@ import (
 	"golang.org/x/sys/unix"
 )
 
+func TestSnajpagentTeamScopeKeepsManagedUpdateFenced(t *testing.T) {
+	workspace, stateRoot, authorityDir := t.TempDir(), t.TempDir(), t.TempDir()
+	if err := os.Chmod(authorityDir, 0700); err != nil {
+		t.Fatal(err)
+	}
+	scope := SnajpagentReceiptScope{
+		WorkspaceName: "fixture", Workspace: workspace, UserStateRoot: stateRoot, Slug: "selected",
+	}
+	transition, err := os.OpenFile(filepath.Join(stateRoot, "transition.lock"), os.O_CREATE|os.O_EXCL|os.O_RDWR, 0600)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer transition.Close()
+	if err := unix.Flock(int(transition.Fd()), unix.LOCK_SH|unix.LOCK_NB); err != nil {
+		t.Fatal(err)
+	}
+	create, err := session.LockRuntimeShared(authorityDir, scope.Slug)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer create.Close()
+	runtime, err := session.TryLockExistingRuntimeShared(authorityDir, scope.Slug)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer runtime.Close()
+	runtimeFile, err := runtime.DuplicateForChild()
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer runtimeFile.Close()
+	op := &SnajpagentTeamScope{
+		config: SnajpagentTeamConfig{Scope: scope, AuthorityDir: authorityDir,
+			Check: func(ctx context.Context, _ *os.File, _ bool) error { return ctx.Err() }},
+		transition: transition, runtime: runtimeFile, write: true,
+	}
+	store, err := newLifecycleOperationStore(workspace, stateRoot)
+	if err != nil {
+		t.Fatal(err)
+	}
+	updates := store.restartUpdateStore()
+	receipt := restartUpdateFixtureOperation(scope.Slug)
+	if err := op.Check(t.Context()); err != nil {
+		t.Fatalf("scope before update: %v", err)
+	}
+	// The outgoing D/H supervisor keeps its own scope checks. An update-aware
+	// scope must keep the receipt fence even while both callers can take SH.
+	for _, phase := range []string{"starting", "stopping", "complete"} {
+		receipt.Phase = phase
+		receipt.Options.JournalExpected = phase != "starting"
+		if phase == "complete" {
+			receipt.State = "complete"
+		}
+		if err := updates.saveOperation(scope.Slug, &receipt); err != nil {
+			t.Fatal(err)
+		}
+		if err := op.Check(t.Context()); phase == "complete" {
+			if err != nil {
+				t.Fatalf("scope after update: %v", err)
+			}
+		} else if !errors.Is(err, teamruntime.ErrSnajpagentTeamHeld) {
+			t.Fatalf("scope during %s escaped the receipt fence: %v", phase, err)
+		}
+	}
+}
+
 func TestSnajpagentFullClassicAssignmentStopsBeforeDelivery(t *testing.T) {
 	workspace, stateRoot, authorityDir := t.TempDir(), t.TempDir(), t.TempDir()
 	slug := "2026-12-18-team"
@@ -45,7 +111,7 @@ func TestSnajpagentFullClassicAssignmentStopsBeforeDelivery(t *testing.T) {
 	}
 	defer runtime.Close()
 	config := SnajpagentTeamConfig{
-		Scope:        SnajpagentReceiptScope{Workspace: workspace, Slug: slug, UserStateRoot: stateRoot},
+		Scope:        SnajpagentReceiptScope{WorkspaceName: "fixture", Workspace: workspace, Slug: slug, UserStateRoot: stateRoot},
 		PackageRoot:  workspace,
 		AuthorityDir: authorityDir,
 		Catalog:      &agentteams.Catalog{CatalogDigest: strings.Repeat("a", 64)},

@@ -99,6 +99,7 @@ func (r ManagedResumeRecord) validateMembers() error {
 		return nil
 	}
 	if !hex64.MatchString(cohort.RosterSHA256) || !hex64.MatchString(cohort.BindingSHA256) || len(cohort.Members) == 0 ||
+		r.Request.Update != nil && (len(cohort.Members) < 5 || len(cohort.Members) > 9 || !r.Request.Spec.Worker.FixedPrimarySelection) ||
 		len(r.Members) > len(cohort.Members) || (r.Phase != LeadProved && r.Phase != Ready && len(r.Members) != 0) {
 		return ErrConflict
 	}
@@ -115,11 +116,12 @@ func (r ManagedResumeRecord) validateMembers() error {
 		if _, err := supervisor.MemberStageRef(lead.Predecessor.Host, w); err != nil ||
 			w.Action != supervisor.WorkerResume || prior.Predecessor.Host != lead.Predecessor.Host ||
 			prior.RecoveryOperation != lead.RecoveryOperation ||
+			prior.UpdateOperationID != lead.UpdateOperationID ||
 			w.WorkingDirectory != r.Request.Spec.Worker.WorkingDirectory ||
 			members[w.Member] || adds[w.AddID] || requests[w.ID] || sessions[w.SessionID] || instances[prior.Owner.InstanceID] {
 			return ErrConflict
 		}
-		if !m.matchesOrigin(lead.Cut) {
+		if r.Request.Update != nil && m.Startup == nil || !m.matchesOrigin(lead.Cut) {
 			return ErrConflict
 		}
 		members[w.Member], adds[w.AddID], requests[w.ID], sessions[w.SessionID], instances[prior.Owner.InstanceID] = true, true, true, true, true

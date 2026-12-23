@@ -104,7 +104,8 @@ func (op *SnajpagentTeamScope) currentReadyMemberWithRelease(ctx context.Context
 	selected *snajpagentReleasedHistoryWriter,
 ) (teamruntime.SnajpagentReadyMember, error) {
 	member, exists := op.member(address)
-	if !exists || (len(op.recovery.Recovery) == 0 && member.PackageRoot != op.config.PackageRoot) {
+	if !exists || (len(op.recovery.Recovery) == 0 && member.PackageRoot != op.config.PackageRoot &&
+		(op.Custody.Spec.Worker.ManagedResume.UpdateOperationID == "" || member.PackageRoot != op.Custody.OriginalApp())) {
 		return teamruntime.SnajpagentReadyMember{}, teamruntime.ErrSnajpagentTeamHeld
 	}
 	store, err := op.Delivery(ctx)
@@ -273,6 +274,16 @@ func SnajpagentSupervisorTeam(config SnajpagentTeamConfig, helper string) *super
 				return err
 			}
 			if request.Action == supervisor.WorkerResume {
+				scope := config.Scope
+				scope.Slug = host.Descriptor.Slug
+				updateID, _, err := readSnajpagentUpdatePending(scope)
+				if err != nil {
+					return err
+				}
+				if updateID != "" {
+					_, err := admitSnajpagentTransferWorker(ctx, config, lock, host, request, nil, updateID)
+					return err
+				}
 				if request.Member != "lead" {
 					_, err := admitSnajpagentCohortResume(ctx, config, lock, host, request, nil)
 					return err
@@ -341,9 +352,15 @@ func SnajpagentSupervisorTeam(config SnajpagentTeamConfig, helper string) *super
 				return admitSnajpagentRecoveryWorker(ctx, scoped, host, wire, stage)
 			}
 			if stage.Action == supervisor.WorkerResume {
+				scope := config.Scope
+				scope.Slug = host.Descriptor.Slug
+				updateID, _, err := readSnajpagentUpdatePending(scope)
+				if err != nil {
+					return proof, err
+				}
 				if progress, err := session.PendingLifecycleProgress(config.Scope.Workspace, host.Descriptor.Slug); err != nil {
 					return proof, err
-				} else if cold := progress == nil && !stage.ManagedResume.IsZero() && stage.ManagedResume.Owner.BootID != host.BootID; progress != nil || cold {
+				} else if cold := progress == nil && updateID == "" && !stage.ManagedResume.IsZero() && stage.ManagedResume.Owner.BootID != host.BootID; progress != nil || cold || updateID != "" {
 					path := filepath.Join(config.Scope.UserStateRoot, "transition.lock")
 					lock, err := os.OpenFile(path, os.O_RDONLY|unix.O_NOFOLLOW|unix.O_CLOEXEC, 0)
 					if err != nil {
@@ -366,9 +383,9 @@ func SnajpagentSupervisorTeam(config SnajpagentTeamConfig, helper string) *super
 							return proof, err
 						}
 					}
-					if progress != nil || cold {
-						if cold {
-							proof, err = admitSnajpagentColdWorker(ctx, config, lock, host, stage, &wire)
+					if progress != nil || cold || updateID != "" {
+						if cold || updateID != "" {
+							proof, err = admitSnajpagentTransferWorker(ctx, config, lock, host, stage, &wire, updateID)
 						} else {
 							proof, err = admitSnajpagentCohortResume(ctx, config, lock, host, stage, &wire)
 						}

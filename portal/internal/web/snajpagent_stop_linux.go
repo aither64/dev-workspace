@@ -925,7 +925,7 @@ func (c *snajpagentStopCall) readWithAdmission(ctx context.Context, scope Snajpa
 		return zero, stop.ErrHeld
 	}
 	if pending, err := session.PendingLifecycle(scope.Workspace, scope.Slug); err != nil || pending != "" ||
-		session.RequireNoPendingRemoval(scope.Workspace, scope.Slug, scope.UserStateRoot) != nil {
+		requireNoSnajpagentUpdate(scope) != nil || session.RequireNoPendingRemoval(scope.Workspace, scope.Slug, scope.UserStateRoot) != nil {
 		return zero, stop.ErrHeld
 	}
 	if c.recovery {

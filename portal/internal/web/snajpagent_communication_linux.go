@@ -59,12 +59,12 @@ func (s *Server) borrowSnajpagentCommunicationLocks(service *communication.Servi
 			_ = lock.Close()
 		}, nil
 	}
-	service.HoldReportEndpoint = func(ctx context.Context, endpoint communication.EndpointRecord) (func(context.Context) error, func(), error) {
-		check, release, _, err := s.holdReportEndpoint(ctx, endpoint, invocation.file, held)
+	service.HoldReportEndpoint = func(ctx context.Context, endpoint communication.EndpointRecord) (communication.ReportCheck, func(), error) {
+		check, release, _, err := s.holdReportEndpoint(ctx, endpoint, invocation.file, held, reportDispatch)
 		return check, release, err
 	}
 	if r != nil {
-		service.HoldReportRequest = func(ctx context.Context, caller, peer communication.EndpointRecord, request communication.Request) (func(context.Context) error, func(), error) {
+		service.HoldReportRequest = func(ctx context.Context, caller, peer communication.EndpointRecord, request communication.Request) (communication.ReportCheck, func(), error) {
 			return s.holdReportRequest(ctx, r, caller, peer, request, invocation.file, held)
 		}
 	}

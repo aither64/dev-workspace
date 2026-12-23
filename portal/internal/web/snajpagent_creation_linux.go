@@ -360,7 +360,7 @@ func (installed *SnajpagentNewServices) primaryPairedWriter(app string) *Snajpag
 	if installed == nil || app == "" {
 		return nil
 	}
-	for _, pair := range []*SnajpagentPairedWriter{installed.PairedWriter, installed.PreviousPrimaryWriter, installed.SavedPrimaryWriter, installed.SavedNWriter, installed.SavedRWriter} {
+	for _, pair := range []*SnajpagentPairedWriter{installed.PairedWriter, installed.PreviousPrimaryWriter, installed.SavedPrimaryWriter, installed.SavedNWriter, installed.SavedRWriter, installed.UpdateWriter} {
 		if pair != nil && pair.PackageRoot == app {
 			return pair
 		}

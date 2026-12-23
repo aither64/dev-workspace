@@ -82,6 +82,7 @@ type Client struct {
 	terminalDirect               DirectReceipt
 	pendingShutdown              PrepareShutdownRequest
 	terminalShutdown             PrepareShutdownReceipt
+	updateReleaseIssued          bool
 }
 
 // Probe performs a passive hello for the exact native session and returns the
@@ -200,24 +201,14 @@ func (c *Client) AcquireControllerWithReserveRefusal(ctx context.Context) (Contr
 	if c.generation != 0 {
 		return Controller{}, ErrControllerBusy
 	}
-	if err := c.send(ctx, map[string]any{"type": "reserve"}); err != nil {
-		return Controller{}, err
-	}
-	reply, err := c.expect(ctx, "reserved", "")
+	generation, err := c.reserve(ctx)
 	if err != nil {
-		if errors.Is(err, ErrControllerBusy) {
-			return Controller{}, ErrControllerReservationBusy
-		}
 		return Controller{}, err
-	}
-	var generation uint64
-	if len(reply) != 2 || !reply.read("generation", &generation) || generation == 0 || generation > math.MaxInt64 {
-		return Controller{}, c.fail(ctx, ErrProtocol)
 	}
 	if err := c.send(ctx, map[string]any{"type": "commit", "generation": generation}); err != nil {
 		return Controller{}, err
 	}
-	reply, err = c.expect(ctx, "bound", "")
+	reply, err := c.expect(ctx, "bound", "")
 	if err != nil {
 		// Closing relinquishes any reservation or lease established by either step.
 		return Controller{}, c.fail(ctx, err)
@@ -230,6 +221,25 @@ func (c *Client) AcquireControllerWithReserveRefusal(ctx context.Context) (Contr
 	}
 	c.generation = generation
 	return Controller{Generation: generation, UnroutedDrafts: unrouted, client: c}, nil
+}
+
+// reserve requests a generation under the client's request lock.
+func (c *Client) reserve(ctx context.Context) (uint64, error) {
+	if err := c.send(ctx, map[string]any{"type": "reserve"}); err != nil {
+		return 0, err
+	}
+	reply, err := c.expect(ctx, "reserved", "")
+	if err != nil {
+		if errors.Is(err, ErrControllerBusy) {
+			return 0, ErrControllerReservationBusy
+		}
+		return 0, err
+	}
+	var generation uint64
+	if len(reply) != 2 || !reply.read("generation", &generation) || generation == 0 || generation > math.MaxInt64 {
+		return 0, c.fail(ctx, ErrProtocol)
+	}
+	return generation, nil
 }
 
 // RequestCancel is the legacy generation-only interrupt intent. Use
@@ -408,6 +418,15 @@ func (c *Client) receive(ctx context.Context) (message, string, error) {
 		if state.ContextRecovery != (ContextRecovery{}) && (!c.Supports(ContextRecoveryCapability) ||
 			state.ContextRecovery.Predecessor == c.identity.InstanceID) {
 			return nil, "", c.fail(ctx, protocolField("context recovery capability or predecessor"))
+		}
+		if (state.UpdateResume.Status != "") != c.Supports(UpdateResumeCapability) {
+			return nil, "", c.fail(ctx, protocolField("update resume capability"))
+		}
+		if state.UpdateResume.Status != "" {
+			state.UpdateResume.Owner = c.identity
+			if !state.UpdateResume.follows(c.state.UpdateResume) {
+				return nil, "", c.fail(ctx, protocolField("update resume changed"))
+			}
 		}
 		c.state, c.stateUnread = state, true
 	case "exit":

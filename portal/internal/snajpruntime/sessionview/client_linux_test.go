@@ -514,3 +514,81 @@ func (ctx signalDeadline) Deadline() (time.Time, bool) {
 	close(ctx.started)
 	return ctx.Context.Deadline()
 }
+
+func TestUpdateDrainReservesWithoutBindingAndRechecksSameOwner(t *testing.T) {
+	request := wireObject{"type": "drain_update", "generation": 7, "session": testSession,
+		"instance": testInstance, "operation_id": testRequest}
+	ack := wireObject{"type": "update_draining", "generation": 7, "session": testSession,
+		"instance": testInstance, "operation_id": testRequest}
+	for _, tc := range []struct {
+		name       string
+		unexpected wireObject
+		want       error
+	}{
+		{name: "exact acknowledgement"},
+		{name: "crossed generation", unexpected: wireObject{"generation": 8}, want: ErrProtocol},
+		{name: "crossed session", unexpected: wireObject{"session": testInstance}, want: ErrProtocol},
+		{name: "crossed instance", unexpected: wireObject{"instance": testSession}, want: ErrProtocol},
+		{name: "crossed operation", unexpected: wireObject{"operation_id": testQueue}, want: ErrProtocol},
+		{name: "extra field", unexpected: wireObject{"bound": true}, want: ErrProtocol},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			socket := startOwner(t, func(owner ownerFixture) {
+				owner.hello("control", UpdateDrainCapability)
+				owner.want(wireObject{"type": "reserve"})
+				owner.reply(wireObject{"type": "reserved", "generation": 7})
+				owner.want(request)
+				owner.reply(ack)
+				owner.want(request)
+				reply := wireObject{}
+				for k, v := range ack {
+					reply[k] = v
+				}
+				for k, v := range tc.unexpected {
+					reply[k] = v
+				}
+				owner.reply(reply)
+				owner.wantClose()
+			})
+			client := dialTestOwner(t, socket)
+			drain, err := client.ReserveUpdateDrain(t.Context(), testRequest)
+			if err != nil || client.generation != 0 {
+				t.Fatalf("reserve = %v, binding generation = %d", err, client.generation)
+			}
+			if err := drain.Check(t.Context()); !errors.Is(err, tc.want) {
+				t.Fatalf("check = %v, want %v", err, tc.want)
+			}
+			_ = drain.Close()
+		})
+	}
+}
+
+func TestUpdateDrainRefusesCompetingReservationAndLostReply(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		busy bool
+		want error
+	}{
+		{name: "competing controller", busy: true, want: ErrControllerReservationBusy},
+		{name: "lost initial acknowledgement", want: io.EOF},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			socket := startOwner(t, func(owner ownerFixture) {
+				owner.hello("control", UpdateDrainCapability)
+				owner.want(wireObject{"type": "reserve"})
+				if tc.busy {
+					owner.reply(wireObject{"type": "error", "message": "session already has a controller or reservation"})
+					owner.wantClose()
+					return
+				}
+				owner.reply(wireObject{"type": "reserved", "generation": 7})
+				owner.want(wireObject{"type": "drain_update", "generation": 7, "session": testSession,
+					"instance": testInstance, "operation_id": testRequest})
+			})
+			client := dialTestOwner(t, socket)
+			if drain, err := client.ReserveUpdateDrain(t.Context(), testRequest); drain != nil || !errors.Is(err, tc.want) {
+				t.Fatalf("unproved reservation = %v, %v", drain, err)
+			}
+		})
+	}
+}

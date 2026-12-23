@@ -37,6 +37,7 @@ type managedResumeSource struct {
 	cut      *ManagedResumeCutProof
 	cold     *hostcontroller.ColdObservation
 	recovery *ManagedRecoveryResumeSource
+	update   *ManagedUpdateResumeSource
 }
 
 func (s managedResumeSource) completed() *ManagedResumeRecord {
@@ -50,26 +51,36 @@ func (s managedResumeSource) matchesPredecessor(prior LeadCustody) bool {
 	if s.recovery != nil {
 		return prior.Running.InvocationRef == s.recovery.Predecessor
 	}
+	if s.update != nil {
+		return s.update.Predecessor == prior.Running.InvocationRef &&
+			s.update.SourceApp == prior.Spec.Descriptor.AppStorePath
+	}
 	return s.cold == nil || s.cold.Predecessor == prior.Running.InvocationRef &&
 		uuid.MatchString(s.cold.CurrentBootID) && s.cold.CurrentBootID != prior.Running.BootID
 }
 
 func (s managedResumeSource) matchesSuccessor(running *hostcontroller.HostObservation) bool {
-	if s.recovery != nil {
-		return running == nil || running.BootID == s.recovery.Predecessor.BootID &&
-			running.InvocationID != s.recovery.Predecessor.InvocationID
+	if running == nil {
+		return true
 	}
-	return s.cold == nil || running == nil || running.BootID == s.cold.CurrentBootID
+	if s.recovery != nil {
+		return running.BootID == s.recovery.Predecessor.BootID && running.InvocationID != s.recovery.Predecessor.InvocationID
+	}
+	if s.update != nil {
+		return running.InstanceID == s.update.Predecessor.InstanceID &&
+			running.RequestID != s.update.Predecessor.RequestID && running.InvocationID != s.update.Predecessor.InvocationID
+	}
+	return s.cold == nil || running.BootID == s.cold.CurrentBootID
 }
 
 func (c *Controller) loadResumeSource(ctx context.Context, archive *ManagedResumeLink, cold *ManagedColdResumeLink,
-	recovery *ManagedRecoveryResumeLink,
+	update *ManagedUpdateResumeLink, recovery *ManagedRecoveryResumeLink,
 ) (managedResumeSource, error) {
 	if err := ctx.Err(); err != nil {
 		return managedResumeSource{}, err
 	}
 	if recovery != nil {
-		if archive != nil || cold != nil || !recovery.Valid() || c.ResumeRecovery == nil {
+		if update != nil || archive != nil || cold != nil || !recovery.Valid() || c.ResumeRecovery == nil {
 			return managedResumeSource{}, ErrHeld
 		}
 		source, err := c.ResumeRecovery(ctx, *recovery)
@@ -80,6 +91,19 @@ func (c *Controller) loadResumeSource(ctx context.Context, archive *ManagedResum
 			return managedResumeSource{}, ErrConflict
 		}
 		return managedResumeSource{cut: &source.Cut, recovery: &source}, ctx.Err()
+	}
+	if update != nil {
+		if archive != nil || cold != nil || !update.Valid() || c.ResumeUpdate == nil {
+			return managedResumeSource{}, ErrHeld
+		}
+		source, err := c.ResumeUpdate(ctx, *update)
+		if err != nil {
+			return managedResumeSource{}, err
+		}
+		if !source.valid() {
+			return managedResumeSource{}, ErrConflict
+		}
+		return managedResumeSource{cut: &source.Cut, update: &source}, ctx.Err()
 	}
 	if cold != nil {
 		if archive != nil || !cold.Valid() || c.ResumeCold == nil {
@@ -165,7 +189,7 @@ func (c *Controller) resolveColdPredecessor(ctx context.Context, original LeadCu
 	if err != nil {
 		return zero, empty, nil, err
 	}
-	source, err := c.loadResumeSource(ctx, nil, &link, nil)
+	source, err := c.loadResumeSource(ctx, nil, &link, nil, nil)
 	if err != nil {
 		return zero, empty, nil, err
 	}
@@ -205,7 +229,7 @@ func (c *Controller) loadColdOriginal(ctx context.Context, original LeadCustody)
 // InspectManagedColdResume reads the exact saved operation without invoking the
 // host helper or worker, including after an uncertain issue.
 func (c *Controller) InspectManagedColdResume(ctx context.Context, predecessor LeadCustody, link ManagedColdResumeLink) (ManagedResumeProgress, bool, error) {
-	return c.inspectManagedResume(ctx, predecessor, link.OperationID, nil, &link, nil)
+	return c.inspectManagedResume(ctx, predecessor, link.OperationID, nil, &link, nil, nil)
 }
 
 // ResumeManagedCold advances an explicitly admitted cold transfer. The caller
@@ -213,7 +237,7 @@ func (c *Controller) InspectManagedColdResume(ctx context.Context, predecessor L
 func (c *Controller) ResumeManagedCold(ctx context.Context, predecessor LeadCustody, request ManagedResumeSpec,
 	releaseStopped func() error,
 ) (LeadCustody, error) {
-	if request.Cold == nil || request.Archive != nil || request.Recovery != nil {
+	if request.Cold == nil || request.Archive != nil || request.Recovery != nil || request.Update != nil {
 		return LeadCustody{}, ErrConflict
 	}
 	return c.beginManagedResume(ctx, predecessor, request, releaseStopped, nil)

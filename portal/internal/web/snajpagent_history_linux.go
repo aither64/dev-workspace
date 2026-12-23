@@ -828,6 +828,11 @@ func (s *Server) openSnajpagentHistoryLead(ctx context.Context, transition *os.F
 		if selected, err := filepath.EvalSymlinks(s.config.HostProfile); err != nil || selected != s.config.PackageRoot {
 			return sessionlaunch.ErrHeld
 		}
+		scope := SnajpagentReceiptScope{WorkspaceName: s.config.WorkspaceName, Workspace: store.Workspace,
+			UserStateRoot: store.Root, Slug: slug}
+		if requireNoSnajpagentUpdate(scope) != nil {
+			return sessionlaunch.ErrHeld
+		}
 		if operation, err := session.PendingLifecycle(store.Workspace, slug); err != nil || operation != "" {
 			return sessionlaunch.ErrHeld
 		}
@@ -1470,6 +1475,34 @@ func (s *Server) snajpagentHistoryLanding(w http.ResponseWriter, req *http.Reque
 			return true
 		}
 	}
+	installed := s.config.SnajpagentNew
+	restartUpdateAvailable := false
+	if trackingErr == nil && tracking != nil && !tracking.Archived {
+		accepted, exists, _ := s.captureLifecycleOperation(slug)
+		unresolved := exists && restartUpdateUnresolved(accepted)
+		if unresolved && s.managedLifecycleOperator(req.Context()) &&
+			accepted.Options.SessionTargetID == s.restartUpdateSessionTarget(slug) {
+			if member != "" {
+				http.NotFound(w, req)
+				return true
+			}
+			data := pageData{ProtectedLead: true, ProtectedLifecycle: true, LifecycleOnly: true,
+				PendingLifecycle: restartUpdateKind, SessionBackend: string(snajpagentNewBackend),
+				LifecycleTargetID: accepted.Options.SessionTargetID, Session: &session.Summary{
+					Manifest: session.Manifest{Slug: slug, Sensitive: tracking.Sensitive}, Lifecycle: tracking.Lifecycle,
+				},
+			}
+			if transport.boundWrite(req.Context()) == nil {
+				defer transport.abortUnfinished()
+				s.render(transport, "session", data)
+				transport.finish()
+			}
+			return true
+		}
+		restartUpdateAvailable = member == "" && installed != nil && installed.UpdateWriter != nil &&
+			installed.CheckUpdate != nil && (!exists || accepted.State == "complete" ||
+			accepted.Kind == restartUpdateKind && !unresolved) && s.managedLifecycleOperator(req.Context())
+	}
 	if tracking != nil && tracking.Archived {
 		return s.snajpagentArchivedHistoryLanding(w, req, transport, slug, member)
 	}
@@ -1492,6 +1525,17 @@ func (s *Server) snajpagentHistoryLanding(w http.ResponseWriter, req *http.Reque
 		return true
 	}
 	defer lead.release()
+	if restartUpdateAvailable {
+		// Check the selected pair here. The offer itself samples live eligibility
+		// outside the History custody locks.
+		source, target := lead.custody.Spec.Descriptor.AppStorePath, installed.UpdateWriter.PackageRoot
+		restartUpdateAvailable = source != target && snajpagentRestartShape(lead.receipt, lead.custody, lead.receipt.Request.Team != nil)
+		if restartUpdateAvailable {
+			pairCheck, cancelPairCheck := context.WithTimeout(ctx, 250*time.Millisecond)
+			restartUpdateAvailable = installed.CheckUpdate(pairCheck, source, target) == nil
+			cancelPairCheck()
+		}
+	}
 	allowComposer := s.snajpagentProtectedComposer() && s.config.SnajpagentNew.CheckOperator(ctx) == nil
 	directKey := ""
 	if lead.audience.lookupSend {
@@ -1508,7 +1552,6 @@ func (s *Server) snajpagentHistoryLanding(w http.ResponseWriter, req *http.Reque
 		summary = &session.Summary{Manifest: session.Manifest{Slug: slug, Sensitive: lead.audience.sensitive}}
 	}
 	managedGoals := lead.custody.Spec.Worker.GoalPolicyV1
-	installed := s.config.SnajpagentNew
 	managedGoals = managedGoals && (lead.receipt.Request.Team == nil || installed.checkNativeTeamGoals(ctx) == nil)
 	operator := managedGoals && s.verifySnajpagentGoalOperator(ctx) == nil
 	var providerSettings, settingsModel, settingsEffort string
@@ -1620,6 +1663,7 @@ func (s *Server) snajpagentHistoryLanding(w http.ResponseWriter, req *http.Reque
 	if trackingErr == nil {
 		s.loadSnajpagentRepositoryPage(ctx, &data)
 		s.setSnajpagentLifecyclePage(ctx, &data, summary)
+		data.RestartUpdateAvailable = data.ProtectedLifecycle && restartUpdateAvailable
 	}
 	data.ProtectedOriginalPrevious = directKey != "" && originalSnajpagentPreviousPrimary(installed, lead.custody)
 	data.ProtectedSendLookupRenewal = member == "" && data.ProtectedComposer && data.ProtectedSend &&
@@ -2797,7 +2841,7 @@ func (s *Server) openProtectedHistoryLeadFD(ctx context.Context, scope Snajpagen
 			}
 		}
 		if pending, err := session.PendingLifecycle(scope.Workspace, scope.Slug); err != nil || pending != "" ||
-			session.RequireNoPendingRemoval(scope.Workspace, scope.Slug, scope.UserStateRoot) != nil {
+			requireNoSnajpagentUpdate(scope) != nil || session.RequireNoPendingRemoval(scope.Workspace, scope.Slug, scope.UserStateRoot) != nil {
 			return SnajpagentReceiptAdmission{}, sessionlaunch.ErrHeld
 		}
 		epoch, err := session.CompletedRemovalHistory(scope.Workspace, scope.Slug, scope.UserStateRoot)
@@ -2857,7 +2901,7 @@ func (s *Server) openProtectedHistoryLeadFD(ctx context.Context, scope Snajpagen
 	if wholeFork != nil {
 		ref, err := custody.ForkRole()
 		if err != nil || !s.snajpagentProtectedPaging() || !s.snajpagentHistory.services.protected.turns ||
-			wholeFork.DestinationApp != custody.Spec.Descriptor.AppStorePath {
+			wholeFork.DestinationApp != custody.OriginalApp() {
 			return nil, sessionlaunch.ErrHeld
 		}
 		lead.fork, err = snajpagentHistoryForkRoleOrigin(retained.receipt, ref)

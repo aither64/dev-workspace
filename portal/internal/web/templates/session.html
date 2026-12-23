@@ -38,7 +38,7 @@
         {{end}}
       </div>
       {{if and .ProtectedNavigation (not .LifecycleOnly) (not .Session.Archived)}}{{template "codex-limits" .}}{{end}}
-      {{if or .ProtectedLifecycle .ForkAvailable}}
+      {{if and (or .ProtectedLifecycle .ForkAvailable) (ne .PendingLifecycle "restart-update")}}
       <div class="sidebar-actions">{{template "session-actions" .}}</div>
       {{end}}
     </aside>
@@ -318,7 +318,7 @@
   {{template "session-goal-dialog" .}}
   {{if .ProtectedLead}}{{template "session-fork-dialog" .}}{{end}}
   {{if or (not .ProtectedLead) .ProtectedLifecycle}}{{template "session-lifecycle-dialogs" .}}{{end}}
-  <script src="/static/app.js?v=1744" defer></script>
+  <script src="/static/app.js?v=1745" defer></script>
   {{if not .ProtectedLead}}
   <script src="/static/session-attention-store.js?v=4" defer></script>
   <script src="/static/browser-notifications.js?v=6" defer></script>
@@ -337,6 +337,7 @@
       </div>
       <nav id="session-actions" class="sidebar-menu session-actions-popover" popover="auto" aria-label="Session actions">
       {{template "session-fork-action" .}}
+      {{if .RestartUpdateAvailable}}<button id="restart-update-open" type="button" class="quiet">Update and restart</button>{{end}}
       {{if or (not .ProtectedLead) .ProtectedLifecycle}}{{template "session-delete-action" .}}{{end}}
       </nav>
 {{end}}
@@ -360,6 +361,14 @@
 {{end}}
 
 {{define "session-lifecycle-dialogs"}}
+  {{if .RestartUpdateAvailable}}
+  <dialog id="restart-update-dialog">
+    <form id="restart-update-form" class="stack">
+      <div><h2>Update and restart</h2><p id="restart-update-versions"></p><p id="restart-update-passive-notice">Agents have up to five minutes to finish their work. If the portal can’t verify a safe restart by then, the session keeps running. You may lose unsaved terminal input or media. If recovery fails after shutdown, the session may stay stopped.</p><p id="restart-update-interrupt-notice" hidden>After 4 minutes 45 seconds, the portal can interrupt work that’s still running. Commands may already have taken effect. If the portal can’t verify a safe restart within five minutes, the session keeps running. <span id="restart-update-goals-paused">Active goals stay paused even if the restart fails.</span><span id="restart-update-goal-resume" hidden>After a successful restart, the update may resume one eligible goal it paused between turns. Other paused goals stay paused.</span> You may lose unsaved terminal input or media. If recovery fails after shutdown, the session may stay stopped.</p></div>
+      <div class="dialog-actions"><button type="button" class="quiet" data-dialog-close>Cancel</button><button type="submit">Update and restart</button></div>
+    </form>
+  </dialog>
+  {{end}}
   <dialog id="archive-session-dialog">
     <form id="archive-session-form" class="stack">
       <div><p class="eyebrow">Close session</p><h2>Archive session</h2><p>Archive stops active agents and registered temporary services, deletes uncommitted changes and build output, removes worktrees, and releases development clusters. Conversations and queued prompt records are kept.</p></div>

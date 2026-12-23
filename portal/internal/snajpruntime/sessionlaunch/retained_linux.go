@@ -3,6 +3,7 @@ package sessionlaunch
 import (
 	"context"
 	"errors"
+	"reflect"
 
 	"github.com/aither64/dev-workspace/portal/internal/session"
 )
@@ -37,4 +38,35 @@ func InspectRetained(ctx context.Context, bindings session.BackendBindingStore, 
 		}
 	}
 	return record.custodyWithBinding(binding), ctx.Err()
+}
+
+// CurrentRetainedLead resolves the writer from already admitted original
+// custody. An incomplete update never supplies a published writer.
+func (c *Controller) CurrentRetainedLead(ctx context.Context, original LeadCustody) (LeadCustody, error) {
+	if original.Phase != InputProved && original.Phase != ForkProved {
+		return original, ctx.Err()
+	}
+	record, err := c.loadOriginalForCustody(original)
+	if err != nil {
+		return LeadCustody{}, err
+	}
+	if !reflect.DeepEqual(record.custodyWithBinding(original.Binding), original) {
+		return LeadCustody{}, ErrConflict
+	}
+	if record.Resume == nil {
+		return original, ctx.Err()
+	}
+	last := record.Resume
+	if !last.Complete() {
+		if last.Request.Update != nil {
+			return LeadCustody{}, ErrHeld
+		}
+		source, err := c.loadResumeSource(ctx, last.Request.Archive, last.Request.Cold, nil, last.Request.Recovery)
+		if err != nil {
+			return LeadCustody{}, err
+		}
+		last = source.completed()
+	}
+	lead, _, _, err := c.resolveResumeChain(ctx, *record, original.Binding, last)
+	return lead, err
 }

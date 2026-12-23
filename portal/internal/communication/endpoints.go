@@ -360,7 +360,7 @@ func (s Service) runEndpoint(ctx context.Context, caller EndpointRecord, req Req
 			}
 		}
 	}
-	var recheckReport func(context.Context) error
+	var recheckReport ReportCheck
 	if reportSend || reportAllow {
 		if s.HoldReportRequest == nil || s.Transport == nil {
 			return EndpointView{}, piruntime.ErrUnavailable
@@ -377,11 +377,6 @@ func (s Service) runEndpoint(ctx context.Context, caller EndpointRecord, req Req
 	err = s.writeEndpoints(ctx, mixed, func(st *state) error {
 		p := st.aggregate()
 		old, _ := json.Marshal(p)
-		if reportSend || reportAllow {
-			if err := recheckReport(ctx); err != nil {
-				return err
-			}
-		}
 		var grant *PiGrantRecord
 		for i := range p.Grants {
 			g := &p.Grants[i]
@@ -389,6 +384,15 @@ func (s Service) runEndpoint(ctx context.Context, caller EndpointRecord, req Req
 				((g.A.equal(caller) && g.B.equal(peer)) || (g.B.equal(caller) && g.A.equal(peer))) {
 				grant = g
 				break
+			}
+		}
+		var reportGrantAt time.Time
+		if reportSend && grant != nil && grant.RevokedAt == nil && grant.FullCodexReport(s.Store.workspace) {
+			reportGrantAt = grant.CreatedAt
+		}
+		if recheckReport != nil {
+			if _, err := recheckReport(ctx, reportGrantAt); err != nil {
+				return err
 			}
 		}
 		if reportAllow {
@@ -433,7 +437,7 @@ func (s Service) runEndpoint(ctx context.Context, caller EndpointRecord, req Req
 					return nil
 				}
 			}
-			if grant == nil || reportSend && (grant.RevokedAt != nil || !grant.FullCodexReport(s.Store.workspace)) {
+			if grant == nil || reportSend && reportGrantAt.IsZero() {
 				return errors.New("user approval is required for this session pair")
 			}
 			if req.ReplyTo != "" {
@@ -472,7 +476,7 @@ func (s Service) runEndpoint(ctx context.Context, caller EndpointRecord, req Req
 			return s.Store.save(st)
 		}
 		if recheckReport != nil {
-			if err := recheckReport(ctx); err != nil {
+			if _, err := recheckReport(ctx, reportGrantAt); err != nil {
 				return err
 			}
 		}
@@ -540,7 +544,7 @@ func (s Service) dispatchEndpoint(ctx context.Context, id string) error {
 		return err
 	}
 	defer unlock()
-	var reportChecks []func(context.Context) error
+	var reportChecks []ReportCheck
 	if reportCandidate && s.HoldReportEndpoint != nil {
 		for _, endpoint := range []EndpointRecord{original.From, original.To} {
 			check, release, err := s.HoldReportEndpoint(ctx, endpoint)
@@ -655,14 +659,19 @@ func (s Service) dispatchEndpoint(ctx context.Context, id string) error {
 			m.Detail = "Approval or session identity is no longer valid"
 			return save()
 		}
-		checkReport := func() error {
+		checkReport := func() (time.Time, error) {
 			if len(reportChecks) != 2 {
-				return piruntime.ErrUnavailable
+				return time.Time{}, piruntime.ErrUnavailable
 			}
-			return errors.Join(reportChecks[0](ctx), reportChecks[1](ctx))
+			fromDeadline, fromErr := reportChecks[0](ctx, grant.CreatedAt)
+			toDeadline, toErr := reportChecks[1](ctx, grant.CreatedAt)
+			if fromDeadline.IsZero() || !toDeadline.IsZero() && toDeadline.Before(fromDeadline) {
+				fromDeadline = toDeadline
+			}
+			return fromDeadline, errors.Join(fromErr, toErr)
 		}
 		if report {
-			if err := checkReport(); err != nil {
+			if _, err := checkReport(); err != nil {
 				m.Status = "held"
 				m.Detail = "Session admission is unavailable"
 				return save()
@@ -760,12 +769,21 @@ func (s Service) dispatchEndpoint(ctx context.Context, id string) error {
 		if err := save(); err != nil {
 			return err
 		}
+		issueCtx := ctx
 		if report {
-			if err := checkReport(); err != nil {
+			deadline, err := checkReport()
+			if err != nil {
 				return err
 			}
+			if !deadline.IsZero() {
+				var cancel context.CancelFunc
+				issueCtx, cancel = context.WithDeadline(ctx, deadline)
+				defer cancel()
+			}
 		}
-		receipt, err := s.Transport.Send(ctx, m.legacy())
+		// The grace deadline applies to fresh issue, including transport
+		// admission waits. Stored outcomes and passive lookup use ctx.
+		receipt, err := s.Transport.Send(issueCtx, m.legacy())
 		if err != nil {
 			m.Detail = "Delivery is unconfirmed; reconciliation will retry"
 		} else {

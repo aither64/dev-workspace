@@ -11,9 +11,10 @@ import (
 )
 
 const (
-	GoalMutateCapability = "goal_mutate"
-	GoalPolicyCapability = "goal_policy"
-	GoalPolicyMarker     = "managed_goal_policy_v1"
+	GoalMutateCapability       = "goal_mutate"
+	GoalPolicyCapability       = "goal_policy"
+	GoalPolicyMarker           = "managed_goal_policy_v1"
+	UpdateGoalResumeCapability = "update_goal_resume_v1"
 )
 
 type GoalPolicyPhase string
@@ -96,11 +97,14 @@ type GoalRequest struct {
 	RequestID        string
 	GoalSetRevision  uint64
 	PolicyGeneration uint64
-	Action           GoalAction
-	GoalID           string
-	Objective        string
-	Budget           GoalBudget
-	Enabled          bool
+	// UpdateWatermark is the successor frontier verified before optional
+	// post-Update Resume. Ordinary goal mutations leave it empty.
+	UpdateWatermark DirectWatermark
+	Action          GoalAction
+	GoalID          string
+	Objective       string
+	Budget          GoalBudget
+	Enabled         bool
 }
 
 func (r GoalRequest) operation() string {
@@ -116,6 +120,13 @@ func (r GoalRequest) valid() bool {
 	if !lowerHex(r.RequestID, 32) || r.GoalSetRevision > math.MaxInt64 ||
 		r.PolicyGeneration > math.MaxInt64 {
 		return false
+	}
+	if r.UpdateWatermark != (DirectWatermark{}) {
+		cut := r.UpdateWatermark
+		if r.Action != GoalResume || cut.Sequence < r.GoalSetRevision || cut.Sequence == 0 ||
+			cut.Sequence >= math.MaxInt64 || !validJournalBoundary(cut.Sequence, cut.End, cut.SHA256) {
+			return false
+		}
 	}
 	if r.operation() == GoalPolicyCapability {
 		return r.GoalID == "" && r.Objective == "" && r.Budget == (GoalBudget{}) &&
@@ -158,6 +169,9 @@ func (r GoalRequest) fields(receipt bool) map[string]any {
 	if r.GoalID != "" {
 		fields["goal_id"] = r.GoalID
 	}
+	if r.UpdateWatermark != (DirectWatermark{}) {
+		fields["update_watermark"] = r.UpdateWatermark
+	}
 	if r.Objective != "" {
 		if receipt {
 			digest := sha256.Sum256([]byte(r.Objective))
@@ -193,7 +207,8 @@ func (c *Client) checkGoal(r GoalRequest) error {
 	if r.Owner != c.identity {
 		return ErrIdentity
 	}
-	if !c.Supports(GoalPolicyCapability) || !c.Supports(r.operation()) {
+	if !c.Supports(GoalPolicyCapability) || !c.Supports(r.operation()) ||
+		r.UpdateWatermark != (DirectWatermark{}) && !c.Supports(UpdateGoalResumeCapability) {
 		return ErrUnsupported
 	}
 	if !r.valid() {
@@ -366,6 +381,10 @@ func matchesGoalExpectation(raw []byte, expected map[string]any) bool {
 			if !fields.read(key, &value) || value != v {
 				return false
 			}
+		case DirectWatermark:
+			if cut, ok := readUpdateResumeCut(fields[key]); !ok || cut != v {
+				return false
+			}
 		case nil:
 			if !bytes.Equal(fields[key], []byte("null")) {
 				return false
@@ -394,6 +413,10 @@ func (r *GoalReceipt) readProof(reply message) bool {
 	}
 	if !reply.read("goal_id", &r.GoalID) || !lowerHex(r.GoalID, 32) ||
 		request.GoalID != "" && request.GoalID != r.GoalID {
+		return false
+	}
+	if request.UpdateWatermark != (DirectWatermark{}) &&
+		(r.Status != Committed || r.Sequence != request.UpdateWatermark.Sequence+1) {
 		return false
 	}
 	if r.Status == Noop {

@@ -232,6 +232,8 @@ module DevSession
       dev-session sync <name-or-slug> [--as-is]
       dev-session quiesce <name-or-slug> [--as-is]
       dev-session stop <name-or-slug> [--as-is]
+      dev-session restart <slug> --backend snajpagent --update
+        [--status | --retry RECEIPT]
       dev-session recover-stale <name-or-slug> [--as-is]
       dev-session archive <name-or-slug> [--as-is] [--abandoned]
       dev-session archive-check <name-or-slug> [--as-is] [--json]
@@ -10560,13 +10562,14 @@ module DevSession
       [receipt, kind]
     end
 
-    def snajpagent_removal_continuation?(record, continuation)
+    def snajpagent_removal_continuation?(record, continuation, kind:)
       completed = record['completed_resume']
       return continuation['schema'].eql?(1) && !continuation.key?('resume') unless completed
       return false unless completed.eql?(continuation['resume'])
 
       request = completed.fetch('request')
       return continuation['schema'].eql?(5) && snajpagent_cold_resume_link?(request) if request.key?('cold')
+      return kind == 'new' && continuation['schema'].eql?(6) && snajpagent_update_resume_link?(request) if request.key?('update')
 
       schema = 2
       schema = 3 if request.key?('cohort')
@@ -10602,7 +10605,7 @@ module DevSession
           input.values_at('RequestID', 'Status', 'Event') == [operation, 'committed', 'input_received']
       end
       spec = continuation['spec']
-      unless proved && snajpagent_removal_continuation?(record, continuation) && spec.is_a?(Hash) &&
+      unless proved && snajpagent_removal_continuation?(record, continuation, kind:) && spec.is_a?(Hash) &&
              spec.values_at('receipt_id', 'lead_incarnation', 'initial_operation_id') ==
                [sample['receipt_id'], sample['lead_incarnation'], operation] &&
              operation.is_a?(String) && operation.match?(/\A[0-9a-f]{32}\z/) && sequence.is_a?(Integer) && sequence.positive? &&
@@ -11035,6 +11038,11 @@ module DevSession
 
         request_keys << 'cold'
       end
+      if request.key?('update')
+        return false unless snajpagent_update_resume_link?(request)
+
+        request_keys << 'update'
+      end
       if request.key?('archive')
         request_keys << 'archive'
         link = request.fetch('archive')
@@ -11056,8 +11064,15 @@ module DevSession
     end
 
     def snajpagent_cold_resume_link?(request)
-      link = request['cold']
-      !request.key?('archive') && link.is_a?(Hash) && link.keys.sort == %w[operation_id source_sha256] &&
+      !request.key?('archive') && !request.key?('update') && snajpagent_resume_source_link?(request, request['cold'])
+    end
+
+    def snajpagent_update_resume_link?(request)
+      !request.key?('archive') && !request.key?('cold') && snajpagent_resume_source_link?(request, request['update'])
+    end
+
+    def snajpagent_resume_source_link?(request, link)
+      link.is_a?(Hash) && link.keys.sort == %w[operation_id source_sha256] &&
         WorkspaceSessionBackends.hex?(link['operation_id']) && link['operation_id'] == request['operation_id'] &&
         WorkspaceSessionBackends.hex?(link['source_sha256'])
     end
@@ -13912,6 +13927,7 @@ module DevSession
       if command == 'start' && snajpagent_start_selected?
         return run_snajpagent_start
       end
+      return run_snajpagent_update if command == 'restart'
 
       @provider_read_only = (command == 'start' && @argv.each_cons(2).any? { |a, b| a == '--backend' && b == 'pi' }) ||
                             %w[current list url validate quiesce archive-check].include?(command) ||
@@ -14466,7 +14482,141 @@ module DevSession
       raise Error, 'Use a valid date in the slug with --as-is.'
     end
 
+    def run_snajpagent_update
+      options = {}
+      collect = lambda do |key, value|
+        raise Error, 'Specify each restart option once.' if options.key?(key)
+
+        options[key] = value
+      end
+      OptionParser.new do |flags|
+        flags.require_exact = true
+        flags.on('--backend KIND') { |value| collect.call(:backend, value) }
+        flags.on('--update') { collect.call(:update, true) }
+        flags.on('--status') { collect.call(:status, true) }
+        flags.on('--retry RECEIPT') { |value| collect.call(:retry, value) }
+      end.parse!(@argv)
+      require_arity!(1, @argv, 'restart')
+      unless options[:backend] == 'snajpagent' && options[:update] &&
+             !(options[:status] && options[:retry]) &&
+             (!options[:retry] || WorkspaceSessionBackends.hex?(options[:retry]))
+        raise Error, 'Use dev-session restart <slug> --backend snajpagent --update [--status | --retry RECEIPT].'
+      end
+      raise Error, 'There’s no compatible update for this session.' unless @transition_lock
+
+      # The slug is exact. A short-name lookup could select another session.
+      slug = runner.resolve_slug(@argv.first, as_is: true)
+      command = with_transition_lock(File::LOCK_SH, read_only: true) do |file|
+        snajpagent_portal_command(file, 'snajpagent-restart-update')
+      end
+      if options[:status]
+        result = invoke_snajpagent_update(command, slug, action: 'status')
+        @out.puts JSON.generate(result)
+        return 0
+      end
+
+      if (receipt = options[:retry])
+        observed = invoke_snajpagent_update(command, slug, action: 'status')
+        unless observed['receiptId'] == receipt && observed['updateRetryable'] &&
+               %w[failed paused].include?(observed['state'])
+          raise Error, 'The saved update does not match this retry. Check the current update status.'
+        end
+        target_id = observed.dig('options', 'targetId')
+        source, target = observed.fetch('options').values_at('sourceVersion', 'targetVersion')
+      else
+        observed = invoke_snajpagent_update(command, slug, action: 'offer')
+        target_id, source, target = observed.values_at('targetId', 'sourceVersion', 'targetVersion')
+      end
+      unless WorkspaceSessionBackends.hex?(target_id) && [source, target].all? { |version| snajpagent_update_version?(version) }
+        raise Error, 'The session or version changed. Review the update again.'
+      end
+
+      question = receipt ? "Retry update for #{slug}?" : "Update and restart #{slug}?"
+      allow_interrupt = !receipt && observed['interruptAvailable'] == true
+      allow_goal_resume = allow_interrupt && observed['goalResumeAvailable'] == true
+      if receipt
+        timing = 'Retrying uses the original deadline.'
+      elsif allow_interrupt
+        goal_notice = if allow_goal_resume
+                        'After a successful restart, the update may resume one eligible goal it paused between turns. ' \
+                        'Other paused goals stay paused.'
+                      else
+                        'Active goals stay paused even if the restart fails.'
+                      end
+        timing = 'After 4 minutes 45 seconds, the portal can interrupt work that’s still running. ' \
+                 'Commands may already have taken effect. If the portal can’t verify a safe restart within five minutes, ' \
+                 "the session keeps running. #{goal_notice}"
+      else
+        timing = 'Agents have up to five minutes to finish their work. ' \
+                 'If the portal can’t verify a safe restart by then, the session keeps running.'
+      end
+      authorize_yes_no!(slug, command: 'restart', question:, warnings: [
+        "Snajpagent #{source} → #{target}",
+        "#{timing} You may lose unsaved terminal input or media. " \
+        'If recovery fails after shutdown, the session may stay stopped.'
+      ])
+      request = {action: 'submit', targetId: target_id}
+      request[:receiptId] = receipt if receipt
+      request[:allowInterrupt] = true if allow_interrupt
+      request[:allowGoalResume] = true if allow_goal_resume
+      result = invoke_snajpagent_update(command, slug, **request)
+      goal_result = result['goalResumeOutcome']
+      goal_notice = if goal_result == 'resumed'
+                      'The goal resumed.'
+                    elsif %w[unconfirmed pending].include?(goal_result)
+                      'The update could not confirm that the goal resumed.'
+                    end
+      warning = result['error']
+      if goal_notice && warning == 'The update may have interrupted work. Commands may already have taken effect. Active goals that were paused stay paused.'
+        warning = 'The update may have interrupted work. Commands may already have taken effect.'
+      end
+      @err.puts warning if warning.is_a?(String)
+      if result['state'] == 'complete'
+        @out.puts "This session is now running Snajpagent #{target}."
+        @out.puts goal_notice if goal_notice
+        return 0
+      end
+      @err.puts goal_notice if goal_notice
+      @err.puts "Status: #{@portal_url}/#{slug}/"
+      @err.puts "Receipt: #{result['receiptId']}" if WorkspaceSessionBackends.hex?(result['receiptId'])
+      75
+    rescue Interrupt
+      @err.puts "Could not confirm the update. Check #{@portal_url}/#{slug}/." if slug
+      130
+    rescue OptionParser::ParseError
+      raise Error, 'Invalid restart option. Run dev-session --help for usage.'
+    end
+
+    def snajpagent_update_version?(version)
+      version.is_a?(String) && version.match?(/\A[a-zA-Z0-9][a-zA-Z0-9._+~-]{0,127}\z/)
+    end
+
+    def invoke_snajpagent_update(command, slug, **request)
+      stdout, _, status = Open3.capture3(*command, stdin_data: JSON.generate(request.merge(slug:)), binmode: true)
+      result = JSON.parse(stdout, max_nesting: 8) if stdout.bytesize <= 16_384
+      unless status.success? && result.is_a?(Hash) && result['slug'] == slug
+        raise Error, "Could not confirm the update. Check #{@portal_url}/#{slug}/."
+      end
+      if result['error'].is_a?(String) && result['state'].nil?
+        raise Error, result['error']
+      end
+      if request[:action] == 'submit'
+        unless result['kind'] == 'restart-update' && WorkspaceSessionBackends.hex?(result['receiptId']) &&
+               (!request[:receiptId] || result['receiptId'] == request[:receiptId]) &&
+               result.dig('options', 'targetId') == request[:targetId]
+          raise Error, "Could not confirm the update. Check #{@portal_url}/#{slug}/."
+        end
+      end
+      result
+    rescue JSON::ParserError, IOError, SystemCallError
+      raise Error, "Could not confirm the update. Check #{@portal_url}/#{slug}/."
+    end
+
     def snajpagent_start_command(transition)
+      snajpagent_portal_command(transition, 'snajpagent-start')
+    end
+
+    def snajpagent_portal_command(transition, action)
       workspace_name = @env['DEV_WORKSPACE_NAME']
       registry = @env['DEV_WORKSPACES_CONFIG']
       state = @env['DEV_WORKSPACES_STATE']
@@ -14474,7 +14624,9 @@ module DevSession
       unless @require_runtime && @expected_host_profile_token && @portal_url &&
              workspace_name&.match?(/\A[a-z0-9][a-z0-9-]{0,62}\z/) &&
              paths.all? { |path| path&.start_with?('/') && File.expand_path(path) == path }
-        raise Error, 'This workspace cannot start Snajpagent sessions with the selected command.'
+        raise Error, 'This workspace cannot start Snajpagent sessions with the selected command.' if action == 'snajpagent-start'
+
+        raise Error, 'There’s no compatible update for this session.'
       end
 
       validate_selected_generation!
@@ -14482,10 +14634,12 @@ module DevSession
       scope = CommunicationInvocation.new(file: transition, path: @transition_lock, package:, profile: @host_profile)
       helper = DevSession.snajpagent_lifecycle_helper(package)
       unless File.file?(helper) && File.executable?(helper)
-        raise Error, 'The selected command has no Snajpagent start helper.'
+        raise Error, 'The selected command has no Snajpagent start helper.' if action == 'snajpagent-start'
+
+        raise Error, 'There’s no compatible update for this session.'
       end
 
-      [helper, 'snajpagent-start', '--workspace', runner.workspace, '--workspace-name', workspace_name,
+      [helper, action, '--workspace', runner.workspace, '--workspace-name', workspace_name,
        '--workspace-registry', registry, '--user-state-root', state, '--authority-dir', @authority_dir,
        '--package-root', package, '--host-profile', @host_profile, '--transition-lock', @transition_lock,
        '--expected-profile-identity', scope.identity_json,

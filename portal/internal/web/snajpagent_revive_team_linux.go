@@ -29,7 +29,7 @@ type snajpagentResumeTeamPlan struct {
 
 // readSnajpagentResumeTeam reauthorizes each frozen installed role and launch
 // before any restoration. It only reads the original named Ready records.
-func (s *Server) readSnajpagentResumeTeam(ctx context.Context, scope SnajpagentReceiptScope, record SnajpagentArchiveRecord, issued int) (snajpagentResumeTeamPlan, error) {
+func (s *Server) readSnajpagentResumeTeam(ctx context.Context, scope SnajpagentReceiptScope, record SnajpagentArchiveRecord, issued int, originalApp string) (snajpagentResumeTeamPlan, error) {
 	var zero snajpagentResumeTeamPlan
 	installed := s.config.SnajpagentNew
 	c := record.Cohort
@@ -88,7 +88,7 @@ func (s *Server) readSnajpagentResumeTeam(ctx context.Context, scope SnajpagentR
 				!record.matchesProvider(launch.Request) ||
 				m.Ready == nil || m.Ready.SessionID != launch.Owner.SessionID ||
 				m.Ready.InputID != seal.FirstInput.RequestID || !seal.matchesOrigin(seal.FirstInput, m.Ready.Startup) || !matchesSnajpagentMemberPredecessor(record, i, m, launch) ||
-				s.checkSnajpagentResumeMemberLaunch(ctx, scope, teams.Catalog, s.config.PackageRoot, m, launch, origin) != nil {
+				s.checkSnajpagentResumeMemberLaunch(ctx, scope, teams.Catalog, originalApp, m, launch, origin) != nil {
 				return zero, errors.Join(err, sessionlaunch.ErrHeld)
 			}
 		}
@@ -138,14 +138,14 @@ func matchesSnajpagentMemberPredecessor(record SnajpagentArchiveRecord, i int, m
 }
 
 func (s *Server) checkSnajpagentResumeMemberLaunch(ctx context.Context, scope SnajpagentReceiptScope, catalog *agentteams.Catalog,
-	writerApp string, member teamruntime.SnajpagentRosterMember, launch supervisor.WorkerLaunchProjection, origin snajpagentCreationReceipt,
+	originalApp string, member teamruntime.SnajpagentRosterMember, launch supervisor.WorkerLaunchProjection, origin snajpagentCreationReceipt,
 ) error {
 	installed := s.config.SnajpagentNew
 	selected, worker := member.Selection, launch.Request
 	team := origin.Request.Team
 	if fork := origin.Request.WholeFork; fork != nil {
 		role := fork.role(selected.Address)
-		if role == nil || role.Ref.Child != launch.Owner.SessionID || fork.DestinationApp != writerApp || !worker.Fork.IsZero() ||
+		if role == nil || role.Ref.Child != launch.Owner.SessionID || fork.DestinationApp != originalApp || !worker.Fork.IsZero() ||
 			member.Ready == nil || member.Ready.Startup == nil || !member.Ready.Startup.Valid() ||
 			!(worker.Action == supervisor.WorkerStart && worker.ForkRole == role.Ref ||
 				worker.Action == supervisor.WorkerResume && worker.ForkRole.IsZero()) {
@@ -155,7 +155,7 @@ func (s *Server) checkSnajpagentResumeMemberLaunch(ctx context.Context, scope Sn
 		return sessionlaunch.ErrHeld
 	}
 	if member.ExecutionAccess != "full_access" || member.CatalogDigest != catalog.CatalogDigest ||
-		member.PackageRoot != writerApp || worker.AllowPrimarySelection || (team != nil) != worker.IRCStartupPeer ||
+		member.PackageRoot != originalApp || worker.AllowPrimarySelection || (team != nil) != worker.IRCStartupPeer ||
 		worker.Member != selected.Address || worker.AddID != member.AddID || worker.MemberIncarnation != member.Incarnation ||
 		!worker.IRCControl || !archivePeerLaunchMatches(member, worker) ||
 		team != nil && !origin.Snajpagent.matchesProvider(worker) ||

@@ -59,6 +59,9 @@ type EvidenceSource struct {
 type EvidenceReader struct {
 	Admit        func(context.Context, Target) (EvidenceSource, error)
 	VerifyHelper func(context.Context, string) error
+	// AdmitPredecessor applies only to a sealed transfer from a different
+	// executable. The caller must have verified the exact writer interval.
+	AdmitPredecessor func(ownerlaunch.StoppedJournalSnapshot) bool
 }
 
 // VerifyChain verifies exact committed coordinates on the admitted source.
@@ -119,7 +122,8 @@ func (r EvidenceReader) VerifyTransferChain(ctx context.Context, target Target, 
 	previous := from
 	for _, seal := range seals {
 		cut := Bound{Sequence: seal.Sequence, End: seal.End, SHA256: seal.SHA256}
-		if seal.Owner.SessionID != target.Owner.SessionID || seal.Dotdir != source.Dotdir || seal.Executable != source.Executable ||
+		if seal.Owner.SessionID != target.Owner.SessionID || seal.Dotdir != source.Dotdir ||
+			seal.Executable != source.Executable && (r.AdmitPredecessor == nil || !r.AdmitPredecessor(seal)) ||
 			evidenceIdentity(seal.Directory) != pins.directory ||
 			evidenceIdentity(seal.Journal) != pins.journal || evidenceIdentity(seal.Lock) != lockID ||
 			!follows(previous, cut) || !follows(cut, through) {
@@ -237,6 +241,70 @@ func VerifyIdleJournalChain(ctx context.Context, sampled, final ownerlaunch.Stop
 	source := EvidenceSource{Target: target, Dotdir: final.Dotdir, Executable: final.Executable,
 		Directory: directory, Journal: journal, Recheck: checkSource}
 	_, err = readEvidenceSource(ctx, source, from, through, through, "", check)
+	return err
+}
+
+// VerifyUpdateJournalPrefix checks the sealed cut on the live successor's
+// actual files even if work has appended since release. The caller has
+// already proved the exact held/released Update identity.
+func VerifyUpdateJournalPrefix(ctx context.Context, sealed, current ownerlaunch.StoppedJournalSnapshot,
+	controlGroup string, check func(context.Context, string) error,
+) error {
+	from := Bound{Sequence: sealed.Sequence, End: sealed.End, SHA256: sealed.SHA256}
+	if sealed.Owner.SessionID != current.Owner.SessionID || sealed.Owner.InstanceID == current.Owner.InstanceID ||
+		sealed.Dotdir != current.Dotdir || sealed.Directory != current.Directory ||
+		sealed.Lock != current.Lock || sealed.Journal != current.Journal || !validBound(from) || check == nil {
+		return ErrConflict
+	}
+	ctx, cancel := context.WithTimeout(ctx, evidenceTimeout)
+	defer cancel()
+	if err := check(ctx, current.Executable); err != nil {
+		return err
+	}
+	idle, active, state, err := ownerlaunch.PinHistoryJournal(ctx, current.Dotdir, current.Executable, current.Owner, controlGroup)
+	if err != nil {
+		return err
+	}
+	var pin interface {
+		EvidenceFiles() (*os.File, *os.File, error)
+		Close()
+	} = idle
+	recheck := idle.RecheckFiles
+	if active != nil {
+		pin, recheck = active, active.Recheck
+	}
+	defer pin.Close()
+	directory, journal, err := pin.EvidenceFiles()
+	if err != nil {
+		return err
+	}
+	defer directory.Close()
+	defer journal.Close()
+	target := Target{Owner: current.Owner}
+	ceiling, valid := target.observation(state)
+	if !valid || !follows(from, ceiling) {
+		return ErrConflict
+	}
+	recheckCut := func(ctx context.Context) error {
+		if err := recheck(ctx); err != nil {
+			return err
+		}
+		dirID, _, dirOK := evidenceDescriptor(directory, unix.S_IFDIR)
+		fileID, _, fileOK := evidenceDescriptor(journal, unix.S_IFREG)
+		var lock unix.Stat_t
+		if !dirOK || !fileOK || dirID != evidenceIdentity(sealed.Directory) || fileID != evidenceIdentity(sealed.Journal) ||
+			unix.Fstatat(int(directory.Fd()), "lock", &lock, unix.AT_SYMLINK_NOFOLLOW) != nil {
+			return ErrConflict
+		}
+		lockID, ok := evidenceFileIdentity(lock, unix.S_IFREG)
+		if !ok || lockID != evidenceIdentity(sealed.Lock) {
+			return ErrConflict
+		}
+		return check(ctx, current.Executable)
+	}
+	source := EvidenceSource{Target: target, Dotdir: current.Dotdir, Executable: current.Executable,
+		Directory: directory, Journal: journal, Recheck: recheckCut}
+	_, err = readEvidenceSource(ctx, source, from, from, ceiling, "", check)
 	return err
 }
 

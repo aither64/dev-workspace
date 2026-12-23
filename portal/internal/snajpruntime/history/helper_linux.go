@@ -11,6 +11,7 @@ import (
 	"time"
 
 	"github.com/aither64/dev-workspace/portal/internal/agentbackend"
+	"github.com/aither64/dev-workspace/portal/internal/snajpruntime/ownerlaunch"
 )
 
 const (
@@ -417,17 +418,15 @@ func runCheckedHelper[T any](ctx context.Context, source *helperSource, older bo
 	// Cancellation while waiting for the lane leaves the current exchange
 	// alone. Once an exchange starts, unread bytes make its pipe unusable.
 	stop := context.AfterFunc(ctx, slot.cancel)
-	if source.checkPagingPin != nil && source.checkPagingPin(ctx) != nil {
-		err = ErrSourceLost
-	} else {
+	if err = source.recheckPagingPin(ctx); err == nil {
 		err = source.readyChild(ctx, slot)
 	}
 	var result T
 	if err == nil {
 		result, err = exchange(slot)
 	}
-	if err == nil && source.checkPagingPin != nil && source.checkPagingPin(ctx) != nil {
-		err = ErrSourceLost
+	if err == nil {
+		err = source.recheckPagingPin(ctx)
 	}
 	stop()
 	if ctx.Err() != nil {
@@ -448,6 +447,20 @@ func runCheckedHelper[T any](ctx context.Context, source *helperSource, older bo
 		return result, complete(slot)
 	}
 	return result, nil
+}
+
+func (source *helperSource) recheckPagingPin(ctx context.Context) error {
+	if source.checkPagingPin == nil {
+		return nil
+	}
+	err := source.checkPagingPin(ctx)
+	if errors.Is(err, ownerlaunch.ErrJournalBoundaryChanged) {
+		return errors.Join(ErrSourceLost, err)
+	}
+	if err != nil {
+		return ErrSourceLost
+	}
+	return nil
 }
 
 func (source *helperSource) readyChild(ctx context.Context, slot *helperSlot) error {

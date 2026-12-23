@@ -192,6 +192,12 @@
     deleteSession: (force, targetId, receiptId) => request(apiPath(slug, "delete"), {
       method: "POST", body: JSON.stringify({force, targetId, ...(receiptId ? {receiptId} : {})}),
     }),
+    restartUpdateOffer: () => request(apiPath(slug, "restart-update")),
+    restartUpdate: (targetId, receiptId, allowInterrupt, allowGoalResume) => request(apiPath(slug, "restart-update"), {
+      method: "POST", body: JSON.stringify({targetId, ...(receiptId ? {receiptId} : allowInterrupt === true ? {
+        allowInterrupt: true, ...(allowGoalResume === true ? {allowGoalResume: true} : {}),
+      } : {})}),
+    }),
     operation: () => request(apiPath(slug, "operation")),
     cancelArchivePreparation: (receiptId, attempt) => request(`${apiPath(slug, "operation")}/cancel`, {
       method: "POST", body: JSON.stringify({receiptId, attempt}),
@@ -1928,7 +1934,7 @@
     return Number.isFinite(pageTime) && Number.isFinite(statusTime) && statusTime >= pageTime;
   };
   const lifecycleKindLabel = (kind) => ({
-    archive: "Archive", delete: "Delete", revive: "Revive",
+    archive: "Archive", delete: "Delete", revive: "Revive", "restart-update": "Update and restart",
   }[kind] || "Session operation");
   const lifecyclePhaseLabel = (phase) => {
     const preparation = {checking: "Checking", lead_fixing_blockers: "Lead fixing blockers", rechecking: "Rechecking"};
@@ -1951,6 +1957,42 @@
       return [detail, blocker && !detail.includes(blocker) ? blocker : "",
         "Service cleanup has not started; registered services may still be running. Check Resources → Services."].filter(Boolean).join(" · ");
     };
+    if (kind === "restart-update") {
+      const pair = operation.options?.sourceVersion && operation.options?.targetVersion ?
+        `Snajpagent ${operation.options.sourceVersion} → ${operation.options.targetVersion}` : "";
+      const beforeShutdown = operation.options && !operation.options.journalExpected;
+      if (operation.state === "running") {
+        let detail = pair;
+        if (operation.phase === "stopping") detail = "Stopping the session and verifying recovery.";
+        if (operation.phase === "starting" && beforeShutdown) {
+          detail = [pair, "Waiting for work to finish and checking whether the session can restart safely."].filter(Boolean).join(" ");
+        }
+        return {title: "Updating Snajpagent", detail, retry: false, tone: "running"};
+      }
+      const goalOutcome = operation.goalResumeOutcome;
+      const goalNotice = goalOutcome === "resumed" ? "The goal resumed." :
+        goalOutcome === "unconfirmed" ? "The update could not confirm that the goal resumed." : "";
+      const error = goalNotice && operation.error === "The update may have interrupted work. Commands may already have taken effect. Active goals that were paused stay paused."
+        ? "The update may have interrupted work. Commands may already have taken effect." : operation.error;
+      if (operation.state === "complete") {
+        const version = operation.options?.targetVersion;
+        return {title: version ? `This session is now running Snajpagent ${version}.` : "Update complete", detail: [error, goalNotice].filter(Boolean).join(" "),
+          retry: false, tone: "complete"};
+      }
+      let outcome = "";
+      if (operation.state === "failed" && operation.phase === "not_started" && beforeShutdown) {
+        outcome = "The update ended before the session stopped.";
+      } else if (operation.state === "paused") {
+        if (operation.phase === "starting" && beforeShutdown) outcome = "The update paused before shutdown.";
+        if (operation.phase === "stopping" && operation.options?.journalExpected === true) {
+          outcome = "The update paused. The session may be stopped.";
+        }
+      }
+      const retry = operation.updateRetryable === true;
+      const hint = retry ? "Choose Retry update to continue with the original deadline." : "";
+      return {title: "Update and restart", detail: [pair, outcome, error, goalNotice, hint].filter(Boolean).join(" "),
+        retry, tone: operation.state === "failed" ? "failed" : "pending"};
+    }
     if (operation.trackingSync?.state === "pending" && ["complete", "idle"].includes(operation.state)) {
       return {detail: operation.trackingSync.error || "Tracking changes will be saved automatically.",
         retry: false, title: "Tracking sync pending", tone: "pending"};
@@ -2037,6 +2079,7 @@
   };
   const lifecycleOperationMatches = (kind, targetId, pendingKind, operation = {}) => {
     if (operation.kind !== kind || !operation.receiptId) return false;
+    if (kind === "restart-update") return Boolean(targetId && operation.options?.sessionTargetId === targetId);
     if (targetId && operation.options?.targetId === targetId) return true;
     return (pendingKind === kind || operation.currentTarget?.targetIdentityVersion === 2) && Boolean(operation.options?.journalExpected) &&
       Boolean(operation.options?.journalId);
@@ -4650,7 +4693,24 @@
       if (inbox) { inbox.pause(); update(false); }
     });
     browser.addEventListener?.("online", () => update());
+    const restartDrafts = () => {
+      if (!ownsScope()) return null;
+      const saved = new Map(drafts);
+      if (target.key && textarea) saved.set(target.key, textarea.value);
+      return [...saved].filter(([key, text]) => token(key) && text);
+    };
+    const restoreRestartDrafts = saved => {
+      if (!ownsScope() || !Array.isArray(saved) || !saved.every(row =>
+        Array.isArray(row) && row.length === 2 && token(row[0]) && validText(row[1]))) return false;
+      for (const [key, text] of saved) {
+        if (key === target.key && textarea && !textarea.value) textarea.value = text;
+        else if (!drafts.has(key)) drafts.set(key, text);
+      }
+      update();
+      return true;
+    };
     return {update, pause, selectTarget, observeNewest, reconcileVisible, clearPreviews, clearHistoryAnchors, observeQueue, deniedDelivery, reauthorizeDelivery,
+      restartDrafts, restoreRestartDrafts,
       refreshDeliveries: (signal, passive) => inbox?.refresh(signal, passive), pauseDeliveries: () => inbox?.pause(),
       rememberDeliveryDraft,
       observeActionOffers, clearActionMode,
@@ -9281,7 +9341,7 @@
     page.addEventListener("visibilitychange", observeVisibility);
     clearLimits = mountProtectedLimits({page, browser, assets, request, slug, getScope,
       current: currentLeadScope, bound: () => !member && !retired && boundScope(), retire});
-    return {sendFrontier: () => {
+    return {composer, sendFrontier: () => {
       if (!leadConversation()) displayedOffer = null;
       return displayedOffer?.ordinary ? "" : displayedOffer?.selection || "";
     }};
@@ -9377,7 +9437,8 @@
   };
 
   const mountSessionLifecycle = ({body, client, pageReads, pageLeaving = () => false,
-                                  loadAutoArchive = () => {}, autoArchiveState = () => null, protectedSession = false}) => {
+                                  loadAutoArchive = () => {}, autoArchiveState = () => null, protectedSession = false,
+                                  saveUpdateDrafts = () => true, restoreUpdateDrafts = () => {}}) => {
     const slug = body.dataset.session;
     let lifecycleTargetId = body.dataset.lifecycleTargetId || "";
     const lifecycleTargets = createLifecycleTargetState({targetId: lifecycleTargetId, targetIdentityVersion: 2,
@@ -9410,6 +9471,27 @@
     let lifecyclePollTimer = null, lifecycleGeneration = 0;
     let archiveCancelError = "";
     let lastLifecycleOperation = {state: "idle"};
+    const goalNoticeKey = `workspace-portal.restart-goal-notice.${slug}.${lifecycleTargetId}`;
+    const goalReceipt = operation => JSON.stringify([operation.options?.targetId, operation.receiptId,
+      operation.options?.journalId, operation.attempt]);
+    const goalNoticeMatches = operation => operation.kind === "restart-update" &&
+      operation.slug === slug && operation.options?.sessionTargetId === lifecycleTargetId &&
+      operation.attempt === 1 && operation.options?.targetId && operation.receiptId && operation.options?.journalId;
+    let goalNotice = null;
+    try { goalNotice = JSON.parse(globalThis.sessionStorage.getItem(goalNoticeKey)); } catch (_) {}
+    const rememberGoalNotice = (operation, outcome) => {
+      if (!goalNoticeMatches(operation)) return;
+      goalNotice = {receipt: goalReceipt(operation), outcome};
+      try { globalThis.sessionStorage.setItem(goalNoticeKey, JSON.stringify(goalNotice)); } catch (_) {}
+    };
+    const projectGoalNotice = operation => {
+      if (!goalNoticeMatches(operation) || operation.state === "running" || goalNotice?.receipt !== goalReceipt(operation)) {
+        return operation;
+      }
+      const outcome = goalNotice.outcome === "resumed" ? "resumed" :
+        operation.goalResumeOutcome || goalNotice.outcome || "unconfirmed";
+      return {...operation, goalResumeOutcome: outcome};
+    };
     let archivePageReloading = false, archiveCompletionRead = null;
     // Polling decodes a new object even for the same retry authority. Diagnostic
     // text/timestamps may refresh while the journal check is in flight.
@@ -9466,7 +9548,7 @@
     };
 
     const setLifecycleActionsDisabled = (disabled) => {
-      for (const id of ["archive-session-open", "revive-session-open", "revive-session-retry", "delete-session-open"]) {
+      for (const id of ["archive-session-open", "revive-session-open", "revive-session-retry", "delete-session-open", "restart-update-open"]) {
         document.getElementById(id)?.toggleAttribute("disabled", disabled);
       }
     };
@@ -9510,13 +9592,14 @@
       }
       const observedAt = operation.state === "paused" ? Date.parse(operation.updatedAt) : lifecycleObservedAt;
       const elapsed = Number.isFinite(observedAt) && observedAt ? Math.max(0, Date.now() - observedAt) : 0;
-      const presentation = lifecyclePresentation(operation, pendingKind, elapsed);
+      const presentation = lifecyclePresentation(projectGoalNotice(operation), pendingKind, elapsed);
       lifecycleStatus.hidden = presentation.tone === "idle";
       lifecycleStatus.className = `operation-status notice full ${presentation.tone}`;
       lifecycleTitle.textContent = presentation.title;
       lifecycleDetail.textContent = archiveCancelError ? `${archiveCancelError} · ${presentation.detail}` : presentation.detail;
       lifecycleRetry.hidden = !presentation.retry;
-      lifecycleRetry.textContent = `Retry ${(operation.kind || pendingKind || "operation")}`;
+      const retryKind = operation.kind || pendingKind || "operation";
+      lifecycleRetry.textContent = retryKind === "restart-update" ? "Retry update" : `Retry ${retryKind}`;
       const cancel = document.getElementById("archive-preparation-cancel");
       if (cancel) cancel.hidden = !(operation.kind === "archive" && operation.state === "running" && ["checking", "lead_fixing_blockers", "rechecking"].includes(operation.phase));
       const details = document.getElementById("archive-preparation-details");
@@ -9554,10 +9637,12 @@
       lifecycleKind = kind;
       setLifecycleActionsDisabled(false);
       resetControls();
+      const paused = kind === "restart-update" && failedOperation.state === "paused" &&
+        (phase === "starting" || phase === "stopping") && phase === failedOperation.phase;
       showLifecycle({
         ...failedOperation,
         kind,
-        state: "failed",
+        state: paused ? "paused" : "failed",
         phase,
         error: error || "The operation did not finish.",
       });
@@ -9621,6 +9706,15 @@
       return confirmation;
     };
     const finishLifecycle = (operation) => {
+      if (operation.kind === "restart-update") {
+        if (saveUpdateDrafts(operation.options)) {
+          const outcome = projectGoalNotice(operation).goalResumeOutcome;
+          if (outcome) rememberGoalNotice(operation, outcome);
+          location.reload();
+        }
+        else showLifecycle(operation);
+        return;
+      }
       if (operation.kind === "revive") {
         location.reload();
         return;
@@ -9629,10 +9723,16 @@
       location.assign(operation.redirect || "/");
     };
     const adoptLifecycleAfterRequestFailure = async (kind, expected, error, resetControls) => {
-      if (await recoverChangedLifecycleTarget(kind, error, resetControls)) return;
+      if (kind !== "restart-update" && await recoverChangedLifecycleTarget(kind, error, resetControls)) return;
       error = error?.message || error;
       try {
         const operation = await client.operation();
+        if (kind === "restart-update" && (pageLeaving() ||
+            !lifecycleOperationBelongsToPage(kind, operation) || operation.slug !== slug ||
+            operation.options?.targetId !== expected.targetId)) {
+          if (!pageLeaving()) failLifecycle(kind, error, resetControls, "", {});
+          return;
+        }
         refreshLifecycleTarget(operation.currentTarget);
         switch (lifecycleRecoveryAction(kind, expected, operation)) {
           case "confirm":
@@ -9663,7 +9763,7 @@
       } catch (_statusError) {
         // Keep the initiating request's error when status recovery is unavailable.
       }
-      failLifecycle(kind, error, resetControls, "", {});
+      if (kind !== "restart-update" || !pageLeaving()) failLifecycle(kind, error, resetControls, "", {});
     };
     const monitorLifecycle = (kind, firstOperation, resetControls = () => {}) => {
       stopLifecycleTimers();
@@ -9675,11 +9775,16 @@
       lifecycleClock = setInterval(() => showLifecycle(), 1000);
       const generation = lifecycleGeneration;
       const poll = async () => {
+        if (kind === "restart-update" && pageLeaving()) { stopLifecycleTimers(); return; }
         try {
           const operation = await client.operation();
-          if (generation !== lifecycleGeneration) return;
+          if (generation !== lifecycleGeneration || kind === "restart-update" && pageLeaving()) return;
           if (!firstOperation?.receiptId || operation.receiptId !== firstOperation.receiptId ||
-              operation.kind !== kind) {
+              operation.kind !== kind || kind === "restart-update" &&
+                (!lifecycleOperationBelongsToPage(kind, operation) ||
+                 operation.options?.targetId !== firstOperation.options?.targetId ||
+                 operation.options?.journalId !== firstOperation.options?.journalId ||
+                 operation.attempt !== firstOperation.attempt)) {
             failLifecycle(
               kind,
               "The lifecycle operation changed. Reload the page before continuing.",
@@ -9692,7 +9797,8 @@
             finishLifecycle(operation);
             return;
           }
-          if (operation.state === "failed") {
+          if (operation.state === "failed" || kind === "restart-update" && operation.state === "paused") {
+            if (kind === "restart-update" && operation.phase === "not_started") restoreUpdateDrafts(operation.options);
             failLifecycle(
               operation.kind || kind,
               operation.error,
@@ -9709,7 +9815,9 @@
           showLifecycle(operation);
           lifecyclePollTimer = setTimeout(poll, 1200);
         } catch (error) {
-          if (generation === lifecycleGeneration) failLifecycle(kind, error.message, resetControls);
+          if (generation === lifecycleGeneration && (kind !== "restart-update" || !pageLeaving())) {
+            failLifecycle(kind, error.message, resetControls);
+          }
         }
       };
       lifecyclePollTimer = setTimeout(poll, 1200);
@@ -9896,10 +10004,98 @@
       }
     };
     reviveRetry?.addEventListener("click", () => void retryRevive(reviveRetry));
+    const updateKind = "restart-update";
+    const updateOpen = document.getElementById("restart-update-open");
+    const updateDialog = document.getElementById("restart-update-dialog");
+    const updateForm = document.getElementById("restart-update-form");
+    let updateConfirmation = null;
+    let updateBusy = false;
+    const runUpdate = async (targetId, observed = null, allowInterrupt = false, allowGoalResume = false) => {
+      if (updateBusy || pageLeaving()) return;
+      if (!saveUpdateDrafts({sessionTargetId: lifecycleTargetId, targetId})) {
+        failLifecycle(updateKind, "Your draft could not be saved in this tab.", undefined, "", {});
+        return;
+      }
+      updateBusy = true;
+      setLifecycleActionsDisabled(true);
+      lifecycleRetry.disabled = true;
+      try {
+        const started = await client.restartUpdate(targetId, observed?.receiptId, allowInterrupt, allowGoalResume);
+        if (pageLeaving()) return;
+        if (!lifecycleOperationBelongsToPage(updateKind, started) || started.slug !== slug ||
+            started.options?.targetId !== targetId || !started.options?.journalId ||
+            observed && (started.receiptId !== observed.receiptId ||
+              started.options.journalId !== observed.options?.journalId ||
+              started.attempt !== observed.attempt + 1)) {
+          throw new Error("The session or version changed. Review the update again.");
+        }
+        if (allowGoalResume && !observed && started.goalResumeOutcome === "pending") rememberGoalNotice(started, "");
+        if (started.state === "running") monitorLifecycle(updateKind, started);
+        else if (started.state === "complete") finishLifecycle(started);
+        else {
+          setLifecycleActionsDisabled(false);
+          showLifecycle(started);
+        }
+      } catch (error) {
+        if (!pageLeaving()) {
+          // A lost POST response requires exact status observation, not another POST.
+          if (error.status && error.status < 500) {
+            failLifecycle(updateKind, error.message, undefined, "", {});
+            return;
+          }
+          await adoptLifecycleAfterRequestFailure(updateKind, observed ? {
+            targetId, receiptId: observed.receiptId, journalId: observed.options.journalId, requireSameReceipt: true,
+          } : {targetId}, error);
+        }
+      } finally {
+        updateBusy = false;
+        lifecycleRetry.disabled = false;
+      }
+    };
+    updateOpen?.addEventListener("click", async () => {
+      if (updateBusy || pageLeaving()) return;
+      updateOpen.disabled = true;
+      updateConfirmation = null;
+      try {
+        const offer = await client.restartUpdateOffer();
+        if (pageLeaving()) return;
+        if (!offer.targetId || offer.slug !== slug || offer.sessionTargetId !== lifecycleTargetId) {
+          throw new Error(offer.error || "The session or version changed. Review the update again.");
+        }
+        updateConfirmation = offer;
+        const canInterrupt = offer.interruptAvailable === true;
+        const canResume = canInterrupt && offer.goalResumeAvailable === true;
+        document.getElementById("restart-update-goals-paused").hidden = canResume;
+        document.getElementById("restart-update-goal-resume").hidden = !canResume;
+        document.getElementById("restart-update-passive-notice").hidden = canInterrupt;
+        document.getElementById("restart-update-interrupt-notice").hidden = !canInterrupt;
+        document.getElementById("restart-update-versions").textContent = `Snajpagent ${offer.sourceVersion} → ${offer.targetVersion}`;
+        updateDialog.showModal();
+      } catch (error) {
+        if (!pageLeaving()) failLifecycle(updateKind, error.message, undefined, "", {});
+      } finally {
+        updateOpen.disabled = false;
+      }
+    });
+    updateForm?.addEventListener("submit", event => {
+      event.preventDefault();
+      const confirmation = updateConfirmation;
+      updateConfirmation = null;
+      updateDialog.close();
+      if (!confirmation || confirmation.sessionTargetId !== lifecycleTargetId) {
+        failLifecycle(updateKind, "The session or version changed. Review the update again.", undefined, "", {});
+        return;
+      }
+      void runUpdate(confirmation.targetId, null, confirmation.interruptAvailable === true,
+        confirmation.goalResumeAvailable === true && confirmation.interruptAvailable === true);
+    });
     lifecycleRetry?.addEventListener("click", () => {
       const needsOptions = !pendingLifecycle &&
         !lifecycleOperationBelongsToPage(lifecycleKind, lastLifecycleOperation);
-      if (lifecycleKind === "archive" && (needsOptions || lastLifecycleOperation.code === "target_changed")) void openLifecycleConfirmation("archive").catch(error => failLifecycle("archive", error.message));
+      if (lifecycleKind === "restart-update" && lastLifecycleOperation.updateRetryable &&
+          lifecycleOperationBelongsToPage(lifecycleKind, lastLifecycleOperation)) {
+        void runUpdate(lastLifecycleOperation.options.targetId, lastLifecycleOperation);
+      } else if (lifecycleKind === "archive" && (needsOptions || lastLifecycleOperation.code === "target_changed")) void openLifecycleConfirmation("archive").catch(error => failLifecycle("archive", error.message));
       else if (lifecycleKind === "archive") void retryArchive();
       else if (lifecycleKind === "delete") void openDeleteDialog().catch(error => failLifecycle("delete", error.message));
       else if (lifecycleKind === "revive" && (needsOptions || lastLifecycleOperation.code === "target_changed")) void openLifecycleConfirmation("revive").catch(error => failLifecycle("revive", error.message));
@@ -9938,12 +10134,26 @@
       window.addEventListener("pagehide", () => { clearInterval(timer); timer = null; });
     }
     client.operation().then(async (operation) => {
+      if (operation.kind === "restart-update" && pageLeaving()) return;
       const observedOperation = lastLifecycleOperation;
       if (operation.state === "idle" && await refreshArchiveCompletion()) return;
       if (lastLifecycleOperation !== observedOperation || archivePageReloading) return;
       refreshLifecycleTarget(operation.currentTarget);
-      if (operation.code === "target_changed") { lifecycleKind = operation.kind; showLifecycle(operation); return; }
-      if (!pendingLifecycle && !lifecycleOperationBelongsToPage(operation.kind, operation)) return;
+      if (operation.code === "target_changed" && operation.kind !== "restart-update") { lifecycleKind = operation.kind; showLifecycle(operation); return; }
+      if ((!pendingLifecycle || operation.kind === "restart-update") &&
+          !lifecycleOperationBelongsToPage(operation.kind, operation)) return;
+      if (operation.kind === "restart-update" &&
+          (operation.state === "complete" || operation.phase === "not_started")) {
+        if (operation.state === "complete" && pendingLifecycle === operation.kind) finishLifecycle(operation);
+        else {
+          restoreUpdateDrafts(operation.options);
+          showLifecycle(operation);
+          if (goalNoticeMatches(operation) && goalNotice?.receipt === goalReceipt(operation)) {
+            try { globalThis.sessionStorage.removeItem(goalNoticeKey); } catch (_) {}
+          }
+        }
+        return;
+      }
       if (operation.state === "running") {
         monitorLifecycle(operation.kind || pendingLifecycle, operation);
       } else if (operation.state !== "complete" && (operation.state !== "idle" || pendingLifecycle)) {
@@ -10069,12 +10279,45 @@
     narrowSidebar.addEventListener("change", updateSidebar);
     updateSidebar();
     const request = createRequest(globalThis.fetch.bind(globalThis));
+    let composer = null;
     if (body.hasAttribute("data-protected-lifecycle")) {
-      mountSessionLifecycle({body, client: createSessionClient(body.dataset.session, request), protectedSession: true});
+      let leaving = false;
+      window.addEventListener("pagehide", () => { leaving = true; });
+      window.addEventListener("pageshow", () => { leaving = false; });
+      const draftKey = ({sessionTargetId, targetId}) => /^[0-9a-f]{64}$/.test(targetId) &&
+        /^[0-9a-f]{64}$/.test(sessionTargetId) && sessionTargetId === body.dataset.lifecycleTargetId ?
+        `workspace-portal.restart-drafts.${sessionTargetId}.${targetId}` : "";
+      mountSessionLifecycle({body, client: createSessionClient(body.dataset.session, request), protectedSession: true,
+        pageLeaving: () => leaving,
+        saveUpdateDrafts(options) {
+          if (!composer) return true;
+          const drafts = composer.restartDrafts();
+          if (!drafts) return false;
+          const key = draftKey(options);
+          if (!key) return false;
+          try {
+            if (!drafts.length) {
+              sessionStorage.removeItem(key);
+              return true;
+            }
+            const value = JSON.stringify(drafts);
+            sessionStorage.setItem(key, value);
+            return sessionStorage.getItem(key) === value;
+          } catch (_) { return !drafts.length; }
+        },
+        restoreUpdateDrafts(options) {
+          const key = draftKey(options);
+          if (!composer || !key) return;
+          try {
+            const value = sessionStorage.getItem(key);
+            if (value && composer.restoreRestartDrafts(JSON.parse(value))) sessionStorage.removeItem(key);
+          } catch (_) {}
+        },
+      });
     }
     if (!body.hasAttribute("data-lifecycle-only")) {
-      mountProtectedLeadConversation({body, page: document, browser: window, assets: conversationAssets,
-        request, fetchRequest: globalThis.fetch.bind(globalThis)});
+      composer = mountProtectedLeadConversation({body, page: document, browser: window, assets: conversationAssets,
+        request, fetchRequest: globalThis.fetch.bind(globalThis)})?.composer;
     }
     return;
   }

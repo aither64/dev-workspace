@@ -88,6 +88,7 @@ type Controller struct {
 	// BindRecoveryObservation checks and binds the inspected same-boot host
 	// to the current synchronous borrower before any native worker exchange.
 	BindRecoveryObservation func(context.Context, supervisor.Observation) error
+	ResumeUpdate            ResumeUpdateReader
 
 	retiredContinuation string
 

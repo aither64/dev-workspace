@@ -11,6 +11,7 @@ import (
 	"testing/synctest"
 	"time"
 
+	"github.com/aither64/dev-workspace/portal/internal/agentbackend"
 	"github.com/aither64/dev-workspace/portal/internal/snajpruntime/hostcontroller"
 	"github.com/aither64/dev-workspace/portal/internal/snajpruntime/ownerlaunch"
 	"github.com/aither64/dev-workspace/portal/internal/snajpruntime/sessionview"
@@ -38,13 +39,93 @@ func (p coldResumePeer) StartCold(_ context.Context, descriptor supervisor.Descr
 	return p.host, p.hostStartErr
 }
 
-func TestManagedColdResumeReconcilesAndLinksAcrossBoots(t *testing.T) {
-	t.Run("New", func(t *testing.T) { testManagedColdResumeChain(t, false) })
-	t.Run("Fork", func(t *testing.T) { testManagedColdResumeChain(t, true) })
+type updateResumePeer struct {
+	*peers
+	expected    hostcontroller.InvocationRef
+	checkIssued func()
 }
 
-func testManagedColdResumeChain(t *testing.T, fork bool) {
+type updateRepairPeer struct {
+	updateResumePeer
+	repair func(context.Context) (hostcontroller.HostObservation, error)
+}
+
+func (p updateRepairPeer) RepairUpdate(ctx context.Context, descriptor supervisor.Descriptor, ref hostcontroller.RequestRef,
+	prior hostcontroller.InvocationRef,
+) (hostcontroller.HostObservation, error) {
+	p.t.Helper()
+	p.calls = append(p.calls, "host-repair-update")
+	if prior != p.expected || descriptor != p.spec.Descriptor || ref != p.host.RequestRef {
+		p.t.Fatal("repair escaped the persisted successor or exact predecessor")
+	}
+	p.checkIssued()
+	return p.repair(ctx)
+}
+
+func (p updateResumePeer) StartUpdate(_ context.Context, descriptor supervisor.Descriptor, ref hostcontroller.RequestRef,
+	prior hostcontroller.InvocationRef,
+) (hostcontroller.HostObservation, error) {
+	p.t.Helper()
+	p.calls = append(p.calls, "host-start-update")
+	if prior != p.expected || descriptor != p.spec.Descriptor || ref != p.host.RequestRef {
+		p.t.Fatal("update start escaped its frozen invocation or package")
+	}
+	p.checkIssued()
+	return p.host, p.hostStartErr
+}
+
+func TestHeldUpdateDerivesAllWorkerOperationsFromSavedLink(t *testing.T) {
+	operation := strings.Repeat("a", 64)
+	projection := supervisor.ManagedResumeProjection{Cut: "existing stopped cut"}
+	request := ManagedResumeSpec{OperationID: operation,
+		Update: &ManagedUpdateResumeLink{OperationID: operation, SourceSHA256: strings.Repeat("b", 64)},
+		Spec:   Spec{Worker: supervisor.WorkerRequest{ManagedResume: projection}},
+		Cohort: &ManagedResumeCohort{Members: []ManagedResumeMemberSpec{
+			{Request: supervisor.WorkerRequest{ManagedResume: projection}},
+		}},
+	}
+	staged, err := heldUpdateRequest(request)
+	if err != nil || staged.Spec.Worker.ManagedResume.UpdateOperationID != operation ||
+		staged.Cohort.Members[0].Request.ManagedResume.UpdateOperationID != operation ||
+		request.Cohort.Members[0].Request.ManagedResume != projection {
+		t.Fatalf("held update did not derive both stages without changing input: %v", err)
+	}
+	staged.Cohort.Members[0].Request.ManagedResume.UpdateOperationID = strings.Repeat("c", 64)
+	if _, err := heldUpdateRequest(staged); !errors.Is(err, ErrConflict) {
+		t.Fatalf("foreign worker operation escaped the frozen link: %v", err)
+	}
+	staged.Update = nil
+	if _, err := heldUpdateRequest(staged); !errors.Is(err, ErrConflict) {
+		t.Fatalf("unlinked held stage accepted: %v", err)
+	}
+}
+
+func TestManagedUpdateResumePreservesOriginalAndAllowsLaterRecovery(t *testing.T) {
+	t.Run("New", func(t *testing.T) { testManagedResumeChain(t, managedResumeChain{update: true}) })
+	t.Run("Fork held", func(t *testing.T) { testManagedResumeChain(t, managedResumeChain{fork: true, update: true}) })
+}
+
+func TestManagedUpdateSnapshotRepair(t *testing.T) {
+	for _, mode := range []string{"lost reply", "starting"} {
+		t.Run(mode, func(t *testing.T) {
+			testManagedResumeChain(t, managedResumeChain{update: true, repair: mode})
+		})
+	}
+}
+
+func TestManagedColdResumeReconcilesAndLinksAcrossBoots(t *testing.T) {
+	t.Run("New", func(t *testing.T) { testManagedResumeChain(t, managedResumeChain{}) })
+	t.Run("Fork", func(t *testing.T) { testManagedResumeChain(t, managedResumeChain{fork: true}) })
+}
+
+type managedResumeChain struct {
+	fork, update bool
+	repair       string
+}
+
+func testManagedResumeChain(t *testing.T, scenario managedResumeChain) {
 	ctx := t.Context()
+	fork, update := scenario.fork, scenario.update
 	c, originalSpec, peer := fixture(t)
 	var err error
 	originalSpec.Worker.ManagedNewV1 = strings.Repeat("7", 64)
@@ -94,6 +175,14 @@ func testManagedColdResumeChain(t *testing.T, fork bool) {
 	}
 	peer.calls = nil
 	sources := map[ManagedColdResumeLink]ManagedColdResumeSource{}
+	updates := map[ManagedUpdateResumeLink]ManagedUpdateResumeSource{}
+	c.ResumeUpdate = func(ctx context.Context, link ManagedUpdateResumeLink) (ManagedUpdateResumeSource, error) {
+		source, ok := updates[link]
+		if !ok {
+			return ManagedUpdateResumeSource{}, ErrHeld
+		}
+		return source, ctx.Err()
+	}
 	archives := map[ManagedResumeLink]ManagedResumeArchive{}
 	sourceReads := 0
 	c.ResumeCold = func(_ context.Context, link ManagedColdResumeLink) (ManagedColdResumeSource, error) {
@@ -120,13 +209,17 @@ func testManagedColdResumeChain(t *testing.T, fork bool) {
 		cut := fmt.Sprintf("1:2:1:3:1:4:%d:%d:%s:%d:%s", 40+transfer, 8192+transfer,
 			strings.Repeat("a", 64), originSequence, originOperation)
 		boot := prior.Running.BootID
-		if transfer != 2 {
+		updating := update && transfer == 1
+		if transfer != 2 && !updating {
 			boot = fmt.Sprintf("11111111-2222-4333-8444-%012d", transfer)
 		}
 		request := ManagedResumeSpec{OperationID: fmt.Sprintf("%064x", transfer), Spec: prior.Spec}
 		d := &request.Spec.Descriptor
 		d.RequestID = fmt.Sprintf("22222222-2222-4222-8222-%012d", transfer)
 		d.ReplacesRequestID = prior.Spec.Descriptor.RequestID
+		if updating {
+			d.AppStorePath = filepath.Join(filepath.Dir(d.AppStorePath), strings.Repeat("8", 32)+"-workspace-successor")
+		}
 		request.Spec.PackageRoot = filepath.Join(prior.Spec.InstanceDirectory, "requests", d.RequestID, "package-root")
 		w := &request.Spec.Worker
 		w.ID = fmt.Sprintf("33333333-3333-4333-8333-%012d", transfer)
@@ -146,7 +239,63 @@ func testManagedColdResumeChain(t *testing.T, fork bool) {
 			Lead:      SealedResumeWriter{Worker: w.ManagedResume.Predecessor, Journal: sealed, ReadySHA256: w.ManagedResume.ReadySHA256},
 			Completed: arm}
 		start := c.ResumeManaged
-		if transfer == 2 {
+		if updating {
+			link := ManagedUpdateResumeLink{OperationID: request.OperationID, SourceSHA256: strings.Repeat("e", 64)}
+			request.Update = &link
+			if fork {
+				if err := c.CheckManagedUpdateCapacity(ctx, prior, request); !errors.Is(err, ErrConflict) {
+					t.Fatalf("Fork update capacity granted: %v", err)
+				}
+				if _, err := c.ResumeManagedUpdate(ctx, prior, request, func() error {
+					t.Fatal("Fork update released its journal")
+					return nil
+				}); !errors.Is(err, ErrConflict) {
+					t.Fatalf("Fork update admitted: %v", err)
+				}
+				checkCalls(t, peer)
+				return
+			}
+			source := ManagedUpdateResumeSource{Predecessor: prior.Running.InvocationRef, Cut: proof,
+				SourceApp: prior.Spec.Descriptor.AppStorePath, TargetApp: d.AppStorePath}
+			updates[link] = source
+			start = c.ResumeManagedUpdate
+			c.Host = updateResumePeer{peer, source.Predecessor, func() {
+				got, phase, found, err := c.CurrentUpdateLink(ctx, original)
+				if err != nil || !found || got != link || phase != HostIssued {
+					t.Fatalf("update Start lacked exact durable issue: %v %v %v", got, phase, err)
+				}
+				continuity, err := c.ReadUpdateWriterContinuity(ctx, original, link)
+				interval, ok := continuity.Issuer(prior.Owner)
+				if err != nil || !ok || interval.Outgoing == nil || *interval.Outgoing != sealed {
+					t.Fatalf("issued update lost its exact stopped claim proof: %v", err)
+				}
+			}}
+			if err := c.CheckManagedUpdateCapacity(ctx, prior, request); err != nil {
+				t.Fatalf("valid update capacity held: %v", err)
+			}
+			_, found, err := c.InspectManagedUpdateResume(ctx, prior, link)
+			if err != nil || found {
+				t.Fatalf("capacity check wrote an update arm: %v %v", found, err)
+			}
+			for _, change := range []func(*ManagedUpdateResumeSource){
+				func(s *ManagedUpdateResumeSource) { s.TargetApp = s.SourceApp },
+				func(s *ManagedUpdateResumeSource) { s.SourceApp = s.TargetApp },
+				func(s *ManagedUpdateResumeSource) { s.Cut.Lead.Journal.End++ },
+				func(s *ManagedUpdateResumeSource) { s.Predecessor.Digest = strings.Repeat("d", 64) },
+			} {
+				crossed := source
+				change(&crossed)
+				updates[link] = crossed
+				if _, err := start(ctx, prior, request, func() error { t.Fatal("crossed source released journal"); return nil }); !errors.Is(err, ErrConflict) {
+					t.Fatalf("crossed update source escaped: %v", err)
+				}
+			}
+			updates[link] = source
+			if _, err := c.ResumeManaged(ctx, prior, request, func() error { t.Fatal("Archive released update journal"); return nil }); !errors.Is(err, ErrConflict) {
+				t.Fatalf("ordinary Resume admitted an update: %v", err)
+			}
+			checkCalls(t, peer)
+		} else if transfer == 2 {
 			link := ManagedResumeLink{ArchiveOperation: strings.Repeat("b", 64), ArchiveSHA256: strings.Repeat("c", 64)}
 			request.Archive, archives[link] = &link, ManagedResumeArchive(proof)
 			c.Host = peer
@@ -211,12 +360,15 @@ func testManagedColdResumeChain(t *testing.T, fork bool) {
 		}
 
 		peer.spec, peer.previousOwner = request.Spec, prior.Owner
+		if updating {
+			peer.spec.Worker.ManagedResume.UpdateOperationID = request.OperationID
+		}
 		peer.host.RequestID, peer.host.BootID = d.RequestID, boot
 		peer.host.InvocationID, peer.host.Digest = fmt.Sprintf("%032x", transfer), fmt.Sprintf("%064x", transfer)
 		peer.supervisor = supervisor.Observation{Version: 1, Descriptor: *d, Digest: peer.host.Digest, BootID: boot,
 			InvocationID: peer.host.InvocationID, ControlGroup: peer.host.ControlGroup, PID: peer.host.MainPID, PIDStart: "23456"}
 		peer.owner.InstanceID, peer.owner.BootID = fmt.Sprintf("%032x", 10+transfer), boot
-		peer.worker, err = supervisor.LeadStageRef(peer.supervisor, *w)
+		peer.worker, err = supervisor.LeadStageRef(peer.supervisor, peer.spec.Worker)
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -231,7 +383,39 @@ func testManagedColdResumeChain(t *testing.T, fork bool) {
 			releases++
 			return nil
 		}
-		if transfer == 1 {
+		if updating {
+			peer.hostStartErr = errLost
+			if _, err := start(ctx, prior, request, release); !errors.Is(err, ErrHeld) {
+				t.Fatalf("lost update host reply did not hold: %v", err)
+			}
+			checkCalls(t, peer, "host-prepare", "host-start-update")
+			peer.hostStartErr = nil
+			if scenario.repair != "" {
+				checkManagedUpdateSnapshotRepair(t, c, peer, prior, request, scenario.repair)
+			}
+			staleInvocation := peer.host
+			staleInvocation.InvocationID = prior.Running.InvocationID
+			peer.hostInspect = &staleInvocation
+			if _, err := start(ctx, prior, request, release); !errors.Is(err, ErrHeld) || releases != 0 {
+				t.Fatalf("old invocation reached journal release: %d %v", releases, err)
+			}
+			checkCalls(t, peer, "host-inspect")
+			peer.hostInspect = nil
+			peer.workerResumeErr = errLost
+			if _, err := start(ctx, prior, request, release); !errors.Is(err, errLost) || releases != 1 {
+				t.Fatalf("lost update worker reply did not hold: %d %v", releases, err)
+			}
+			checkCalls(t, peer, "host-inspect", "observe", "worker-stage", "worker-resume")
+			progress, found, err := c.InspectManagedUpdateResume(ctx, prior, *request.Update)
+			if err != nil || !found || progress.Phase != WorkerIssued || progress.Worker != peer.worker ||
+				progress.Request.Spec.Worker.ManagedResume.UpdateOperationID != request.OperationID {
+				t.Fatalf("lost exact update checkpoint: %v %v %v", progress.Phase, found, err)
+			}
+			if _, err := c.CurrentRetainedLead(ctx, original); !errors.Is(err, ErrHeld) {
+				t.Fatalf("partial update routed as current: %v", err)
+			}
+			peer.workerResumeErr = nil
+		} else if transfer == 1 {
 			peer.hostStartErr = errLost
 			if _, err := start(ctx, prior, request, release); !errors.Is(err, ErrHeld) {
 				t.Fatalf("lost host reply did not hold: %v", err)
@@ -309,10 +493,32 @@ func testManagedColdResumeChain(t *testing.T, fork bool) {
 		case 3:
 			checkCalls(t, peer, "host-prepare", "host-start-cold", "host-inspect", "host-inspect", "observe-initial", "worker-stage", "worker-resume")
 		}
-		if request.Cold != nil {
+		if updating {
+			latest, err := c.CurrentRetainedLead(ctx, original)
+			if err != nil || !reflect.DeepEqual(latest, current) || latest.OriginalApp() != originalSpec.Descriptor.AppStorePath ||
+				latest.Running.BootID != prior.Running.BootID || latest.Running.InvocationID == prior.Running.InvocationID {
+				t.Fatalf("update did not publish the exact active app: %v", err)
+			}
+			saved := updates[*request.Update]
+			continuity, err := c.ReadWriterContinuity(ctx, current, nil)
+			pin := saved.Cut.Lead.Journal.JournalSnapshot
+			pin.Owner = current.Owner
+			if err != nil || continuity.Through(pin) {
+				t.Fatalf("update admitted the prior executable in the new interval: %v", err)
+			}
+			pin.Executable = filepath.Join(current.Spec.Descriptor.AppStorePath, "bin", "snajpagent")
+			if !continuity.Through(pin) || continuity.Intervals[0].Outgoing.Executable == pin.Executable {
+				t.Fatal("update did not retain both executable identities")
+			}
+			pin.Journal.Inode++
+			if continuity.Through(pin) {
+				t.Fatal("update admitted a replaced journal")
+			}
+		}
+		if request.Cold != nil || updating {
 			again, err := start(ctx, prior, request, release)
 			if err != nil || !reflect.DeepEqual(again, current) || releases != 1 {
-				t.Fatalf("terminal cold operation repeated an effect: %v", err)
+				t.Fatalf("terminal operation repeated an effect: %v", err)
 			}
 			checkCalls(t, peer)
 		}
@@ -355,6 +561,99 @@ func testManagedColdResumeChain(t *testing.T, fork bool) {
 		t.Fatalf("missing prior arm accepted: %v", err)
 	}
 	checkCalls(t, peer)
+}
+
+func checkManagedUpdateSnapshotRepair(t *testing.T, c *Controller, peer *peers, prior LeadCustody, request ManagedResumeSpec, mode string) {
+	t.Helper()
+	ctx := t.Context()
+	ref := peer.host.RequestRef
+	missing := hostcontroller.HostObservation{
+		InvocationRef: hostcontroller.InvocationRef{RequestRef: ref},
+		Outcome:       hostcontroller.Rejected,
+		ErrorCode:     "unknown_request",
+	}
+	held := func(phase Phase, want ...string) {
+		t.Helper()
+		if _, err := c.ResumeManagedUpdate(ctx, prior, request, func() error {
+			t.Fatal("repair refusal released a stopped journal")
+			return nil
+		}); !errors.Is(err, ErrHeld) {
+			t.Fatalf("unproved host crossed the repair boundary: %v", err)
+		}
+		checkCalls(t, peer, want...)
+		progress, found, err := c.InspectManagedUpdateResume(ctx, prior, *request.Update)
+		if err != nil || !found || progress.Phase != phase {
+			t.Fatalf("repair refusal changed the durable phase: %v %t %v", progress.Phase, found, err)
+		}
+	}
+	peer.hostInspect = &missing
+	held(HostIssued, "host-inspect") // An older host has no repair route.
+	host := updateRepairPeer{updateResumePeer: c.Host.(updateResumePeer),
+		repair: func(context.Context) (hostcontroller.HostObservation, error) {
+			t.Fatal("an unproved inspection reached repair")
+			return hostcontroller.HostObservation{}, nil
+		}}
+	c.Host = host
+	for _, edit := range []func(*hostcontroller.HostObservation){
+		func(r *hostcontroller.HostObservation) { r.Outcome = hostcontroller.Unknown },
+		func(r *hostcontroller.HostObservation) { r.RequestRef.Digest = strings.Repeat("a", 64) },
+		func(r *hostcontroller.HostObservation) { r.ErrorCode = "request_digest_mismatch" },
+		func(r *hostcontroller.HostObservation) { r.BootID = bootID },
+	} {
+		changed := missing
+		edit(&changed)
+		peer.hostInspect = &changed
+		held(HostIssued, "host-inspect")
+	}
+	peer.hostInspect, peer.hostInspectErr = &missing, errLost
+	held(HostIssued, "host-inspect")
+	peer.hostInspectErr = nil
+
+	admit := c.Admit
+	c.Admit = func(ctx context.Context, ref agentbackend.SessionRef, id string) error {
+		if len(peer.calls) != 0 {
+			return ErrHeld
+		}
+		return admit(ctx, ref, id)
+	}
+	held(HostIssued, "host-inspect")
+	c.Admit = admit
+
+	host.repair = func(context.Context) (hostcontroller.HostObservation, error) {
+		refused := missing
+		refused.ErrorCode = "update_launch_mismatch"
+		return refused, nil
+	}
+	c.Host = host
+	held(HostIssued, "host-inspect", "host-repair-update") // Bare absence proves no split.
+
+	ambiguous := startingReply(peer, false)
+	ambiguous.Outcome = hostcontroller.Unknown
+	host.repair = func(repairCtx context.Context) (hostcontroller.HostObservation, error) {
+		if _, bounded := repairCtx.Deadline(); !bounded {
+			t.Fatal("repair escaped the bounded host exchange")
+		}
+		peer.hostInspect = &ambiguous
+		if mode == "lost reply" {
+			return hostcontroller.HostObservation{}, errLost
+		}
+		return startingReply(peer, false), nil
+	}
+	c.Host = host
+	if mode == "lost reply" {
+		held(HostIssued, "host-inspect", "host-repair-update")
+	} else {
+		held(HostIssued, "host-inspect", "host-repair-update", "host-inspect")
+	}
+	held(HostIssued, "host-inspect") // Already-issued but unavailable takes the read path.
+
+	peer.hostInspect = nil
+	peer.observeErr = errLost
+	held(HostRunning, "host-inspect", "observe") // Running is durable before supervisor proof.
+	peer.hostInspect = &missing
+	held(HostRunning, "host-inspect") // Missing ledger cannot reopen an observed Start.
+	peer.observeErr = nil
+	peer.hostInspect = nil
 }
 
 func TestColdStartingHostWaitRemainsBoundToItsInvocation(t *testing.T) {

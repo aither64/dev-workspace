@@ -1525,6 +1525,10 @@ func TestSnajpagentProtectedHistoryMountedLandingAndColdRead(t *testing.T) {
 	}
 	assertProtectedHistoryHeld(t, f.mountedRequest(t, f.path, strings.Repeat("a", 64), nil).ResponseRecorder)
 	scope := f.mountedLanding(t)
+	if w := f.mountedRequest(t, "/"+slug+"/", "", nil); w.Code != http.StatusOK ||
+		strings.Contains(w.Body.String(), `id="restart-update-open"`) {
+		t.Fatal("an unselected Update pair offered a restart")
+	}
 	if secondTab := f.mountedLanding(t); secondTab != scope {
 		t.Fatalf("same audience got a new scope: %s, %s", scope, secondTab)
 	}

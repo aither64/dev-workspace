@@ -63,6 +63,19 @@ func openSnajpagentRetainedFullAdmission(ctx context.Context, scope SnajpagentRe
 	check func(context.Context) error, admitRoom func(saved, current *teamruntime.SnajpagentIRCRoom) bool,
 	recovery SnajpagentReleasedRecoveryCheck,
 ) (*snajpagentColdAdmission, error) {
+	return openSnajpagentTransferAdmissionWithRecovery(ctx, scope, "", check, admitRoom, recovery)
+}
+
+func openSnajpagentTransferAdmission(ctx context.Context, scope SnajpagentReceiptScope, updateID string,
+	check func(context.Context) error,
+) (*snajpagentColdAdmission, error) {
+	return openSnajpagentTransferAdmissionWithRecovery(ctx, scope, updateID, check, nil, nil)
+}
+
+func openSnajpagentTransferAdmissionWithRecovery(ctx context.Context, scope SnajpagentReceiptScope, updateID string,
+	check func(context.Context) error, admitRoom func(saved, current *teamruntime.SnajpagentIRCRoom) bool,
+	recovery SnajpagentReleasedRecoveryCheck,
+) (*snajpagentColdAdmission, error) {
 	if check == nil || check(ctx) != nil {
 		return nil, sessionlaunch.ErrHeld
 	}
@@ -116,6 +129,13 @@ func openSnajpagentRetainedFullAdmission(ctx context.Context, scope SnajpagentRe
 		accepted, err := operations.loadReadOnly()
 		operation := accepted[scope.Slug]
 		if err != nil || operation.State != "complete" && (operation.Kind == "archive" || operation.Kind == "delete") {
+			return sessionlaunch.ErrHeld
+		}
+		if updateID == "" {
+			if err := requireNoSnajpagentUpdate(scope); err != nil {
+				return err
+			}
+		} else if pending, _, err := readSnajpagentUpdatePending(scope); err != nil || pending != updateID {
 			return sessionlaunch.ErrHeld
 		}
 		if progress, err := session.PendingLifecycleProgress(scope.Workspace, scope.Slug); err != nil || progress != nil {

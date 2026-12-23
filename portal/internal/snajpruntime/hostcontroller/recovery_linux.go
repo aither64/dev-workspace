@@ -16,7 +16,7 @@ var recoveryHelperPathPattern = regexp.MustCompile(`^/nix/store/[a-z0-9]{32}-[^/
 // an explicit same-boot recovery. All incumbent host commands use the original
 // helper and invocation ledger.
 func (c *Controller) WithRecoveryHelper(path string) (*Controller, error) {
-	if c == nil || !cleanAbsolute(path) || !recoveryHelperPathPattern.MatchString(path) {
+	if c == nil || !cleanAbsolute(path) || !recoveryHelperPathPattern.MatchString(path) || path == c.updateHelper {
 		return nil, ErrIdentity
 	}
 	bound := *c
@@ -110,7 +110,7 @@ func (c *Controller) StartRecovery(ctx context.Context, d supervisor.Descriptor,
 	}
 	args := append(hostArgs("start-update", ref, &old),
 		"--predecessor-request", old.RequestID, "--predecessor-digest", old.Digest)
-	output, code, err := attempt.exchange(ctx, args)
+	output, code, err := attempt.exchangeUsing(ctx, args, nil, attempt.runRecoveryHelper)
 	if err != nil {
 		return zero, err
 	}

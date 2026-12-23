@@ -12,6 +12,7 @@ import (
 	"time"
 
 	"github.com/aither64/dev-workspace/portal/internal/snajpruntime/ownerlaunch"
+	"github.com/aither64/dev-workspace/portal/internal/snajpruntime/sessionview"
 	"golang.org/x/sys/unix"
 )
 
@@ -49,6 +50,7 @@ type ircWriter struct {
 	version            byte
 	resumeRoomCut      uint64
 	recoveryOperation  string
+	updateResume       sessionview.UpdateResumeTarget
 	nativeTeamFallback bool
 	nativeDirect       bool
 	primaryDaybreak    bool

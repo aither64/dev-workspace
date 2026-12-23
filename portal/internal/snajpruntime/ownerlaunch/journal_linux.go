@@ -22,6 +22,10 @@ const maxWriterDescriptors = 256
 
 var errJournalCustody = errors.New("original native journal custody is unavailable")
 
+// ErrJournalBoundaryChanged means the authenticated writer is active or has
+// advanced past its pinned idle frontier. It conveys no new readiness proof.
+var ErrJournalBoundaryChanged = fmt.Errorf("%w: idle boundary changed", errJournalCustody)
+
 // ErrRoomBoundaryAdvanced means the same live writer and joined route attest
 // a later cut that cannot publish the older Room page.
 var ErrRoomBoundaryAdvanced = fmt.Errorf("%w: room boundary advanced", errJournalCustody)
@@ -74,6 +78,27 @@ func SnapshotStoppedJournal(ctx context.Context, expected JournalSnapshot, contr
 	if source.snapshot != expected || state.Active || !source.sameBound(state) {
 		return zero, fmt.Errorf("%w: stopped snapshot changed", journalRefusal(ctx))
 	}
+	return source.snapshotWriterLock(ctx)
+}
+
+// SnapshotLiveTransferJournal captures file and lock identity during passive
+// restart admission. The writer may advance; only the later stopped proof may
+// authenticate final EOF and authorize opening the successor.
+func SnapshotLiveTransferJournal(ctx context.Context, dotdir, executable string,
+	owner Owner, controlGroup string,
+) (StoppedJournalSnapshot, sessionview.State, error) {
+	source, state, err := openJournalSource(ctx, dotdir, executable, owner, controlGroup, journalHistory)
+	if err != nil {
+		return StoppedJournalSnapshot{}, sessionview.State{}, err
+	}
+	defer source.close()
+	snapshot, err := source.snapshotWriterLock(ctx)
+	return snapshot, state, err
+}
+
+func (source *journalSource) snapshotWriterLock(ctx context.Context) (StoppedJournalSnapshot, error) {
+	var zero StoppedJournalSnapshot
+	expected := source.snapshot
 	if !source.currentWriter(ctx) {
 		return zero, fmt.Errorf("%w: stopped snapshot lost its writer", journalRefusal(ctx))
 	}
@@ -727,6 +752,9 @@ func (pin *JournalPin) RecheckState(ctx context.Context) (sessionview.State, err
 		return sessionview.State{}, err
 	}
 	if !pin.sameBound(state) {
+		if state.Sequence > pin.snapshot.Sequence && state.End > pin.snapshot.End {
+			return sessionview.State{}, ErrJournalBoundaryChanged
+		}
 		return sessionview.State{}, errJournalCustody
 	}
 	return state, nil
@@ -884,8 +912,7 @@ func (source *journalSource) observeView(ctx context.Context, client *sessionvie
 		return sessionview.State{}, refusal
 	}
 	if state.Sequence == 0 || state.End == 0 ||
-		observation == journalIdle && state.Active ||
-		observation != journalIdle && state.Active != (state.ActiveTurnID != "") ||
+		state.Active != (state.ActiveTurnID != "") ||
 		observation == journalStop && (state.ActiveGoals.Owner != client.Identity() ||
 			state.ActiveGoals.TurnID != state.ActiveTurnID) ||
 		!source.currentWriter(ctx) || !source.currentNames() {
@@ -902,6 +929,9 @@ func (source *journalSource) observeView(ctx context.Context, client *sessionvie
 	}
 	if err := ctx.Err(); err != nil {
 		return sessionview.State{}, err
+	}
+	if observation == journalIdle && state.Active {
+		return sessionview.State{}, ErrJournalBoundaryChanged
 	}
 	return state, nil
 }

@@ -92,7 +92,7 @@ func (c *Controller) CurrentRecoveryLink(ctx context.Context, original LeadCusto
 func (c *Controller) InspectManagedRecoveryResume(ctx context.Context, predecessor LeadCustody,
 	link ManagedRecoveryResumeLink,
 ) (ManagedResumeProgress, bool, error) {
-	return c.inspectManagedResume(ctx, predecessor, link.OperationID, nil, nil, &link)
+	return c.inspectManagedResume(ctx, predecessor, link.OperationID, nil, nil, nil, &link)
 }
 
 // ResumeManagedRecovery stages or observes one exact held replacement. The

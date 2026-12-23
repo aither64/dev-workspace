@@ -48,6 +48,7 @@ type SnajpagentArchivePreflightOptions struct {
 	ExpectedRecord        *SnajpagentArchiveRecord
 	ReadArchivedNative    func(app string) (string, error)
 	Check                 func(context.Context) error
+	restartInitialFiles   func(context.Context, snajpagentCreationReceipt, agentbackend.ConversationRef, *snajpagentArchiveFiles) error
 }
 
 // PreflightSnajpagentArchive samples the original owner without changing it.
@@ -309,7 +310,8 @@ func preflightSnajpagentArchiveCommand(ctx context.Context, options SnajpagentAr
 		requireCommunicationExpired: options.DrainSample != nil, team: teamRead}
 	services := snajpagentArchiveServices{host: host, hostRoot: installed.HostStateRoot, gateway: options.GatewayProvider,
 		recovery: installed.CheckReleasedRecovery, boundaries: installed.RecoveryWriterBoundaries,
-		authDirectory: installed.AuthDirectory, storeVersion: installed.deliveryStoreVersion(), turns: installed.ManagedSessionV1}
+		authDirectory: installed.AuthDirectory, storeVersion: installed.deliveryStoreVersion(), turns: installed.ManagedSessionV1,
+		restart: options.Operation == snajpagentRestartOperation, restartInitialFiles: options.restartInitialFiles}
 	var teamCheck func(context.Context) error
 	if team != nil {
 		teamCheck = func(ctx context.Context) error {
@@ -328,6 +330,9 @@ func preflightSnajpagentArchiveCommand(ctx context.Context, options SnajpagentAr
 		}
 	}
 	sample, err := server.preflightSnajpagentArchive(ctx, archiveRequest, access, services)
+	if services.restart && snajpagentRestartPreflightRace(err) && check(ctx) != nil {
+		return zero, sessionlaunch.ErrHeld
+	}
 	if err != nil || check(ctx) != nil {
 		return zero, errors.Join(err, sessionlaunch.ErrHeld)
 	}
@@ -337,6 +342,9 @@ func preflightSnajpagentArchiveCommand(ctx context.Context, options SnajpagentAr
 			previous = team.previous.Cohort
 		}
 		cohort, attempts, err := sampleSnajpagentArchiveMembers(ctx, services, scope, lead, sample, teamRead.roster, previous, teamCheck)
+		if services.restart && snajpagentRestartPreflightRace(err) && teamCheck(ctx) != nil {
+			return zero, sessionlaunch.ErrHeld
+		}
 		if err != nil || teamCheck(ctx) != nil {
 			return zero, errors.Join(err, sessionlaunch.ErrHeld)
 		}
@@ -344,6 +352,9 @@ func preflightSnajpagentArchiveCommand(ctx context.Context, options SnajpagentAr
 			if _, err := inspectSnajpagentArchiveBoundary(ctx, host, lead, teamCheck); err != nil {
 				return zero, err
 			}
+		}
+		if services.restart && (len(attempts.retire) != 0 || len(attempts.settle) != 0) {
+			return zero, sessionlaunch.ErrHeld
 		}
 		team.cohort = cohort
 		if team.previous != nil {
@@ -409,6 +420,13 @@ func previousSnajpagentArchiveQueueRecord(options SnajpagentArchivePreflightOpti
 
 func checkSnajpagentArchiveOperation(options SnajpagentArchivePreflightOptions) error {
 	progress, err := session.PendingLifecycleProgress(options.Config.Workspace, options.Slug)
+	if options.Operation == snajpagentRestartOperation {
+		if err != nil || progress != nil || options.DrainSample != nil || options.ExpectedRecord != nil ||
+			options.CommunicationExpected != nil || options.ArchivedFrom != "" {
+			return sessionlaunch.ErrHeld
+		}
+		return session.RequireNoPendingRemoval(options.Config.Workspace, options.Slug, options.Config.UserStateRoot)
+	}
 	archivedRevive := options.Operation == "revive" && options.ArchivedFrom != "" && options.DrainSample != nil
 	if err != nil || (!archivedRevive && options.Operation != "archive" && options.Operation != "delete") ||
 		options.CommunicationExpected != nil && (progress == nil || options.DrainSample != nil || options.ArchivedFrom != "") ||

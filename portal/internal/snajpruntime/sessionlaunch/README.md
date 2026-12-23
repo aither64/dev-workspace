@@ -204,3 +204,12 @@ release is proved on every fresh owner with the lead last. A lost issue is
 resolved by observing the original request and owner. Legacy continuity
 readers hold at the recovery arm. The negotiated interval reader uses the
 new boundary and its exact original role proof to open the protected suffix.
+
+## Selected Update continuation
+
+An update preserves the original launch binding and records an immutable
+snapshot of the stopped source. Only the continuation linked to that snapshot
+can select a different writer. Keep the original source and both qualified
+reader intervals for later Cold, Archive and inventory reads. The continuation
+limit is 128 KiB for a supported linked Full team with a fixed primary and
+64 KiB otherwise.

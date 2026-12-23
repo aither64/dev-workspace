@@ -79,6 +79,11 @@ type OriginalSubmitter interface {
 	CanSubmitOriginal(context.Context, Message) (bool, error)
 }
 
+// ReportCheck receives the selected canonical grant's creation time under
+// the communication writer. Zero means no eligible grant, including Allow.
+// A nonzero deadline limits fresh dispatch through the transport write.
+type ReportCheck func(context.Context, time.Time) (time.Time, error)
+
 type Service struct {
 	Store             *Store
 	Resolve           func(string) (Identity, error)
@@ -92,8 +97,8 @@ type Service struct {
 	CheckContact      func(context.Context, EndpointRecord) error
 	// These guards borrow the sorted pair locks. Release remains owned by
 	// the service and recheck runs before saving or issuing any report.
-	HoldReportEndpoint func(context.Context, EndpointRecord) (recheck func(context.Context) error, release func(), err error)
-	HoldReportRequest  func(context.Context, EndpointRecord, EndpointRecord, Request) (recheck func(context.Context) error, release func(), err error)
+	HoldReportEndpoint func(context.Context, EndpointRecord) (recheck ReportCheck, release func(), err error)
+	HoldReportRequest  func(context.Context, EndpointRecord, EndpointRecord, Request) (recheck ReportCheck, release func(), err error)
 }
 
 var messageIDPattern = regexp.MustCompile(`^(?:[0-9a-f]{32}|[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})$`)

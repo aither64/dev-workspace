@@ -43,7 +43,7 @@ func TestArchiveWorkerQueuedStartIsNotTerminal(t *testing.T) {
 			if err := os.WriteFile(statusPath, []byte("LoadState=loaded\n"+step.properties), 0o600); err != nil {
 				t.Fatal(err)
 			}
-			reconciled, exists, err := server.proposeLifecycleOperation("example", operation, true, nil, nil, time.Now())
+			reconciled, exists, err := server.proposeLifecycleOperation(t.Context(), "example", operation, true, nil, nil, time.Now())
 			if err != nil || !exists || reconciled.State != step.want {
 				t.Fatalf("reconcile %s: %#v, exists %v, error %v", step.name, reconciled, exists, err)
 			}
@@ -116,7 +116,7 @@ func TestArchiveWorkerContinuesAcrossPortalCancellation(t *testing.T) {
 		t.Fatal(err)
 	}
 	server.operationContext = context.Background()
-	reconciled, _, err := server.proposeLifecycleOperation("example", retained["example"], true, nil, nil, time.Now())
+	reconciled, _, err := server.proposeLifecycleOperation(t.Context(), "example", retained["example"], true, nil, nil, time.Now())
 	if err != nil || reconciled.State != "running" || reconciled.FinishedAt != "" {
 		t.Fatalf("stored receipt after observer restart: %#v, %v", reconciled, err)
 	}
@@ -127,7 +127,7 @@ func TestArchiveWorkerContinuesAcrossPortalCancellation(t *testing.T) {
 	if err != nil || status == nil || status.State != "complete" {
 		t.Fatalf("recover worker result after portal cancellation: %#v, %v", status, err)
 	}
-	reconciled, _, err = server.proposeLifecycleOperation("example", reconciled, true, nil, nil, time.Now())
+	reconciled, _, err = server.proposeLifecycleOperation(t.Context(), "example", reconciled, true, nil, nil, time.Now())
 	wantFinish := time.Unix(1792174000, 500000000).UTC().Format(time.RFC3339Nano)
 	if err != nil || reconciled.State != "complete" || reconciled.FinishedAt != wantFinish {
 		t.Fatalf("worker final receipt timestamp: %#v, %v", reconciled, err)

@@ -68,6 +68,102 @@ func TestSnajpagentInventoryPairedWriterRelease(t *testing.T) {
 	}
 }
 
+func TestSnajpagentInventoryRestartUpdateReceipt(t *testing.T) {
+	for _, tc := range []struct {
+		name, state, phase, want string
+	}{
+		{"accepted before host work", "running", "starting", "retained"},
+		{"interrupted Stop", "paused", "stopping", "retained"},
+		{"failed after Stop intent", "failed", "stopping", "retained"},
+		{"completed", "complete", "complete", "absent"},
+		{"refused before Stop", "failed", "not_started", "absent"},
+		{"unrecognized phase", "complete", "other", "unknown"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			server, _, _, _ := snajpagentCompositionFixture(t)
+			scope := inventoryFixtureScope(server)
+			scope.ReleaseApp = filepath.Join(t.TempDir(), "earlier")
+			dir := userstate.WorkspaceDirectory(scope.UserStateRoot, "portal", scope.Workspace)
+			if err := os.MkdirAll(dir, 0700); err != nil {
+				t.Fatal(err)
+			}
+			assertInventory(t, scope, "absent")
+			receipt := lifecycleOperationStorePayload{
+				Schema: lifecycleOperationStoreSchema, Workspace: scope.Workspace,
+				Operations: []lifecycleOperation{{
+					Slug: "inventory-canary", Kind: "restart-update", State: tc.state, Phase: tc.phase,
+					ReceiptID: strings.Repeat("a", 64),
+					Options:   lifecycleOperationOptions{TargetID: strings.Repeat("b", 64), JournalID: strings.Repeat("c", 64)},
+				}},
+			}
+			raw, err := json.Marshal(receipt)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if err := os.WriteFile(filepath.Join(dir, "restart-update-operations.json"), raw, 0600); err != nil {
+				t.Fatal(err)
+			}
+			if tc.want == "retained" {
+				assertInventory(t, scope, tc.want, "receipt-accepted")
+			} else {
+				assertInventory(t, scope, tc.want)
+			}
+		})
+	}
+}
+
+func TestSnajpagentInventoryRetainedRestartUpdateSource(t *testing.T) {
+	for _, tc := range []struct {
+		name            string
+		update, related bool
+		wantDependency  bool
+	}{
+		{"current session update", true, true, true},
+		{"plain Cold source", false, true, false},
+		{"removed session update", true, false, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			f := newArchiveFixture(t)
+			scope := f.audience.receipt
+			cut := sessionlaunch.ManagedResumeCutProof{
+				BindingRevision: f.lead.Binding.Revision, BindingSHA256: inputdelivery.Digest(f.lead.Binding),
+				OriginSequence: f.lead.Input.Sequence, OriginOperation: f.lead.Input.RequestID,
+				Lead: sessionlaunch.SealedResumeWriter{Worker: f.worker, Journal: f.stopped, ReadySHA256: inputdelivery.Digest(f.lead)},
+			}
+			source := snajpagentColdSource{
+				Schema: 1, Session: f.request.Creation.Session, ReceiptID: f.admitted.ExpectedReceiptID,
+				ReceiptSHA256: f.admitted.ExpectedReceiptSHA256, DeliveriesSHA256: planDigest("fixture deliveries"),
+				Source: sessionlaunch.ManagedColdResumeSource{Cut: cut, Host: hostcontroller.ColdObservation{
+					Predecessor: f.lead.Running.InvocationRef, CurrentBootID: "55555555-4444-4333-8222-111111111111",
+				}},
+			}
+			if tc.update {
+				source.Schema, source.Source = 2, sessionlaunch.ManagedColdResumeSource{}
+				source.UpdateOperationID, source.UpdateTargetID = planDigest("fixture update"), planDigest("fixture target")
+				source.Update = &sessionlaunch.ManagedUpdateResumeSource{
+					SourceApp: f.worker.Host.Descriptor.AppStorePath, TargetApp: "/nix/store/" + strings.Repeat("b", 32) + "-target",
+					Predecessor: f.lead.Running.InvocationRef, Cut: cut,
+				}
+			}
+			if _, err := publishSnajpagentColdSource(t.Context(), scope, source); err != nil {
+				t.Fatal(err)
+			}
+			slug := scope.Slug
+			if !tc.related {
+				slug = "inventory-unrelated"
+			}
+			inv := retainedInventory{ctx: t.Context(), SnajpagentInventoryScope: inventoryFixtureScope(f.server),
+				seal: make(map[string]inventoryStamp), facts: map[string]*retainedSession{
+					slug: {binding: &f.lead.Binding},
+				}}
+			inv.portalTransit = inv.namespace("portal")
+			if err := inv.inspectRestartUpdateDependencies(); err != nil || inv.updateDependent != tc.wantDependency {
+				t.Fatalf("Update dependency = %t, want %t; error: %v", inv.updateDependent, tc.wantDependency, err)
+			}
+		})
+	}
+}
+
 func TestSnajpagentInventoryPortalTransitActivity(t *testing.T) {
 	for _, retained := range []bool{false, true} {
 		t.Run(fmt.Sprintf("retained=%t", retained), func(t *testing.T) {
@@ -1297,6 +1393,17 @@ func TestSnajpagentInventoryReadyAndArchiveDrain(t *testing.T) {
 		t.Fatalf("fixture creating checkpoint: %v", err)
 	}
 	assertInventory(t, scope, "retained", "binding-lead", "lead-proved", "receipt-accepted", "tracking-creating")
+	t.Run("creating binding cannot reach lifecycle package admission", func(t *testing.T) {
+		selected, err := ResolveSnajpagentLifecyclePackage(t.Context(), SnajpagentReceiptScope{
+			WorkspaceName: scope.WorkspaceName, Workspace: scope.Workspace, UserStateRoot: scope.UserStateRoot, Slug: receipt.Request.Slug,
+		}, scope.HostStateRoot, scope.HostHelper, "/nix/store", allowInventory, func(context.Context, string) error {
+			t.Error("creating binding reached package admission")
+			return sessionlaunch.ErrHeld
+		}, SnajpagentLifecyclePackageRoute{}, nil)
+		if selected != "" || !errors.Is(err, sessionlaunch.ErrHeld) {
+			t.Fatalf("creating binding selected a lifecycle package: %q, %v", selected, err)
+		}
+	})
 	wire, err := candidate.Render(t.Context(), receipt)
 	if err != nil {
 		t.Fatal(err)

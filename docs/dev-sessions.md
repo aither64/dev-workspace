@@ -120,6 +120,32 @@ input. You can also supply a version 4 UUID with `--request-id` on the first
 invocation. If creation pauses, use Retry on the progress page when offered.
 For a ready session, use `dev-session attach SLUG --as-is` with the same package.
 
+### Updating and restarting a Snajpagent session
+
+When the serving portal offers a compatible update, choose **Update and
+restart** in the session actions or run the installed command with the full
+session slug.
+
+```sh
+dev-session restart SLUG --backend snajpagent --update
+```
+
+Check the two versions before confirming. Wait for queued messages and
+unconfirmed deliveries to clear before updating. Agents have up to five
+minutes to finish their work. If you allow interruptions, the portal can
+interrupt active work after 4 minutes 45 seconds. If the portal can’t verify
+a safe restart within five minutes, the session keeps running.
+
+The update stops the whole session. You may lose unsaved terminal input or
+media. If recovery fails after shutdown, the session may stay stopped.
+
+After a disconnect, check the session page or run the same command with
+`--status`. Use **Retry update** when offered, or pass `--retry RECEIPT`
+with the receipt shown by the status command. This continues the saved
+request. The update leaves drafts for you to send. The first confirmation can
+allow the update to resume one eligible goal it paused between turns. Other
+paused goals stay paused.
+
 ### Codex session layout
 
 The first window is named `dev` and contains three panes:

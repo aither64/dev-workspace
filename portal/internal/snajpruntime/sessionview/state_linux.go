@@ -45,6 +45,7 @@ type State struct {
 	ProtectedDirectRevision string
 	Startup                 StartupAnchor
 	ContextRecovery         ContextRecovery
+	UpdateResume            UpdateResumeState
 }
 
 // Directory evidence stays in the connection's observation. NextState exposes
@@ -161,6 +162,16 @@ func decodeState(reply message, previous stateObservation, goalOwner Identity, s
 		}
 	} else if previous.ContextRecovery != (ContextRecovery{}) {
 		return stateObservation{}, protocolField("context recovery binding disappeared")
+	}
+	if raw, present := inner[UpdateResumeCapability]; present {
+		update, err := decodeUpdateResumeState(raw, DirectWatermark{Sequence: state.Sequence, End: state.End, SHA256: state.SHA256})
+		if err != nil {
+			return stateObservation{}, err
+		}
+		if update.Status == UpdateResumeJoining && state.Active {
+			return stateObservation{}, protocolField("active update join")
+		}
+		state.UpdateResume = update
 	}
 	if raw, present := inner["startup"]; present {
 		anchor, ok := readStartupAnchor(raw)

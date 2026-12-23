@@ -146,9 +146,11 @@ func currentSnajpagentReadyMember(ctx context.Context, member SnajpagentRosterMe
 		originalTransfer := prior.Predecessor.Worker == original.WorkerRef
 		if refErr != nil || !policyOK || ref != current.Worker || member.AddID != worker.AddID ||
 			member.Incarnation != worker.MemberIncarnation || member.ConfigDigest != worker.ConfigDigest ||
-			(checkRecoveredStartup == nil && member.PackageRoot != lead.Spec.Descriptor.AppStorePath) ||
+			(checkRecoveredStartup == nil && member.PackageRoot != lead.Spec.Descriptor.AppStorePath &&
+				(lead.Spec.Worker.ManagedResume.UpdateOperationID == "" || member.PackageRoot != lead.OriginalApp())) ||
 			member.ExecutionAccess != "full_access" ||
-			originalTransfer && (prior.ReadySHA256 != readySHA256 || prior.Owner != original.Worker.Owner) ||
+			originalTransfer && (prior.ReadySHA256 != readySHA256 || prior.Owner != original.Worker.Owner ||
+				prior.Predecessor.Host.Descriptor.AppStorePath != member.PackageRoot) ||
 			prior.Predecessor.Worker.AddID != member.AddID || prior.Predecessor.Worker.MemberIncarnation != member.Incarnation ||
 			prior.Owner.SessionID != original.Worker.Owner.SessionID || current.Spec.FirstInput != original.FirstInput ||
 			current.Ready.State != supervisor.WorkerReady || current.Ready.RequestID != worker.ID ||

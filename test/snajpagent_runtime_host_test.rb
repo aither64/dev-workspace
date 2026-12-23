@@ -3,7 +3,7 @@
 require 'fileutils'
 require 'minitest/autorun'
 require 'tmpdir'
-require_relative '../libexec/workspace-snajpagent-host'
+require_relative '../libexec/workspace-snajpagent-update-host'
 
 class SnajpagentRuntimeHostTest < Minitest::Test
   Host = WorkspaceSnajpagentHost
@@ -117,6 +117,20 @@ class SnajpagentRuntimeHostTest < Minitest::Test
 
   def operate(verb, digest, request = REQUEST, **ref)
     @controller.call(verb, INSTANCE, request, digest, **ref)
+  end
+
+  def fail_ledger_rename(after: false)
+    rename = File.method(:rename)
+    ledger_path = host_file('requests.json')
+    File.define_singleton_method(:rename) do |path, destination|
+      raise Errno::EIO if destination == ledger_path && !after
+
+      rename.call(path, destination)
+      raise Errno::EIO if destination == ledger_path
+    end
+    yield
+  ensure
+    File.define_singleton_method(:rename, rename)
   end
 
   def test_publishes_exact_snapshot_and_intent_before_native_start
@@ -413,6 +427,184 @@ class SnajpagentRuntimeHostTest < Minitest::Test
     assert_equal [UNIT], @manager.starts
   end
 
+  def test_update_requires_qualified_target_and_durable_drain_and_issues_once
+    target = File.join(@store_root, "#{'b' * 32}-update")
+    FileUtils.cp_r(@package, target)
+    incumbent = File.join(@package, 'bin/workspace-snajpagent-host')
+    policy = { 'schema' => 1, 'workspace' => @root, 'target' => target, 'sources' => [@package], 'incumbent_helper' => incumbent }
+    qualification = { 'schema' => 2, 'sources' => [@package],
+                      'reader' => File.join(@store_root, "#{'c' * 32}-reader/bin/snajpagent") }
+    marker = File.join(target, 'share/dev-workspace/snajpagent-update.json')
+    File.write(marker, JSON.generate(qualification))
+
+    digest = publish
+    target_digest = publish(NEXT_REQUEST, replaces_request_id: REQUEST, app_store_path: target)
+    target_root = File.join(@instance, 'requests', NEXT_REQUEST, 'package-root')
+    File.unlink(target_root)
+    File.symlink(target, target_root)
+    old = { boot: BOOT, invocation: INVOCATION }
+    update = old.merge(request: REQUEST, digest: digest)
+    @manager.on_start = -> { @manager.running }
+    assert_equal 'running', operate('start', digest).fetch('outcome')
+    unqualified = @controller
+    authority_path = File.join(@root, 'snajpagent-new.json')
+    authority = { 'schema' => 3, 'gateway_turns' => 'write', 'workspace_root' => @root,
+                  'host_helper' => incumbent, 'owner_uid' => Process.uid, 'state_root' => @owner_storage }
+    File.write(authority_path, JSON.generate(authority), perm: 0o644)
+    config = { 'owner_uid' => Process.uid, 'state_root' => @owner_storage, 'update_policy' => policy }
+    @controller = Host::Controller.new(owner_uid: Process.uid, state_root: @owner_storage, host_state: @host_storage,
+                                       manager: @manager, receipt_uid: Process.uid, store_root: @store_root,
+                                       update_policy: policy,
+                                       check_update_authority: -> { Host.current_update_authority?(config, path: authority_path, uid: Process.uid) })
+    assert_equal 'update_predecessor_mismatch',
+                 operate('start-update', target_digest, NEXT_REQUEST, update:).fetch('error_code')
+    running = @manager.state.dup
+    @manager.terminal
+    @manager.empty = true
+    @manager.state['boot_id'] = COLD_BOOT
+    assert_equal 'update_predecessor_mismatch',
+                 operate('start-update', target_digest, NEXT_REQUEST, update:).fetch('error_code')
+    @manager.state = running
+    @manager.empty = false
+    @manager.on_stop = lambda do
+      @manager.terminal
+      @manager.empty = true
+    end
+    assert_equal 'stopped', operate('stop', digest, **old).fetch('outcome')
+    drained = File.binread(host_file('requests.json'))
+    assert_equal 'update_pair_unqualified',
+                 unqualified.call('start-update', INSTANCE, NEXT_REQUEST, target_digest, update:).fetch('error_code')
+    assert_equal 'predecessor_not_drained_or_mismatched', operate('start', target_digest, NEXT_REQUEST).fetch('error_code')
+    assert_equal 'cold_predecessor_mismatch',
+                 operate('start-cold', target_digest, NEXT_REQUEST, cold: update.merge(current_boot: COLD_BOOT)).fetch('error_code')
+    @manager.empty = false
+    assert_equal 'update_instance_unproved', operate('start-update', target_digest, NEXT_REQUEST, update:).fetch('error_code')
+    @manager.empty = true
+    @manager.state['boot_id'] = COLD_BOOT
+    assert_equal 'stopped', operate('inspect-current', digest, **old).fetch('outcome')
+    assert_equal 'update_predecessor_mismatch',
+                 operate('start-update', target_digest, NEXT_REQUEST, update: update.merge(digest: 'f' * 64)).fetch('error_code')
+    policy['target'] = @package
+    assert_equal 'update_pair_unqualified', operate('start-update', target_digest, NEXT_REQUEST, update:).fetch('error_code')
+    policy['target'] = target
+    source_root = File.join(@instance, 'requests', REQUEST, 'package-root')
+    File.unlink(source_root)
+    File.symlink(target, source_root)
+    assert_equal 'package_root_mismatch', operate('start-update', target_digest, NEXT_REQUEST, update:).fetch('error_code')
+    File.unlink(source_root)
+    File.symlink(@package, source_root)
+    File.write(marker, JSON.generate(qualification.merge('schema' => 1)))
+    assert_equal 'update_pair_unqualified', operate('start-update', target_digest, NEXT_REQUEST, update:).fetch('error_code')
+    error = assert_raises(Host::Invalid) { Host.require_update_marker!(policy, store_root: @store_root, uid: Process.uid) }
+    assert_equal 'update_pair_unqualified', error.message
+    File.write(marker, JSON.generate(qualification.merge('sources' => [target])))
+    assert_equal 'update_pair_unqualified', operate('start-update', target_digest, NEXT_REQUEST, update:).fetch('error_code')
+    File.write(marker, JSON.generate(qualification.merge('reader' => File.join(target, 'bin/snajpagent'))))
+    assert_equal 'update_pair_unqualified', operate('start-update', target_digest, NEXT_REQUEST, update:).fetch('error_code')
+    multi = [@package, File.join(@store_root, "#{'d' * 32}-extra-source")]
+    File.write(marker, JSON.generate(qualification.merge('sources' => multi)))
+    error = assert_raises(Host::Invalid) do
+      Host.require_update_marker!(policy.merge('sources' => multi), store_root: @store_root, uid: Process.uid)
+    end
+    assert_equal 'update_pair_unqualified', error.message
+    File.write(marker, JSON.generate(qualification))
+    Host.require_update_marker!(policy, store_root: @store_root, uid: Process.uid)
+    File.write(authority_path, JSON.generate(authority.merge('host_helper' => target)))
+    assert_equal 'update_authority_changed', operate('start-update', target_digest, NEXT_REQUEST, update:).fetch('error_code')
+    File.write(authority_path, JSON.generate(authority))
+    assert_equal drained, File.binread(host_file('requests.json'))
+    assert_equal [UNIT], @manager.starts
+    repair = update.merge(repair: true)
+    assert_equal 'update_snapshot_unproved',
+                 operate('start-update', target_digest, NEXT_REQUEST, update: repair).fetch('error_code')
+    assert_equal drained, File.binread(host_file('requests.json'))
+
+    # Fail the actual ledger rename after the new credential is durable.
+    fail_ledger_rename do
+      result = operate('start-update', target_digest, NEXT_REQUEST, update:)
+      assert_equal ['unknown', 'host_state_unavailable'], result.values_at('outcome', 'error_code')
+    end
+    assert_equal drained, File.binread(host_file('requests.json'))
+    assert_equal target_digest, Digest::SHA256.file(host_file('launch.json')).hexdigest
+    assert_equal ['rejected', 'unknown_request'],
+                 operate('inspect', target_digest, NEXT_REQUEST).values_at('outcome', 'error_code')
+    assert_equal 'update_launch_mismatch', operate('start-update', target_digest, NEXT_REQUEST, update:).fetch('error_code')
+    snapshot_path = host_file('launch.json')
+    snapshot = File.binread(snapshot_path)
+    File.binwrite(snapshot_path, snapshot + "\n")
+    assert_equal 'update_snapshot_unproved',
+                 operate('start-update', target_digest, NEXT_REQUEST, update: repair).fetch('error_code')
+    File.rename(snapshot_path, host_file('saved-snapshot'))
+    assert_equal 'update_snapshot_unproved',
+                 operate('start-update', target_digest, NEXT_REQUEST, update: repair).fetch('error_code')
+    File.rename(host_file('saved-snapshot'), snapshot_path)
+    File.binwrite(snapshot_path, snapshot)
+    source_path = File.join(@instance, 'requests', REQUEST, 'launch.json')
+    source_bytes = File.binread(source_path)
+    File.binwrite(source_path, source_bytes + "\n")
+    assert_equal 'update_launch_mismatch',
+                 operate('start-update', target_digest, NEXT_REQUEST, update: repair).fetch('error_code')
+    File.binwrite(source_path, source_bytes)
+    @manager.empty = false
+    assert_equal 'update_instance_unproved',
+                 operate('start-update', target_digest, NEXT_REQUEST, update: repair).fetch('error_code')
+    @manager.empty = true
+    assert_equal drained, File.binread(host_file('requests.json'))
+    assert_equal [UNIT], @manager.starts
+    assert_equal [UNIT], @manager.stops
+    unchanged_snapshot = File.stat(host_file('launch.json')).ino
+    @manager.on_start = lambda do
+      ledger = JSON.parse(File.binread(host_file('requests.json')))
+      assert_equal NEXT_REQUEST, ledger.fetch('current')
+      assert_equal JSON.parse(drained).dig('requests', REQUEST), ledger.dig('requests', REQUEST)
+      assert_equal target_digest, Digest::SHA256.file(host_file('launch.json')).hexdigest
+      assert_equal unchanged_snapshot, File.stat(host_file('launch.json')).ino
+      raise Host::Unavailable, 'manager_unavailable'
+    end
+    assert_equal 'unknown', operate('start-update', target_digest, NEXT_REQUEST, update: repair).fetch('outcome')
+    @manager.running('2' * 32)
+    assert_equal 'running', operate('inspect', target_digest, NEXT_REQUEST).fetch('outcome')
+    assert_equal 'request_already_issued', operate('start-update', target_digest, NEXT_REQUEST, update:).fetch('error_code')
+    assert_equal 'request_already_issued', operate('start-update', target_digest, NEXT_REQUEST, update: repair).fetch('error_code')
+    assert_equal [UNIT, UNIT], @manager.starts
+    assert_equal [UNIT], @manager.stops
+    assert_equal authority, JSON.parse(File.read(authority_path))
+  end
+
+  def test_update_repair_holds_when_the_successor_ledger_rename_may_have_committed
+    target = File.join(@store_root, "#{'b' * 32}-update")
+    FileUtils.cp_r(@package, target)
+    policy = { 'schema' => 1, 'workspace' => @root, 'target' => target, 'sources' => [@package],
+               'incumbent_helper' => File.join(@package, 'bin/workspace-snajpagent-host') }
+    marker = { 'schema' => 2, 'sources' => [@package], 'reader' => File.join(@store_root, "#{'c' * 32}-reader/bin/snajpagent") }
+    File.write(File.join(target, 'share/dev-workspace/snajpagent-update.json'), JSON.generate(marker))
+    digest = publish
+    target_digest = publish(NEXT_REQUEST, replaces_request_id: REQUEST, app_store_path: target)
+    root = File.join(@instance, 'requests', NEXT_REQUEST, 'package-root')
+    File.unlink(root)
+    File.symlink(target, root)
+
+    @manager.on_start = -> { @manager.running }
+    assert_equal 'running', operate('start', digest).fetch('outcome')
+    @manager.on_stop = -> { @manager.terminal; @manager.empty = true }
+    old = { boot: BOOT, invocation: INVOCATION }
+    assert_equal 'stopped', operate('stop', digest, **old).fetch('outcome')
+    @controller = Host::Controller.new(owner_uid: Process.uid, state_root: @owner_storage,
+                                       host_state: @host_storage, manager: @manager, receipt_uid: Process.uid,
+                                       store_root: @store_root, update_policy: policy, check_update_authority: -> { true })
+    update = old.merge(request: REQUEST, digest: digest)
+    fail_ledger_rename(after: true) do
+      result = operate('start-update', target_digest, NEXT_REQUEST, update:)
+      assert_equal ['unknown', 'host_state_unavailable'], result.values_at('outcome', 'error_code')
+    end
+    assert_equal NEXT_REQUEST, JSON.parse(File.binread(host_file('requests.json'))).fetch('current')
+    assert_equal 'unknown', operate('inspect', target_digest, NEXT_REQUEST).fetch('outcome')
+    assert_equal 'request_already_issued',
+                 operate('start-update', target_digest, NEXT_REQUEST, update: update.merge(repair: true)).fetch('error_code')
+    assert_equal [UNIT], @manager.starts
+    assert_equal [UNIT], @manager.stops
+  end
+
   def test_cold_starting_only_ledger_proves_only_the_prior_request
     digest = publish
     @manager.on_start = -> { @manager.state.merge!('active_state' => 'activating', 'job' => '42') }
@@ -557,7 +749,17 @@ class SnajpagentRuntimeHostTest < Minitest::Test
                   { cold: { request: NEXT_REQUEST, digest: '2' * 64, boot: BOOT, invocation: INVOCATION, current_boot: COLD_BOOT } }],
                  Host.arguments(['start-cold', *cold])
     assert_raises(Host::Invalid) { Host.arguments(['start-cold', *cold[0...-1], BOOT]) }
-    [%w[restart], %w[stop], %w[inspect-current], %w[inspect-cold], %w[start-cold], %w[start --help]].each do |prefix|
+    assert_equal ['start-update', INSTANCE, REQUEST, '1' * 64,
+                  { update: { request: NEXT_REQUEST, digest: '2' * 64, boot: BOOT, invocation: INVOCATION } }],
+                 Host.arguments(['start-update', *cold[0...-2]])
+    assert_equal ['start-update', INSTANCE, REQUEST, '1' * 64,
+                  { update: { request: NEXT_REQUEST, digest: '2' * 64, boot: BOOT, invocation: INVOCATION, repair: true } }],
+                 Host.arguments(['start-update', *cold[0...-2], '--repair-snapshot'])
+    assert_raises(Host::Invalid) { Host.arguments(['start-update', *cold]) }
+    assert_raises(Host::Invalid) { Host.arguments(['start-update', *cold[0...-2], '--repair-snapshot', '--repair-snapshot']) }
+    assert_raises(Host::Invalid) { Host.arguments(['start-cold', *cold, '--repair-snapshot']) }
+    assert_raises(Host::Invalid) { Host.arguments(['inspect', *flags, '--repair-snapshot']) }
+    [%w[restart], %w[stop], %w[inspect-current], %w[inspect-cold], %w[start-cold], %w[start-update], %w[start --help]].each do |prefix|
       assert_raises(Host::Invalid) { Host.arguments(prefix + flags) }
     end
     assert_raises(Host::Invalid) do

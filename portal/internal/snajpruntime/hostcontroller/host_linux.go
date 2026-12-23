@@ -7,7 +7,9 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"os"
 	"os/exec"
+	"path/filepath"
 	"regexp"
 	"strconv"
 	"time"
@@ -25,9 +27,10 @@ const (
 )
 
 var (
-	helperPathPattern = regexp.MustCompile(`^/nix/store/[a-z0-9]{32}-[^/]+/bin/workspace-snajpagent-host$`)
-	invocationPattern = regexp.MustCompile(`^[0-9a-f]{32}$`)
-	codePattern       = regexp.MustCompile(`^[a-z][a-z0-9_]{0,80}$`)
+	helperPathPattern       = regexp.MustCompile(`^/nix/store/[a-z0-9]{32}-[^/]+/bin/workspace-snajpagent-host$`)
+	updateHelperPathPattern = regexp.MustCompile(`^/nix/store/[a-z0-9]{32}-[^/]+/bin/workspace-snajpagent-update-host$`)
+	invocationPattern       = regexp.MustCompile(`^[0-9a-f]{32}$`)
+	codePattern             = regexp.MustCompile(`^[a-z][a-z0-9_]{0,80}$`)
 )
 
 type Outcome string
@@ -83,6 +86,7 @@ type Controller struct {
 	recoveryHelper string
 	recoveryRun    helperRunner
 	run            helperRunner
+	updateHelper   string
 
 	admitStart func(context.Context) error
 }
@@ -94,6 +98,40 @@ func New(stateRoot, helperPath string) (*Controller, error) {
 		return nil, fmt.Errorf("%w: invalid host controller configuration", ErrIdentity)
 	}
 	return &Controller{stateRoot: stateRoot, storeDir: defaultStore, helper: helperPath, run: runInstalledHelper}, nil
+}
+
+// WithUpdateHelper binds only the privileged StartUpdate exchange. Inspect,
+// Stop, ordinary Start and Cold continue to use the incumbent helper.
+func (c *Controller) WithUpdateHelper(path string) (*Controller, error) {
+	if c == nil || !cleanAbsolute(path) || !updateHelperPathPattern.MatchString(path) || path == c.recoveryHelper {
+		return nil, ErrIdentity
+	}
+	bound := *c
+	bound.updateHelper = path
+	return &bound, nil
+}
+
+// CheckUpdateHelper tests the authorization for the exact update executable.
+// A schema-2 readiness reply attests the qualified target without opening an
+// instance.
+func (c *Controller) CheckUpdateHelper(ctx context.Context) error {
+	if c == nil || c.updateHelper == "" {
+		return ErrUnavailable
+	}
+	ctx, cancel := context.WithTimeout(ctx, HelperTimeout)
+	defer cancel()
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	output, exitCode, err := c.run(ctx, c.updateHelper, []string{"start-update"})
+	var schema int
+	var outcome string
+	if ctx.Err() != nil || err != nil || exitCode != 0 || len(output) > replyLimit || !utf8.Valid(output) ||
+		decodeExactFields(output, map[string]any{"schema": &schema, "outcome": &outcome}) != nil ||
+		schema != 2 || outcome != "update_ready" {
+		return ErrUnavailable
+	}
+	return nil
 }
 
 // WithStartAdmission returns an attempt-local copy for the caller's locked
@@ -242,6 +280,84 @@ func (c *Controller) StartCold(ctx context.Context, d supervisor.Descriptor, ref
 	return reply, nil
 }
 
+// StartUpdate requests one staged upgrade of an exact drained predecessor.
+// The caller records HostIssued before calling. After an uncertain reply,
+// reconcile by inspecting this same request. The installed helper owns the
+// final package-pair, predecessor and drain checks under its instance lock.
+// The caller must have proved the durable drain before staging and keep its
+// admission fence through socket cleanup and the helper exchange.
+func (c *Controller) StartUpdate(ctx context.Context, d supervisor.Descriptor, ref RequestRef, predecessor InvocationRef) (HostObservation, error) {
+	return c.startUpdate(ctx, d, ref, predecessor, false)
+}
+
+// RepairUpdate completes the credential-snapshot publication split for the
+// same HostIssued request. The caller must have inspected that successor and
+// received an exact unknown_request rejection. The add-on still has to prove
+// the split under the host lock before the one possible Start.
+func (c *Controller) RepairUpdate(ctx context.Context, d supervisor.Descriptor, ref RequestRef, predecessor InvocationRef) (HostObservation, error) {
+	return c.startUpdate(ctx, d, ref, predecessor, true)
+}
+
+func (c *Controller) startUpdate(ctx context.Context, d supervisor.Descriptor, ref RequestRef, predecessor InvocationRef, repair bool) (HostObservation, error) {
+	if err := ctx.Err(); err != nil {
+		return HostObservation{}, err
+	}
+	if !predecessor.valid() || predecessor.InstanceID != ref.InstanceID || predecessor.RequestID != d.ReplacesRequestID {
+		return HostObservation{}, fmt.Errorf("%w: invalid update predecessor reference", ErrIdentity)
+	}
+	if c.updateHelper == "" || c.admitStart == nil {
+		return HostObservation{}, fmt.Errorf("%w: update helper or caller admission unavailable", ErrUnavailable)
+	}
+	if err := c.ValidateRequest(d, ref); err != nil {
+		return HostObservation{}, err
+	}
+	args := append(hostArgs("start-update", ref, &predecessor),
+		"--predecessor-request", predecessor.RequestID, "--predecessor-digest", predecessor.Digest)
+	if repair {
+		args = append(args, "--repair-snapshot")
+	}
+	attempt := *c
+	attempt.admitStart = func(ctx context.Context) error {
+		stopped := func(ctx context.Context) error {
+			prior, err := c.InspectCurrent(ctx, predecessor)
+			if err != nil {
+				return err
+			}
+			if prior.Outcome != Stopped {
+				return fmt.Errorf("%w: update predecessor drain unproved", ErrUnavailable)
+			}
+			return nil
+		}
+		if err := stopped(ctx); err != nil {
+			return err
+		}
+		if repair {
+			// Initial admission cleaned the stale socket before publishing the
+			// snapshot. Repair does no cleanup while split evidence is unknown.
+			if _, err := os.Lstat(filepath.Join(c.stateRoot, "instances", predecessor.InstanceID, "control.sock")); !errors.Is(err, os.ErrNotExist) {
+				return fmt.Errorf("%w: update repair requires an absent supervisor socket", ErrUnavailable)
+			}
+		} else if err := c.prepareStoppedStart(ctx, predecessor.InstanceID, stopped); err != nil {
+			return err
+		}
+		return c.checkStartAdmission(ctx)
+	}
+	output, exitCode, err := attempt.exchangeUsing(ctx, args, nil, func(ctx context.Context, args []string) ([]byte, int, error) {
+		return c.run(ctx, c.updateHelper, args)
+	})
+	if err != nil {
+		return HostObservation{}, err
+	}
+	reply, err := decodeHostReply(output, exitCode, ref)
+	if err != nil {
+		return HostObservation{}, err
+	}
+	if reply.InvocationID == predecessor.InvocationID {
+		return HostObservation{}, ErrUnavailable
+	}
+	return reply, nil
+}
+
 // Stop first compares the exact invocation against a fresh host observation,
 // then submits the helper's conditional stop. Even a stopped observation can
 // need the exact stop replay to persist the host drain receipt.
@@ -259,7 +375,56 @@ func (c *Controller) Stop(ctx context.Context, ref InvocationRef) (HostObservati
 	if current.InvocationRef != ref {
 		return HostObservation{}, fmt.Errorf("%w: stop reference differs from observed invocation", ErrIdentity)
 	}
-	result, err := c.request(ctx, "stop", ref.RequestRef, &ref)
+	return c.stopInvocation(ctx, ref, nil)
+}
+
+// StopChecked bounds inspection and admission with admissionCtx. After the
+// last admission check passes at dispatch, teardownCtx owns the helper.
+func (c *Controller) StopChecked(admissionCtx, teardownCtx context.Context, ref InvocationRef,
+	admit func(context.Context, HostObservation) error,
+) (HostObservation, error) {
+	if admit == nil {
+		return HostObservation{}, ErrIdentity
+	}
+	if err := stopAdmissionErr(admissionCtx); err != nil {
+		return HostObservation{}, err
+	}
+	current, err := c.InspectCurrent(admissionCtx, ref)
+	if err != nil {
+		return current, err
+	}
+	if err := stopAdmissionErr(admissionCtx); err != nil {
+		return current, err
+	}
+	if err := teardownCtx.Err(); err != nil {
+		return current, err
+	}
+	if err := admit(admissionCtx, current); err != nil {
+		return current, err
+	}
+	if err := stopAdmissionErr(admissionCtx); err != nil {
+		return current, err
+	}
+	return c.stopInvocation(teardownCtx, ref, func() error { return stopAdmissionErr(admissionCtx) })
+}
+
+// Check elapsed time even if the context's deadline timer has yet to run.
+func stopAdmissionErr(ctx context.Context) error {
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	if deadline, ok := ctx.Deadline(); ok && !time.Now().Before(deadline) {
+		return context.DeadlineExceeded
+	}
+	return nil
+}
+
+func (c *Controller) stopInvocation(ctx context.Context, ref InvocationRef, checkIssue func() error) (HostObservation, error) {
+	output, exitCode, err := c.exchangeChecked(ctx, hostArgs("stop", ref.RequestRef, &ref), checkIssue)
+	if err != nil {
+		return HostObservation{}, err
+	}
+	result, err := decodeHostReply(output, exitCode, ref.RequestRef)
 	if err == nil && result.Outcome != Rejected && result.InvocationRef != ref {
 		return HostObservation{}, fmt.Errorf("%w: stop result has no matching invocation", ErrUnavailable)
 	}
@@ -286,6 +451,20 @@ func hostArgs(verb string, ref RequestRef, exact *InvocationRef) []string {
 }
 
 func (c *Controller) exchange(ctx context.Context, args []string) ([]byte, int, error) {
+	return c.exchangeChecked(ctx, args, nil)
+}
+
+func (c *Controller) exchangeChecked(ctx context.Context, args []string, checkIssue func() error) ([]byte, int, error) {
+	return c.exchangeUsing(ctx, args, checkIssue, func(ctx context.Context, args []string) ([]byte, int, error) {
+		return c.run(ctx, c.helper, args)
+	})
+}
+
+// Select the runner at the typed Start call. Both add-ons use the same
+// wire verb but have independent executable and admission policies.
+func (c *Controller) exchangeUsing(ctx context.Context, args []string, checkIssue func() error,
+	run func(context.Context, []string) ([]byte, int, error),
+) ([]byte, int, error) {
 	if err := ctx.Err(); err != nil {
 		return nil, 0, err
 	}
@@ -296,14 +475,12 @@ func (c *Controller) exchange(ctx context.Context, args []string) ([]byte, int, 
 			return nil, 0, err
 		}
 	}
-	var output []byte
-	var exitCode int
-	var err error
-	if args[0] == "start-update" {
-		output, exitCode, err = c.runRecoveryHelper(ctx, args)
-	} else {
-		output, exitCode, err = c.run(ctx, c.helper, args)
+	if checkIssue != nil {
+		if err := checkIssue(); err != nil {
+			return nil, 0, err
+		}
 	}
+	output, exitCode, err := run(ctx, args)
 	if ctx.Err() != nil {
 		return nil, 0, errors.Join(ErrUnavailable, ctx.Err())
 	}

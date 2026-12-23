@@ -78,6 +78,7 @@ type retainedInventory struct {
 	issuers             map[string]archiveTeamContinuity
 	verifiedForeignSolo bool
 	recoveryApps        map[string]bool
+	updateDependent     bool
 }
 
 type retainedTeamDrain struct {
@@ -144,6 +145,12 @@ func ReadSnajpagentInventory(ctx context.Context, scope SnajpagentInventoryScope
 	if inv.inspectSealed() != nil || (scope.RequireForeignSoloArchive && !inv.verifiedForeignSolo) ||
 		admit(ctx) != nil || ctx.Err() != nil {
 		return unknown
+	}
+	if inv.updateDependent {
+		if inv.drains != nil {
+			return unknown
+		}
+		return SnajpagentInventoryResult{Version: 1, Disposition: "retained", Phases: []string{"receipt-accepted"}, Reason: "retained"}
 	}
 	if scope.ReleaseApp != "" {
 		isReleased := func(app string) bool {
@@ -715,7 +722,7 @@ func (inv *retainedInventory) inspect() error {
 	}
 	for _, inspect := range []func() error{
 		inv.inspectManagedDelivery, inv.inspectCreations, inv.inspectPreparations, inv.inspectTeamRosters, inv.inspectBindingsAndContinuations,
-		inv.inspectTracking, inv.inspectLifecycle,
+		inv.inspectTracking, inv.inspectLifecycle, inv.inspectRestartUpdateDependencies,
 	} {
 		if err := inspect(); err != nil {
 			return err

@@ -35,7 +35,7 @@ func TestJournalPinJoinsOriginalWriterDescriptors(t *testing.T) {
 	for _, mode := range []string{
 		"exact", "exact descriptor aliases", "changed bound", "journal replaced", "directory replaced",
 		"old writer inode", "read-only journal", "missing directory descriptor", "descriptor limit",
-		"active", "wrong cgroup", "wrong birth", "wrong owner instance",
+		"active", "authenticated active", "wrong cgroup", "wrong birth", "wrong owner instance",
 	} {
 		t.Run(mode, func(t *testing.T) {
 			dotdir := t.TempDir()
@@ -67,6 +67,9 @@ func TestJournalPinJoinsOriginalWriterDescriptors(t *testing.T) {
 			default:
 				if pin != nil || !errors.Is(err, errJournalCustody) {
 					t.Fatalf("invalid source admitted: %v, %v", pin != nil, err)
+				}
+				if errors.Is(err, ErrJournalBoundaryChanged) != (mode == "authenticated active") {
+					t.Fatalf("classified custody failure as live frontier movement: %v", err)
 				}
 				return
 			}
@@ -101,8 +104,8 @@ func TestJournalPinJoinsOriginalWriterDescriptors(t *testing.T) {
 					t.Fatalf("canceled recheck: %v", err)
 				}
 			case "changed bound":
-				if err := pin.Recheck(t.Context()); !errors.Is(err, errJournalCustody) {
-					t.Fatalf("advanced bound survived: %v", err)
+				if err := pin.Recheck(t.Context()); !errors.Is(err, ErrJournalBoundaryChanged) {
+					t.Fatalf("advanced bound was not classified: %v", err)
 				}
 			case "journal replaced", "directory replaced":
 				path := journal
@@ -988,8 +991,11 @@ func serveJournalFixture(t *testing.T, conn *net.UnixConn, mode string, observat
 	if mode == "changed digest" && observation > 0 {
 		digest = strings.Repeat("c", 64)
 	}
-	active := mode == "active"
+	active := mode == "active" || mode == "authenticated active"
 	fields := ""
+	if mode == "authenticated active" {
+		fields = `,"active_turn_id":"dddddddddddddddddddddddddddddddd"`
+	}
 	if stop {
 		active = mode != "idle" && mode != "became active"
 		if observation > 0 {

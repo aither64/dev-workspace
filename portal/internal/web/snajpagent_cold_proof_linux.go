@@ -40,6 +40,14 @@ func discoverSnajpagentColdWriter(ctx context.Context, launch supervisor.WorkerL
 	released *snajpagentColdReleasedEvidence,
 	memberInputs ...func(context.Context, uint64) (*history.MemberDirectInputs, error),
 ) (snajpagentColdWriter, string, error) {
+	return discoverSnajpagentTransferWriter(ctx, launch, ref, writers, readySHA, sequence, operation, startup, fork, check, "", released, memberInputs...)
+}
+
+func discoverSnajpagentTransferWriter(ctx context.Context, launch supervisor.WorkerLaunchProjection,
+	ref agentbackend.ConversationRef, writers sessionlaunch.WriterContinuity, readySHA string,
+	sequence uint64, operation string, startup sessionview.StartupAnchor, fork *history.ForkPageOrigin, check func(context.Context) error,
+	updateVerifier string, released *snajpagentColdReleasedEvidence, memberInputs ...func(context.Context, uint64) (*history.MemberDirectInputs, error),
+) (snajpagentColdWriter, string, error) {
 	var zero snajpagentColdWriter
 	var revision string
 	discover := ownerlaunch.DiscoverStoppedJournal
@@ -48,7 +56,7 @@ func discoverSnajpagentColdWriter(ctx context.Context, launch supervisor.WorkerL
 	}
 	pin, journal, err := discover(ctx, launch.Owner, launch.Native.Dotdir, launch.Native.Executable, check,
 		func(ctx context.Context, snapshot ownerlaunch.StoppedJournalSnapshot) (sessionview.DirectWatermark, error) {
-			bound, auth, err := stop.ReadSettledEOF(ctx, snapshot)
+			bound, auth, err := readSnajpagentTransferEOF(ctx, snapshot, updateVerifier)
 			revision = auth
 			return bound, err
 		})
@@ -81,6 +89,22 @@ func discoverSnajpagentColdWriter(ctx context.Context, launch supervisor.WorkerL
 	}
 	return snajpagentColdWriter{launch: launch, cut: cut, pin: pin, continuity: sealed,
 		seal: sessionlaunch.SealedResumeWriter{Worker: launch.Predecessor, Journal: journal, ReadySHA256: readySHA}}, revision, nil
+}
+
+func readSnajpagentTransferEOF(ctx context.Context, journal ownerlaunch.StoppedJournalSnapshot, updateVerifier string) (
+	sessionview.DirectWatermark, string, error,
+) {
+	if updateVerifier != "" {
+		return stop.ReadUpdateEOF(ctx, journal, updateVerifier)
+	}
+	return stop.ReadSettledEOF(ctx, journal)
+}
+
+func (r snajpagentColdSource) updateVerifier() string {
+	if r.Update == nil {
+		return ""
+	}
+	return filepath.Join(r.Update.TargetApp, "bin", "snajpagent")
 }
 
 type snajpagentColdPlan struct {
@@ -125,6 +149,15 @@ func releaseSnajpagentColdPin(ctx context.Context, pin *ownerlaunch.StoppedJourn
 
 func (s *Server) proveSnajpagentColdPlan(ctx context.Context, a *snajpagentColdAdmission, prior sessionlaunch.LeadCustody,
 	host hostcontroller.ColdObservation, check func(context.Context) error, trace *snajpagentColdSourceTrace,
+) (*snajpagentColdPlan, error) {
+	return s.proveSnajpagentStoppedPlan(ctx, a, prior, snajpagentColdSource{
+		Schema: 1, Source: sessionlaunch.ManagedColdResumeSource{Host: host},
+	}, check, trace, a.roster)
+}
+
+func (s *Server) proveSnajpagentStoppedPlan(ctx context.Context, a *snajpagentColdAdmission, prior sessionlaunch.LeadCustody,
+	source snajpagentColdSource, check func(context.Context) error, trace *snajpagentColdSourceTrace,
+	roster *teamruntime.SnajpagentRoster,
 ) (_ *snajpagentColdPlan, result error) {
 	installed := s.config.SnajpagentNew
 	p := &snajpagentColdPlan{}
@@ -160,7 +193,7 @@ func (s *Server) proveSnajpagentColdPlan(ctx context.Context, a *snajpagentColdA
 	}
 	trace.stage = "lead_launch_admission"
 	if s.checkSnajpagentRetainedLaunch(ctx, a.scope, SnajpagentArchiveSample{ReceiptID: a.receipt.ReceiptID,
-		ReceiptSHA256: a.proof.ExpectedReceiptSHA256, InitialRequestID: op, InitialSequence: seq}, launch, len(p.files.proofs) != 0, true, trace) != nil {
+		ReceiptSHA256: a.proof.ExpectedReceiptSHA256, InitialRequestID: op, InitialSequence: seq}, launch, prior.OriginalApp(), len(p.files.proofs) != 0, true, trace) != nil {
 		return nil, sessionlaunch.ErrHeld
 	}
 	trace.stage = "lead_continuity"
@@ -169,7 +202,7 @@ func (s *Server) proveSnajpagentColdPlan(ctx context.Context, a *snajpagentColdA
 		return nil, err
 	}
 	var writers sessionlaunch.WriterContinuity
-	if app != a.original.Spec.Descriptor.AppStorePath {
+	if app != a.original.Spec.Descriptor.AppStorePath && prior.Spec.Worker.ManagedResume.UpdateOperationID == "" {
 		p.released, err = s.openSnajpagentColdReleasedEvidence(ctx, a, prior, check)
 		if err != nil {
 			return nil, err
@@ -187,15 +220,15 @@ func (s *Server) proveSnajpagentColdPlan(ctx context.Context, a *snajpagentColdA
 	}
 	trace.stage = "lead_cut"
 	var leadRevision string
-	p.lead, leadRevision, err = discoverSnajpagentColdWriter(ctx, launch, ref, writers, inputdelivery.Digest(prior), seq, op,
-		sessionview.StartupAnchor{}, fork, check, p.released)
+	p.lead, leadRevision, err = discoverSnajpagentTransferWriter(ctx, launch, ref, writers, inputdelivery.Digest(prior), seq, op,
+		sessionview.StartupAnchor{}, fork, check, source.updateVerifier(), p.released)
 	if err != nil {
 		return nil, err
 	}
-	p.source = snajpagentColdSource{Schema: 1, Session: conversation, ReceiptID: a.receipt.ReceiptID,
-		ReceiptSHA256: a.proof.ExpectedReceiptSHA256, Source: sessionlaunch.ManagedColdResumeSource{Host: host,
-			Cut: sessionlaunch.ManagedResumeCutProof{BindingRevision: prior.Binding.Revision, BindingSHA256: inputdelivery.Digest(prior.Binding),
-				OriginSequence: seq, OriginOperation: op, Lead: p.lead.seal, Completed: completed}}}
+	source.Session, source.ReceiptID, source.ReceiptSHA256 = conversation, a.receipt.ReceiptID, a.proof.ExpectedReceiptSHA256
+	*source.cut() = sessionlaunch.ManagedResumeCutProof{BindingRevision: prior.Binding.Revision, BindingSHA256: inputdelivery.Digest(prior.Binding),
+		OriginSequence: seq, OriginOperation: op, Lead: p.lead.seal, Completed: completed}
+	p.source = source
 	trace.stage = "open_deliveries"
 	store, err := openSnajpagentArchiveDelivery(ctx, a.scope, installed.deliveryStoreVersion(), check)
 	if err != nil {
@@ -216,8 +249,8 @@ func (s *Server) proveSnajpagentColdPlan(ctx context.Context, a *snajpagentColdA
 	if err != nil {
 		return nil, err
 	}
-	if a.roster != nil {
-		if err := s.proveSnajpagentColdMembers(ctx, a, store, prior, p.lead.continuity, leadRevision, p, check, trace); err != nil {
+	if roster != nil {
+		if err := s.proveSnajpagentColdMembers(ctx, a, store, prior, p.lead.continuity, leadRevision, p, check, trace, *roster); err != nil {
 			return nil, err
 		}
 	}
@@ -228,10 +261,10 @@ func (s *Server) proveSnajpagentColdPlan(ctx context.Context, a *snajpagentColdA
 func (s *Server) proveSnajpagentColdMembers(ctx context.Context, a *snajpagentColdAdmission, store *inputdelivery.ManagedStore,
 	prior sessionlaunch.LeadCustody, leadWriters sessionlaunch.WriterContinuity, leadRevision string,
 	p *snajpagentColdPlan, check func(context.Context) error, trace *snajpagentColdSourceTrace,
+	roster teamruntime.SnajpagentRoster,
 ) error {
 	trace.stage = "peer_roster"
-	roster := *a.roster
-	if p.released == nil && roster.RoomIRC.State != "enabled" ||
+	if roster.RoomIRC == nil || p.released == nil && roster.RoomIRC.State != "enabled" ||
 		roster.RoomIRC.SupervisorSHA256 != inputdelivery.Digest(prior.Supervisor.WorkerHost()) ||
 		!snajpagentFixedIRCWorker(prior.Spec.Worker) || s.installedTeams == nil || s.installedTeams.Catalog == nil {
 		return sessionlaunch.ErrHeld
@@ -245,7 +278,7 @@ func (s *Server) proveSnajpagentColdMembers(ctx context.Context, a *snajpagentCo
 	if p.released != nil {
 		p.source.RoomRecovery, p.source.Released = p.released.room.Recovery, p.released.selected.Arm.Request.Recovery
 	}
-	p.cohort = &sessionlaunch.ManagedResumeCohort{BindingSHA256: p.source.Source.Cut.BindingSHA256, RosterSHA256: p.source.RosterSHA256}
+	p.cohort = &sessionlaunch.ManagedResumeCohort{BindingSHA256: p.source.cut().BindingSHA256, RosterSHA256: p.source.RosterSHA256}
 	roles := make(map[string]teamruntime.SnajpagentLifecycleMember, len(roster.Members))
 	grant := supervisor.IRCRoomGrant{Endpoint: snajpagentTeamIRCEndpoint(roster), Owners: []supervisor.IRCRoomOwner{{Ref: prior.Worker, Owner: prior.Owner}}}
 	names := []string{"lead"}
@@ -283,7 +316,8 @@ func (s *Server) proveSnajpagentColdMembers(ctx context.Context, a *snajpagentCo
 		ref := agentbackend.ConversationRef{Session: roster.Scope(), Backend: snajpagentNewBackend, Member: member.Selection.Address,
 			Incarnation: member.Incarnation, NativeID: ready.Worker.Owner.SessionID}
 		trace.stage = "peer_cut"
-		writer, revision, err := discoverSnajpagentColdWriter(ctx, launch, ref, writers, inputdelivery.Digest(ready), 0, "", *ready.Startup, fork, check, p.released,
+		writer, revision, err := discoverSnajpagentTransferWriter(ctx, launch, ref, writers, inputdelivery.Digest(ready), 0, "", *ready.Startup, fork, check,
+			p.source.updateVerifier(), p.released,
 			func(ctx context.Context, through uint64) (*history.MemberDirectInputs, error) {
 				return readSnajpagentMemberDirectInputs(ctx, store, ref, writers, through, a.proof)
 			})
@@ -295,7 +329,7 @@ func (s *Server) proveSnajpagentColdMembers(ctx context.Context, a *snajpagentCo
 		if revision != leadRevision {
 			return sessionlaunch.ErrHeld
 		}
-		p.source.Source.Cut.Members = append(p.source.Source.Cut.Members, writer.seal)
+		p.source.cut().Members = append(p.source.cut().Members, writer.seal)
 		id := coldRequestID(p.source.operationID(), member.Selection.Address)
 		p.cohort.Members = append(p.cohort.Members, sessionlaunch.ManagedResumeMemberSpec{
 			Request: coldWorkerRequest(launch.Request, writer, id), FirstInput: ready.FirstInput, Startup: ready.Startup})
@@ -313,7 +347,7 @@ func (s *Server) proveSnajpagentColdMembers(ctx context.Context, a *snajpagentCo
 	}
 	lead := (&SnajpagentTeamScope{Custody: prior}).leadCaller()
 	trace.stage = "team_attempts"
-	attempts, err := readArchiveTeamAttempts(ctx, store, roster, lead, p.lead.seal.Journal, p.source.Source.Cut.OriginOperation,
+	attempts, err := readArchiveTeamAttempts(ctx, store, roster, lead, p.lead.seal.Journal, p.source.cut().OriginOperation,
 		prior.Supervisor.ControlGroup, roles, a.proof.ExpectedReceiptSHA256, nil, leadWriters)
 	if err != nil || len(attempts.retire) != 0 || len(attempts.settle) != 0 {
 		return sessionlaunch.ErrHeld
@@ -343,7 +377,23 @@ func (p *snajpagentColdPlan) request(prior sessionlaunch.LeadCustody, link sessi
 	next.Descriptor.ReplacesRequestID = prior.Spec.Descriptor.RequestID
 	next.PackageRoot = filepath.Join(next.InstanceDirectory, "requests", next.Descriptor.RequestID, "package-root")
 	next.Worker = coldWorkerRequest(prior.Spec.Worker, p.lead, coldRequestID(link.OperationID, "lead"))
-	return sessionlaunch.ManagedResumeSpec{OperationID: link.OperationID, Spec: next, Cold: &link, Cohort: p.cohort}
+	request := sessionlaunch.ManagedResumeSpec{OperationID: link.OperationID, Spec: next, Cohort: p.cohort}
+	if update := p.source.Update; update != nil {
+		request.Update = &sessionlaunch.ManagedUpdateResumeLink{OperationID: link.OperationID, SourceSHA256: link.SourceSHA256}
+		request.Spec.Descriptor.AppStorePath = update.TargetApp
+		request.Spec.Worker.ManagedResume.UpdateOperationID = link.OperationID
+		if request.Cohort != nil {
+			cohort := *request.Cohort
+			cohort.Members = slices.Clone(cohort.Members)
+			for i := range cohort.Members {
+				cohort.Members[i].Request.ManagedResume.UpdateOperationID = link.OperationID
+			}
+			request.Cohort = &cohort
+		}
+	} else {
+		request.Cold = &link
+	}
+	return request
 }
 
 func (s *Server) proveSnajpagentColdDeliveries(ctx context.Context, a *snajpagentColdAdmission, store *inputdelivery.ManagedStore,

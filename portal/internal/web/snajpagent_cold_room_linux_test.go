@@ -165,11 +165,12 @@ func TestColdRoomOnlyIssuesOnceBeforeStatusReconciliation(t *testing.T) {
 	held := errors.New("room held")
 	lost := errors.New("RUN reply lost")
 	for _, tc := range []struct {
-		name     string
-		results  []error
-		calls    []bool
-		want     error
-		revokeAt int
+		name       string
+		statusOnly bool
+		results    []error
+		calls      []bool
+		want       error
+		revokeAt   int
 	}{
 		{name: "already joined", results: []error{nil}, calls: []bool{true}},
 		{name: "one RUN", results: []error{held, nil}, calls: []bool{true, false}},
@@ -179,10 +180,12 @@ func TestColdRoomOnlyIssuesOnceBeforeStatusReconciliation(t *testing.T) {
 		{name: "authority withdrawn before status", results: []error{held, lost}, calls: []bool{true, false}, want: held, revokeAt: 2},
 		{name: "authority withdrawn after RUN", results: []error{held, nil}, calls: []bool{true, false}, want: held, revokeAt: 2},
 		{name: "authority withdrawn after recovered status", results: []error{held, lost, nil}, calls: []bool{true, false, true}, want: held, revokeAt: 3},
+		{name: "partial release proves existing RUN", statusOnly: true, results: []error{nil}, calls: []bool{true}},
+		{name: "partial release cannot reissue RUN", statusOnly: true, results: []error{held}, calls: []bool{true}, want: held},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			var calls []bool
-			err := reconcileSnajpagentColdRoom(t.Context(), func(ctx context.Context) error {
+			err := reconcileSnajpagentTransferRoom(t.Context(), tc.statusOnly, func(ctx context.Context) error {
 				if tc.revokeAt != 0 && len(calls) >= tc.revokeAt {
 					return held
 				}

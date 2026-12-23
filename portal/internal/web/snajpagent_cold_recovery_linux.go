@@ -7,6 +7,7 @@ import (
 	"errors"
 	"log"
 	"os"
+	"path/filepath"
 	"reflect"
 	"strings"
 	"time"
@@ -18,7 +19,6 @@ import (
 	"github.com/aither64/dev-workspace/portal/internal/snajpruntime/ownerlaunch"
 	"github.com/aither64/dev-workspace/portal/internal/snajpruntime/sessionlaunch"
 	"github.com/aither64/dev-workspace/portal/internal/snajpruntime/sessionview"
-	"github.com/aither64/dev-workspace/portal/internal/snajpruntime/stop"
 	"github.com/aither64/dev-workspace/portal/internal/snajpruntime/supervisor"
 	"golang.org/x/sys/unix"
 )
@@ -231,14 +231,15 @@ func (s *Server) continueSnajpagentCold(ctx context.Context, transition *os.File
 			return nil
 		}
 		app := prior.Spec.Descriptor.AppStorePath
-		if app != a.original.Spec.Descriptor.AppStorePath {
+		if app != a.original.Spec.Descriptor.AppStorePath && prior.Spec.Worker.ManagedResume.UpdateOperationID == "" {
 			packages, err := ReadSnajpagentRecoveryPackages(ctx, a.scope, prior, nil, a.admit, installed.CheckReleasedRecovery)
 			if err != nil || len(packages.Recovery) == 0 || packages.OriginalApp != a.original.Spec.Descriptor.AppStorePath ||
 				packages.CurrentApp != app || s.requireSnajpagentRecoveryCommandWriter(ctx, app) != nil {
 				return sessionlaunch.ErrHeld
 			}
 		}
-		if host.ValidateRequest(prior.Spec.Descriptor, prior.Host) != nil || prior.Owner.BootID != prior.Running.BootID ||
+		if (app == a.original.Spec.Descriptor.AppStorePath || prior.Spec.Worker.ManagedResume.UpdateOperationID != "") && s.requireSnajpagentWriter(ctx, app) != nil ||
+			host.ValidateRequest(prior.Spec.Descriptor, prior.Host) != nil || prior.Owner.BootID != prior.Running.BootID ||
 			prior.Supervisor.BootID != prior.Running.BootID || prior.Supervisor.ControlGroup != prior.Running.ControlGroup {
 			return sessionlaunch.ErrHeld
 		}
@@ -277,14 +278,30 @@ func (s *Server) continueSnajpagentCold(ctx context.Context, transition *os.File
 		request = plan.request(prior, link)
 		phase = sessionlaunch.Accepted
 	}
+	return s.finishSnajpagentTransfer(ctx, transition, a, boot, releaseTeam, source, prior, progress, phase, found, request, plan, link.SourceSHA256, nil)
+}
+
+func (s *Server) finishSnajpagentTransfer(ctx context.Context, transition *os.File, a *snajpagentColdAdmission, boot string,
+	releaseTeam func(), source snajpagentColdSource, prior sessionlaunch.LeadCustody,
+	progress sessionlaunch.ManagedResumeProgress, phase sessionlaunch.Phase, found bool, request sessionlaunch.ManagedResumeSpec,
+	plan *snajpagentColdPlan, digest string, goal *snajpagentRestartGoal,
+) error {
+	installed := s.config.SnajpagentNew
+	operation := source.operationID()
+	cuts := source.cut()
+	destination := prior.Spec.Descriptor.AppStorePath
+	if source.Update != nil {
+		destination = source.Update.TargetApp
+	}
 	// A Ready cohort can still be waiting for its first room publication.
 	// Verify the lead cut on that path as well, including after a lost reply.
 	roomPending := source.Room != nil && a.roster.RoomIRC.SupervisorSHA256 == source.Room.SupervisorSHA256
-	verifyLead := phase != sessionlaunch.Ready && phase != sessionlaunch.LeadProved || roomPending
+	verifyLead := source.Update != nil || phase != sessionlaunch.Ready && phase != sessionlaunch.LeadProved || roomPending
 	var enrollment *SnajpagentEnrollmentPin
 	worker := prior.Spec.Worker
 	gatewayFallback := verifyLead && snajpagentFixedGatewayFallback(worker, a.receipt)
 	if verifyLead && s.installedSnajpagentNeedsEnrollment(a.receipt) {
+		var err error
 		enrollment, err = s.openInstalledSnajpagentNewEnrollment(ctx, a.receipt)
 		if err != nil || enrollment == nil {
 			return sessionlaunch.ErrHeld
@@ -299,24 +316,25 @@ func (s *Server) continueSnajpagentCold(ctx context.Context, transition *os.File
 	if plan != nil {
 		files = &plan.files
 	}
-	roomPhase := phase == sessionlaunch.Ready
+	coldRoomPhase := phase == sessionlaunch.Ready
 	var checkGoalPreference func(context.Context) error
 	checkSource := func(ctx context.Context) error {
-		current, err := readSnajpagentColdSource(ctx, a.scope, link)
+		current, err := readSnajpagentTransferSource(ctx, a.scope, operation, digest, source.Update != nil)
 		app := prior.Spec.Descriptor.AppStorePath
 		checkWriter := s.requireSnajpagentWriter
-		if app != a.original.Spec.Descriptor.AppStorePath {
+		if app != a.original.Spec.Descriptor.AppStorePath && prior.Spec.Worker.ManagedResume.UpdateOperationID == "" {
 			// openLead or ColdLead proved the linked predecessor and all
 			// historical recovery arms before selecting this Cold source.
 			checkWriter = s.requireSnajpagentRecoveryCommandWriter
 		}
-		if source.Released != nil && !roomPhase {
+		if source.Released != nil && !coldRoomPhase {
 			aware, err := a.teams.LoadSnajpagentRoomRecovery(a.scope.Slug)
 			if err != nil || aware.RoomIRC == nil || !reflect.DeepEqual(*aware.RoomIRC, source.frozenRoom()) {
 				return sessionlaunch.ErrHeld
 			}
 		}
 		if err != nil || !reflect.DeepEqual(current, source) || checkWriter(ctx, app) != nil ||
+			source.Update != nil && (installed.CheckUpdate == nil || installed.CheckUpdate(ctx, source.Update.SourceApp, destination) != nil) ||
 			enrollment != nil && enrollment.check(ctx) != nil ||
 			checkGoalPreference != nil && checkGoalPreference(ctx) != nil ||
 			gatewayFallback && installed.checkFixedFallbackProvider(ctx, worker, a.receipt) != nil || files.recheck(ctx) != nil {
@@ -336,16 +354,21 @@ func (s *Server) continueSnajpagentCold(ctx context.Context, transition *os.File
 			}
 			writers = proof.Writers
 		} else {
-			writers, err = a.controller.ReadColdWriterContinuity(ctx, a.original, link)
+			var err error
+			if source.Update != nil {
+				writers, err = a.controller.ReadUpdateWriterContinuity(ctx, a.original, *request.Update)
+			} else {
+				writers, err = a.controller.ReadColdWriterContinuity(ctx, a.original, *request.Cold)
+			}
 			if err != nil {
 				return err
 			}
 		}
 		var available ownerlaunch.Owner
-		if !verifyLead {
+		if !roomPending && (phase == sessionlaunch.Ready || phase == sessionlaunch.LeadProved && request.Cohort == nil) {
 			available = progress.Owner
 		}
-		if err := s.reopenSnajpagentColdFiles(ctx, a, prior, source.Source.Cut, writers, available, files, checkSource); err != nil {
+		if err := s.reopenSnajpagentColdFiles(ctx, a, prior, *cuts, writers, available, files, checkSource); err != nil {
 			return err
 		}
 	}
@@ -380,12 +403,12 @@ func (s *Server) continueSnajpagentCold(ctx context.Context, transition *os.File
 	}
 	if pins["lead"] != nil {
 		launch, err := supervisor.ReadWorkerLaunch(prior.Spec.InstanceDirectory, prior.Supervisor, prior.Worker, prior.Owner,
-			source.Source.Cut.Lead.Journal.Executable, installed.AuthDirectory)
-		if err != nil || launch.Request != prior.Spec.Worker || launch.Predecessor != source.Source.Cut.Lead.Worker {
+			cuts.Lead.Journal.Executable, installed.AuthDirectory)
+		if err != nil || launch.Request != prior.Spec.Worker || launch.Predecessor != cuts.Lead.Worker {
 			return sessionlaunch.ErrHeld
 		}
-		runtime := snajpagentNewRuntime{AppStorePath: prior.Spec.Descriptor.AppStorePath, HostStateRoot: installed.HostStateRoot,
-			PackageRoot: newSnajpagentRootVerifier(installed.NixStore, installed.HostStateRoot, request.Spec.PackageRoot, prior.Spec.Descriptor.AppStorePath)}
+		runtime := snajpagentNewRuntime{AppStorePath: destination, HostStateRoot: installed.HostStateRoot,
+			PackageRoot: newSnajpagentRootVerifier(installed.NixStore, installed.HostStateRoot, request.Spec.PackageRoot, destination)}
 		if err := provisionSnajpagentNew(ctx, runtime, request.Spec, launch.Native.Dotdir, launch.Config, !found,
 			func() error { return checkSource(ctx) }); err != nil {
 			return err
@@ -429,21 +452,34 @@ func (s *Server) continueSnajpagentCold(ctx context.Context, transition *os.File
 			return releaseSnajpagentColdPin(ctx, pins[member.Request.Member])
 		}
 		a.controller.ResumeTeam.VerifyReady = func(ctx context.Context, member sessionlaunch.ManagedResumeMemberCustody) error {
-			for _, seal := range source.Source.Cut.Members {
+			for _, seal := range cuts.Members {
 				if seal.Worker.Worker.Member == member.Worker.Member && member.Ready.PreviousOwner == seal.Journal.Owner && member.Spec.Startup != nil {
+					if source.Update != nil {
+						seat := snajpagentUpdateSeat{seal: seal, owner: member.Ready.Owner, worker: member.Spec.Request, startup: member.Spec.Startup}
+						status, err := s.visitSnajpagentUpdateSeat(ctx, a.receipt, source, seat, prior.Supervisor.ControlGroup, boot,
+							snajpagentUpdateBeforeRoom, enrollment, checkSource, false, nil)
+						if err != nil || status != sessionview.UpdateResumeHeld {
+							return errors.Join(err, sessionlaunch.ErrHeld)
+						}
+						return nil
+					}
 					return verifyWriter(ctx, seal, member.Ready.Owner, prior.Supervisor.ControlGroup, member.Spec.Startup, member.Spec.Request, nil)
 				}
 			}
 			return sessionlaunch.ErrHeld
 		}
 	}
-	result, err := a.controller.ResumeManagedCold(ctx, prior, request, func() error {
+	resume := a.controller.ResumeManagedCold
+	if source.Update != nil {
+		resume = a.controller.ResumeManagedUpdate
+	}
+	result, err := resume(ctx, prior, request, func() error {
 		return releaseSnajpagentColdPin(ctx, pins["lead"])
 	})
 	if err != nil || result.Running.BootID != boot || checkSource(ctx) != nil {
 		return errors.Join(err, sessionlaunch.ErrHeld)
 	}
-	if verifyLead {
+	if verifyLead && source.Update == nil {
 		var savedGoal *bool
 		// Only a previously Ready released lead can have applied the saved
 		// policy while its Room still selects the predecessor creator.
@@ -462,11 +498,47 @@ func (s *Server) continueSnajpagentCold(ctx context.Context, transition *os.File
 			return err
 		}
 	}
+	var seats, pending []snajpagentUpdateSeat
+	updateRoomPhase := snajpagentUpdateBeforeRoom
+	var goalRelease snajpagentUpdateGoalRelease
+	defer func() {
+		if goalRelease.client != nil {
+			_ = goalRelease.client.Close()
+		}
+	}()
+	visit := func(ctx context.Context, seat snajpagentUpdateSeat, release bool) (sessionview.UpdateResumeStatus, error) {
+		var keep *snajpagentUpdateGoalRelease
+		if goal != nil && release && seat.owner == result.Owner {
+			keep = &goalRelease
+		}
+		return s.visitSnajpagentUpdateSeat(ctx, a.receipt, source, seat, result.Supervisor.ControlGroup, boot, updateRoomPhase, enrollment, checkSource, release, keep)
+	}
+	if source.Update != nil {
+		seats, err = snajpagentUpdateCohort(source, result)
+		if err != nil {
+			return err
+		}
+		if source.Room != nil && !roomPending {
+			room, _, err := proveSnajpagentTransferRoom(ctx, a, source, digest, result, nil, checkSource)
+			if err != nil || !reflect.DeepEqual(a.roster.RoomIRC, &room) {
+				return errors.Join(err, sessionlaunch.ErrHeld)
+			}
+			updateRoomPhase = snajpagentUpdateRoomPublished
+		}
+		pending, err = readSnajpagentUpdateReleases(ctx, seats, visit)
+		if err != nil {
+			return err
+		}
+	}
 	if len(files.proofs) != 0 {
 		// Bind the mount observation to the exact successor even when its
 		// Ready checkpoint already exists and its journal can have grown.
-		journal := source.Source.Cut.Lead.Journal
-		client, ownerCheck, err := ownerlaunch.ConnectView(ctx, journal.Dotdir, journal.Executable, result.Owner, result.Supervisor.ControlGroup)
+		journal := cuts.Lead.Journal
+		viewExecutable := journal.Executable
+		if source.Update != nil {
+			viewExecutable = filepath.Join(destination, "bin", "snajpagent")
+		}
+		client, ownerCheck, err := ownerlaunch.ConnectView(ctx, journal.Dotdir, viewExecutable, result.Owner, result.Supervisor.ControlGroup)
 		if err != nil {
 			return err
 		}
@@ -477,12 +549,53 @@ func (s *Server) continueSnajpagentCold(ctx context.Context, transition *os.File
 			return err
 		}
 	}
-	if source.Room == nil {
-		return checkSource(ctx)
+	if updateRoomPhase == snajpagentUpdateBeforeRoom {
+		for _, seat := range pending {
+			if err := s.restoreSnajpagentUpdateGoalPolicy(ctx, a.receipt, source, seat, result.Supervisor.ControlGroup, checkSource); err != nil {
+				return err
+			}
+		}
 	}
-	roomPhase = true
-	releaseTeam()
-	return s.finishSnajpagentColdRoom(ctx, transition, a, source, link, result, checkSource)
+	if source.Update == nil {
+		if source.Room == nil {
+			return checkSource(ctx)
+		}
+		coldRoomPhase = true
+		releaseTeam()
+		return s.finishSnajpagentTransferRoom(ctx, transition, a, source, digest, result, false, checkSource)
+	}
+	if source.Room != nil {
+		releaseTeam()
+		statusOnly := source.Update != nil && len(pending) < len(seats)
+		if err := s.finishSnajpagentTransferRoom(ctx, transition, a, source, digest, result, statusOnly, checkSource); err != nil {
+			return err
+		}
+		updateRoomPhase = snajpagentUpdateRoomRunning
+	}
+	if source.Update != nil {
+		// Policy restoration and Room RUN precede the final check of every
+		// seat. A failed proof on any seat prevents the first release.
+		pending, err = readSnajpagentUpdateReleases(ctx, seats, visit)
+		if err != nil {
+			return err
+		}
+		if err := releaseSnajpagentUpdateSeats(ctx, pending, visit); err != nil {
+			return err
+		}
+	}
+	if err := checkSource(ctx); err != nil {
+		return err
+	}
+	if goalRelease.client != nil {
+		// A continuation-only failure leaves the proved restart intact.
+		unreleased, err := readSnajpagentUpdateReleases(ctx, seats, visit)
+		if err == nil && len(unreleased) == 0 && (source.Room == nil ||
+			s.finishSnajpagentTransferRoom(ctx, transition, a, source, digest, result, true, checkSource) == nil) {
+			executable := filepath.Join(destination, "bin", "snajpagent")
+			goal.resumed = s.resumeSnajpagentUpdateGoal(ctx, a, seats[0], executable, result.Supervisor.ControlGroup, goal, &goalRelease, checkSource)
+		}
+	}
+	return nil
 }
 
 func reopenSnajpagentColdPins(ctx context.Context, source snajpagentColdSource, phase sessionlaunch.Phase, issued int,
@@ -492,7 +605,7 @@ func reopenSnajpagentColdPins(ctx context.Context, source snajpagentColdSource, 
 	if (source.Released != nil) != (reprove != nil) {
 		return sessionlaunch.ErrHeld
 	}
-	cuts := source.Source.Cut
+	cuts := source.cut()
 	open := func(seal sessionlaunch.SealedResumeWriter) error {
 		pin, err := ownerlaunch.OpenStoppedJournal(ctx, seal.Journal, func(ctx context.Context, _ ownerlaunch.StoppedJournalSnapshot) error {
 			return check(ctx)
@@ -503,7 +616,7 @@ func reopenSnajpagentColdPins(ctx context.Context, source snajpagentColdSource, 
 		if reprove != nil {
 			err = reprove(ctx, seal, pin)
 		} else {
-			bound, _, readErr := stop.ReadSettledEOF(ctx, seal.Journal)
+			bound, _, readErr := readSnajpagentTransferEOF(ctx, seal.Journal, source.updateVerifier())
 			if readErr != nil || bound != archiveShutdownWatermark(seal.Journal) {
 				err = sessionlaunch.ErrHeld
 			}
@@ -535,7 +648,8 @@ func verifySnajpagentColdWriter(ctx context.Context, old ownerlaunch.StoppedJour
 	startup *sessionview.StartupAnchor, worker supervisor.WorkerRequest, enrollment *SnajpagentEnrollmentPin,
 	expected *sessionview.ContextRecovery, savedGoal *bool, check func(context.Context) error,
 ) error {
-	if owner.SessionID != old.Owner.SessionID || owner.InstanceID == old.Owner.InstanceID || owner.BootID == old.Owner.BootID || check(ctx) != nil {
+	if owner.SessionID != old.Owner.SessionID || owner.InstanceID == old.Owner.InstanceID ||
+		owner.BootID == old.Owner.BootID || check(ctx) != nil {
 		return sessionlaunch.ErrHeld
 	}
 	old.Owner = owner

@@ -68,6 +68,8 @@ type Request struct {
 	// the verified later Cold or Revive arm. It identifies that arm's
 	// immediate predecessor, which need not be the original B issuer.
 	ReleasedRecoveryPredecessor string
+	// UpdateOperationID is present only for a managed held update launch.
+	UpdateOperationID string
 	// AllowPrimarySelection opts the committed fresh managed owner into exact
 	// idle selection.
 	AllowPrimarySelection bool
@@ -395,6 +397,15 @@ func verifyManagedNewPolicy(ctx context.Context, req Request, owner Owner, attac
 			return errors.New("released recovery Resume did not retain the exact held startup cut")
 		}
 	}
+	if req.UpdateOperationID != "" {
+		target := sessionview.UpdateResumeTarget{
+			Owner: sessionview.Identity{SessionID: owner.SessionID, InstanceID: owner.InstanceID}, OperationID: req.UpdateOperationID,
+			Cut: ResumeCutWatermark(req.ResumeCut),
+		}
+		if state.UpdateResume.Status != sessionview.UpdateResumeHeld || !state.UpdateResume.Matches(target) {
+			return errors.New("native owner did not attest its exact held update cut")
+		}
+	}
 	expected := sessionview.ManagedGoalPolicy{}
 	if req.GoalPolicyV1 {
 		expected = sessionview.ManagedGoalPolicy{Selectable: req.AllowPrimarySelection, Phase: sessionview.GoalPolicyActive}
@@ -430,6 +441,11 @@ func ownerStarting(err error) bool {
 func (r Request) managed() bool { return r.ManagedNewV1 != "" || r.IRCStartupPeer }
 
 func (r Request) validate() error {
+	if r.UpdateOperationID != "" && (!nativeID(r.UpdateOperationID) || !r.managed() || r.SessionID == "" ||
+		r.RecoveryOperation != "" || r.RecoveryPredecessor != "" || r.ReleasedRecoveryPredecessor != "" ||
+		!ValidResumeCut(r.ResumeCut) || !r.Fork.IsZero() || !r.ForkRole.IsZero()) {
+		return errors.New("held update requires a managed stopped cut and operation")
+	}
 	roleFork := !r.ForkRole.IsZero()
 	if roleFork {
 		seed, err := VerifyForkRoleSeed(r.ForkRolePayload, r.ForkRole)
@@ -550,6 +566,9 @@ func (r Request) command() *exec.Cmd {
 			args = append(args, "--resume-cut", r.ResumeCut)
 			if r.ReleasedRecoveryPredecessor != "" {
 				args = append(args, "--released-recovery-v1", r.ReleasedRecoveryPredecessor)
+			}
+			if r.UpdateOperationID != "" {
+				args = append(args, "--update-resume", r.UpdateOperationID)
 			}
 		}
 		if r.AllowPrimarySelection {
@@ -674,10 +693,19 @@ func ValidResumeCut(value string) bool {
 // ResumeCutSequence returns the sealed journal sequence, or zero for an
 // invalid cut. The caller must bind the cut to the admitted writer.
 func ResumeCutSequence(cut string) uint64 {
+	return ResumeCutWatermark(cut).Sequence
+}
+
+// ResumeCutWatermark returns the sealed journal head, or zero for an invalid
+// cut. The caller must bind the cut to the admitted writer.
+func ResumeCutWatermark(cut string) sessionview.DirectWatermark {
 	if !ValidResumeCut(cut) {
-		return 0
+		return sessionview.DirectWatermark{}
 	}
-	return parseResumeUint(strings.Split(cut, ":")[6])
+	parts := strings.Split(cut, ":")
+	return sessionview.DirectWatermark{
+		Sequence: parseResumeUint(parts[6]), End: parseResumeUint(parts[7]), SHA256: parts[8],
+	}
 }
 
 // IsPeerResumeCut identifies the typed origin arm before full validation.

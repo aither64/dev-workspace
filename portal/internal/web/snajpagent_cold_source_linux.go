@@ -9,6 +9,7 @@ import (
 	"errors"
 	"os"
 	"path/filepath"
+	"reflect"
 
 	"github.com/aither64/dev-workspace/portal/internal/agentbackend"
 	"github.com/aither64/dev-workspace/portal/internal/inputdelivery"
@@ -26,7 +27,10 @@ type snajpagentColdSource struct {
 	Session            agentbackend.SessionRef                  `json:"session"`
 	ReceiptID          string                                   `json:"receipt_id"`
 	ReceiptSHA256      string                                   `json:"receipt_sha256"`
-	Source             sessionlaunch.ManagedColdResumeSource    `json:"source"`
+	Source             sessionlaunch.ManagedColdResumeSource    `json:"source,omitzero"`
+	Update             *sessionlaunch.ManagedUpdateResumeSource `json:"update,omitempty"`
+	UpdateOperationID  string                                   `json:"update_operation_id,omitempty"`
+	UpdateTargetID     string                                   `json:"update_target_id,omitempty"`
 	DeliveriesSHA256   string                                   `json:"deliveries_sha256"`
 	TeamAttemptsSHA256 string                                   `json:"team_attempts_sha256,omitempty"`
 	RosterSHA256       string                                   `json:"roster_sha256,omitempty"`
@@ -36,23 +40,49 @@ type snajpagentColdSource struct {
 }
 
 func (r snajpagentColdSource) operationID() string {
+	if r.Update != nil {
+		return r.UpdateOperationID
+	}
 	return inputdelivery.Digest([]any{"snajpagent-cold-resume-v1", r.Session, r.ReceiptSHA256,
 		r.Source.Host.Predecessor.RequestRef, r.Source.Host.CurrentBootID})
 }
 
+func (r *snajpagentColdSource) cut() *sessionlaunch.ManagedResumeCutProof {
+	if r.Update != nil {
+		return &r.Update.Cut
+	}
+	return &r.Source.Cut
+}
+
 func (r snajpagentColdSource) matches(scope SnajpagentReceiptScope, operation string) bool {
-	host, cut := r.Source.Host, r.Source.Cut
+	cut := r.cut()
+	host := r.Source.Host
+	invocation := host.Predecessor
+	if r.Update == nil {
+		if r.Schema != 1 || r.UpdateOperationID != "" || r.UpdateTargetID != "" ||
+			host.CurrentBootID == "" || host.CurrentBootID == invocation.BootID {
+			return false
+		}
+	} else {
+		u := r.Update
+		invocation = u.Predecessor
+		if r.Schema != 2 || r.Released != nil || r.RoomRecovery != nil || !reflect.DeepEqual(r.Source, sessionlaunch.ManagedColdResumeSource{}) ||
+			!messageDigestPattern.MatchString(r.UpdateOperationID) || !messageDigestPattern.MatchString(r.UpdateTargetID) ||
+			!snajpagentUpdatePackageRoot(u.SourceApp) || !snajpagentUpdatePackageRoot(u.TargetApp) ||
+			u.SourceApp == u.TargetApp || cut.Lead.Worker.Host.Descriptor.AppStorePath != u.SourceApp {
+			return false
+		}
+	}
 	lead := cut.Lead.Worker.Host
 	d := lead.Descriptor
-	if r.Schema != 1 || r.Session.Workspace != scope.Workspace || r.Session.Slug != scope.Slug ||
+	if r.Session.Workspace != scope.Workspace || r.Session.Slug != scope.Slug ||
 		d.Workspace != r.Session.Workspace || d.Slug != r.Session.Slug || d.Incarnation != r.Session.Incarnation ||
 		!messageDigestPattern.MatchString(r.Session.Incarnation) || !messageDigestPattern.MatchString(r.ReceiptID) ||
 		!messageDigestPattern.MatchString(r.ReceiptSHA256) || !messageDigestPattern.MatchString(cut.BindingSHA256) ||
 		!messageDigestPattern.MatchString(r.DeliveriesSHA256) ||
-		!r.Source.Cut.Lead.Worker.Valid() || host.CurrentBootID == "" || host.CurrentBootID == host.Predecessor.BootID ||
-		host.Predecessor.InstanceID != d.InstanceID || host.Predecessor.RequestID != d.RequestID ||
-		host.Predecessor.Digest != lead.Digest || host.Predecessor.BootID != lead.BootID ||
-		host.Predecessor.InvocationID != lead.InvocationID || host.Predecessor.ControlGroup != lead.ControlGroup ||
+		!cut.Lead.Worker.Valid() || invocation.InstanceID != d.InstanceID || invocation.RequestID != d.RequestID ||
+		invocation.Digest != lead.Digest || invocation.BootID != lead.BootID ||
+		invocation.InvocationID != lead.InvocationID || invocation.ControlGroup != lead.ControlGroup ||
 		operation != r.operationID() {
 		return false
 	}
@@ -95,9 +125,13 @@ func (r snajpagentColdSource) encode() ([]byte, error) {
 }
 
 func readSnajpagentColdSource(ctx context.Context, scope SnajpagentReceiptScope, link sessionlaunch.ManagedColdResumeLink) (snajpagentColdSource, error) {
+	return readSnajpagentTransferSource(ctx, scope, link.OperationID, link.SourceSHA256, false)
+}
+
+func readSnajpagentTransferSource(ctx context.Context, scope SnajpagentReceiptScope, operation, digest string, update bool) (snajpagentColdSource, error) {
 	var zero snajpagentColdSource
-	if ctx.Err() != nil || !scope.valid() || !messageDigestPattern.MatchString(link.OperationID) ||
-		!messageDigestPattern.MatchString(link.SourceSHA256) {
+	if ctx.Err() != nil || !scope.valid() || !messageDigestPattern.MatchString(operation) ||
+		!messageDigestPattern.MatchString(digest) {
 		return zero, sessionlaunch.ErrHeld
 	}
 	key := filepath.Base(userstate.WorkspaceDirectory(scope.UserStateRoot, "snajpagent", scope.Workspace))
@@ -106,26 +140,35 @@ func readSnajpagentColdSource(ctx context.Context, scope SnajpagentReceiptScope,
 		return zero, err
 	}
 	defer directory.Close()
-	return readSnajpagentColdSourceAt(ctx, scope, directory, link)
+	return readSnajpagentTransferSourceAt(ctx, scope, directory, operation, digest, update)
 }
 
-func readSnajpagentColdSourceAt(ctx context.Context, scope SnajpagentReceiptScope, directory *os.File, link sessionlaunch.ManagedColdResumeLink) (snajpagentColdSource, error) {
+func readSnajpagentTransferSourceAt(ctx context.Context, scope SnajpagentReceiptScope, directory *os.File, operation, digest string, update bool) (snajpagentColdSource, error) {
 	var record snajpagentColdSource
-	file, err := openRetainedSnajpagentFile(directory, link.OperationID+".json")
+	file, err := openRetainedSnajpagentFile(directory, operation+".json")
 	if err != nil {
 		return record, err
 	}
 	defer file.Close()
 	raw, err := readSnajpagentPrivateRecord(file, session.MaxManagedCohortLifecycleBytes)
-	if err != nil || planDigest(string(raw)) != link.SourceSHA256 || json.Unmarshal(raw, &record) != nil ||
-		!record.matches(scope, link.OperationID) {
+	if err != nil || planDigest(string(raw)) != digest {
+		return record, sessionlaunch.ErrHeld
+	}
+	record, err = decodeSnajpagentTransferSource(raw, scope, operation, update)
+	return record, errors.Join(err, ctx.Err())
+}
+
+func decodeSnajpagentTransferSource(raw []byte, scope SnajpagentReceiptScope, operation string, update bool) (snajpagentColdSource, error) {
+	var record snajpagentColdSource
+	if !scope.valid() || json.Unmarshal(raw, &record) != nil ||
+		(record.Update != nil) != update || !record.matches(scope, operation) {
 		return snajpagentColdSource{}, sessionlaunch.ErrHeld
 	}
 	canonical, err := record.encode()
 	if err != nil || !bytes.Equal(raw, canonical) {
 		return snajpagentColdSource{}, sessionlaunch.ErrHeld
 	}
-	return record, ctx.Err()
+	return record, nil
 }
 
 // publishSnajpagentColdSource is called under the destination's creation and
@@ -186,4 +229,19 @@ func publishSnajpagentLinkedSource(ctx context.Context, scope SnajpagentReceiptS
 		return "", err
 	}
 	return digest, ctx.Err()
+}
+
+func snajpagentUpdatePackageRoot(path string) bool {
+	return snajpagentAppStorePath.MatchString(path)
+}
+
+func readSnajpagentUpdateSource(ctx context.Context, scope SnajpagentReceiptScope, link sessionlaunch.ManagedUpdateResumeLink) (sessionlaunch.ManagedUpdateResumeSource, error) {
+	if !link.Valid() {
+		return sessionlaunch.ManagedUpdateResumeSource{}, sessionlaunch.ErrHeld
+	}
+	record, err := readSnajpagentTransferSource(ctx, scope, link.OperationID, link.SourceSHA256, true)
+	if err != nil {
+		return sessionlaunch.ManagedUpdateResumeSource{}, err
+	}
+	return *record.Update, nil
 }
