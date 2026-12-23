@@ -310,3 +310,32 @@ func (p *snajpagentCompositionPeer) ExchangeWorker(_ context.Context, _ hostcont
 		Outcome: supervisor.WorkerFound, Receipt: &supervisor.WorkerReceipt{RequestID: ref.RequestID, State: supervisor.WorkerReady, Owner: p.owner},
 	}, nil
 }
+
+func TestSnajpagentRebasedWriterDispatch(t *testing.T) {
+	ctx := context.Background()
+	var checked string
+	pair := func(app string) *SnajpagentPairedWriter {
+		return &SnajpagentPairedWriter{PackageRoot: app, Check: func(context.Context) error {
+			checked = app
+			return nil
+		}}
+	}
+	services := &SnajpagentNewServices{
+		PairedWriter: pair("/R"), SavedNWriter: pair("/N"), SavedPrimaryWriter: pair("/H"),
+		PreviousPrimaryWriter: pair("/D"), RetainedPairedWriter: pair("/B"),
+	}
+	s := &Server{config: Config{PackageRoot: "/A", SnajpagentNew: services}}
+	for _, want := range []*SnajpagentPairedWriter{services.PairedWriter, services.SavedNWriter, services.SavedPrimaryWriter,
+		services.PreviousPrimaryWriter, services.RetainedPairedWriter} {
+		checked = ""
+		if s.snajpagentPairedWriter(want.PackageRoot) != want || s.requireSnajpagentWriter(ctx, want.PackageRoot) != nil ||
+			checked != want.PackageRoot {
+			t.Fatalf("wrong owner check for %s: %s", want.PackageRoot, checked)
+		}
+	}
+	checked = ""
+	if services.wholeForkWriter() != services.PreviousPrimaryWriter || services.primaryPairedWriter("/B") != nil ||
+		services.primaryPairedWriter("/A") != nil || s.requireSnajpagentWriter(ctx, "/other") == nil || checked != "" {
+		t.Fatal("paired admission accepted a wrong app or moved Whole Fork")
+	}
+}

@@ -3,6 +3,7 @@
 package main
 
 import (
+	"context"
 	"encoding/json"
 	"errors"
 	"os"
@@ -1085,12 +1086,21 @@ func TestPortalServingPairedWriterDirectCapabilities(t *testing.T) {
 }
 
 func TestPortalServingSavedPrimaryIntake(t *testing.T) {
+	for _, tc := range []struct{ primary, savedN string }{{"N", ""}, {"R", "N"}} {
+		t.Run(tc.primary, func(t *testing.T) {
+			checkPortalServingPrimaryIntake(t, tc.primary, tc.savedN)
+		})
+	}
+}
+
+func checkPortalServingPrimaryIntake(t *testing.T, primary, savedN string) {
+	t.Helper()
 	dir := t.TempDir()
 	path := filepath.Join(dir, "fixture.lock")
 	if err := os.WriteFile(path, nil, 0600); err != nil {
 		t.Fatal(err)
 	}
-	selection := &portalServingSelection{declaredPrimary: "N", savedPrimary: "H", previousPrimary: "D", packageRoot: "B"}
+	selection := &portalServingSelection{declaredPrimary: primary, savedN: savedN, savedPrimary: "H", previousPrimary: "D", packageRoot: "B"}
 	authority := snajpagentNewAuthority{WorkspaceName: "fixture", WorkspaceRoot: "/workspace/fixture"}
 	check := func(app string) error {
 		var intakes []pairedWriterIntake
@@ -1103,21 +1113,21 @@ func TestPortalServingSavedPrimaryIntake(t *testing.T) {
 		}
 		return err
 	}
-	for _, app := range []string{"N", "H", "D", "B"} {
+	for _, app := range selection.intakePackages(primary) {
 		intake := newPairedWriterIntake(dir, authority, "A", app)
 		if err := os.WriteFile(intake.path+".ready", []byte(intake.expected), 0600); err != nil {
 			t.Fatal(err)
 		}
 	}
-	if err := check("N"); err != nil {
-		t.Fatalf("New held with all four records: %v", err)
+	if err := check(primary); err != nil {
+		t.Fatalf("New held with all required records: %v", err)
 	}
-	for _, app := range []string{"N", "H", "D", "B"} {
+	for _, app := range selection.intakePackages(primary) {
 		closed := newPairedWriterIntake(dir, authority, "A", app).path + ".closed"
 		if err := os.WriteFile(closed, nil, 0600); err != nil {
 			t.Fatal(err)
 		}
-		if err := check("N"); !errors.Is(err, errPortalServingSelection) {
+		if err := check(primary); !errors.Is(err, errPortalServingSelection) {
 			t.Fatalf("New ignored closed %s: %v", app, err)
 		}
 		if err := check("D"); (err != nil) != (app == "D" || app == "B") {
@@ -1284,4 +1294,230 @@ func TestPortalServingFailedDirectReaderModes(t *testing.T) {
 	}
 	assertMode(bLink, "/bound", 0)   // Dangling receipt path.
 	assertMode(nWriter, "/bound", 0) // Missing canonical path.
+}
+
+func TestPortalServingRebasedChain(t *testing.T) {
+	store := func(letter, name string) string { return "/nix/store/" + strings.Repeat(letter, 32) + "-" + name }
+	read := func(letter string) string { return store(letter, "reader") + "/bin/snajpagent" }
+	a, b, d, h := store("a", "runtime"), store("b", "retained"), store("d", "previous"), store("h", "saved")
+	n, r, v := store("n", "saved-n"), store("r", "rebased"), store("v", "viewer")
+	opts := serveOptions{workspaceName: "fixture", workspace: "/workspace/fixture", packageRoot: a,
+		devSession: filepath.Join(r, "bin", "dev-session")}
+	originalPrimary, originalN := portalServingPrimaryReader, portalServingSavedNReader
+	t.Cleanup(func() { portalServingPrimaryReader, portalServingSavedNReader = originalPrimary, originalN })
+	for _, name := range []string{"viewer", "command", "own", "missing N", "missing H", "missing D",
+		"extra", "crossed B", "crossed workspace", "alias", "swapped reader", "missing proof", "stale CLI"} {
+		t.Run(name, func(t *testing.T) {
+			options := opts
+			executable := filepath.Join(v, "bin", "workspace-portal")
+			base := portalServingDeclaration{Schema: 1, WorkspaceName: opts.workspaceName,
+				WorkspaceRoot: opts.workspace, RuntimeRoot: a, FreshManagedNew: true}
+			base.Reader = read("b")
+			declarations := map[string]portalServingDeclaration{b: base}
+			own := base
+			own.PairedPackage, own.UseOwnWriter = b, true
+			for _, row := range []struct{ root, previous, reader string }{
+				{d, "", read("d")}, {h, d, read("h")}, {n, h, read("n")}, {r, n, read("r")},
+			} {
+				own.PreviousPrimaryPackage, own.Reader = row.previous, row.reader
+				declarations[row.root] = own
+			}
+			viewer := base
+			viewer.PairedPackage, viewer.PrimaryPackage, viewer.Reader = b, r, read("v")
+			declarations[v] = viewer
+			portalServingPrimaryReader, portalServingSavedNReader = read("s"), read("t")
+			switch name {
+			case "command":
+				options.pairedCommand = true
+			case "own":
+				executable = filepath.Join(r, "bin", "workspace-portal")
+				options.devSession = ""
+				portalServingPrimaryReader, portalServingSavedNReader = "", ""
+			case "missing N":
+				delete(declarations, n)
+			case "missing H":
+				delete(declarations, h)
+			case "missing D":
+				delete(declarations, d)
+			case "extra":
+				extra := declarations[d]
+				extra.PreviousPrimaryPackage = store("x", "extra")
+				declarations[d], declarations[extra.PreviousPrimaryPackage] = extra, declarations[d]
+			case "crossed B":
+				saved := declarations[n]
+				saved.PairedPackage = store("x", "other-retained")
+				declarations[n] = saved
+			case "crossed workspace":
+				saved := declarations[n]
+				saved.WorkspaceName = "other"
+				declarations[n] = saved
+			case "alias":
+				saved := declarations[n]
+				saved.PreviousPrimaryPackage = r
+				declarations[n] = saved
+			case "swapped reader":
+				portalServingSavedNReader = portalServingPrimaryReader
+			case "missing proof":
+				portalServingSavedNReader = ""
+			case "stale CLI":
+				options.devSession = filepath.Join(n, "bin", "dev-session")
+			}
+			reads := 0
+			s, err := readPortalServingPackage(options, executable, name == "viewer", func(root string) ([]byte, error) {
+				reads++
+				decl, ok := declarations[root]
+				if !ok {
+					return nil, os.ErrNotExist
+				}
+				return json.Marshal(decl)
+			})
+			if name != "viewer" && name != "command" && name != "own" {
+				if !errors.Is(err, errPortalServingSelection) {
+					t.Fatalf("invalid graph: %v", err)
+				}
+				return
+			}
+			if err != nil {
+				t.Fatal(err)
+			}
+			wantReads := 6
+			if name == "own" {
+				wantReads = 5
+			}
+			if reads != wantReads {
+				t.Fatalf("read %d declarations, want %d", reads, wantReads)
+			}
+			if s.primaryPackage() != r || s.savedN != n || s.savedPrimary != h || s.previousPrimary != d || s.packageRoot != b ||
+				!s.includesPairedPackage(n) || s.includesPairedPackage(a) || s.includesPairedPackage(v) {
+				t.Fatalf("unexpected roles: %+v", s)
+			}
+			if !slices.Equal(s.intakePackages(r), []string{r, n, h, d, b}) ||
+				!slices.Equal(s.intakePackages(d), []string{d, b}) ||
+				len(s.intakePackages(n)) != 0 || len(s.intakePackages(h)) != 0 || len(s.intakePackages(b)) != 0 {
+				t.Fatal("New, Fork and saved intake selected the wrong roots")
+			}
+			if s.originalSavedNReader != read("n") || (name == "own" && s.primaryReader != read("r")) ||
+				(name != "own" && (s.primaryReader != read("s") || s.savedNReader != read("t") ||
+					s.originalPrimaryReader != read("r") || s.pairedLifecycleCLI() != filepath.Join(v, "bin", "dev-session"))) {
+				t.Fatalf("wrong original or passive reader: %+v", s)
+			}
+		})
+	}
+}
+
+func TestPortalServingRebasedProofs(t *testing.T) {
+	root := t.TempDir()
+	path := func(name string) string { return filepath.Join(root, name) }
+	link := func(app, writer string) string {
+		t.Helper()
+		p := filepath.Join(app, "bin", "snajpagent")
+		if err := os.MkdirAll(filepath.Dir(p), 0700); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.Symlink(writer, p); err != nil {
+			t.Fatal(err)
+		}
+		return p
+	}
+	checks := 0
+	s := portalServingSelection{
+		reader: path("Areader"), writer: path("A"), packageRoot: path("b"), pairedWriter: path("B"), pairedReader: path("legacy"),
+		declaredPrimary: path("r"), primaryWriter: path("R"), originalPrimaryReader: path("Rown"), primaryReader: path("Rreader"),
+		savedN: path("n"), savedNWriter: path("N"), originalSavedNReader: path("Nown"), savedNReader: path("Nreader"),
+		savedPrimary: path("h"), savedPrimaryWriter: path("H"), previousPrimary: path("d"), previousPrimaryWriter: path("D"),
+		check: func() error { checks++; return nil },
+	}
+	for _, writer := range []string{s.writer, s.pairedWriter, s.primaryWriter, s.savedNWriter, s.savedPrimaryWriter, s.previousPrimaryWriter} {
+		if err := os.WriteFile(writer, nil, 0700); err != nil {
+			t.Fatal(err)
+		}
+	}
+	rLink, nLink := link(s.declaredPrimary, s.primaryWriter), link(s.savedN, s.savedNWriter)
+	bLink := link(s.packageRoot, s.pairedWriter)
+	alias := link(path("alias"), s.savedNWriter)
+	for setting, value := range map[*string]string{
+		&portalServingPrimaryReader: s.primaryReader, &portalServingPrimaryReadStepsReader: s.primaryReader,
+		&portalServingPrimarySessionTimingReader:    s.primaryReader,
+		&portalServingBoundFailedDirectWriterSHA256: rebasedWriterSHA256,
+		&portalServingBoundFailedDirectReaderSHA256: rebasedViewerReaderSHA256,
+		&portalServingSavedNReader:                  s.savedNReader, &portalServingSavedNReadStepsReader: s.savedNReader,
+		&portalServingSavedNSessionTimingReader:      s.savedNReader,
+		&portalServingSavedNFailedDirectWriterSHA256: originalNWriterSHA256,
+		&portalServingSavedNFailedDirectReaderSHA256: originalNViewerReaderSHA256,
+		&portalServingRetainedReaderSHA256:           "legacy", &portalServingEarlierReader: s.pairedReader,
+	} {
+		prior := *setting
+		t.Cleanup(func() { *setting = prior })
+		*setting = value
+	}
+	digests := map[string]string{s.pairedWriter: originalBWriterSHA256, s.pairedReader: "legacy",
+		s.primaryWriter: rebasedWriterSHA256, s.originalPrimaryReader: rebasedOwnReaderSHA256, s.primaryReader: rebasedViewerReaderSHA256,
+		s.savedNWriter: originalNWriterSHA256, s.originalSavedNReader: originalNOwnReaderSHA256, s.savedNReader: originalNViewerReaderSHA256,
+		s.savedPrimaryWriter: originalHWriterSHA256, s.previousPrimaryWriter: originalDWriterSHA256}
+	digest := func(path string) string { return digests[path] }
+	if err := s.checkPrimaryHistoryReader(digest); err != nil {
+		t.Fatal(err)
+	}
+	s.loadFailedDirectReaders(digest)
+	for writer, reader := range map[string]string{rLink: s.primaryReader, nLink: s.savedNReader, bLink: s.pairedReader,
+		s.savedPrimaryWriter: s.pairedReader, s.previousPrimaryWriter: s.pairedReader, s.writer: s.reader} {
+		previous := checks
+		if got, err := s.openHistoryReader(context.Background(), writer); got != reader || err != nil {
+			t.Fatalf("reader for %s = %s, %v", writer, got, err)
+		}
+		if checks != previous+1 {
+			t.Fatalf("reader for %s rechecked authority %d times", writer, checks-previous)
+		}
+	}
+	for _, reader := range []string{s.savedNReader, s.primaryReader} {
+		if !s.supportsHistoryActivity(reader) || !s.supportsHistoryNativePlain(reader) || !s.supportsHistoryTimerDue(reader) ||
+			!s.supportsHistoryGoalField(reader) || !s.supportsHistoryReadSteps(reader) || !s.supportsHistorySessionTiming(reader) ||
+			s.supportsHistoryEarlier(reader) {
+			t.Fatalf("wrong capabilities for %s", reader)
+		}
+	}
+	if !s.supportsHistoryEarlier(s.pairedReader) || s.supportsHistoryActivity(s.reader) ||
+		s.failedDirectReaderMode(rLink, s.primaryReader) != history.FailedDirectBound ||
+		s.failedDirectReaderMode(nLink, s.savedNReader) != history.FailedDirectBound ||
+		s.failedDirectReaderMode(bLink, s.pairedReader) != history.FailedDirectLegacy ||
+		s.failedDirectReaderMode(s.savedPrimaryWriter, s.pairedReader) != 0 ||
+		s.failedDirectReaderMode(s.previousPrimaryWriter, s.pairedReader) != 0 ||
+		s.failedDirectReaderMode(rLink, s.savedNReader) != 0 || s.failedDirectReaderMode(nLink, s.primaryReader) != 0 ||
+		s.failedDirectReaderMode(alias, s.savedNReader) != 0 {
+		t.Fatal("crossed failed proof or changed retained capabilities")
+	}
+	if _, err := s.openHistoryReader(context.Background(), alias); !errors.Is(err, errPortalServingSelection) {
+		t.Fatal("foreign app acquired saved N reader")
+	}
+	if err := os.Remove(nLink); err != nil {
+		t.Fatal(err)
+	}
+	link(s.savedN, s.savedPrimaryWriter)
+	if _, err := s.openHistoryReader(context.Background(), nLink); !errors.Is(err, errPortalServingSelection) {
+		t.Fatal("crossed N link fell back to the H reader")
+	}
+	for path, want := range digests {
+		if path == s.pairedReader {
+			continue
+		}
+		digests[path] = "crossed"
+		if s.checkPrimaryHistoryReader(digest) == nil {
+			t.Fatalf("accepted crossed executable digest: %s", path)
+		}
+		digests[path] = want
+	}
+	portalServingSavedNReadStepsReader = s.primaryReader
+	if s.checkPrimaryHistoryReader(digest) == nil {
+		t.Fatal("accepted crossed steps flag")
+	}
+	portalServingSavedNReadStepsReader = s.savedNReader
+	for app, want := range map[string][2]bool{s.primaryPackage(): {true, false}, s.savedN: {true, false},
+		s.savedPrimary: {true, false}, s.previousPrimary: {false, true}, s.packageRoot: {false, false}} {
+		writer := map[string]string{s.primaryPackage(): s.primaryWriter, s.savedN: s.savedNWriter,
+			s.savedPrimary: s.savedPrimaryWriter, s.previousPrimary: s.previousPrimaryWriter, s.packageRoot: s.pairedWriter}[app]
+		got, snapshot, err := s.pairedWriterDirectCapabilities(app, digest(writer))
+		if err != nil || got != want[0] || snapshot != want[1] {
+			t.Fatalf("unexpected Direct capabilities for %s: %v %v %v", app, got, snapshot, err)
+		}
+	}
 }
