@@ -121,6 +121,18 @@ History window without using either for delivery reconciliation. Keep
 the signed read through a same-binding retry and withdraw its rows
 when the next landing changes the Room binding.
 
+For a Team that advertises Room reconnect, a loss or visible return can
+check one independently authorized landing per existing sync cycle. A
+healthy Room adds no landing reads to idle refresh. The landing must keep
+the original conversation and seat scopes and prove the same Team apart from
+the Room transition. The viewer accepts the same epoch with forward phase
+progress or its exact immediate successor. Only a ready Room can start a
+fresh signed Newest. During a transient hold the signed rows already in the
+tab stay visible and inert, with their reading anchor and offset. A fresh
+signed window has its own cursor. Earlier windows stay visible with a gap
+and provide no delivery evidence. Denial, withdrawal or a crossed binding
+clears those rows and their anchors. This check is independent of History.
+
 In mounted checks, gate History and Goal independently, count duplicate
 requests and sample the first visible frame. Hold a returning seat's
 History while a previous seat's request settles. Check dismissal on

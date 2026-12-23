@@ -426,6 +426,13 @@ type pageData struct {
 	TeamIRCLookupGeneration           string
 	TeamIRCLookupMember               string
 	TeamOperatorScope                 string
+	RoomLanding                       *snajpagentRoomLandingAttributes
+}
+
+// Room attributes are produced only on an independently admitted Team landing.
+type snajpagentRoomLandingAttributes struct {
+	Continuity, Generation, PreviousGeneration, Phase string
+	Epoch                                             uint64
 }
 
 type teamRoleOption struct {
@@ -697,6 +704,10 @@ func NewContext(ctx context.Context, config Config) (*Server, error) {
 	}
 	server.piWorkflows = newPiWorkflowComposition(server)
 	server.snajpagentHistory = newSnajpagentHistoryRuntime(snajpagentHistoryServices(config))
+	if server.snajpagentHistory != nil && config.SnajpagentNew != nil {
+		server.snajpagentHistory.services.roomLanding = newSnajpagentRoomLandingServices(
+			config.SnajpagentNew.checkRoomLandingPair, server.proveSnajpagentRoomLanding)
+	}
 	server.composeInstalledSnajpagentWebNew()
 	if config.SessionNamer == nil && (config.NamingSocket != "" || config.NamingModelCatalogFile != "") {
 		server.config.SessionNamer = server.normalSessionName

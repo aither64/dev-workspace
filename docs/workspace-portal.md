@@ -2756,6 +2756,13 @@ current room grant. It keeps the other links and the room history in place.
 Archive withdraws the room, and a verified Revive joins the replacement
 writers before they resume work.
 
+For Full teams that support whole-room recovery, the protected Team page
+includes the current room epoch and phase even while access is closed.
+The browser compares independently authorized pages to check that the
+team's scope, roster, permissions and conversation picker still match.
+Reading the reopened room requires a fresh signed route. Conversations
+and drafts keep their original binding.
+
 For a manually enabled pair, the Team IRC grant applies to the selected lead
 and ready member. Both writers must support private IRC before the supervisor
 attaches the streams.

@@ -261,7 +261,7 @@ func TestProtectedComposerBrowser(t *testing.T) {
 		"durable-composer-earlier-history",
 		"durable-composer-passive-activity", "durable-composer-passive-retry", "durable-composer-history-denial",
 		"public-v1", "tool-details", "ordinary-recovery", "renewable-fifo", "automatic-send", "member",
-		"member-irc", "irc-lookup", "member-direct", "member-caption", "tabs", "tabs-history-hold", "tabs-member-return-hold", "tabs-seat-return", "tabs-earlier-history-hold", "tabs-room-clock", "read-steps", "whole-fork", "peer-status",
+		"member-irc", "irc-lookup", "member-direct", "member-caption", "tabs", "tabs-history-hold", "tabs-member-return-hold", "tabs-seat-return", "tabs-earlier-history-hold", "tabs-room-clock", "tabs-room-reconnect", "read-steps", "whole-fork", "peer-status",
 		"automatic-send-manual-first", "automatic-send-retained-steer",
 		"automatic-send-denied-401", "automatic-send-denied-403", "automatic-send-denied-404", "automatic-send-denied-owner",
 		"automatic-send-member-lead", "automatic-send-member-lead-retained", "automatic-send-denied-capability",
@@ -400,8 +400,13 @@ func testProtectedComposerBrowser(t *testing.T, scenario string) {
 				data.ProtectedSendLookupRenewal = data.SelectedMember == "" && scenario == "automatic-send-member-lead"
 			}
 			if scenario == "member-direct" || scenario == "tabs-member-return-hold" ||
-				scenario == "tabs-seat-return" || scenario == "tabs-earlier-history-hold" || scenario == "tabs-room-clock" || scenario == "read-steps" {
+				scenario == "tabs-seat-return" || scenario == "tabs-earlier-history-hold" || scenario == "tabs-room-clock" ||
+				scenario == "tabs-room-reconnect" || scenario == "read-steps" {
 				data.ProtectedContinuity = strings.Repeat("b", 64)
+			}
+			if scenario == "tabs-room-reconnect" {
+				team.RosterRevision = 6
+				data.ProtectedAttachments = true
 			}
 			if queueReturn {
 				data.SelectedMember = r.URL.Query().Get("member")
@@ -445,7 +450,7 @@ func testProtectedComposerBrowser(t *testing.T, scenario string) {
 			return
 		}
 		if (roomTabs || scenario == "member-irc") && r.URL.Path == "/api/sessions/"+f.audience.receipt.Slug+"/team" {
-			serveTeamRoomBrowserPage(f, w, r)
+			serveTeamRoomBrowserPage(f, w, r, scenario == "tabs-room-reconnect")
 			return
 		}
 		if scenario == "public-v1" && r.URL.Path == "/codex/conversations/"+f.audience.receipt.Slug+"/thread/page" {
@@ -494,11 +499,28 @@ func testProtectedComposerBrowser(t *testing.T, scenario string) {
 
 // Sign the route and watermark separately as in the live IRC reader. The
 // browser test advances the fixture journal through unrelated and room events.
-func serveTeamRoomBrowserPage(f *protectedDirectHTTPFixture, w http.ResponseWriter, r *http.Request) {
+func serveTeamRoomBrowserPage(f *protectedDirectHTTPFixture, w http.ResponseWriter, r *http.Request, reconnect bool) {
 	var input teamRequestBody
 	generation := strings.Repeat("c", 32)
+	stream := strings.Repeat("1", 32)
+	if reconnect {
+		switch r.Header.Get("X-Fixture-IRC-Epoch") {
+		case "1":
+		case "2":
+			generation, stream = strings.Repeat("d", 32), strings.Repeat("2", 32)
+		case "3":
+			generation, stream = strings.Repeat("e", 32), strings.Repeat("3", 32)
+		default:
+			http.NotFound(w, r)
+			return
+		}
+	}
+	maxSequence := uint64(70)
+	if reconnect {
+		maxSequence = 160
+	}
 	sequence, err := strconv.ParseUint(r.Header.Get("X-Fixture-IRC-Sequence"), 10, 64)
-	if err != nil || sequence < 40 || sequence > 70 || r.Method != http.MethodPost ||
+	if err != nil || sequence < 40 || sequence > maxSequence || r.Method != http.MethodPost ||
 		r.Header.Get("X-Workspace-Team-Scope") != strings.Repeat("b", 64) ||
 		json.NewDecoder(r.Body).Decode(&input) != nil || input.Address != "lead" || input.IRC == nil ||
 		input.IRC.Generation != generation || input.IRC.Retained {
@@ -537,7 +559,7 @@ func serveTeamRoomBrowserPage(f *protectedDirectHTTPFixture, w http.ResponseWrit
 		}
 		return
 	}
-	last, stream := uint64(40), strings.Repeat("1", 32)
+	last := uint64(40)
 	if sequence >= 45 {
 		last = sequence
 	}

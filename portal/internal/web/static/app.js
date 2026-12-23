@@ -1444,7 +1444,7 @@
     return null;
   };
   const mountProtectedTranscriptViewport = ({page, browser, transcript, entries, queuePanel, newOutput, getView, current, onIntent,
-    readingRow, noteReadingPosition, abortReadingRestore}) => {
+    readingRow, noteReadingPosition, abortReadingRestore, retainMissingAnchor}) => {
     let inputUntil = 0, touchY = null, scrollbar = null;
     const active = () => current() && transcript.clientHeight > 0;
     const resetInput = () => { inputUntil = 0; touchY = null; scrollbar = null; };
@@ -1487,13 +1487,15 @@
         for (const {key, offset} of view.anchors) {
           const row = rows.get(key);
           if (!row) continue;
-          const restored = position(transcript.scrollTop + row.getBoundingClientRect().top -
-            transcript.getBoundingClientRect().top - offset);
+          const top = transcript.scrollTop + row.getBoundingClientRect().top - transcript.getBoundingClientRect().top - offset;
+          if (retainMissingAnchor?.() && (top < 0 || top > transcript.scrollHeight - transcript.clientHeight)) return;
+          const restored = position(top);
           // Keep the intended offset if resizing clamped it. Otherwise retain
           // the rows visible now for the next withdrawal or resize.
           if (restored) remember();
           return;
         }
+        if (retainMissingAnchor?.()) return;
       }
       position(view.top);
       remember();
@@ -6721,7 +6723,7 @@
       older.hidden = filter === "team" ? !roomPage?.before : !historyFilter || !history.hasOlder || history.gap || Boolean(retryKind);
       repair.hidden = !conversation || !history.repairCursor && !retryKind;
       const historyPagingHeld = Boolean(earlierHistory && !earlierHistory.bound || historyRead || pendingEarlier);
-      older.disabled = historyStale || (filter === "team" ? Boolean(roomRead) : historyPagingHeld);
+      older.disabled = historyStale || (filter === "team" ? Boolean(roomRead || capableRoom && !roomBound()) : historyPagingHeld);
       repair.disabled = historyStale || historyPagingHeld;
       controls.hidden = older.hidden && repair.hidden;
     };
@@ -6770,19 +6772,19 @@
     };
     const canCheckHistoryBinding = () => renderedPage && scopeToken(identity) && typeof fetchResponse === "function";
     const historyTransportLost = error => error[protectedHistoryTransportLoss] || [502, 504].includes(error.status);
-    const removeSourceRows = rows => {
+    const removeSourceRows = (rows, source) => {
       const keys = new Set(rows.map(row => row.key));
       for (const row of [...entries.children]) {
-        if (keys.has(row.dataset.transcriptEntryKey)) row.remove();
+        if (keys.has(row.dataset.transcriptEntryKey) && (!source || mountedRows.get(row)?.source === source)) row.remove();
       }
     };
-    const clear = (keepActivity = false, keepHistory = false, passiveDelivery = false, changedSeat = false) => {
+    const clear = (keepActivity = false, keepHistory = false, passiveDelivery = false, changedSeat = false, keepRoom = false) => {
       keepHistory = keepHistory && !earlierHistory;
       viewport?.resetInput();
       rejoiningHistory = keepHistory;
       setHistoryStale(keepHistory);
       composer?.clearActionMode();
-      pauseHistoryReads(passiveDelivery);
+      pauseHistoryReads(passiveDelivery, keepRoom);
       ircLookup?.pause();
       memberFrontier = "";
       if (!keepActivity) {
@@ -6795,8 +6797,15 @@
       else queueView?.clear();
       if (historyVisible) { reads.resume(); roomReads.resume(); }
       retryKind = "";
-      if (keepHistory) removeSourceRows([...roomRows, ...sessionRows]);
-      discardRoom();
+      if (keepHistory) {
+        removeSourceRows([...priorRoomRows, ...roomRows], "room");
+        removeSourceRows(sessionRows, "session");
+      }
+      if (!keepRoom) {
+        discardRoom();
+        priorRoomRows = [];
+        roomGap = false;
+      }
       sessionRows = [];
       sessionRead = "";
       if (keepHistory) {
@@ -6813,13 +6822,21 @@
       history.clear();
       workingToolRows = [];
       workingCaption = null;
-      entries.replaceChildren();
+      if (keepRoom) {
+        removeNonRoomPaint();
+        renderRows(new Set(), false, true);
+        viewport?.restore();
+      } else {
+        entries.replaceChildren();
+      }
       composer?.reconcileVisible([]);
       renderHistoryControls();
       composer?.update(!passiveDelivery);
       sourceWarning();
       renderedPage = false;
-      for (const view of [...views.values(), allView]) Object.assign(view, {top: 0, follows: true, unread: false, anchors: []});
+      for (const [name, view] of [...views, ["all", allView]]) {
+        if (!keepRoom || !["all", "team"].includes(name)) Object.assign(view, {top: 0, follows: true, unread: false, anchors: []});
+      }
       updateOutput();
     };
     const showConnectionLoss = (message, retry) => {
@@ -6839,7 +6856,7 @@
       deliveryRefresh = {dispatched: false};
       sync.scheduleRefresh(0);
     };
-    const loseHistory = (keepActivity = true, passiveDelivery = false) => {
+    const loseHistory = (keepActivity = true, passiveDelivery = false, keepRoom = false) => {
       // Fence the old result before updating the composer or clearing rows.
       historyLost = true;
       seatPaint.delete(member?.address ?? "lead");
@@ -6847,7 +6864,7 @@
       composer?.pauseDeliveries();
       activeOffers = {};
       composer?.clearPreviews();
-      clear(keepActivity, false, passiveDelivery);
+      clear(keepActivity, false, passiveDelivery, false, keepRoom);
       showConnectionLoss(conversationLoadFailure, retryHistory);
     };
     const showRetirement = (message, retry = () => {}) => {
@@ -6905,12 +6922,12 @@
           "Keep this tab open to retain your unfinished attachments." : conversationLoadFailure);
       }
     }
-    const readFreshBinding = async (signal, allowCurrent = false) => {
-      const navigationAtDispatch = navigationEpoch;
-      const selected = member;
+    const deniedLanding = Symbol("denied landing");
+    const fetchBindingLanding = async (signal, selected) => {
       const path = `/${encodeURIComponent(slug)}/${selected ? `?member=${encodeURIComponent(selected.address)}` : ""}`;
       const response = await fetchResponse(path, {signal, mode: "same-origin", credentials: "same-origin",
         redirect: "manual", cache: "no-store"});
+      if ([401, 403, 404].includes(response.status)) return deniedLanding;
       if (response.status === 409 || response.status === 429 || response.status >= 500) {
         throw new Error(conversationReconnecting);
       }
@@ -6919,8 +6936,9 @@
       // document, controls, listeners, drafts and local attachment objects.
       const landing = page.createElement("template");
       landing.innerHTML = await response.text();
-      const proof = landing.content.querySelector(bindingMeta);
-      if (proof?.content !== identity || !scopeToken(proof.dataset.scope) || (!allowCurrent && proof.dataset.scope === scope)) return null;
+      return landing;
+    };
+    const landingSeats = (landing, selected) => {
       const seats = new Map();
       for (const option of landing.content.querySelectorAll("#codex-member option[data-member-scope]")) {
         const newScope = option.dataset.memberScope;
@@ -6928,8 +6946,18 @@
             (option.dataset.memberDirectKey || "") !== (memberDirectKeys.get(option.value) || "")) return null;
         seats.set(option.value, newScope);
       }
-      if (seats.size !== memberScopes.size || selected && !seats.has(selected.address) ||
-          proof.dataset.scope === scope && [...seats].some(([address, value]) => memberScopes.get(address) !== value)) return null;
+      return seats.size === memberScopes.size && (!selected || seats.has(selected.address)) ? seats : null;
+    };
+    const sameLandingSeats = seats => [...seats].every(([address, value]) => memberScopes.get(address) === value);
+    const readFreshBinding = async (signal, allowCurrent = false) => {
+      const navigationAtDispatch = navigationEpoch;
+      const selected = member;
+      const landing = await fetchBindingLanding(signal, selected);
+      if (landing === deniedLanding) return deniedLanding;
+      const proof = landing?.content.querySelector(bindingMeta);
+      if (proof?.content !== identity || !scopeToken(proof.dataset.scope) || (!allowCurrent && proof.dataset.scope === scope)) return null;
+      const seats = landingSeats(landing, selected);
+      if (!seats || proof.dataset.scope === scope && !sameLandingSeats(seats)) return null;
       const team = landing.content.getElementById("team");
       const teamTab = landing.content.querySelector('[data-session-tab="team"]');
       const value = Number(teamTab?.dataset.teamCountValue);
@@ -6948,7 +6976,7 @@
     };
     const applyFreshBinding = binding => {
       if (!recovering || !currentScope() || requestedMember() !== (member?.address ?? "lead")) return;
-      if (!binding || composer?.reconnectSafe() === false) {
+      if (!binding || binding === deniedLanding || composer?.reconnectSafe() === false) {
         holdRetirement(conversationLoadFailure);
         return;
       }
@@ -7328,6 +7356,28 @@
     const teamPanel = page.getElementById("team");
     const room = teamPanel?.hasAttribute("data-team-irc-automatic") ? teamPanel : null;
     const teamScope = teamPanel?.dataset.protectedTeam, roomGeneration = room?.dataset.teamIrc;
+    const roomRoster = teamPanel?.dataset.protectedRoster, roomLeadScope = scope;
+    const roomPhases = ["joining", "ready", "closing", "revoked", "withdrawn"];
+    const readRoomEpoch = team => {
+      if (!team) return null;
+      const {roomContinuity: continuity, roomEpoch: counter, roomGeneration: generation,
+        roomPreviousGeneration: previousGeneration, roomPhase: phase} = team.dataset;
+      const generationToken = value => /^[0-9a-f]{32}$/.test(value || "");
+      if (!scopeToken(continuity) || !/^[1-9]\d{0,19}$/.test(counter || "") ||
+          !generationToken(generation) || !roomPhases.includes(phase)) return null;
+      const epoch = BigInt(counter);
+      if (epoch > 0xffffffffffffffffn || (epoch === 1n ? previousGeneration !== undefined :
+          !generationToken(previousGeneration) || previousGeneration === generation)) return null;
+      if (phase === "ready" ? team.dataset.teamIrc !== generation || !team.hasAttribute("data-team-irc-automatic") :
+          team.hasAttribute("data-team-irc") || team.hasAttribute("data-team-irc-automatic")) return null;
+      return {continuity, epoch, generation, previousGeneration, phase};
+    };
+    const capableRoom = teamPanel?.hasAttribute("data-room-continuity");
+    const mountedRoomEpoch = readRoomEpoch(teamPanel);
+    let roomEpoch = mountedRoomEpoch;
+    let roomProofPending = Boolean(roomEpoch && !["ready", "withdrawn"].includes(roomEpoch.phase));
+    let roomProofRead = null, roomLossWake = false, roomWasVisible = false;
+    let priorRoomRows = [], roomGap = false;
     const sourceNotice = page.getElementById("protected-transcript-source");
     const closingNotice = page.getElementById("protected-room-closing");
     const messagesFilter = filters.find(button => button.dataset.transcriptFilter === "messages");
@@ -7348,7 +7398,15 @@
     const showRoom = () => ["all", "team"].includes(filter);
     const roomLandingCurrent = () => !roomLanding ||
       roomLanding.roster === teamPanel?.dataset.protectedRoster && roomLanding.team === teamPanel?.dataset.protectedTeam;
-    const roomBound = () => !roomClosing && !roomLanding?.closing && roomLandingCurrent() && teamScope && roomGeneration &&
+    const roomViewerCurrent = () => protectedLandingCurrent() && scope === roomLeadScope &&
+      scopeToken(teamScope) && teamPanel?.dataset.protectedTeam === teamScope &&
+      roomRoster && teamPanel.dataset.protectedRoster === roomRoster &&
+      teamPanel.dataset.roomContinuity === mountedRoomEpoch?.continuity &&
+      requestedMember() === (member?.address ?? "lead") &&
+      (!member || member.scope && memberScopes.get(member.address) === member.scope &&
+        memberSelect?.selectedOptions[0]?.dataset.memberScope === member.scope);
+    const roomBound = () => capableRoom ? roomViewerCurrent() && !roomProofPending &&
+      roomEpoch?.phase === "ready" : !roomClosing && !roomLanding?.closing && roomLandingCurrent() && teamScope && roomGeneration &&
       room.hasAttribute("data-team-irc-automatic") && teamScope === room.dataset.protectedTeam &&
       roomGeneration === room.dataset.teamIrc;
     const roomCurrent = () => currentHistoryScope() && showRoom() && roomBound();
@@ -7359,18 +7417,40 @@
       roomStatus = "";
       roomRechecking = roomAwaitingBoundary = false;
     };
+    const holdRoomWindow = () => {
+      roomProofPending = true;
+      // Remember the signed window's route for matching fresh Newest. Older
+      // can use only a cursor returned after proof and the signed page.
+      if (roomPage) roomPage = {...roomPage, before: undefined, gapFloor: 0};
+      roomRechecking = roomAwaitingBoundary = false;
+    };
+    const roomWindowHeld = () => roomProofPending || roomPage?.before === undefined;
     const pauseRoomRead = () => {
       roomReads.pause();
-      roomRead = null;
+      roomRead = roomProofRead = null;
       roomAwaitingBoundary = false;
       if (roomRechecking) {
-        removeSourceRows(roomRows);
+        removeSourceRows(roomRows, "room");
         discardRoom();
       }
     };
     const invalidateRoomBinding = () => {
       pauseRoomRead();
-      removeSourceRows(roomRows);
+      const windows = [...priorRoomRows, ...roomRows];
+      removeSourceRows(windows, "room");
+      if (capableRoom) {
+        const keys = new Set(windows.map(row => row.key));
+        for (const view of [...views.values(), allView]) {
+          const anchors = view.anchors?.filter(({key}) => !keys.has(key));
+          if (anchors?.length !== view.anchors?.length) {
+            view.anchors = anchors;
+            if (!anchors.length) view.top = 0;
+          }
+        }
+      }
+      priorRoomRows = [];
+      roomGap = false;
+      roomProofPending = Boolean(roomEpoch && roomEpoch.phase !== "withdrawn");
       discardRoom();
       if (historyVisible) roomReads.resume();
     };
@@ -7384,7 +7464,9 @@
       }
     };
     // A landing refusal can withdraw the hints. It cannot prove a closure.
-    const applyRecoveryLanding = binding => {
+    const applyRecoveryLanding = result => {
+      const denied = result === deniedLanding;
+      const binding = denied ? null : result;
       // A landing started before navigation was denied still owns its
       // independent binding checks, but cannot restore the Handoff hints.
       if (!member && (!binding || binding.navigationAtDispatch === navigationEpoch)) {
@@ -7395,14 +7477,66 @@
         binding.teamRoster === teamPanel?.dataset.protectedRoster && binding.roomClosing === true;
       if (roomClosing) closingNavigationEpoch = binding.navigationAtDispatch;
       applyRoomLanding(binding);
-      if (roomClosing && !wasClosing) {
+      if (denied && roomEpoch || roomClosing && !wasClosing && !roomEpoch) {
         invalidateRoomBinding();
-        paintRows();
+        paintRows(undefined, Boolean(roomEpoch));
         renderHistoryControls();
       }
       sourceWarning();
+      return binding;
     };
     const roomUnavailable = "The team room is unavailable.";
+    const checkRoomLanding = async () => {
+      if (!roomProofPending || roomProofRead || browser.navigator?.onLine === false ||
+          !showRoom() || !roomViewerCurrent()) return;
+      const read = roomReads.begin(8_000);
+      roomProofRead = read;
+      const selected = member, previous = roomEpoch, navigation = navigationEpoch;
+      const current = () => read.isCurrent() && !read.signal.aborted && roomProofRead === read &&
+        roomEpoch === previous && member === selected && navigation === navigationEpoch && showRoom() && roomViewerCurrent();
+      try {
+        const landing = await fetchBindingLanding(read.signal, selected);
+        if (!current()) return;
+        const proof = landing?.content?.querySelector(bindingMeta);
+        const team = landing?.content?.getElementById("team");
+        const next = readRoomEpoch(team);
+        const seats = proof?.dataset.scope === roomLeadScope && landingSeats(landing, selected);
+        // A valid landing can hold the signed paint, but only the exact
+        // current epoch or immediate successor can begin a fresh signed read.
+        const successor = next?.epoch === previous.epoch + 1n && next.previousGeneration === previous.generation &&
+          next.generation !== previous.generation;
+        const same = next?.epoch === previous.epoch && next.generation === previous.generation &&
+          next.previousGeneration === previous.previousGeneration &&
+          roomPhases.indexOf(next.phase) >= roomPhases.indexOf(previous.phase);
+        if (!scopeToken(proof?.content) || !seats || !sameLandingSeats(seats) ||
+            team?.dataset.protectedTeam !== teamScope || team.dataset.protectedRoster !== roomRoster ||
+            next?.continuity !== mountedRoomEpoch.continuity || !successor && !same) {
+          invalidateRoomBinding();
+        } else {
+          if (successor) {
+            priorRoomRows = [...priorRoomRows, ...roomRows];
+            discardRoom();
+            roomGap = true;
+          } else if (next.phase !== "ready") {
+            holdRoomWindow();
+          }
+          roomEpoch = next;
+          roomProofPending = !["ready", "withdrawn"].includes(next.phase);
+          if (next.phase === "withdrawn") invalidateRoomBinding();
+        }
+        paintRows(undefined, true);
+        renderHistoryControls();
+        sourceWarning();
+      } catch (_) {
+        // A transient landing failure leaves the request held for existing sync.
+      } finally {
+        read.finish();
+        if (roomProofRead === read) {
+          roomProofRead = null;
+          if (!roomProofPending) void updateRoom();
+        }
+      }
+    };
     const withdrawRoomPage = (paint = paintRows) => {
       if (!roomPage) return;
       discardRoom();
@@ -7411,7 +7545,7 @@
       sourceWarning();
     };
     const sourceWarning = () => {
-      const closing = Boolean(showClosingRoom());
+      const closing = !roomEpoch && Boolean(showClosingRoom());
       if (closingNotice) {
         closingNotice.hidden = !closing;
         closingButton.disabled = historyStale || !messagesFilter;
@@ -7431,13 +7565,14 @@
       if (!sourceNotice) return;
       const sessionNotice = sessionRead === "failed" ? "Couldn’t load session messages." :
         sessionRead === "loaded" && !sessionRows.length ? "No session messages." : "";
-      const loadingRoom = showRoom() && roomBound() && !roomPage && (roomRead || roomAwaitingBoundary) && !roomStatus;
+      const loadingRoom = showRoom() && roomBound() && roomPage?.before === undefined && (roomRead || roomAwaitingBoundary) && !roomStatus;
       const earlier = earlierHistory?.bound && filter !== "team" && filter !== "sessions";
       let text = earlier ? "Only earlier messages are shown. The portal couldn’t verify the newer messages." :
         coldFailure ? "Couldn’t load the latest messages. Messages you don’t see here may already have been delivered." :
         filter === "sessions" && showSessions() ? sessionNotice :
-        !closing && showRoom() && (roomGeneration || filter === "team") ?
-          roomStatus || (!roomBound() ? roomUnavailable : loadingRoom ? "Loading room messages…" : "") : "";
+        !closing && showRoom() && (capableRoom || roomGeneration || filter === "team") ?
+          roomStatus || (!roomBound() ? roomUnavailable : loadingRoom ? "Loading room messages…" :
+            roomGap ? "Some team room messages may be missing between connections." : "") : "";
       if (messages && (earlier || coldFailure) && closingNavigationEpoch === navigationEpoch && closingRoomCurrent()) {
         text += " The team room is closing.";
       }
@@ -7447,14 +7582,16 @@
     };
     const updateRoom = async (olderPage = false, verifiedLeadReturn = false) => {
       const parkedBinding = verifiedLeadReturn && returningSeat ? seatPaintBinding() : "";
-      if (historyStale && !parkedBinding || !roomCurrent() || roomRead || olderPage && !roomPage?.before) return;
+      if (historyStale && !parkedBinding && !roomEpoch || !roomCurrent() || roomRead ||
+          olderPage && !roomPage?.before) return;
+      const epoch = roomEpoch, selected = member;
       const read = roomReads.begin(8_000);
       roomRead = read;
       renderHistoryControls();
       sourceWarning();
       const current = () => read.isCurrent() && roomRead === read && roomCurrent() &&
-        (!parkedBinding || parkedBinding === seatPaintBinding());
-      const paint = changed => paintRows(changed, Boolean(parkedBinding && returningSeat && historyStale));
+        roomEpoch === epoch && member === selected && (!parkedBinding || parkedBinding === seatPaintBinding());
+      const paint = changed => paintRows(changed, Boolean(epoch || parkedBinding && returningSeat && historyStale));
       let stepped = false, advanced = false;
       const readRoom = (path, options) => {
         stepped = readSteps;
@@ -7465,7 +7602,7 @@
         }, 8_000);
       };
       const ask = (action, extra) => sendProtectedTeamAction(action === "irc-read" ? readRoom : request, slug, teamScope, {
-        action, address: "lead", irc: {generation: roomGeneration, ...extra},
+        action, address: "lead", irc: {generation: epoch?.generation || roomGeneration, ...extra},
       }, read.signal);
       try {
         let route, boundary, before, result, recheckNewest = false;
@@ -7490,7 +7627,7 @@
             if (!current()) return;
             read.signal.throwIfAborted();
             const stale = error.status === 409 && error.code === "irc_boundary_stale";
-            if (advanced || stepped && !stale) throw error;
+            if (advanced || (epoch || stepped) && !stale) throw error;
             const mayRecover = error.status === 409 && !error.code ||
               [502, 503, 504].includes(error.status) || error.name === "TypeError";
             if (!stale && !mayRecover) throw error;
@@ -7539,8 +7676,9 @@
           if (!["message", "notice"].includes(row.kind)) continue;
           if (!/^[0-9a-f]{32}$/.test(row.stream) || !Number.isSafeInteger(row.sequence) || row.sequence <= 0 ||
               !Number.isSafeInteger(row.seq) || typeof row.nick !== "string" || typeof row.text !== "string") throw new Error();
-          const key = `team-irc:${row.stream}:${row.sequence}`;
-          rows.set(key, {key, sequence: row.seq, entry: {kind: "teamMessage", itemId: key, text: row.text,
+          const itemId = `team-irc:${row.stream}:${row.sequence}`;
+          const key = epoch ? `${itemId}:${epoch.epoch}` : itemId;
+          rows.set(key, {key, roomEpoch: epoch?.epoch, sequence: row.seq, entry: {kind: "teamMessage", itemId, text: row.text,
             communication: {kind: "team", from: row.nick}}});
         }
         const next = [...rows.values()].sort((a, b) => a.sequence - b.sequence);
@@ -7553,10 +7691,12 @@
         // cutoff to fill the gap. Overlapping refreshes keep Older progress.
         const disjoint = continuing && !before && lastSeen > 0 && nextBefore > lastSeen;
         const gapFloor = (continuing ? roomPage.gapFloor : 0) || (disjoint ? lastSeen : 0);
-        const cursor = continuing && !before && !disjoint ? Math.min(roomPage.before, nextBefore) : nextBefore;
+        const cursor = continuing && !before && !disjoint && roomPage.before !== undefined ?
+          Math.min(roomPage.before, nextBefore) : nextBefore;
         roomPage = {route, before: cursor, stream: incompletePage ? "" : stream || (continuing ? roomPage.stream : ""),
           gapFloor: cursor > gapFloor ? gapFloor : 0};
         roomRows = next;
+        roomLossWake = false;
         roomRechecking = roomAwaitingBoundary = false;
         roomStatus = interrupted || roomPage.gapFloor ? incomplete : "";
         for (const name of ["all", "team"]) {
@@ -7564,9 +7704,20 @@
           if (!first && !before && changed.size && view && !view.follows) view.unread = true;
         }
         paint(changed);
-      } catch (_) {
+      } catch (error) {
         if (!current()) return;
-        discardRoom();
+        if (epoch) {
+          // Hold previously signed rows outside the active paging window until
+          // the independent landing proves the same owner across this loss.
+          if ([401, 403, 404].includes(error.status)) invalidateRoomBinding();
+          else holdRoomWindow();
+          if (!roomLossWake) {
+            roomLossWake = true;
+            sync.scheduleRefresh(0);
+          }
+        } else {
+          discardRoom();
+        }
         roomStatus = roomUnavailable;
         paint();
       } finally {
@@ -7582,21 +7733,24 @@
     let filter = filters.length ? "messages" : "all", renderedPage = false;
     if (teamPanel || communicationScope) {
       const scopedSources = new browser.MutationObserver(changes => {
-        if (changes.some(change => change.target === body || change.target === initialBinding ||
-            ["data-protected-team", "data-protected-roster"].includes(change.attributeName))) {
+        const bindingChanged = changes.some(change => change.target === body || change.target === initialBinding ||
+          ["data-protected-team", "data-protected-roster", "data-room-continuity"].includes(change.attributeName));
+        if (bindingChanged) {
           roomClosing = false;
           seatPaint.clear();
           if (returningSeat) invalidateRoomBinding();
           discardReturningSeat();
         }
-        if (!roomBound()) {
+        if (roomEpoch && (bindingChanged || !roomViewerCurrent())) {
+          invalidateRoomBinding();
+        } else if (!roomEpoch && !roomBound()) {
           pauseRoomRead();
           if (historyVisible) roomReads.resume();
-          if (historyStale) removeSourceRows(roomRows);
+          if (historyStale) removeSourceRows(roomRows, "room");
           discardRoom();
         }
         if (!communicationBound()) {
-          if (historyStale) removeSourceRows(sessionRows);
+          if (historyStale) removeSourceRows(sessionRows, "session");
           sessionRows = []; sessionRead = "";
         }
         if (!retired) paintRows();
@@ -7605,7 +7759,8 @@
       });
       if (teamPanel) {
         scopedSources.observe(teamPanel, {attributes: true,
-          attributeFilter: ["data-protected-team", "data-protected-roster", "data-team-irc", "data-team-irc-automatic"]});
+          attributeFilter: ["data-protected-team", "data-protected-roster", "data-team-irc", "data-team-irc-automatic",
+            "data-room-continuity"]});
       }
       if (scopeToken(identity)) {
         scopedSources.observe(body, {attributes: true, attributeFilter: ["data-session", "data-session-backend",
@@ -7636,8 +7791,10 @@
     const updateOutput = () => { if (newOutput) newOutput.hidden = !activeView().unread; };
     const viewport = transcript && mountProtectedTranscriptViewport({
       page, browser, transcript, entries, queuePanel: page.getElementById("queue-panel"), newOutput,
-      getView: activeView, current: () => historyVisible && currentHistoryScope() && !historyLost,
+      getView: activeView, current: () => historyVisible && currentHistoryScope() &&
+        (!historyLost || roomEpoch && showRoom() && roomViewerCurrent() && (roomRows.length || priorRoomRows.length)),
       onIntent: updateOutput,
+      retainMissingAnchor: () => Boolean(roomEpoch && showRoom() && roomWindowHeld() && (roomRows.length || priorRoomRows.length)),
       readingRow: node => {
         const row = mountedRows.get(node);
         return !earlierHistory && row?.source === "history" && row.entry !== workingCaption?.entry &&
@@ -7652,27 +7809,35 @@
     const renderRows = (changed, reset, roomOnly = false) => {
       if (historyStale && !roomOnly) return;
       const current = new Map(), separators = new Map();
-      if (!reset) {
-        for (const node of entries.children) {
-          if (node.dataset.transcriptEntryKey) current.set(node.dataset.transcriptEntryKey, node);
-          if (node.dataset.transcriptDateKey) separators.set(node.dataset.transcriptDateKey, node);
-        }
+      for (const node of entries.children) {
+        // Replacing History does not replace independently admitted Room paint.
+        if (reset && !(roomEpoch && mountedRows.get(node)?.source === "room")) continue;
+        if (node.dataset.transcriptEntryKey) current.set(node.dataset.transcriptEntryKey, node);
+        if (node.dataset.transcriptDateKey) separators.set(node.dataset.transcriptDateKey, node);
       }
       // The authorized Room result can replace its own rows beside inert paint.
       // Keep that paint out of both the History model and receipt reconciliation.
-      const parkedHistory = roomOnly ? [...entries.children].filter(node => mountedRows.get(node)?.source !== "room") : [];
+      const parkedHistory = [], parkedSessions = [];
+      if (roomOnly) {
+        for (const node of entries.children) {
+          const source = mountedRows.get(node)?.source;
+          if (source === "session") parkedSessions.push(node);
+          else if (source !== "room") parkedHistory.push(node);
+        }
+      }
       const knownHistory = roomOnly ? [] : [...history.rows, ...workingRows()];
       const historyRows = filter === "team" || filter === "sessions" ? [] : knownHistory.filter(({entry}) => visible(entry));
       const earlier = earlierHistory && filter === "all";
       const visibleSessions = !roomOnly && !earlier && showSessions() ? sessionRows : [];
       const participants = new Set(historyRows.filter(({entry}) => entry.kind === "teamMessage").map(({entry}) => entry.itemId));
       for (const node of parkedHistory) participants.add(node.dataset.transcriptEntryKey);
-      const sharedRoom = !earlier && showRoom() ? roomRows.filter(({key}) => !participants.has(key)) : [];
+      const sharedRoom = !earlier && showRoom() && (!roomEpoch || roomViewerCurrent()) ?
+        [...priorRoomRows, ...roomRows].filter(({entry}) => !participants.has(entry.itemId)) : [];
       const visibleRows = [...historyRows, ...sharedRoom, ...visibleSessions];
       const dateOccurrences = new Map();
       let lastDate = "";
       const nodes = parkedHistory;
-      for (const [index, {entry, key}] of visibleRows.entries()) {
+      for (const [index, {entry, key, roomEpoch: paintEpoch}] of visibleRows.entries()) {
         const source = index < historyRows.length ? "history" :
           index < historyRows.length + sharedRoom.length ? "room" : "session";
         const existing = current.get(key);
@@ -7736,7 +7901,8 @@
           mounted = {source, footer, time: null};
           mountedRows.set(message, mounted);
         }
-        const inert = roomRechecking && source === "room";
+        const inert = source === "room" && Boolean(roomRechecking ||
+          roomEpoch && (paintEpoch !== roomEpoch.epoch || roomWindowHeld()));
         if (message.inert !== inert) message.inert = inert;
         if (!reusable || !sameTime) {
           if (timestamp?.dateTime) {
@@ -7757,6 +7923,7 @@
         mounted.timestamp = timestamp;
         nodes.push(message);
       }
+      nodes.push(...parkedSessions);
       const keep = new Set(nodes);
       for (const node of [...entries.children]) if (!keep.has(node)) node.remove();
       nodes.forEach((node, index) => {
@@ -7803,7 +7970,10 @@
       renderHistoryControls();
       sourceWarning();
       restoreView();
-      if (showRoom()) void updateRoom();
+      if (showRoom()) {
+        if (roomProofPending) sync.scheduleRefresh(0);
+        else void updateRoom();
+      }
     };
     const seatPaintBinding = () => {
       const roster = teamPanel?.dataset.protectedRoster;
@@ -7952,10 +8122,16 @@
       entries.replaceChildren(saved.fragment);
       restoreView();
     };
-    const discardReturningSeat = () => {
+    const removeNonRoomPaint = () => {
+      for (const node of [...entries.children]) {
+        if (mountedRows.get(node)?.source !== "room") node.remove();
+      }
+    };
+    const discardReturningSeat = (keepRoom = false) => {
       if (!returningSeat) return;
       returningSeat = renderedPage = false;
-      entries.replaceChildren();
+      if (keepRoom) removeNonRoomPaint();
+      else entries.replaceChildren();
     };
     page.addEventListener("session-communication-updated", event => {
       if (!communicationBound() || event.detail?.scope !== communicationScope || !currentHistoryScope() || !showSessions()) return;
@@ -8413,6 +8589,11 @@
         if (visible) {
           reads.resume();
           roomReads.resume();
+          if (roomEpoch && roomEpoch.phase !== "withdrawn" && roomWasVisible) {
+            holdRoomWindow();
+            paintRows(undefined, true);
+          }
+          roomWasVisible = true;
           if (!restoreScroll) restoreView();
           activityDisplay?.render();
           queueView?.resumePaint();
@@ -8458,6 +8639,7 @@
           void refreshRepositories?.();
           return null;
         }
+        void checkRoomLanding();
         if ((readSteps || earlierHistory) && historyRead) {
           historyRefreshPending = true;
           return null;
@@ -8491,9 +8673,9 @@
             }
           }
           void refreshRepositories?.();
-          const sendBinding = checkBinding ? await pending : null;
+          const bindingResult = checkBinding ? await pending : null;
           currentRead.throwIfAborted();
-          if (checkBinding) applyRecoveryLanding(sendBinding);
+          const sendBinding = checkBinding ? applyRecoveryLanding(bindingResult) : null;
           if (sendBinding?.scope === scope) readSteps = sendBinding.readSteps;
           if (leadLanding && sendBinding !== undefined) {
             leadLandingRejected = sendBinding === null;
@@ -8503,8 +8685,10 @@
               readingPosition?.cancel();
               seatPaint.clear();
               if (returningSeat) {
-                invalidateRoomBinding();
-                discardReturningSeat();
+                // The full landing may differ solely because the Room moved.
+                // Its own landing still has to admit the current seat and epoch.
+                if (!roomEpoch) invalidateRoomBinding();
+                discardReturningSeat(Boolean(roomEpoch));
               }
             }
             composer?.update(false);
@@ -8525,6 +8709,7 @@
           if (fence.aborted || signal.aborted || !currentHistoryScope() ||
               requestedMember() !== (member?.address ?? "lead")) return null;
           const denied = [401, 403, 404].includes(error.status);
+          if (denied && roomEpoch) invalidateRoomBinding();
           if (error.status === 401 || error.status === 403) {
             handoffAdmitted = false;
             roomClosing = false;
@@ -8535,13 +8720,14 @@
           if (denied || changed) readingPosition?.cancel();
           const unavailable = error.status === 503 && !error[protectedHistoryRetry];
           const transient = historyTransportLost(error) || unavailable;
+          const keepCapableRoom = !denied && Boolean(roomEpoch && roomViewerCurrent());
           const verifyingEarlierBinding = Boolean(earlierHistory) && !denied;
           if ((transient || verifyingEarlierBinding) && canCheckHistoryBinding()) {
             if (verifyingEarlierBinding) {
               withdrawEarlierHistory();
             } else {
               const keepRoom = provedLeadLanding && returningSeat && unavailable && !error.code && roomBound();
-              holdHistoryRead(passiveDelivery, keepRoom);
+              holdHistoryRead(passiveDelivery, keepRoom || keepCapableRoom);
               if (provedLeadLanding) {
                 if (keepRoom && !read.countRefresh) void updateRoom(false, true);
                 throw error;
@@ -8549,9 +8735,9 @@
             }
             const proofFence = newestFence.signal;
             const proof = readFreshBinding(AbortSignal.any([signal, proofFence]), true);
-            const binding = await (verifyingEarlierBinding ? proof.catch(() => null) : proof);
+            const bindingResult = await (verifyingEarlierBinding ? proof.catch(() => null) : proof);
             if (proofFence.aborted || signal.aborted || !currentHistoryScope()) return null;
-            applyRecoveryLanding(binding);
+            const binding = applyRecoveryLanding(bindingResult);
             if (binding?.scope === scope) {
               if (verifyingEarlierBinding) {
                 if (historyStale) {
@@ -8563,12 +8749,13 @@
               throw error;
             }
             if (binding) { retire(); return {binding}; }
-            // A generic refusal does not establish continued authority.
-            loseHistory(true, passiveDelivery);
+            // Only a hard shared refusal also withdraws the independently
+            // authorized Room. A generic mismatch cannot renew History.
+            loseHistory(true, passiveDelivery, keepCapableRoom && bindingResult !== deniedLanding);
           } else if (historyTransportLost(error)) {
-            holdHistoryRead(passiveDelivery);
+            holdHistoryRead(passiveDelivery, keepCapableRoom);
           } else if (earlierHistory || changed || denied || transient || member && !error[protectedHistoryRetry]) {
-            loseHistory(!denied, passiveDelivery);
+            loseHistory(!denied, passiveDelivery, keepCapableRoom);
             // A cold History refusal clears Room rows. Recheck the visible
             // Room through its own scope and boundary on this refresh.
             if (unavailable && !error.code && (!leadLanding || provedLeadLanding) &&
@@ -8605,7 +8792,7 @@
           if (!reply.countRefresh) void updateRoom();
         } catch (error) {
           readingPosition?.cancel();
-          loseHistory(true, reply.passiveDelivery);
+          loseHistory(true, reply.passiveDelivery, Boolean(roomEpoch && roomViewerCurrent()));
           throw error;
         }
         if (isCurrent() && deliveryRefresh === reply.deliveryRefresh) deliveryRefresh = null;
@@ -8642,11 +8829,22 @@
           if (recovering && state.showWarning) showRetirement(conversationReconnecting, refresh);
           return;
         }
-        if (state.status === "offline") deliveryRefresh = null;
+        if (state.status === "offline") {
+          deliveryRefresh = null;
+          if (roomEpoch && roomEpoch.phase !== "withdrawn" && roomViewerCurrent() &&
+              (!roomProofPending || roomProofRead || roomRead)) {
+            holdRoomWindow();
+            pauseRoomRead();
+            if (historyVisible) roomReads.resume();
+            paintRows(undefined, true);
+            renderHistoryControls();
+            sourceWarning();
+          }
+        }
         if (historyLost) return;
         if (!historyStale && (state.status === "offline" ||
             state.status === "reconnecting" && !state.httpStatus && (!earlierHistory || earlierHistory.bound))) {
-          holdHistoryRead(Boolean(deliveryRefresh));
+          holdHistoryRead(Boolean(deliveryRefresh), Boolean(roomEpoch && roomViewerCurrent()));
         }
         if (state.showWarning && (state.status === "offline" || state.status === "reconnecting" &&
             (historyStale || !state.httpStatus || [502, 503, 504].includes(state.httpStatus)))) {
@@ -8914,6 +9112,10 @@
         onDenied: () => {
           navigationEpoch++;
           handoffAdmitted = false;
+          if (roomEpoch) {
+            invalidateRoomBinding();
+            renderHistoryControls();
+          }
           sourceWarning();
         },
         canRefreshCount: () => !currentHistoryScope() || historyDispatched});
@@ -8975,6 +9177,7 @@
       stop?.clear();
       peerActivity?.pause(true);
       clear(false, false, false, true);
+      if (roomEpoch && roomEpoch.phase !== "withdrawn") holdRoomWindow();
       invalidateHistoryOffer();
       threadID = newestStatus = "";
       publicHistory = historyLost = false;

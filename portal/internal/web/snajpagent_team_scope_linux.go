@@ -19,11 +19,11 @@ import (
 )
 
 func (s *Server) admitSnajpagentLeadTeam(ctx context.Context, scope SnajpagentReceiptScope,
-	binding session.BackendBinding, waitForTeam bool,
-) (func(), sessionlaunch.TeamBindingRead, error) {
+	binding session.BackendBinding, waitForTeam bool, loadRoom snajpagentRoomLandingLoad,
+) (func(), sessionlaunch.TeamBindingRead, *teamruntime.SnajpagentRoster, error) {
 	teams, err := teamruntime.NewStore(scope.UserStateRoot, scope.Workspace)
 	if err != nil {
-		return nil, nil, err
+		return nil, nil, nil, err
 	}
 	lock := teams.TryLockOperationShared
 	lockContext := ctx
@@ -40,24 +40,40 @@ func (s *Server) admitSnajpagentLeadTeam(ctx context.Context, scope SnajpagentRe
 	unlock, err := lock(lockContext, scope.Slug)
 	if err != nil {
 		if errors.Is(err, context.DeadlineExceeded) {
-			return nil, nil, errSnajpagentHistoryBusy
+			return nil, nil, nil, errSnajpagentHistoryBusy
 		}
-		return nil, nil, err
+		return nil, nil, nil, err
 	}
-	roster, err := teams.LoadSnajpagent(scope.Slug)
-	if errors.Is(err, os.ErrNotExist) && binding.Revision == 3 && len(binding.Conversations) == 1 {
-		return unlock, nil, nil
+	var roomRoster *teamruntime.SnajpagentRoster
+	if loadRoom != nil && s.snajpagentTeamPackageAvailable() {
+		roomRoster, err = loadRoom(ctx, teams, binding)
+		if err != nil {
+			unlock()
+			return nil, nil, nil, err
+		}
+	}
+	var roster teamruntime.SnajpagentRoster
+	if roomRoster != nil {
+		// The paired loader validates the Room record. Verify the rest
+		// of that exact snapshot against both saved bindings below.
+		roster = *roomRoster
+		roster.RoomIRC = nil
+	} else {
+		roster, err = teams.LoadSnajpagent(scope.Slug)
+		if errors.Is(err, os.ErrNotExist) && binding.Revision == 3 && len(binding.Conversations) == 1 {
+			return unlock, nil, nil, nil
+		}
 	}
 	if err != nil || !s.snajpagentTeamPackageAvailable() || s.config.SnajpagentNew.CheckTeam(ctx) != nil {
 		unlock()
-		return nil, nil, sessionlaunch.ErrHeld
+		return nil, nil, nil, sessionlaunch.ErrHeld
 	}
 	return unlock, func(ctx context.Context, original, current session.BackendBinding) error {
 		if !reflect.DeepEqual(current, binding) || s.config.SnajpagentNew.CheckTeam(ctx) != nil {
 			return sessionlaunch.ErrHeld
 		}
 		return roster.VerifyBinding(original, current)
-	}, nil
+	}, roomRoster, nil
 }
 
 type SnajpagentTeamConfig struct {
