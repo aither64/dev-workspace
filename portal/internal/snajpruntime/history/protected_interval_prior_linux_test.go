@@ -162,3 +162,40 @@ func TestProtectedIntervalPriorLiveAndStopped(t *testing.T) {
 		})
 	}
 }
+
+func TestProtectedIntervalPriorRefusesOldReader(t *testing.T) {
+	fixture := os.Getenv("SNAG_TEST_STREAMED_INTERVAL_FIXTURES")
+	reader := os.Getenv("SNAG_TEST_OLD_RELEASED_INTERVAL_READER")
+	if fixture == "" || reader == "" {
+		t.Skip("requires matched overflow fixtures and the pre-v3 reader")
+	}
+	for _, c := range readReleasedIntervalCases(t, fixture) {
+		t.Run(c.Role, func(t *testing.T) {
+			ctx := t.Context()
+			admission, pin, snapshot := openReleasedIntervalFixture(t, fixture, reader, c)
+			pool := NewHelperPool()
+			defer pool.Close()
+			stopped, err := pool.StoppedProtectedIntervalSource(ctx, admission, pin)
+			if err != nil {
+				t.Fatal(err)
+			}
+			admission.Pin = recoveryIntervalFixturePin{snapshot: snapshot}
+			live, err := pool.ProtectedIntervalSource(admission)
+			if err != nil {
+				t.Fatal(err)
+			}
+			for _, source := range []*ProtectedIntervalSource{live, stopped} {
+				if source.request.Interval.Version != 3 {
+					t.Fatal("fixture did not cross the v2 frame limit")
+				}
+				bound := source.Watermark()
+				page, err := source.ReadHistoryPage(ctx, PageRequest{
+					Target: admission.Conversation, Watermark: bound, Before: bound.Sequence + 1,
+				})
+				if !errors.Is(err, ErrSourceLost) || len(page.Rows) != 0 || page.More || page.NextBefore != 0 {
+					t.Fatalf("old reader did not hold the overflowing page: %v, %d rows", err, len(page.Rows))
+				}
+			}
+		})
+	}
+}
