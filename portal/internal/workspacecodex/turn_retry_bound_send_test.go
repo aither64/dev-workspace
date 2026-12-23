@@ -3,6 +3,8 @@ package workspacecodex
 import (
 	"bytes"
 	"context"
+	"encoding/base64"
+	"encoding/binary"
 	"encoding/json"
 	"fmt"
 	"log"
@@ -32,6 +34,10 @@ type boundSendWire struct {
 	pages, metadata, inputs int
 	inputAt                 time.Time
 	history                 map[string][]any
+	discoveryRollouts       map[string]string
+	discoveryMetadata       map[string]int
+	discoveryMetadataDelay  time.Duration
+	discoveryConn           *websocket.Conn
 }
 
 // The settings fixture provides native metadata, lifecycle and the existing
@@ -41,6 +47,9 @@ func (r *boundSendWire) serve(w *retrySettingsWire, conn *websocket.Conn) error 
 	if err := handshake(conn); err != nil {
 		return err
 	}
+	w.mu.Lock()
+	r.discoveryConn = conn
+	w.mu.Unlock()
 	for {
 		req, err := readObject(conn)
 		if err != nil {
@@ -72,6 +81,14 @@ func (r *boundSendWire) reply(w *retrySettingsWire, req map[string]any) (any, st
 	case "thread/read":
 		if params["includeTurns"] == false {
 			r.metadata++
+			if path := r.discoveryRollouts[thread]; path != "" {
+				r.discoveryMetadata[thread]++
+				time.Sleep(r.discoveryMetadataDelay)
+				return map[string]any{"thread": map[string]any{
+					"id": thread, "cwd": w.cwd, "path": path, "source": "vscode",
+					"createdAt": 1, "historyMode": "persisted",
+				}}, "", nil
+			}
 		}
 		result, failure, notify := w.reply(req)
 		metadata := result.(map[string]any)["thread"].(map[string]any)
@@ -117,26 +134,188 @@ func (r *boundSendWire) reply(w *retrySettingsWire, req map[string]any) (any, st
 	return w.reply(req)
 }
 
+func TestBoundDiscoveryContinuesAcrossSlowTargets(t *testing.T) {
+	const readBudget = 450 * time.Millisecond
+	const metadataDelay = 80 * time.Millisecond
+	targets := []string{boundCurrent, "switch-6", "switch-5", "switch-4", "switch-3", "switch-2", "switch-1", boundAncestor}
+	for _, mode := range []string{"cold", "warm", "changed lineage", "forged offset", "reconnect"} {
+		t.Run(mode, func(t *testing.T) {
+			r := &boundSendWire{history: make(map[string][]any)}
+			w := newRetrySettingsWireWithServer(t, false, "default", r.serve, nil)
+			if !w.client.SupportsMessageDiscovery() {
+				t.Skip("requires the paired SDK")
+			}
+			path, state, first := bindSendFixture(t, w)
+			owner := first.Participants[0].Key
+			binding := state.Bindings["example"]
+			binding.Revision, state.BindingRevision = uint64(len(targets)), uint64(len(targets))
+			state.Bindings["example"] = binding
+			previous := codexproviders.ReceiptTarget{ThreadID: boundAncestor, Provider: "fixture"}
+			for i := len(targets) - 2; i >= 0; i-- {
+				evidence := first
+				evidence.OperationID = fmt.Sprintf("22222222-2222-4222-8222-%012d", i+1)
+				evidence.PreviousBindingRevision = uint64(len(targets) - i - 1)
+				evidence.CommittedBindingRevision = evidence.PreviousBindingRevision + 1
+				evidence.Participants = []codexproviders.BindingParticipant{{
+					Key: owner, OldThreadID: previous.ThreadID, OldProvider: previous.Provider,
+					NewThreadID: targets[i], NewProvider: "openai",
+					PreviousOperationID: previous.OperationID, PreviousEvidenceDigest: previous.EvidenceDigest,
+				}}
+				writeBoundSendEvidence(t, path, state, evidence)
+				entry := binding.Conversations[boundAncestor]
+				previous = codexproviders.ReceiptTarget{
+					ThreadID: targets[i], Provider: "openai", OperationID: entry.OperationID, EvidenceDigest: entry.EvidenceDigest,
+				}
+			}
+			dir := t.TempDir()
+			w.mu.Lock()
+			r.discoveryRollouts = make(map[string]string)
+			r.discoveryMetadata = make(map[string]int)
+			for _, target := range targets {
+				rollout := filepath.Join(dir, target+".jsonl")
+				if err := os.WriteFile(rollout, []byte("fixture prefix\n"), 0600); err != nil {
+					t.Fatal(err)
+				}
+				r.discoveryRollouts[target] = rollout
+				r.history[target] = []any{map[string]any{
+					"turnId": "old-turn", "item": map[string]any{"id": "old-item", "type": "assistantMessage"},
+				}}
+			}
+			w.mu.Unlock()
+			if err := w.client.VerifyThread(t.Context(), boundCurrent, w.cwd); err != nil {
+				t.Fatal(err)
+			}
+			advancer := any(w.client.Client).(messageIdentityAdvancer)
+			if mode != "cold" {
+				for _, target := range targets[:len(targets)-1] {
+					for i := 0; i < 2; i++ {
+						complete, err := advancer.AdvanceMessageIdentityIndex(t.Context(), target)
+						if err != nil || complete != (i == 1) {
+							t.Fatalf("warm %s page %d: complete=%v err=%v", target, i, complete, err)
+						}
+					}
+				}
+			}
+			w.mu.Lock()
+			r.discoveryMetadataDelay, r.pages, r.metadata = metadataDelay, 0, 0
+			clear(r.discoveryMetadata)
+			w.mu.Unlock()
+			scope := MessageDiscoveryScope{Slug: "example", Thread: boundCurrent}
+			key := [32]byte{1}
+			cursor := ""
+			for pass := range len(targets) * 2 {
+				read := w.client.ReadyReadContext()(t.Context())
+				next, err := w.client.AdvanceConversationMessageIndex(read, time.Now().Add(readBudget), scope, cursor, key)
+				if err != nil {
+					t.Fatalf("pass %d did not yield within the same read budget: %v", pass+1, err)
+				}
+				if next != "" {
+					cursor = next
+					if pass == 0 && mode == "reconnect" {
+						data, err := base64.RawURLEncoding.DecodeString(cursor)
+						if err != nil || len(data) < 4 || binary.BigEndian.Uint32(data[:4]) == 0 {
+							t.Fatal("fixture did not finish any targets before reconnect")
+						}
+						w.mu.Lock()
+						conn := r.discoveryConn
+						w.mu.Unlock()
+						if conn == nil {
+							t.Fatal("native fixture has no serving socket")
+						}
+						generation, _ := w.client.ObserverGeneration()
+						if err := conn.CloseNow(); err != nil {
+							t.Fatal(err)
+						}
+						reconnect, stop := context.WithTimeout(t.Context(), 5*time.Second)
+						defer stop()
+						for {
+							if err := w.client.VerifyThread(reconnect, boundCurrent, w.cwd); err == nil {
+								if current, _ := w.client.ObserverGeneration(); current != generation {
+									break
+								}
+							}
+							select {
+							case <-reconnect.Done():
+								t.Fatal("fixture did not reconnect")
+							case <-time.After(10 * time.Millisecond):
+							}
+						}
+						w.mu.Lock()
+						r.pages, r.metadata = 0, 0
+						clear(r.discoveryMetadata)
+						w.mu.Unlock()
+					}
+					if pass == 0 && mode == "changed lineage" {
+						binding.Revision++
+						state.BindingRevision++
+						state.Bindings["example"] = binding
+						writeBoundSendJSON(t, path, state)
+					}
+					if pass == 0 && mode == "forged offset" {
+						data, err := base64.RawURLEncoding.DecodeString(cursor)
+						if err != nil {
+							t.Fatal(err)
+						}
+						offset := binary.BigEndian.Uint32(data[:4])
+						if offset == 0 || offset+1 >= uint32(len(targets)) {
+							t.Fatalf("fixture did not yield an interior offset: %d", offset)
+						}
+						binary.BigEndian.PutUint32(data[:4], offset+1)
+						cursor = base64.RawURLEncoding.EncodeToString(data)
+					}
+					continue
+				}
+				w.mu.Lock()
+				pages, metadata, inputs := r.pages, r.metadata, r.inputs
+				headChecks := r.discoveryMetadata[boundCurrent]
+				w.mu.Unlock()
+				expectedPages, expectedMetadata := 2*len(targets), 3*len(targets)
+				if mode != "cold" && mode != "reconnect" {
+					expectedPages, expectedMetadata = 2, len(targets)+2
+				}
+				if mode == "changed lineage" || mode == "forged offset" {
+					if headChecks != 2 || metadata <= expectedMetadata {
+						t.Fatalf("obsolete or forged offset did not restart from the first target: head checks=%d total=%d", headChecks, metadata)
+					}
+					expectedMetadata = metadata
+				}
+				if pass == 0 || pages != expectedPages || metadata != expectedMetadata || inputs != 0 {
+					t.Fatalf("pass=%d pages=%d want %d, metadata=%d want %d, inputs=%d",
+						pass+1, pages, expectedPages, metadata, expectedMetadata, inputs)
+				}
+				t.Logf("%d bounded reads, %d metadata RPCs, %d item pages, %d native inputs", pass+1, metadata, pages, inputs)
+				return
+			}
+			t.Fatal("the last target was starved")
+		})
+	}
+}
+
 func TestOrdinaryBoundSendReconcilesCurrentLineage(t *testing.T) {
 	for _, scenario := range []struct {
 		name, errorText string
 		status, inputs  int
 	}{
 		{"fresh", "", 202, 1},
+		{"warm fresh", "", 202, 1},
 		{"current-prepared", "", 202, 1},
 		{"current-queue", "", 202, 0},
 		{"queue-without-proof", "no managed admission proof", 503, 0},
 		{"compacted-ancestor", "", 202, 0},
 		{"prepared-ancestor", "ancestor reservation", 409, 0},
 		{"ancestor-append", "no original options owner", 409, 0},
+		{"warm ancestor-append", "no original options owner", 409, 0},
 		{"late-ledger", "changed before dispatch", 409, 0},
+		{"warm late-ledger", "changed before dispatch", 409, 0},
 		{"changed-lineage", "lineage changed before admission", 503, 0},
+		{"warm changed-lineage", "lineage changed before admission", 503, 0},
 		{"lost-lineage", "lineage changed before admission", 503, 0},
 		{"crossed-lineage", "lineage target or key changed", 503, 0},
 		{"changed-options", "reused for another action", 503, 0},
 		{"conflicting-owners", "multiple original owners", 503, 0},
 	} {
 		t.Run(scenario.name, func(t *testing.T) {
+			name, warm := strings.CutPrefix(scenario.name, "warm ")
 			ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
 			defer cancel()
 			r := &boundSendWire{history: make(map[string][]any)}
@@ -155,7 +334,7 @@ func TestOrdinaryBoundSendReconcilesCurrentLineage(t *testing.T) {
 			})
 			var ancestorReceipt codex.SendReceipt
 			ancestorOptions := codex.TurnOptions{Model: "retained-model"}
-			if scenario.name == "compacted-ancestor" {
+			if name == "compacted-ancestor" {
 				// SDK option compaction requires a nonempty action prefix.
 				var err error
 				ancestorReceipt, err = w.client.Client.SendWithOptions(ctx, boundAncestor, boundSendText, boundSendID, "fixture:compact", ancestorOptions)
@@ -175,7 +354,7 @@ func TestOrdinaryBoundSendReconcilesCurrentLineage(t *testing.T) {
 			}
 			options := codex.TurnOptions{}
 			var queued codex.QueueEntry
-			switch scenario.name {
+			switch name {
 			case "current-prepared":
 				prepare(boundCurrent, options)
 			case "prepared-ancestor":
@@ -195,14 +374,35 @@ func TestOrdinaryBoundSendReconcilesCurrentLineage(t *testing.T) {
 			r.pages, r.metadata, r.inputs, r.inputAt = 0, 0, 0, time.Time{}
 			queueBefore := len(w.queue)
 			w.mu.Unlock()
+			if warm {
+				if !w.client.SupportsMessageDiscovery() {
+					t.Skip("requires the paired SDK")
+				}
+				if err := w.client.VerifyThread(ctx, boundCurrent, w.cwd); err != nil {
+					t.Fatal(err)
+				}
+				read := w.client.ReadyReadContext()(ctx)
+				scope := MessageDiscoveryScope{Slug: "example", Thread: boundCurrent}
+				deadline, _ := ctx.Deadline()
+				if next, err := w.client.AdvanceConversationMessageIndex(read, deadline, scope, "", [32]byte{1}); err != nil || next != "" {
+					t.Fatalf("bound read: continued=%v err=%v", next != "", err)
+				}
+				w.mu.Lock()
+				pages, inputs := r.pages, r.inputs
+				r.pages, r.metadata = 0, 0
+				w.mu.Unlock()
+				if pages != 18 || inputs != 0 {
+					t.Fatalf("one backfill and one stable head per target: pages=%d inputs=%d", pages, inputs)
+				}
+			}
 			onStage = func(stage string) {
-				if stage == "managed:policy-refresh" && scenario.name == "late-ledger" {
+				if stage == "managed:policy-refresh" && name == "late-ledger" {
 					prepare(boundAncestor, options)
 				}
 				if stage != "managed:admission" {
 					return
 				}
-				switch scenario.name {
+				switch name {
 				case "ancestor-append":
 					w.mu.Lock()
 					defer w.mu.Unlock()
@@ -236,7 +436,7 @@ func TestOrdinaryBoundSendReconcilesCurrentLineage(t *testing.T) {
 					prepare(boundAncestor, options)
 				}
 			}
-			if scenario.name == "compacted-ancestor" {
+			if name == "compacted-ancestor" {
 				got, err := w.client.SendWithOptions(ctx, boundCurrent, boundSendText, boundSendID, "fixture:compact", ancestorOptions)
 				if err != nil || got != ancestorReceipt {
 					t.Fatalf("compacted ancestor receipt changed: %+v %v", got, err)
@@ -279,10 +479,14 @@ func TestOrdinaryBoundSendReconcilesCurrentLineage(t *testing.T) {
 					t.Fatalf("unexpected exact receipt: %+v %v", receipt, err)
 				}
 			}
-			if scenario.name == "fresh" {
+			if name == "fresh" {
 				t.Logf("pages=%d metadata=%d native=%d first input=%v HTTP 202=%v", r.pages, r.metadata, r.inputs, r.inputAt.Sub(started).Round(time.Microsecond), elapsed.Round(time.Microsecond))
-				if r.pages != 20 || r.metadata != 8 {
-					t.Errorf("native identity reads: got %d item pages, %d metadata; want 20, 8", r.pages, r.metadata)
+				pages := 20
+				if warm {
+					pages = 4
+				}
+				if r.pages != pages || r.metadata != 8 {
+					t.Errorf("native identity reads: got %d item pages, %d metadata; want %d, 8", r.pages, r.metadata, pages)
 				}
 			}
 		})
