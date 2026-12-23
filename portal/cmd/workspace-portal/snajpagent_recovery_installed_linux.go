@@ -74,7 +74,7 @@ func openInstalledSnajpagentRecoveryContinue(ctx context.Context, authority snaj
 	assistance *hostcontroller.RecoveryAssistance,
 ) (portalweb.SnajpagentRecoveryContinueRun, error) {
 	var zero portalweb.SnajpagentRecoveryContinueRun
-	if borrow == nil || borrow.attempt == nil || selected == nil || authority.GatewayTurns != "write" || !authority.GoalPolicy {
+	if borrow == nil || borrow.attempt == nil || selected == nil || authority.GatewayTurns != "write" || !authority.GoalPolicy || borrow.pins.inspectIssued != (assistance == nil) {
 		return zero, sessionlaunch.ErrHeld
 	}
 	scope := portalweb.SnajpagentReceiptScope{
@@ -106,7 +106,7 @@ func openInstalledSnajpagentRecoveryContinue(ctx context.Context, authority snaj
 	if err != nil || reader != marker.Reader {
 		return zero, sessionlaunch.ErrHeld
 	}
-	host, err := openInstalledSnajpagentRecoveryHost(authority, selected.updateHost, check, assistance)
+	host, err := openInstalledSnajpagentRecoveryHost(authority, selected.updateHost, check, assistance, borrow.pins.inspectIssued)
 	if err != nil {
 		return zero, err
 	}
@@ -130,7 +130,7 @@ func openInstalledSnajpagentRecoveryContinue(ctx context.Context, authority snaj
 		Operation: stopped.Operation, OperationID: borrow.pins.operation, TargetSHA256: stopped.TargetSHA256,
 		StoppedSHA256: borrow.pins.stopped, ReservationSHA256: borrow.pins.reservation, HolderSHA256: borrow.pins.holder,
 		BorrowGeneration: borrow.generation, SourceApp: stopped.SourceApp, TargetApp: stopped.TargetApp,
-		Predecessor: stopped.Predecessor, Check: check, HeldIntervalReader: reader,
+		Predecessor: stopped.Predecessor, Check: check, HeldIntervalReader: reader, InspectIssued: borrow.pins.inspectIssued,
 		BindObservation: func(ctx context.Context, observed supervisor.Observation) error {
 			_, err := borrow.bindObservation(ctx, observed)
 			return err
@@ -226,7 +226,7 @@ func checkSnajpagentRecoverySources(selected *portalServingSelection, source, ta
 // Keep incumbent inspection and Stop on the original controller and bind
 // only the StartUpdate program already checked by the held selector.
 func openInstalledSnajpagentRecoveryHost(authority snajpagentNewAuthority, helper string,
-	check func(context.Context) error, assistance *hostcontroller.RecoveryAssistance,
+	check func(context.Context) error, assistance *hostcontroller.RecoveryAssistance, inspectIssued bool,
 ) (*hostcontroller.Controller, error) {
 	host, err := hostcontroller.New(authority.StateRoot, authority.HostHelper)
 	if err != nil {
@@ -235,6 +235,9 @@ func openInstalledSnajpagentRecoveryHost(authority snajpagentNewAuthority, helpe
 	host, err = host.WithStartAdmission(check)
 	if err != nil {
 		return nil, err
+	}
+	if inspectIssued {
+		return host, nil
 	}
 	return host.WithAssistedRecoveryHelper(helper, assistance)
 }

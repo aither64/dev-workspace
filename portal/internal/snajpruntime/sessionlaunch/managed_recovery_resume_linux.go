@@ -107,7 +107,48 @@ func (c *Controller) ResumeManagedRecovery(ctx context.Context, predecessor Lead
 	if c.BindRecoveryObservation == nil {
 		return LeadCustody{}, ErrHeld
 	}
-	return c.beginManagedResume(ctx, predecessor, request, releaseStopped)
+	return c.beginManagedResume(ctx, predecessor, request, releaseStopped, nil)
+}
+
+// InspectIssuedManagedRecovery observes only the host reference already issued
+// for this request. The loaded arm itself must still be at HostIssued before
+// dispatch, even if the caller previously read that phase under admission.
+func (c *Controller) InspectIssuedManagedRecovery(ctx context.Context, predecessor LeadCustody, request ManagedResumeSpec,
+	host hostcontroller.RequestRef, releaseStopped func() error,
+) (LeadCustody, error) {
+	if request.Recovery == nil || request.Archive != nil || request.Cold != nil {
+		return LeadCustody{}, ErrConflict
+	}
+	if c.BindRecoveryObservation == nil || !hostRefMatches(host, request.Spec.Descriptor) {
+		return LeadCustody{}, ErrHeld
+	}
+	return c.beginManagedResume(ctx, predecessor, request, releaseStopped, &host)
+}
+
+// Keep the incumbent observation methods available to linked Resume while
+// removing all host staging and start operations from this dispatch.
+type issuedRecoveryHost struct {
+	Host
+	initialSupervisorObserver
+}
+
+func (issuedRecoveryHost) Prepare(supervisor.Descriptor, string) (hostcontroller.RequestRef, error) {
+	return hostcontroller.RequestRef{}, ErrHeld
+}
+
+func (issuedRecoveryHost) Start(context.Context, supervisor.Descriptor, hostcontroller.RequestRef,
+	*hostcontroller.InvocationRef,
+) (hostcontroller.HostObservation, error) {
+	return hostcontroller.HostObservation{}, ErrHeld
+}
+
+func checkIssuedManagedRecovery(record *continuation, request ManagedResumeSpec, host hostcontroller.RequestRef) error {
+	arm := record.Resume
+	if record.Schema != 7 || arm == nil || arm.Phase != HostIssued || arm.Host == nil ||
+		*arm.Host != host || !reflect.DeepEqual(arm.Request, request) {
+		return ErrHeld
+	}
+	return nil
 }
 
 // CheckManagedRecoveryCapacity checks the exact proposed Full shape before

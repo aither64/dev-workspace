@@ -65,11 +65,14 @@ func handleSnajpagentRecoveryContinue(args []string) error {
 	if err != nil {
 		return sessionlaunch.ErrHeld
 	}
-	assistance, err := hostcontroller.OpenRecoveryAssistance(os.Stdin)
-	if err != nil {
-		return sessionlaunch.ErrHeld
+	var assistance *hostcontroller.RecoveryAssistance
+	if !pins.inspectIssued {
+		assistance, err = hostcontroller.OpenRecoveryAssistance(os.Stdin)
+		if err != nil {
+			return sessionlaunch.ErrHeld
+		}
+		defer assistance.Close()
 	}
-	defer assistance.Close()
 	if err := borrow.take(ctx); err != nil {
 		return sessionlaunch.ErrHeld
 	}
@@ -94,10 +97,15 @@ func handleSnajpagentRecoveryContinue(args []string) error {
 
 type snajpagentRecoveryContinuePins struct {
 	operation, reservation, holder, stopped string
+	inspectIssued                           bool
 }
 
 func parseSnajpagentRecoveryContinue(args []string) (snajpagentRecoveryContinuePins, error) {
 	var pins snajpagentRecoveryContinuePins
+	if len(args) > 0 && args[0] == "--inspect-issued" {
+		pins.inspectIssued = true
+		args = args[1:]
+	}
 	fields := map[string]*string{
 		"--operation-id": &pins.operation, "--reservation-sha256": &pins.reservation,
 		"--holder-sha256": &pins.holder, "--stopped-sha256": &pins.stopped,

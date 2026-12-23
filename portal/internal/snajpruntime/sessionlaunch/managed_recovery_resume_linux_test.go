@@ -1,6 +1,7 @@
 package sessionlaunch
 
 import (
+	"context"
 	"errors"
 	"fmt"
 	"path/filepath"
@@ -9,6 +10,7 @@ import (
 	"testing"
 
 	"github.com/aither64/dev-workspace/portal/internal/session"
+	"github.com/aither64/dev-workspace/portal/internal/snajpruntime/hostcontroller"
 	"github.com/aither64/dev-workspace/portal/internal/snajpruntime/ownerlaunch"
 	"github.com/aither64/dev-workspace/portal/internal/snajpruntime/sessionview"
 	"github.com/aither64/dev-workspace/portal/internal/snajpruntime/supervisor"
@@ -92,7 +94,7 @@ func TestManagedRecoveryRequestBindsNineStoppedSourceExecutables(t *testing.T) {
 
 func checkManagedRecoveryRequestStoppedExecutables(t *testing.T, count int) {
 	t.Helper()
-	_, original, peer, request := managedRecoveryRequestFixture(t)
+	c, original, peer, request := managedRecoveryRequestFixture(t)
 	request.Cohort.Members = request.Cohort.Members[:count-1]
 	binding := session.BackendBinding{Revision: uint64(3 + 2*(count-1)), State: "ready", Conversations: []session.BackendConversation{{
 		Address: "lead", Incarnation: original.LeadIncarnation, State: "ready", NativeID: peer.owner.SessionID,
@@ -189,6 +191,116 @@ func checkManagedRecoveryRequestStoppedExecutables(t *testing.T, count int) {
 		if err := checkResumeRequest(crossed, original, predecessor, source); !errors.Is(err, ErrConflict) {
 			t.Errorf("accepted %s against the frozen roster: %v", mode, err)
 		}
+	}
+	t.Run("inspect issued after lost reply", func(t *testing.T) {
+		checkRecoveryIssuedHost(t, c, peer, predecessor, request, source)
+	})
+}
+
+type losingRecoveryHost struct {
+	*peers
+	old hostcontroller.InvocationRef
+}
+
+func (h losingRecoveryHost) CheckRecoveryHelper(context.Context) error { return nil }
+
+func (h losingRecoveryHost) StartRecovery(_ context.Context, d supervisor.Descriptor, ref hostcontroller.RequestRef,
+	old hostcontroller.InvocationRef,
+) (hostcontroller.HostObservation, error) {
+	h.t.Helper()
+	if old != h.old || h.ValidateRequest(d, ref) != nil {
+		h.t.Fatal("recovery fixture received a different host")
+	}
+	h.calls = append(h.calls, "host-start-update")
+	return hostcontroller.HostObservation{}, errLost
+}
+
+func checkRecoveryIssuedHost(t *testing.T, c *Controller, peer *peers, prior LeadCustody, request ManagedResumeSpec,
+	source managedResumeSource,
+) {
+	t.Helper()
+	ctx := t.Context()
+	hostContext, contextSHA, err := supervisor.TeamHostContext("Implement the task.", []string{"lead", "implementer0"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, spec := range []*Spec{&prior.Spec, &request.Spec} {
+		spec.Worker.HostContext, spec.Worker.HostContextSHA256 = hostContext, contextSHA
+		spec.Worker.IRCControl, spec.Worker.NativeDirect = true, true
+	}
+	worker, err := supervisor.LeadStageRef(prior.Supervisor, prior.Spec.Worker)
+	if err != nil {
+		t.Fatal(err)
+	}
+	record := &continuation{Spec: prior.Spec, Schema: 7, Phase: InputProved, Host: &prior.Running.RequestRef,
+		Running: &prior.Running, Supervisor: &prior.Supervisor, Worker: &worker, Owner: &prior.Owner, Input: &prior.Input,
+		Resume: &ManagedResumeRecord{Phase: Accepted, Request: request}}
+	if err := record.validate(prior.Spec); err != nil {
+		t.Fatalf("invalid recovery fixture: %v", err)
+	}
+	path, err := c.continuationPath(prior.Spec)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := ensureCreationDirectory(filepath.Dir(path)); err != nil {
+		t.Fatal(err)
+	}
+	peer.spec = request.Spec
+	peer.host.RequestID = request.Spec.Descriptor.RequestID
+	peer.host.InvocationID = strings.Repeat("a", 32)
+	peer.supervisor.Descriptor = request.Spec.Descriptor
+	peer.supervisor.InvocationID = peer.host.InvocationID
+	ref := peer.host.RequestRef
+	source.recovery.Predecessor = prior.Running.InvocationRef
+	c.Host = losingRecoveryHost{peers: peer, old: prior.Running.InvocationRef}
+	for _, phase := range []Phase{Accepted, HostRunning, HostReady, Ready} {
+		crossed := *record
+		crossed.Resume = &ManagedResumeRecord{Phase: phase, Request: request, Host: &ref}
+		if err := checkIssuedManagedRecovery(&crossed, request, ref); !errors.Is(err, ErrHeld) {
+			t.Fatalf("inspection admitted %s: %v", phase, err)
+		}
+	}
+	if _, _, err := c.continueManagedResumeHost(ctx, record, prior, source); !errors.Is(err, errLost) {
+		t.Fatalf("lost issue did not hold: %v", err)
+	}
+	checkCalls(t, peer, "host-prepare", "host-start-update")
+	record, err = readContinuation(path)
+	if err != nil || checkIssuedManagedRecovery(record, request, ref) != nil {
+		t.Fatalf("inspection did not read the exact durable HostIssued: %v", err)
+	}
+	other := ref
+	other.Digest = strings.Repeat("b", 64)
+	changed := request
+	changed.Spec.Worker.ID = changed.Spec.Descriptor.RequestID
+	if checkIssuedManagedRecovery(record, request, other) == nil || checkIssuedManagedRecovery(record, changed, ref) == nil {
+		t.Fatal("accepted a crossed host reference or successor request")
+	}
+	inspect := issuedRecoveryHost{Host: peer, initialSupervisorObserver: peer}
+	c.Host = inspect
+	if _, ok := c.Host.(recoveryResumeHost); ok {
+		t.Fatal("inspection retained a recovery helper")
+	}
+	if _, err := inspect.Prepare(request.Spec.Descriptor, request.Spec.PackageRoot); !errors.Is(err, ErrHeld) {
+		t.Fatal("inspection could prepare a host")
+	}
+	if _, err := inspect.Start(ctx, request.Spec.Descriptor, ref, &prior.Running.InvocationRef); !errors.Is(err, ErrHeld) {
+		t.Fatal("inspection could start a host")
+	}
+	checkCalls(t, peer)
+	wrongBoot := peer.host
+	wrongBoot.BootID = "eeeeeeee-eeee-4eee-8eee-eeeeeeeeeeee"
+	peer.hostInspect = &wrongBoot
+	if _, _, err := c.continueManagedResumeHost(ctx, record, prior, source); !errors.Is(err, ErrHeld) || record.Resume.Phase != HostIssued {
+		t.Fatalf("wrong boot advanced the inspection: %v", err)
+	}
+	checkCalls(t, peer, "host-inspect")
+	peer.hostInspect = nil
+	if _, _, err := c.continueManagedResumeHost(ctx, record, prior, source); err != nil || record.Resume.Phase != HostReady {
+		t.Fatalf("exact issued host never reached HostReady: phase=%s err=%v", record.Resume.Phase, err)
+	}
+	checkCalls(t, peer, "host-inspect", "observe-initial")
+	if checkIssuedManagedRecovery(record, request, ref) == nil {
+		t.Fatal("inspection reused an already observed HostIssued arm")
 	}
 }
 

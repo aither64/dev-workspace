@@ -200,5 +200,5 @@ func (c *Controller) ResumeManagedCold(ctx context.Context, predecessor LeadCust
 	if request.Cold == nil || request.Archive != nil || request.Recovery != nil {
 		return LeadCustody{}, ErrConflict
 	}
-	return c.beginManagedResume(ctx, predecessor, request, releaseStopped)
+	return c.beginManagedResume(ctx, predecessor, request, releaseStopped, nil)
 }

@@ -9,6 +9,7 @@ import (
 	"strings"
 
 	"github.com/aither64/dev-workspace/portal/internal/snajpruntime/history"
+	"github.com/aither64/dev-workspace/portal/internal/snajpruntime/hostcontroller"
 	"github.com/aither64/dev-workspace/portal/internal/snajpruntime/ownerlaunch"
 	"github.com/aither64/dev-workspace/portal/internal/snajpruntime/recoveryfinish"
 	"github.com/aither64/dev-workspace/portal/internal/snajpruntime/sessionlaunch"
@@ -291,6 +292,8 @@ type SnajpagentRecoveryContinueRun struct {
 	ReleaseStopped  func() error
 	PrepareRoom     func(context.Context, sessionlaunch.LeadCustody, sessionlaunch.ManagedResumeRecord) error
 	CheckRoom       func(context.Context) (recoveryfinish.Room, error)
+
+	inspectIssuedHost *hostcontroller.RequestRef
 }
 
 // RunSnajpagentRecoveryContinue continues only the reserved same-boot operation.
@@ -351,12 +354,18 @@ func RunSnajpagentRecoveryContinue(ctx context.Context, run SnajpagentRecoveryCo
 		}
 		return run.BindObservation(ctx, observation)
 	}
-	lead, err := controller.ResumeManagedRecovery(ctx, run.Original, run.Request, func() error {
+	releaseStopped := func() error {
 		if err := gate(ctx); err != nil {
 			return err
 		}
 		return run.ReleaseStopped()
-	})
+	}
+	var lead sessionlaunch.LeadCustody
+	if run.inspectIssuedHost != nil {
+		lead, err = controller.InspectIssuedManagedRecovery(ctx, run.Original, run.Request, *run.inspectIssuedHost, releaseStopped)
+	} else {
+		lead, err = controller.ResumeManagedRecovery(ctx, run.Original, run.Request, releaseStopped)
+	}
 	if err != nil {
 		return err
 	}

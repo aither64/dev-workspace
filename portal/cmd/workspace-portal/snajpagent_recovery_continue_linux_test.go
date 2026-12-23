@@ -18,8 +18,22 @@ func TestSnajpagentRecoveryContinuePins(t *testing.T) {
 	value := "1234567890abcdef1234567890abcdef1234567890abcdef1234567890abcdef"
 	args := []string{"--operation-id", value, "--reservation-sha256", value, "--holder-sha256", value, "--stopped-sha256", value}
 	pins, err := parseSnajpagentRecoveryContinue(args)
-	if err != nil || pins.operation != value || pins.holder != value || pins.reservation != value || pins.stopped != value {
+	if err != nil || pins.inspectIssued || pins.operation != value || pins.holder != value || pins.reservation != value || pins.stopped != value {
 		t.Fatalf("read exact pins: %v", err)
+	}
+	inspect, err := parseSnajpagentRecoveryContinue(append([]string{"--inspect-issued"}, args...))
+	pins.inspectIssued = true
+	if err != nil || inspect != pins {
+		t.Fatalf("read exact inspection pins: %v", err)
+	}
+	for _, bad := range [][]string{
+		{"--inspect-issued"},
+		append([]string{"--inspect-issued", "--inspect-issued"}, args...),
+		append(append([]string(nil), args...), "--inspect-issued"),
+	} {
+		if _, err := parseSnajpagentRecoveryContinue(bad); !errors.Is(err, sessionlaunch.ErrHeld) {
+			t.Fatal("accepted an unbound or repeated inspection selector")
+		}
 	}
 	for i, wrong := range []string{"--directory", "/wrong", "--operation-id", "invalid", "--fd", "3"} {
 		bad := append([]string(nil), args...)
@@ -55,7 +69,7 @@ func TestSnajpagentRecoveryBorrowCustodian(t *testing.T) {
 	}
 	auth := snajpagentNewAuthority{WorkspaceName: "fixture", WorkspaceRoot: "/modeled/workspace"}
 	paths := snajpagentTeamPaths{UserStateRoot: f.State, AuthorityDir: f.Authority}
-	pins := snajpagentRecoveryContinuePins{f.Operation, f.Reservation, f.Holder, f.Stopped}
+	pins := snajpagentRecoveryContinuePins{operation: f.Operation, reservation: f.Reservation, holder: f.Holder, stopped: f.Stopped}
 	altered := pins
 	altered.stopped = f.Holder
 	if b, err := openSnajpagentRecoveryBorrow(auth, paths, altered); !errors.Is(err, sessionlaunch.ErrHeld) {
