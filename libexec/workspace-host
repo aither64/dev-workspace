@@ -1919,7 +1919,10 @@ module DevWorkspaceHost
       command = communication_report ? 'communication-report' : argv.first
       paired_daybreak = !managed_start && name && codex_daybreak_team_start?(argv) && serving_declaration_present? &&
                         portal_serving_declaration(allow_paired_package: true, allow_own_writer: true, allow_primary_package: true).first.key?('primaryPackage')
-      runtime_package, command_package = dispatch_serving_packages(entry, command, managed_lifecycle:, managed_start:, paired_daybreak:)
+      runtime_package, command_package, scan_child = dispatch_serving_packages(
+        entry, command, managed_lifecycle:, managed_start:, paired_daybreak:,
+        auto_archive_scan: argv.first(2) == %w[auto-archive scan]
+      )
       if argv.first == 'coordination'
         if runtime_package != package_root
           exec(File.join(runtime_package, 'bin/dev-session'), '--workspace', entry.fetch('name'), *argv)
@@ -1933,12 +1936,12 @@ module DevWorkspaceHost
             entry, argv, transition_lock: false, borrowed_transition: inherited,
             package: runtime_package, command_package:
           )
-          system_env!(environment, command, *arguments, pass_fds: [inherited])
+          system_env!(environment, scan_child || command, *arguments, pass_fds: [inherited])
         else
           environment, private_command, arguments = dev_session_invocation(
             entry, argv, transition_lock: true, package: runtime_package, command_package:
           )
-          exec_with_workspace(entry, private_command, *arguments, environment:)
+          exec_with_workspace(entry, scan_child || private_command, *arguments, environment:)
         end
         return
       end
@@ -2311,8 +2314,12 @@ module DevWorkspaceHost
       false
     end
 
-    def dispatch_serving_packages(entry, command, managed_lifecycle: false, managed_start: false, paired_daybreak: false)
+    def dispatch_serving_packages(entry, command, managed_lifecycle: false, managed_start: false,
+                                  paired_daybreak: false, auto_archive_scan: false)
+      companion = guarded_service_companion if command == 'service' || auto_archive_scan
       unless serving_declaration_present?
+        raise Error, 'guarded service writer requires the selected own package' if companion
+
         raise Error, SNAJPAGENT_START_SELECTION_ERROR if managed_start
         raise Error, 'paired managed lifecycle is not selected' if managed_lifecycle
 
@@ -2337,12 +2344,17 @@ module DevWorkspaceHost
       if paired_daybreak && !(primary && declaration['freshManagedNew'] && entry.fetch('name') == declaration.fetch('workspaceName'))
         raise Error, 'Daybreak Blue requires the selected viewer for this workspace'
       end
+      if companion && !(declaration['useOwnWriter'] && declaration['freshManagedNew'] &&
+                             entry.values_at('name', 'root') == declaration.values_at('workspaceName', 'workspaceRoot'))
+        raise Error, 'guarded service writer requires the selected own workspace'
+      end
       original = File.realpath(@profile)
       unless declaration['freshManagedNew'] && entry.fetch('name') == declaration.fetch('workspaceName') &&
-             (managed_start || paired_daybreak || viewer_command || %w[attach worktree team archive delete revive list].include?(command))
+             (companion || managed_start || paired_daybreak || viewer_command ||
+              %w[attach worktree team archive delete revive list].include?(command))
         return [original, original]
       end
-      require_portal_serving_runtime!(declaration)
+      runtime = require_portal_serving_runtime!(declaration)
       selected, unit_file, unit_link, previous_root = selected_portal_serving_pair(declaration, unit_file, unit_link)
       if managed_lifecycle && primary && !previous_root
         raise Error, 'paired managed lifecycle is not selected for this workspace'
@@ -2351,9 +2363,24 @@ module DevWorkspaceHost
              File.symlink?(serving_cli_link) && File.readlink(serving_cli_link) == serving_cli_target(selected)
         raise Error, 'paired managed session commands are not selected'
       end
+      # Scan keeps A's command package and authorization. Only its final
+      # executable is replaced, including when a transition is borrowed.
+      return [runtime, runtime, companion] if companion && auto_archive_scan
+      return [runtime, package_root] if companion
       return [original, package_root] if primary && previous_root && command == 'worktree'
 
       [original, (managed_start || paired_daybreak || viewer_command) ? package_root : (primary || package_root)]
+    end
+
+    def guarded_service_companion
+      path = File.join(package_root, 'libexec/workspace-portal/a-service-writer-cli')
+      return unless File.symlink?(path) || File.exist?(path)
+
+      unless File.symlink?(path) && File.file?(path) && File.executable?(path)
+        raise Error, 'guarded service writer companion is unavailable'
+      end
+
+      path
     end
 
     def serving_cli_link

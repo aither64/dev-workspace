@@ -330,6 +330,12 @@ shutdown proof. A prelude alone reserves the session against new launches and
 conflicting lifecycle/package operations. The enabled automatic worker retains
 ownership of its original operation and keeps the usual inactivity and hold rules.
 
+When the owning package pins an automatic archive companion, a selected managed
+worker's public command routes service commands to the owning package. An admitted
+scan keeps the selected runtime and runs through the pinned companion. Packages
+without the companion use the original command routing. Existing service locks
+and saved cleanup continue to govern the operation.
+
 Retry the original archive or delete command with its saved mode. Cleanup
 preserves verified partial progress and never launches a replacement. Status
 reads show the pending operation without advancing it. Old archive journals keep
