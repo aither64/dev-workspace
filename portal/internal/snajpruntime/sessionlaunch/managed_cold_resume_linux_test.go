@@ -313,6 +313,15 @@ func testManagedColdResumeChain(t *testing.T, fork bool) {
 		writer.ForkOrigin.Role != originalSpec.Worker.ForkRole {
 		t.Fatalf("mixed writer continuity lost its intervals or input: %+v %v", writer, err)
 	}
+	// An ordinary chain remains ordinary after multiple distinct lifecycle
+	// links, even when a terminal verifier is configured.
+	if _, err := c.ReadReleasedRecovery(ctx, prior, nil,
+		func(context.Context, ManagedRecoveryResumeSource, ManagedResumeRecord) ([]RecoveryWriterBoundary, error) {
+			t.Fatal("terminal handback verifier called for an ordinary chain")
+			return nil, nil
+		}); !errors.Is(err, ErrHeld) {
+		t.Fatalf("ordinary Cold/Revive admitted as released recovery: %v", err)
+	}
 	checkCalls(t, peer)
 	last, phase, found, err := c.CurrentColdLink(ctx, original)
 	if err != nil || !found || phase != LeadProved || last.OperationID != fmt.Sprintf("%064x", 3) {

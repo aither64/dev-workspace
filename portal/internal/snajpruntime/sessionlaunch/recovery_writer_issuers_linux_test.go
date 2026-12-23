@@ -67,6 +67,23 @@ func TestRecoveryWriterIssuerUsesVerifiedBoundaryAndKeepsOriginalSeal(t *testing
 				!active.ContainsFrontier(b) || active.ContainsFrontier(sessionview.DirectWatermark{Sequence: 12, End: 121, SHA256: old.SHA256}) {
 				t.Fatal("P or B was credited to the wrong writer")
 			}
+			next := owner
+			next.InstanceID = strings.Repeat("e", 32)
+			nextWorker := worker
+			nextWorker.RequestID = "22222222-2222-4222-8222-ffffffffffff"
+			recut := incoming
+			recut.Owner, recut.Sequence, recut.End = owner, b.Sequence+2, b.End+2
+			proof.Owner, proof.Incoming = next, &recut
+			proof.Intervals[1].Outgoing = &recut
+			proof.Intervals = append(proof.Intervals, WriterInterval{Owner: next, Worker: nextWorker, Incoming: &recut})
+			if err := boundaries.bind(&proof); err != nil {
+				t.Fatal(err)
+			}
+			atB, current := proof.Intervals[1], proof.Intervals[2]
+			if atB.RecoveryBoundary == nil || *atB.RecoveryBoundary != b || current.RecoveryBoundary != nil ||
+				!atB.Contains(recut.Sequence, 99) || current.Contains(recut.Sequence, 99) || !current.Contains(recut.Sequence+1, 99) {
+				t.Fatal("recut reassigned the historical B or widened an issuer interval")
+			}
 			if _, _, err := c.recoveryIssuerController(nil); err == nil {
 				t.Fatal("missing terminal boundary verifier admitted")
 			}

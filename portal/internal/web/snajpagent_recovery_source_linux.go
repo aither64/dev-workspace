@@ -80,20 +80,7 @@ func bindSnajpagentReleasedRecovery(controller *sessionlaunch.Controller, scope 
 	if verify == nil || admit == nil {
 		return
 	}
-	read := func(ctx context.Context, link sessionlaunch.ManagedRecoveryResumeLink) (snajpagentRecoverySource, error) {
-		if !messageDigestPattern.MatchString(receiptSHA256) || admit(ctx) != nil {
-			return snajpagentRecoverySource{}, sessionlaunch.ErrHeld
-		}
-		record, err := readSnajpagentLinkedRecoverySource(ctx, scope, link)
-		if err != nil || record.ReceiptSHA256 != receiptSHA256 {
-			return snajpagentRecoverySource{}, sessionlaunch.ErrHeld
-		}
-		return record, ctx.Err()
-	}
-	controller.ResumeRecovery = func(ctx context.Context, link sessionlaunch.ManagedRecoveryResumeLink) (sessionlaunch.ManagedRecoveryResumeSource, error) {
-		record, err := read(ctx, link)
-		return record.Source, err
-	}
+	controller.ResumeRecovery = snajpagentReleasedRecoverySourceReader(scope, receiptSHA256, admit)
 	controller.VerifyRecovery = func(ctx context.Context, source sessionlaunch.ManagedRecoveryResumeSource, resume sessionlaunch.ManagedResumeRecord) error {
 		if resume.Request.Recovery == nil || resume.Phase != sessionlaunch.Ready || !resume.Complete() ||
 			!sessionlaunch.ValidRecoveryMemberCount(len(source.Cut.Members)) ||
@@ -105,6 +92,49 @@ func bindSnajpagentReleasedRecovery(controller *sessionlaunch.Controller, scope 
 		}
 		return admit(ctx)
 	}
+}
+
+func snajpagentReleasedRecoverySourceReader(scope SnajpagentReceiptScope, receiptSHA256 string,
+	check func(context.Context) error,
+) sessionlaunch.ResumeRecoveryReader {
+	return func(ctx context.Context, link sessionlaunch.ManagedRecoveryResumeLink) (sessionlaunch.ManagedRecoveryResumeSource, error) {
+		if !messageDigestPattern.MatchString(receiptSHA256) || check(ctx) != nil {
+			return sessionlaunch.ManagedRecoveryResumeSource{}, sessionlaunch.ErrHeld
+		}
+		record, err := readSnajpagentLinkedRecoverySource(ctx, scope, link)
+		if err != nil || record.ReceiptSHA256 != receiptSHA256 {
+			return sessionlaunch.ManagedRecoveryResumeSource{}, sessionlaunch.ErrHeld
+		}
+		return record.Source, ctx.Err()
+	}
+}
+
+// openSnajpagentReleasedWriter binds the historical recovery to the admitted
+// current lead. The boundary provider verifies the terminal handback, and
+// the caller keeps its ordinary installed-package and scope checks in force.
+func openSnajpagentReleasedWriter(ctx context.Context, scope SnajpagentReceiptScope, lead sessionlaunch.LeadCustody,
+	check func(context.Context) error, provider SnajpagentRecoveryWriterBoundaries,
+) (sessionlaunch.ReleasedRecovery, error) {
+	var zero sessionlaunch.ReleasedRecovery
+	if check == nil || provider == nil || check(ctx) != nil {
+		return zero, sessionlaunch.ErrHeld
+	}
+	receipt, raw, err := readSnajpagentLifecycleReceipt(scope)
+	if err != nil || len(raw) == 0 || receipt.ReceiptID != lead.Binding.CreationReceiptID ||
+		retainedSnajpagentCreationRef(receipt).Session.Incarnation != lead.Binding.SessionIncarnation {
+		return zero, sessionlaunch.ErrHeld
+	}
+	digest := planDigest(string(raw))
+	controller := snajpagentContinuityController(scope)
+	controller.ResumeRecovery = snajpagentReleasedRecoverySourceReader(scope, digest, check)
+	selected, err := controller.ReadReleasedRecovery(ctx, lead, nil, snajpagentCommandBoundaries(provider, scope, digest, check))
+	if err != nil {
+		return zero, err
+	}
+	if err := check(ctx); err != nil {
+		return zero, err
+	}
+	return selected, ctx.Err()
 }
 
 func openSnajpagentReleasedRecovery(ctx context.Context, scope SnajpagentReceiptScope, lead sessionlaunch.LeadCustody,
