@@ -44,6 +44,8 @@ type planDeliveryWire struct {
 	lost, hide, failSettings, failReceiptSave bool
 	failAdmissionSave, stopAfterAdmission     bool
 	client                                    *workspacecodex.Client
+	discoveryPage                             func(string) (items []any, next any)
+	discoveryConn                             *websocket.Conn
 }
 
 func (p *planDeliveryWire) writeMode() {
@@ -85,6 +87,7 @@ func (p *planDeliveryWire) serve(socket string) {
 			var notify any
 			switch req["method"] {
 			case "initialize":
+				p.discoveryConn = conn
 				result = map[string]any{"userAgent": "codex/fixture"}
 			case "thread/goal/get":
 				result = map[string]any{"goal": nil}
@@ -112,7 +115,11 @@ func (p *planDeliveryWire) serve(socket string) {
 				if p.loadedStatus != "" {
 					status = p.loadedStatus
 				}
-				result = map[string]any{"thread": map[string]any{"id": thread, "sessionId": "fixture-load", "cwd": p.cwd, "path": p.rollout, "source": "vscode", "modelProvider": "fixture", "model": "retained-model", "reasoningEffort": "xhigh", "status": map[string]any{"type": status}}}
+				info := map[string]any{"id": thread, "sessionId": "fixture-load", "cwd": p.cwd, "path": p.rollout, "source": "vscode", "modelProvider": "fixture", "model": "retained-model", "reasoningEffort": "xhigh", "status": map[string]any{"type": status}}
+				if p.discoveryPage != nil {
+					info["createdAt"], info["historyMode"] = 1, "persisted"
+				}
+				result = map[string]any{"thread": info}
 			case "thread/turns/list":
 				items := []any{}
 				if p.latest == "plan-turn" {
@@ -121,10 +128,17 @@ func (p *planDeliveryWire) serve(socket string) {
 				result = map[string]any{"data": []any{map[string]any{"id": p.latest, "status": p.status, "items": items}}}
 			case "thread/items/list":
 				items := p.items
+				var next any
 				if items == nil || p.hide {
 					items = []any{}
 				}
-				result = map[string]any{"data": items, "nextCursor": nil}
+				if page := p.discoveryPage; page != nil {
+					cursor, _ := params["cursor"].(string)
+					p.mu.Unlock()
+					items, next = page(cursor)
+					p.mu.Lock()
+				}
+				result = map[string]any{"data": items, "nextCursor": next}
 			case "thread/queue/list":
 				queued := p.queued
 				if queued == nil {

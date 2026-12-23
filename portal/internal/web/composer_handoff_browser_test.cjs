@@ -4,6 +4,7 @@ const {createHash} = require("node:crypto");
 const {chromium, expect} = require("@playwright/test");
 const baseURL = process.argv[2], capture = process.env.PORTAL_RETRY_SCREENSHOTS;
 const modesOnly = process.env.PORTAL_CODEX_MESSAGE_MODES_ONLY === "1";
+const discoveryOnly = process.env.PORTAL_CODEX_MESSAGE_DISCOVERY_ONLY === "1";
 const previewChatWords = process.env.PORTAL_CODEX_PREVIEW_CHAT_WORDS === "1";
 const digest = text => createHash("sha256").update(text).digest("hex");
 (async () => {
@@ -12,14 +13,15 @@ const digest = text => createHash("sha256").update(text).digest("hex");
     for (const member of [false, true]) {
       const context = await browser.newContext({ignoreHTTPSErrors: true,
         viewport: member ? {width: 390, height: 844} : {width: 1440, height: 1000}});
-      const page = await context.newPage(), sends = [], queuedBodies = [], errors = [], held = [], readHolds = [];
+      const page = await context.newPage(), sends = [], queuedBodies = [], errors = [], held = [], readHolds = [], discovery = [];
+      const discoveryCursors = [], fixtureCursor = "a".repeat(48), reconnectedCursor = "b".repeat(48);
       const threadId = member ? "member-thread" : "thread-1", label = member ? "mobile" : "desktop";
       let entries = [], holdReads = false, holdAck = true, ackCount = 0, interruptCount = 0, queueCount = 0;
       let lost = false, validationRefusal = null, phase = "startup", transientRefusals = 0;
       let threadReads = 0, threadResponses = 0, streamHints = 0, lastTranscript = null;
       const acknowledged = new Map(), failedAcknowledgements = new Map();
       let lateLookupReply = false;
-      let threadStatus = "active", denyHistory = false;
+      let threadStatus = "active", denyHistory = false, latestTurnId = "turn-1";
       const nativeQueue = [];
       const transcriptTimeline = [];
       const uploadTimeline = [];
@@ -70,7 +72,7 @@ const digest = text => createHash("sha256").update(text).digest("hex");
           trace("request", {read, held: holdReads});
           if (holdReads) await new Promise(resolve => readHolds.push(resolve));
           if (denyHistory) return json({error: "Fixture History access denied"}, 403);
-          const payload = {threadId, latestTurnId: "turn-1", status: threadStatus, collaborationMode: "default",
+          const payload = {threadId, latestTurnId, status: threadStatus, collaborationMode: "default",
             model: "model-1", reasoningEffort: "medium", entries, hasOlder: false};
           lastTranscript = {read, response: ++threadResponses, identities: entries.filter(entry => entry.clientUserMessageId)
             .map(entry => ({id: entry.clientUserMessageId, digest: entry.clientUserMessageDigest}))};
@@ -78,6 +80,22 @@ const digest = text => createHash("sha256").update(text).digest("hex");
           return json(payload);
         }
         if (operation === "pending") return json([]);
+        if (operation === "discovery") {
+          assert.equal(route.request().method(), "GET");
+          assert.equal(route.request().postData(), null);
+          assert.match(route.request().headers()["x-workspace-worker-condition"], new RegExp(`^[a-f0-9]{64}/${threadId}$`));
+          discoveryCursors.push(route.request().headers()["x-workspace-message-discovery"]);
+          await new Promise(resolve => discovery.push(async (result = {complete: true}, status = 200, next = fixtureCursor) => {
+            try {
+              if (!status) await route.abort("failed");
+              else if (result?.complete === false) {
+                await route.fulfill({status, json: result, headers: {"X-Workspace-Message-Discovery": next}});
+              } else await json(result, status);
+            } catch (_) { /* A retired delivery read can lose its response. */ }
+            resolve();
+          }));
+          return;
+        }
         if (operation === "queue" && route.request().method() === "GET") return json(nativeQueue);
         if (operation === "queue") {
           queueCount++; queuedBodies.push(route.request().postDataJSON());
@@ -140,6 +158,12 @@ const digest = text => createHash("sha256").update(text).digest("hex");
       };
       await page.route("**/api/sessions/example/**", serve);
       await page.route("**/codex/conversations/**", serve);
+      if (discoveryOnly) await page.route("**/example/**", async route => {
+        if (new URL(route.request().url()).pathname !== "/example/") return route.fallback();
+        const response = await route.fetch({ignoreHTTPSErrors: true});
+        await route.fulfill({response, body: (await response.text()).replace('<body class="session-body"',
+          '<body data-codex-message-discovery="true" class="session-body"')});
+      });
       const prompt = page.locator("#message-form textarea[name=message]"), send = page.locator("#message-send");
       const rows = page.locator("#message-receipts .message-receipt");
       const row = text => rows.filter({has: page.locator("span", {hasText: text})});
@@ -180,6 +204,158 @@ const digest = text => createHash("sha256").update(text).digest("hex");
       };
       try {
         await load();
+        if (discoveryOnly) {
+          const order = () => page.evaluate(thread => JSON.parse(sessionStorage.getItem(
+            `workspace-portal.message-dispatch.example.${thread}`) || '{"entries":[]}').entries, threadId);
+          const captureInput = async text => {await prompt.fill(text); await send.click();};
+          const waiting = async text => {
+            await expect(row(text)).toContainText("Waiting to send");
+            assert.equal((await order()).find(entry => entry.message === text)?.state, "waiting");
+          };
+          const read = async (result, status, next) => {
+            await expect.poll(() => discovery.length).toBeGreaterThan(0);
+            await discovery.shift()(result, status, next);
+          };
+          const drop = async text => {
+            await row(text).getByRole("button", {name: "Drop message", exact: true}).click();
+            await expect(row(text)).toHaveCount(0);
+          };
+          const files = await attach("first-discovery.txt");
+          files.push((await attach("second-discovery.txt")).at(-1));
+          await captureInput("Discover before sending");
+          await waiting("Discover before sending");
+          const original = (await order())[0], kept = (await stored()).find(value => value.id === original.id);
+          assert.deepEqual(original.attachmentIds, files);
+          assert.deepEqual(kept.attachmentIds, files);
+          assert.equal(original.codexObservation, kept.codexObservation);
+          await captureInput("FIFO successor");
+          await waiting("FIFO successor");
+          await prompt.fill("Independent draft");
+          assert.equal(sends.length, 0);
+          await read({complete: false});
+          await read(null, 0);
+          await expect.poll(() => discovery.length).toBe(1);
+          assert.deepEqual(discoveryCursors, [undefined, fixtureCursor, fixtureCursor],
+            "a lost reply repeats the last confirmed continuation only");
+          await read({error: "Service Unavailable"}, 503);
+          await expect.poll(() => discovery.length).toBe(1);
+          assert.equal(discoveryCursors.at(-1), fixtureCursor, "a disconnected native reader leaves the head waiting");
+          await read({complete: false}, 200, reconnectedCursor);
+          await expect.poll(() => discovery.length).toBe(1);
+          assert.equal(discoveryCursors.at(-1), reconnectedCursor,
+            "a newly validated sweep replaces the old continuation before dispatch");
+          assert.equal(sends.length, 0);
+          await waiting(original.message);
+          await expect(prompt).toHaveValue("Independent draft");
+          await read();
+          await expect.poll(() => sends.length).toBe(1);
+          assert.deepEqual(sends[0].body.attachmentIds, files);
+          assert.equal(sends[0].body.message, original.message);
+          assert.equal(sends[0].body.clientUserMessageId, original.id);
+          assert.equal(sends[0].body.retry, false);
+          assert.equal(sends[0].condition, undefined);
+          assert.equal((await order())[0].state, "unknown");
+          release();
+          await read();
+          assert.equal(discoveryCursors.at(-1), undefined, "the successor starts without the original cursor");
+          await expect.poll(() => sends.length).toBe(2);
+          assert.equal(sends[1].body.message, "FIFO successor");
+          assert.notEqual(sends[1].body.clientUserMessageId, original.id);
+          release();
+          await expect.poll(async () => (await order()).length).toBe(0);
+          await expect(prompt).toHaveValue("Independent draft");
+
+          await captureInput("Drop in discovery");
+          await expect.poll(() => discovery.length).toBe(1);
+          await drop("Drop in discovery");
+          await read();
+          assert.equal(sends.length, 2);
+
+          for (const [result, status] of [[{complete: true}, 403], [{complete: true, extra: true}, 200], [{}, 412]]) {
+            const text = `Refused discovery ${status}`;
+            await captureInput(text);
+            if (status === 412) {
+              await read({complete: false});
+              await read({error: "Service Unavailable"}, 503);
+            }
+            await read(result, status);
+            await expect(page.locator("#message-submission-status")).toContainText(status === 412 ?
+              "The selected worker changed. Reload the session." : "Conversation backend is unavailable.");
+            await refresh();
+            await waiting(text);
+            await captureInput("Follower cannot resume the refused head");
+            await waiting("Follower cannot resume the refused head");
+            assert.equal(sends.length, 2);
+            assert.equal(discovery.length, 0);
+            await drop("Follower cannot resume the refused head");
+            await drop(text);
+          }
+
+          await captureInput("Turn changed during discovery");
+          await expect.poll(() => discovery.length).toBe(1);
+          latestTurnId = "turn-2";
+          await refresh();
+          await read();
+          await waiting("Turn changed during discovery");
+          assert.equal(sends.length, 2);
+          assert.equal(discovery.length, 0);
+          await drop("Turn changed during discovery");
+
+          await captureInput("Offline during discovery");
+          await expect.poll(() => discovery.length).toBe(1);
+          await page.evaluate(() => {
+            Object.defineProperty(navigator, "onLine", {value: false, configurable: true});
+            window.dispatchEvent(new Event("offline"));
+          });
+          await read();
+          await waiting("Offline during discovery");
+          assert.equal(sends.length, 2);
+          await page.evaluate(() => {
+            delete navigator.onLine;
+            window.dispatchEvent(new Event("online"));
+          });
+          await expect.poll(() => discovery.length).toBe(1);
+          await drop("Offline during discovery");
+          await read();
+          assert.equal(sends.length, 2);
+
+          await captureInput("Receipt changed during discovery");
+          await expect.poll(() => discovery.length).toBe(1);
+          const changed = (await order())[0];
+          await page.evaluate(({threadId, id}) => {
+            const key = `workspace-portal.send-attempt.example.${threadId}.${id}`;
+            const value = JSON.parse(sessionStorage.getItem(key));
+            sessionStorage.setItem(key, JSON.stringify({...value, message: "Other saved text"}));
+          }, {threadId, id: changed.id});
+          await read();
+          await refresh();
+          assert.equal(sends.length, 2);
+          assert.equal(discovery.length, 0);
+          await page.evaluate(() => {window.confirm = () => true;});
+          await drop(changed.message);
+
+          await prompt.fill("Explicit queue during paired discovery support");
+          await page.locator("#message-queue").click();
+          await expect.poll(() => queuedBodies.length).toBe(1);
+          await expect.poll(async () => (await order()).length).toBe(0);
+          assert.equal(discovery.length, 0);
+
+          await captureInput("Lost after actual dispatch");
+          await read();
+          await expect.poll(() => sends.length).toBe(3);
+          lost = true;
+          release();
+          await refresh();
+          await expect.poll(() => sends.length).toBe(4);
+          assert.ok(sends[3].condition, "only the guarded check can follow the lost POST");
+          assert.equal(sends[3].body.clientUserMessageId, sends[2].body.clientUserMessageId);
+          assert.equal(sends[3].body.retry, true);
+          assert.equal(discovery.length, 0);
+          release();
+          assert.deepEqual(errors, []);
+          console.log(`P34 ${label}: read loss resumes, exact FIFO/files/draft, Drop/denial/malformed/turn/receipt conflicts, offline pause, explicit Queue, guarded lost POST`);
+          continue;
+        }
         if (modesOnly) {
           phase = "mode-overlap-first-paint";
           const queue = page.locator("#message-queue");

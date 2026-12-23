@@ -225,6 +225,7 @@ type Server struct {
 	recoveryOperations     map[string]recoveryStatus
 	recoveryJobs           map[string]bool
 	uploadCreationMu       conversation.MutationLocker
+	messageDiscoveryKey    [32]byte
 	uploadStore            *uploads.Store
 	uploadHandler          http.Handler
 	reviewOnce             sync.Once
@@ -310,6 +311,7 @@ type hostProfileIdentity struct {
 }
 
 type pageData struct {
+	CodexMessageDiscovery        bool
 	TeamView                     *teamManagementView
 	ForkAvailable                bool
 	ForkInheritsSettings         bool
@@ -688,6 +690,10 @@ func NewContext(ctx context.Context, config Config) (*Server, error) {
 		trustedOrigins:     trustedOrigins,
 		installedTeams:     installedTeams,
 		namingSlots:        make(chan struct{}, 2),
+	}
+	if _, err := rand.Read(server.messageDiscoveryKey[:]); err != nil {
+		cancelOperations()
+		return nil, err
 	}
 	server.piWorkflows = newPiWorkflowComposition(server)
 	server.snajpagentHistory = newSnajpagentHistoryRuntime(snajpagentHistoryServices(config))
@@ -1875,7 +1881,8 @@ func (s *Server) sessionPage(w http.ResponseWriter, r *http.Request, slug string
 	data := pageData{
 		BaseURL: s.config.BaseURL, Session: summary,
 		CreationDate: time.Now().Format(time.DateOnly), MaxMessageBytes: session.MaxMessageBytes,
-		LifecycleTargetID: lifecycleTargetID, CodexAutomaticGoalsSupported: s.codexAutomaticGoalsSupported(),
+		CodexMessageDiscovery: pageBackend == agentbackend.Codex && !summary.Archived && s.codexMessageDiscoveryClient() != nil,
+		LifecycleTargetID:     lifecycleTargetID, CodexAutomaticGoalsSupported: s.codexAutomaticGoalsSupported(),
 		AgentTeams:  s.agentTeamsPage(),
 		TeamPresets: s.directTeamPresets(),
 	}
@@ -4704,23 +4711,37 @@ func (s *Server) forkSession(w http.ResponseWriter, r *http.Request, source *ses
 	s.writeJSON(w, http.StatusAccepted, receipt.status())
 }
 
-func (s *Server) normalizeInteractivity(parent context.Context, summary *session.Summary) {
-	s.normalizeRuntimePresence(parent, summary)
+func (s *Server) normalizeInteractivity(parent context.Context, summary *session.Summary) error {
+	err := s.normalizeRuntimePresence(parent, summary)
 	if summary.Interactive {
 		summary.ExecutionHeld = s.recoveryHeld(summary.Slug, summary.Tmux.CodexThreadID)
 	}
+	return err
+}
+
+func (s *Server) codexRetainedRuntimeReady(summary *session.Summary) bool {
+	return !summary.Archived && session.RequireRetainedReady(summary, s.config.CodexSocket) == nil &&
+		(summary.HasCreation() || requireConversationReceipts(summary, s.config.UserStateRoot) == nil)
+}
+
+func (s *Server) codexReadyRuntimeAuthority(summary *session.Summary) (session.RuntimeAuthority, bool) {
+	authority, err := session.LoadRuntimeAuthority(s.config.AuthorityDir, summary.Slug, s.config.Workspace)
+	return authority, err == nil && authority.State == "ready" &&
+		authority.CodexThreadID == summary.Codex.ThreadID && authority.CodexSocketPath == s.config.CodexSocket
 }
 
 // normalizeRuntimePresence verifies the live runtime without loading execution
 // permission. Recovery observers only need Interactive; controls and display
 // callers use normalizeInteractivity to resolve the current execution hold too.
-func (s *Server) normalizeRuntimePresence(parent context.Context, summary *session.Summary) {
+// A native verification error is available to reads that distinguish lost
+// transport from a refused scope.
+func (s *Server) normalizeRuntimePresence(parent context.Context, summary *session.Summary) error {
 	if s.requireCodexSessionBackend(summary.Slug) != nil {
 		summary.Interactive, summary.RecoveryReady = false, false
 		summary.ExecutionHeld = true
 		summary.Codex = session.Codex{}
 		summary.Tmux = session.Tmux{}
-		return
+		return nil
 	}
 	persisted := summary.Codex
 	summary.Interactive = false
@@ -4730,7 +4751,7 @@ func (s *Server) normalizeRuntimePresence(parent context.Context, summary *sessi
 	summary.Tmux = session.Tmux{}
 	if s.config.VerifyThread == nil || s.config.CodexSocket == "" || s.config.CodexVersion == "" ||
 		persisted.ThreadID == "" || persisted.SocketPath != s.config.CodexSocket {
-		return
+		return nil
 	}
 	nativeTarget := persisted.ThreadID
 	var current codexproviders.ResolvedBinding
@@ -4739,11 +4760,11 @@ func (s *Server) normalizeRuntimePresence(parent context.Context, summary *sessi
 		var err error
 		bindingStore, err = teamruntime.NewStore(s.config.UserStateRoot, s.config.Workspace)
 		if err != nil {
-			return
+			return nil
 		}
 		current, err = bindingStore.ResolveConversation(summary.Slug, persisted.ThreadID, "lead", persisted.ThreadID)
 		if err != nil {
-			return
+			return nil
 		}
 		nativeTarget = current.ThreadID
 	}
@@ -4755,30 +4776,19 @@ func (s *Server) normalizeRuntimePresence(parent context.Context, summary *sessi
 	stage()
 	readDependencyError(parent, err)
 	if err != nil {
-		return
+		return err
 	}
 	// A persisted thread with configured endpoint provenance and App Server cwd is
 	// safe for passive transcript reads. Live host authority is still required
 	// for every control and mutation.
 	summary.Codex = persisted
-	creationReady := session.RequireRetainedReady(summary, s.config.CodexSocket) == nil
-	if !summary.HasCreation() && requireConversationReceipts(summary, s.config.UserStateRoot) != nil {
-		creationReady = false
-	}
-	if summary.Archived || !creationReady {
-		return
+	if !s.codexRetainedRuntimeReady(summary) {
+		return nil
 	}
 	summary.RecoveryReady = true
-	if s.config.AuthorityDir == "" {
-		return
-	}
-	authority, err := session.LoadRuntimeAuthority(
-		s.config.AuthorityDir, summary.Slug, s.config.Workspace,
-	)
-	if err != nil || authority.State != "ready" ||
-		authority.CodexThreadID != persisted.ThreadID ||
-		authority.CodexSocketPath != s.config.CodexSocket {
-		return
+	authority, ready := s.codexReadyRuntimeAuthority(summary)
+	if !ready {
+		return nil
 	}
 	ctx, cancel := context.WithTimeout(parent, 3*time.Second)
 	defer cancel()
@@ -4787,7 +4797,7 @@ func (s *Server) normalizeRuntimePresence(parent context.Context, summary *sessi
 	stage()
 	readDependencyError(parent, err)
 	if err != nil {
-		return
+		return nil
 	}
 	stage = readStage(parent, "native_verify")
 	err = s.config.VerifyThread(
@@ -4796,12 +4806,12 @@ func (s *Server) normalizeRuntimePresence(parent context.Context, summary *sessi
 	stage()
 	readDependencyError(parent, err)
 	if err != nil {
-		return
+		return err
 	}
 	if bindingStore != nil {
 		after, err := bindingStore.ResolveConversation(summary.Slug, persisted.ThreadID, "lead", persisted.ThreadID)
 		if err != nil || after != current {
-			return
+			return nil
 		}
 	}
 	summary.Tmux = session.Tmux{
@@ -4810,6 +4820,7 @@ func (s *Server) normalizeRuntimePresence(parent context.Context, summary *sessi
 		CodexClientVersion: authority.CodexClientVersion,
 	}
 	summary.Interactive = true
+	return nil
 }
 
 // Creation-less interaction uses the same current public root/team proof as
