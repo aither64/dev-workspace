@@ -130,8 +130,10 @@ func newForkFullProofFixture(t *testing.T, s *Server, receipt snajpagentCreation
 		t.Fatal(err)
 	}
 	t.Cleanup(func() { _ = store.Close(context.Background()) })
+	scope := s.snajpagentHistoryScope(lead.Binding.Slug)
+	scope.UserStateRoot = state
 	op := &SnajpagentTeamScope{Custody: lead, store: store, transition: transition, runtime: runtime,
-		config: SnajpagentTeamConfig{Scope: SnajpagentReceiptScope{Workspace: lead.Binding.Workspace, UserStateRoot: state, Slug: lead.Binding.Slug},
+		config: SnajpagentTeamConfig{Scope: scope,
 			AuthorityDir: authority, PackageRoot: spec.Descriptor.AppStorePath, Check: func(ctx context.Context, _ *os.File, _ bool) error { return ctx.Err() }},
 		Roster: &teamruntime.SnajpagentRoster{Revision: 14, RoomIRC: &teamruntime.SnajpagentIRCRoom{
 			State: "enabled", RosterRevision: 14, SupervisorSHA256: inputdelivery.Digest(ready.WorkerHost()), Generation: strings.Repeat("a", 32)}}}

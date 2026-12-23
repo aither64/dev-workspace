@@ -307,7 +307,7 @@ func TestSnajpagentSelectedMemberThreadUsesQualifiedReaderAndOwnTiming(t *testin
 		t.Cleanup(func() { _ = file.Close() })
 		return file
 	}
-	scope := SnajpagentReceiptScope{Workspace: workspace, Slug: slug, UserStateRoot: stateRoot}
+	scope := SnajpagentReceiptScope{WorkspaceName: "fixture", Workspace: workspace, Slug: slug, UserStateRoot: stateRoot}
 	ref := agentbackend.SessionRef{Workspace: workspace, Slug: slug, Incarnation: planDigest("fixture team")}
 	lead := ownerlaunch.Owner{SessionID: strings.Repeat("a", 32), InstanceID: strings.Repeat("b", 32)}
 	grant := &snajpagentHistoryGrant{ctx: ctx, audience: snajpagentHistoryAudience{
