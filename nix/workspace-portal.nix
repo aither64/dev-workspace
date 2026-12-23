@@ -70,7 +70,9 @@ let
   qualifiedRetainedReader = retainedReaderSHA256 != null;
   primaryPackage = if portalServing == null then null else portalServing.primaryPackage or null;
   primaryServingReader = if portalServing == null then null else portalServing.primaryHistoryReader or null;
+  savedNServingReader = if portalServing == null then null else portalServing.savedNHistoryReader or null;
   newPrimaryWriterRevision = "a3b672cd62b73af1f699eda0de2512473da174ed";
+  rebasedPrimaryWriterRevision = "37f4aa8e64a0edfd12699b4f91c4ceda49e6be26";
   originalPrimaryReaderProof = {
     revision = "0cca80ce3670c2f8e26af0cedc19803fb18e8b6e";
     sha256 = "6924e59d074d2ebed099d1cebefb1ec69c923c5ecb2bcf39af362ac1e3dd0b3b";
@@ -79,9 +81,30 @@ let
     revision = "4dff61b1f024810e52199f642c9423afde116e45";
     sha256 = "39e9e319bacf2910fd96827c8c5c0a1bfc4d58c07117c78b292fde35e97118e5";
   };
+  rebasedOwnReaderProof = {
+    revision = "7a03f41c7fb1129846c28603ab0490b9dbc352e7";
+    sha256 = "21e27c65f9ced950590723f3395651e819b78570da2c9293104ee6d5ffefefca";
+  };
+  rebasedViewerReaderProof = {
+    revision = "6b462bdd4cefe0b86967c838567cc26349e9d824";
+    sha256 = "9f01499471dc03f5ba3736a6743a4e7462995c9ec8bb959e77d53a3433e6e012";
+  };
   newPrimaryOwnWriter = (portalServing.useOwnWriter or false)
     && managedSessionPackage != null
     && managedSessionPackage.sourceRevision == newPrimaryWriterRevision;
+  rebasedPrimaryOwnWriter = (portalServing.useOwnWriter or false)
+    && managedSessionPackage != null
+    && managedSessionPackage.sourceRevision == rebasedPrimaryWriterRevision;
+  rebasedPrimaryViewer = savedNServingReader != null;
+  primaryReaderProof = if rebasedPrimaryViewer then rebasedViewerReaderProof else viewerPrimaryReaderProof;
+  primaryWriterProof = nativeProofs.${if rebasedPrimaryViewer then rebasedPrimaryWriterRevision else newPrimaryWriterRevision};
+  validViewerReader = proof: reader:
+    builtins.attrNames (builtins.removeAttrs reader [ "readSteps" "sessionTiming" ]) == [ "package" "revision" ]
+    && builtins.isBool (reader.readSteps or false)
+    && builtins.isBool (reader.sessionTiming or false)
+    && lib.isDerivation reader.package
+    && reader.revision == proof.revision
+    && (reader.package.sourceRevision or null) == reader.revision;
   # A serving artifact cannot become the workspace runtime. Its instance unit
   # and launcher bind the reviewed frontend to one existing runtime closure.
   servingDeclaration =
@@ -94,7 +117,7 @@ let
     in
     assert lib.assertMsg (
       builtins.isAttrs portalServing
-      && builtins.all (name: builtins.elem name [ "workspaceName" "workspaceRoot" "runtimePackage" "historyReader" "primaryHistoryReader" "freshManagedNew" "pairedPackage" "useOwnWriter" "primaryPackage" "previousPrimaryPackage" ]) (builtins.attrNames portalServing)
+      && builtins.all (name: builtins.elem name [ "workspaceName" "workspaceRoot" "runtimePackage" "historyReader" "primaryHistoryReader" "savedNHistoryReader" "freshManagedNew" "pairedPackage" "useOwnWriter" "primaryPackage" "previousPrimaryPackage" ]) (builtins.attrNames portalServing)
       && builtins.isBool (portalServing.freshManagedNew or false)
       && builtins.match "[a-z0-9][a-z0-9-]{0,62}" portalServing.workspaceName != null
       && builtins.match "/[^\n\r]+" portalServing.workspaceRoot != null
@@ -128,14 +151,18 @@ let
       && (!newPrimaryOwnWriter || (
         previousPrimary != null && reader.revision == originalPrimaryReaderProof.revision
       ))
+      && (!rebasedPrimaryOwnWriter || (
+        previousPrimary != null && reader.revision == rebasedOwnReaderProof.revision
+      ))
+      && (!rebasedPrimaryViewer || (
+        primaryServingReader != null
+        && validViewerReader viewerPrimaryReaderProof savedNServingReader
+        && toString savedNServingReader.package != toString primaryServingReader.package
+        && toString savedNServingReader.package != toString reader.package
+      ))
       && (primaryServingReader == null || (
         primary != null
-        && builtins.attrNames (builtins.removeAttrs primaryServingReader [ "readSteps" "sessionTiming" ]) == [ "package" "revision" ]
-        && builtins.isBool (primaryServingReader.readSteps or false)
-        && builtins.isBool (primaryServingReader.sessionTiming or false)
-        && lib.isDerivation primaryServingReader.package
-        && primaryServingReader.revision == viewerPrimaryReaderProof.revision
-        && (primaryServingReader.package.sourceRevision or null) == primaryServingReader.revision
+        && validViewerReader primaryReaderProof primaryServingReader
         && qualifiedRetainedReader
         && (reader.nativePlain or false) == true
         && toString primaryServingReader.package != toString reader.package
@@ -253,14 +280,25 @@ let
       wholeFork = true;
       wholeForkDirectV1 = true;
     };
+    "${rebasedPrimaryWriterRevision}" = {
+      sha256 = "4832a21fac162be99889698a089eac67773ffcf10a8edcd63c8bde62e2bc5f42";
+      testStoreSHA256 = "3b7693b49f6b8d6ad5c62d86c4713a6c8918f94b40608825e21f288017f8c6fc";
+      teamFallback = true;
+      directSubscription = true;
+      fixedPrimarySelection = true;
+      fileContinuity = true;
+      wholeFork = true;
+      wholeForkDirectV1 = true;
+    };
   };
   nativeProof =
     if managedSessionPackage == null then { }
     else nativeProofs.${managedSessionPackage.sourceRevision} or { };
   # Match the proof decoder built alongside the qualified native writer.
   nativeTeamTestStore =
-    if nativeTeamPackage == null || !(nativeProof ? testStoreSHA256) then null
-    else nativeTeamPackage.overrideAttrs {
+    let package = if rebasedPrimaryOwnWriter then managedSessionPackage else nativeTeamPackage;
+    in if package == null || !(nativeProof ? testStoreSHA256) then null
+    else package.overrideAttrs {
       pname = "snajpagent-writer-proof-test-store";
       buildFlags = [ "tests/test_store" ];
       installPhase = ''install -m0555 tests/test_store "$out"'';
@@ -741,13 +779,23 @@ buildGoModule ({
   ) ++ lib.optionals (primaryServingReader != null) (
     [
       "-X main.portalServingPrimaryReader=${primaryServingReader.package}/bin/snajpagent"
-      "-X main.portalServingBoundFailedDirectWriterSHA256=${nativeProofs.${newPrimaryWriterRevision}.sha256}"
-      "-X main.portalServingBoundFailedDirectReaderSHA256=${viewerPrimaryReaderProof.sha256}"
+      "-X main.portalServingBoundFailedDirectWriterSHA256=${primaryWriterProof.sha256}"
+      "-X main.portalServingBoundFailedDirectReaderSHA256=${primaryReaderProof.sha256}"
     ]
     ++ lib.optional (primaryServingReader.readSteps or false)
       "-X main.portalServingPrimaryReadStepsReader=${primaryServingReader.package}/bin/snajpagent"
     ++ lib.optional (primaryServingReader.sessionTiming or false)
       "-X main.portalServingPrimarySessionTimingReader=${primaryServingReader.package}/bin/snajpagent"
+  ) ++ lib.optionals rebasedPrimaryViewer (
+    [
+      "-X main.portalServingSavedNReader=${savedNServingReader.package}/bin/snajpagent"
+      "-X main.portalServingSavedNFailedDirectWriterSHA256=${nativeProofs.${newPrimaryWriterRevision}.sha256}"
+      "-X main.portalServingSavedNFailedDirectReaderSHA256=${viewerPrimaryReaderProof.sha256}"
+    ]
+    ++ lib.optional (savedNServingReader.readSteps or false)
+      "-X main.portalServingSavedNReadStepsReader=${savedNServingReader.package}/bin/snajpagent"
+    ++ lib.optional (savedNServingReader.sessionTiming or false)
+      "-X main.portalServingSavedNSessionTimingReader=${savedNServingReader.package}/bin/snajpagent"
   );
   nativeBuildInputs = [ makeWrapper ];
 
@@ -1363,18 +1411,34 @@ buildGoModule ({
         printf '%s  %s\n' '${originalPrimaryReaderProof.sha256}' '${servingReader.package}/bin/snajpagent' | \
           ${coreutils}/bin/sha256sum --check
       ''}
+      ${lib.optionalString rebasedPrimaryOwnWriter ''
+        printf '%s  %s\n' '${nativeProof.testStoreSHA256}' '${nativeTeamTestStore}' | \
+          ${coreutils}/bin/sha256sum --check
+      ''}
       ${lib.optionalString (primaryServingReader != null) ''
         printf '%s  %s\n' \
-          '${viewerPrimaryReaderProof.sha256}' '${primaryServingReader.package}/bin/snajpagent' \
-          '${nativeProofs.${newPrimaryWriterRevision}.sha256}' '${primaryPackage}/bin/snajpagent' | \
+          '${primaryReaderProof.sha256}' '${primaryServingReader.package}/bin/snajpagent' \
+          '${primaryWriterProof.sha256}' '${primaryPackage}/bin/snajpagent' | \
           ${coreutils}/bin/sha256sum --check
       ''}
       ${lib.optionalString (previousPrimary != null || primaryPackage != null) ''
-        bash ${./portal-serving-predecessors.sh} ${jq}/bin/jq ${servingDeclaration} "$out" \
-          ${lib.escapeShellArg (if primaryPackage == null then "" else toString primaryPackage)} \
-          ${lib.escapeShellArg (if previousPrimary == null then "" else toString previousPrimary)} \
-          ${lib.escapeShellArg (if primaryServingReader == null then "" else "${primaryServingReader.package}/bin/snajpagent")} \
-          '${originalPrimaryReaderProof.sha256}'
+        bash ${./portal-serving-predecessors.sh} ${jq}/bin/jq ${servingDeclaration} "$out" ${lib.escapeShellArgs (
+          [
+            (if primaryPackage == null then "" else toString primaryPackage)
+            (if previousPrimary == null then "" else toString previousPrimary)
+            (if primaryServingReader == null then "" else "${primaryServingReader.package}/bin/snajpagent")
+            originalPrimaryReaderProof.sha256
+          ] ++ lib.optionals (rebasedPrimaryOwnWriter || rebasedPrimaryViewer) [
+            nativeProofs.${rebasedPrimaryWriterRevision}.sha256
+            rebasedOwnReaderProof.sha256
+            nativeProofs.${newPrimaryWriterRevision}.sha256
+            nativeProofs."971f0d543f2f57be5fece21a7ee12e5d96af6906".sha256
+            nativeProofs."80ab8c2930d75b7ae40be18dd1e0aeaf15aa491e".sha256
+            nativeProofs."f8710c27fc7670f363ef8105ebdccbb4d3d69639".sha256
+            (if savedNServingReader == null then "" else "${savedNServingReader.package}/bin/snajpagent")
+            viewerPrimaryReaderProof.sha256
+          ]
+        )}
       ''}
       install -Dm444 ${servingDeclaration} "$out/share/dev-workspace/portal-serving.json"
       servingUnit="$out/share/dev-workspace/portal-serving/workspace-portal@${portalServing.workspaceName}.service"

@@ -7,6 +7,7 @@ primary=$4
 previous=$5
 qualified_reader=$6
 original_reader_sha256=$7
+shift 7
 
 expected=$("$jq" -ce 'del(.primaryPackage, .previousPrimaryPackage) | .useOwnWriter = true' "$declaration")
 read_previous() {
@@ -35,6 +36,71 @@ head=$application
 if [[ -n "$primary" ]]; then
   head=$primary
   previous=$(read_previous "$primary")
+fi
+
+# R adds one exact own-writer predecessor to the N chain. The presence of
+# its measured proof arguments selects this check and requires every role.
+if [[ $# -ne 0 ]]; then
+  test "$#" -eq 8
+  rebased_writer_sha256=$1
+  rebased_reader_sha256=$2
+  n_writer_sha256=$3
+  h_writer_sha256=$4
+  d_writer_sha256=$5
+  b_writer_sha256=$6
+  saved_n_reader=$7
+  saved_n_reader_sha256=$8
+
+  test -n "$previous"
+  case "$previous" in "$application"|"$head"|"$paired"|"$runtime") exit 1 ;; esac
+  h=$(read_previous "$previous")
+  test -n "$h"
+  case "$h" in "$application"|"$head"|"$paired"|"$runtime"|"$previous") exit 1 ;; esac
+  d=$(read_previous "$h")
+  test -n "$d"
+  case "$d" in "$application"|"$head"|"$paired"|"$runtime"|"$previous"|"$h") exit 1 ;; esac
+  older=$(read_previous "$d")
+  test -z "$older"
+
+  rebased_reader=$reader
+  if [[ -n "$primary" ]]; then
+    case "$application" in "$head"|"$paired"|"$runtime") exit 1 ;; esac
+    test -n "$qualified_reader" && test -n "$saved_n_reader"
+    rebased_reader=$("$jq" -er .reader "$head/share/dev-workspace/portal-serving.json")
+    printf '%s  %s\n' "$saved_n_reader_sha256" "$saved_n_reader" | sha256sum --check
+  else
+    test -z "$qualified_reader" && test -z "$saved_n_reader"
+  fi
+  n_reader=$("$jq" -er .reader "$previous/share/dev-workspace/portal-serving.json")
+  h_reader=$("$jq" -er .reader "$h/share/dev-workspace/portal-serving.json")
+  d_reader=$("$jq" -er .reader "$d/share/dev-workspace/portal-serving.json")
+  printf '%s  %s\n' \
+    "$rebased_writer_sha256" "$head/bin/snajpagent" \
+    "$rebased_reader_sha256" "$rebased_reader" \
+    "$n_writer_sha256" "$previous/bin/snajpagent" \
+    "$original_reader_sha256" "$n_reader" \
+    "$h_writer_sha256" "$h/bin/snajpagent" \
+    "$d_writer_sha256" "$d/bin/snajpagent" \
+    "$b_writer_sha256" "$paired/bin/snajpagent" | sha256sum --check
+
+  readers=("$rebased_reader" "$n_reader")
+  if [[ -n "$primary" ]]; then readers+=("$reader" "$qualified_reader" "$saved_n_reader"); fi
+  seen_readers=("$paired_reader" "$h_reader" "$d_reader")
+  for selected_reader in "${readers[@]}"; do
+    for retained_reader in "${seen_readers[@]}"; do
+      test "$selected_reader" != "$retained_reader"
+      test ! "$selected_reader" -ef "$retained_reader"
+    done
+    for original in "$application" "$head" "$previous" "$h" "$d" "$paired" "$runtime"; do
+      test "$selected_reader" != "$original/bin/snajpagent"
+      test ! "$selected_reader" -ef "$original/bin/snajpagent"
+    done
+    seen_readers+=("$selected_reader")
+  done
+  for original in "$head" "$previous" "$h" "$d" "$paired"; do
+    test ! "$original/bin/snajpagent" -ef "$runtime/bin/snajpagent"
+  done
+  exit
 fi
 
 if [[ -z "$previous" ]]; then
