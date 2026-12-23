@@ -71,6 +71,7 @@ type ircRoom struct {
 	loss         atomic.Pointer[IRCRoomLoss]
 	reportLoss   atomic.Bool
 	heldPeer     string // written under mutation and streamMu, observed by the watch
+	nextPeer     int    // next watch scan start in the immutable peer order, under streamMu
 }
 
 func (r *ircRoom) cutStreams() {
@@ -397,8 +398,13 @@ func (s *workerServer) attachIRCRoomMember(ctx context.Context, room *ircRoom, a
 			room.holdPeer("")
 			// Keep the released pair as the retry witness until its
 			// replacement has reached a provable transfer boundary.
+			// A busy client must not keep reserving the shared host.
+			owner := room.grant.Owners[index+1]
+			if err := checkIdle(ctx, owner); err != nil {
+				return err
+			}
 			checkClient = func(ctx context.Context) error {
-				if err := checkIdle(ctx, room.grant.Owners[index+1]); err != nil {
+				if err := checkIdle(ctx, owner); err != nil {
 					return err
 				}
 				if !room.live() || room.drain() != nil {
@@ -467,8 +473,10 @@ func (s *workerServer) reconnectIRCRoomPeer(room *ircRoom, request IRCWireReques
 	if !room.running || room.cut || room.watch.Err() != nil || room.recovering.Load() {
 		return
 	}
-	for _, owner := range room.grant.Owners[1:] {
-		address := owner.Ref.Member
+	peers := room.grant.Owners[1:]
+	for offset := range peers {
+		index := (room.nextPeer + offset) % len(peers)
+		address := peers[index].Ref.Member
 		if room.heldPeer != "" && room.heldPeer != address {
 			continue
 		}
@@ -476,6 +484,7 @@ func (s *workerServer) reconnectIRCRoomPeer(room *ircRoom, request IRCWireReques
 			if !room.recovering.CompareAndSwap(false, true) {
 				return
 			}
+			room.nextPeer = (index + 1) % len(peers)
 			request.Operation, request.Member = IRCRoomAttach, address
 			go func() {
 				defer room.recovering.Store(false)
