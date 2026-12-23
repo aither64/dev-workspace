@@ -145,7 +145,7 @@ let
       ))
       && (recoveryPackage == null || (
         primary != null && lib.isDerivation recoveryPackage
-        && recoverySelection != null && validRoomRecovery recoverySelection
+        && recoverySelection != null && validRoomRecovery recoveryViewerLane recoverySelection
         && toString recoveryPackage != toString primary
         && toString recoveryPackage != toString paired
         && toString recoveryPackage != toString portalServing.runtimePackage
@@ -221,13 +221,46 @@ let
   nativeDirectPackage = lockedLinuxNative "native direct subscription" snajpagentNativeDirectRevision;
   recoveryWriterRevision = "c241cc855afcca9b3729ee65edcfbd1de4fa2bd7";
   recoverySourceH = "/nix/store/apissamx13yn1waqccfdsrwga104wap2-dev-workspace-0.2.0";
-  recoverySourceD = "/nix/store/sqjaycdfiwr8wkwcmh3wabs4kjqw21j6-dev-workspace-0.2.0";
-  validRecoverySources = proof:
+  # The registered workspace roots stay in site inputs. Both package roles
+  # must agree on one measured pair of predecessors for the same lane.
+  recoveryLanes = [
+    {
+      sources = [ recoverySourceH "/nix/store/sqjaycdfiwr8wkwcmh3wabs4kjqw21j6-dev-workspace-0.2.0" ];
+      priorB = "/nix/store/ygwcrfhqzgd3n5a5ixd75a54ig615j38-dev-workspace-0.2.0";
+      companion = "/nix/store/f8x84g40k7r6rrzl579wyxdmzdn5jl5w-dev-workspace-a-service-writer";
+      runtime = "/nix/store/n8j73jgpzpv239kjmblp2bnis9j92xjl-dev-workspace-0.2.0";
+      workspaceName = "vpsfree-cz";
+      workspaceRootSHA256 = "8a2a555cb2f65b336ae8727305f7aaaac277dbdf66f266adde8c8af18bf12836";
+    }
+    {
+      sources = [
+        "/nix/store/w162mib3pki9ipmm7hq1sfdi1n08r74s-dev-workspace-0.2.0"
+        "/nix/store/a2wp45sy951xp6rkv8dllj5gymzvyiax-dev-workspace-0.2.0"
+      ];
+      priorB = "/nix/store/nwxp0120n0898b4s9ry9vzm994qnpz2k-dev-workspace-0.2.0";
+      companion = "/nix/store/p7hmn65wlfgzjhlyd22ixsi2qcimwm29-dev-workspace-a-service-writer";
+      runtime = "/nix/store/k4cyrpi5mq3miki7izpiic9mqlv1sjli-dev-workspace-0.2.0";
+      workspaceName = "fixture";
+      workspaceRootSHA256 = "b5013468ccdefe99d050e108a68fe3c17dbccfaacb298146abc17b7377009f8f";
+    }
+  ];
+  recoveryOwnerLane = lib.findFirst (lane:
+    toString snajpagentRecoveryPriorB == lane.priorB
+    && toString snajpagentRecoveryCompanion == lane.companion
+  ) null recoveryLanes;
+  recoveryViewerLane = lib.findFirst (lane:
+    toString portalServing.pairedPackage == lane.priorB
+    && toString portalServing.runtimePackage == lane.runtime
+    && portalServing.workspaceName == lane.workspaceName
+    && builtins.hashString "sha256" (toString portalServing.workspaceRoot) == lane.workspaceRootSHA256
+  ) null recoveryLanes;
+  validRecoverySources = lane: proof:
     if proof ? sourcePackages then
       !(proof ? sourcePackage)
       && builtins.isList proof.sourcePackages
       && builtins.all lib.isDerivation proof.sourcePackages
-      && map toString proof.sourcePackages == [ recoverySourceH recoverySourceD ]
+      && lane != null
+      && map toString proof.sourcePackages == lane.sources
     else
       !(proof ? sourcePackage)
       || (lib.isDerivation proof.sourcePackage && toString proof.sourcePackage == recoverySourceH);
@@ -236,11 +269,11 @@ let
     builtins.isAttrs reader && builtins.attrNames reader == [ "package" "sha256" ]
     && lib.isDerivation reader.package && (reader.package.sourceRevision or null) == revision
     && validSHA256 reader.sha256;
-  validRoomRecovery = proof:
+  validRoomRecovery = lane: proof:
     builtins.isAttrs proof
     && builtins.attrNames (builtins.removeAttrs proof [ "sourcePackage" "sourcePackages" ]) ==
       [ "decoderSHA256" "ownReader" "passiveReader" "writer" "writerSHA256" ]
-    && validRecoverySources proof
+    && validRecoverySources lane proof
     && lib.isDerivation proof.writer && (proof.writer.sourceRevision or null) == recoveryWriterRevision
     && validSHA256 proof.writerSHA256 && validSHA256 proof.decoderSHA256
     && validRecoveryReader "a17947484e2e88c959052ae3b2dc05c2a26ab9da" proof.ownReader
@@ -250,7 +283,7 @@ let
     if snajpagentRoomRecovery == null then null else
     assert lib.assertMsg (
       portalServing == null && managedSessionPackage != null && nativeTeamPackage != null
-      && validRoomRecovery snajpagentRoomRecovery
+      && validRoomRecovery recoveryOwnerLane snajpagentRoomRecovery
       && (!(snajpagentRoomRecovery ? sourcePackages) || recoveryWorkerRoots)
       && usesCanonicalNative snajpagentRoomRecovery.writer
     ) "Room recovery requires the exact measured owner writer, decoder and two reader roles";
