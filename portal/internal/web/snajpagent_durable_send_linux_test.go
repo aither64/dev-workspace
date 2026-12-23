@@ -3,10 +3,12 @@
 package web
 
 import (
+	"bytes"
 	"context"
 	"errors"
 	"fmt"
 	"io"
+	"log"
 	"os"
 	"path/filepath"
 	"strings"
@@ -587,6 +589,8 @@ func TestSnajpagentDurableSendWorkerPushedSettlement(t *testing.T) {
 		t.Run(outcome, func(t *testing.T) {
 			f := newProtectedDirectHTTPFixture(t, true)
 			f.reopenPaired(t, GatewayTurnsWrite)
+			var logged bytes.Buffer
+			f.server.config.Logger = log.New(&logged, "", 0)
 			ctx := t.Context()
 			installed := f.server.config.SnajpagentNew
 			installed.DurableSend = true
@@ -732,6 +736,11 @@ func TestSnajpagentDurableSendWorkerPushedSettlement(t *testing.T) {
 					}, nil
 				}
 				f.server.processSnajpagentDurableSend(ctx, store, first)
+				marks := requirePlainSendTiming(t, logged.String(), true)
+				wantNativeBound := outcome != "silence" && outcome != "withdrawal" && outcome != "CAS loss"
+				if (marks["native_reply_upper_ms"] >= 0) != wantNativeBound {
+					return fmt.Errorf("wrong native reply timing bound for %s", outcome)
+				}
 				if pendingChecks == 0 || frameCount.Load() != 1 || f.connects.Load() != 1 {
 					return fmt.Errorf("issuing pass: pending checks=%d frames=%d connections=%d", pendingChecks, frameCount.Load(), f.connects.Load())
 				}

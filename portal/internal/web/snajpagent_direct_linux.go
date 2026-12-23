@@ -1368,6 +1368,7 @@ func (d snajpagentDirectDelivery) issue(ctx context.Context, issue snajpagentDir
 	// succeeds. Some exits never call it. After success, ignore later
 	// callback outcomes when deciding whether a frame was possible.
 	mayHaveIssued := false
+	var timing *snajpagentPlainSendTiming
 	if d.access.recoverIssued != nil || issue.onUnwritten != nil {
 		check := checkFrame
 		pass := snajpagentPlainSendPassFrom(ctx)
@@ -1376,6 +1377,9 @@ func (d snajpagentDirectDelivery) issue(ctx context.Context, issue snajpagentDir
 			if err == nil && !mayHaveIssued {
 				if issue.onUnwritten != nil && pass != nil {
 					err = pass.enterFrame(ctx)
+					if err == nil && timing != nil {
+						timing.framePermitted = timing.elapsed()
+					}
 				}
 				mayHaveIssued = err == nil
 			}
@@ -1389,8 +1393,9 @@ func (d snajpagentDirectDelivery) issue(ctx context.Context, issue snajpagentDir
 		_ = live.client.Close()
 		return d.access.recoverIssued(ctx, d, issued, cause)
 	}
-	snajpagentDurableStage(ctx, "frame")
+	timing = snajpagentDurableStage(ctx, "frame")
 	observation, err := adapter.DispatchClient(ctx, identity, d.access.Client, live.controller, checkFrame)
+	replyAt := timing.elapsed()
 	if err != nil {
 		if issue.onUnwritten != nil && !mayHaveIssued {
 			return held, errors.Join(err, issue.onUnwritten(issued, d.checkRead))
@@ -1412,8 +1417,18 @@ func (d snajpagentDirectDelivery) issue(ctx context.Context, issue snajpagentDir
 		}
 		return recover(err)
 	}
+	retainReply := func(saved sessionview.DirectReceipt, observed inputadapter.DirectResult, at time.Duration) (backend.SendResult, error) {
+		result, err := d.retain(ctx, &issued, request, saved, observed)
+		receipt := observed.Native
+		if timing != nil && err == nil && result.Outcome == backend.Accepted &&
+			receipt.Status == sessionview.Committed && receipt.ScopedFor(request) &&
+			issued.InputProof.State == inputdelivery.ManagedProofAccepted && issued.InputProof.Sequence == receipt.Sequence {
+			timing.nativeReply = at
+		}
+		return result, err
+	}
 	snajpagentDurableStage(ctx, "receipt")
-	settled, err := d.retain(ctx, &issued, request, sessionview.DirectReceipt{}, observation)
+	settled, err := retainReply(sessionview.DirectReceipt{}, observation, replyAt)
 	if d.access.recoverIssued != nil && (err != nil || settled.Outcome == backend.Unknown) {
 		return recover(err)
 	}
@@ -1430,6 +1445,7 @@ func (d snajpagentDirectDelivery) issue(ctx context.Context, issue snajpagentDir
 	}
 	// The Pending CAS completed before reading settlement on the same client.
 	observation, err = adapter.AwaitClient(ctx, identity, d.access.Client, observation.Native, d.recheck)
+	replyAt = timing.elapsed()
 	if err != nil {
 		return recover(err)
 	}
@@ -1437,7 +1453,7 @@ func (d snajpagentDirectDelivery) issue(ctx context.Context, issue snajpagentDir
 	if err != nil {
 		return held, err
 	}
-	settled, err = d.retain(ctx, &issued, request, pending, observation)
+	settled, err = retainReply(pending, observation, replyAt)
 	if d.access.recoverIssued != nil && (err != nil || settled.Outcome == backend.Unknown || settled.Outcome == backend.Pending) {
 		return recover(err)
 	}

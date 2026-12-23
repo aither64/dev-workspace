@@ -7,6 +7,8 @@ import (
 	"errors"
 	"os"
 	"reflect"
+	"strconv"
+	"strings"
 	"sync"
 	"time"
 
@@ -133,17 +135,155 @@ type snajpagentDurableHoldKey struct{}
 
 type snajpagentDurableHold struct {
 	stage, check, outcome string
+	timing                *snajpagentPlainSendTiming
 }
 
-func snajpagentDurableStage(ctx context.Context, stage string) {
+// This is caller-local. Inspect children do not write marks.
+type snajpagentPlainSendTiming struct {
+	started                                 time.Time
+	destinationLock, reloadHead             time.Duration
+	selectionPolicy, enrollment, timer      time.Duration
+	controller, preCommit, issueCommit      time.Duration
+	postCommit, framePermitted, nativeReply time.Duration
+	owners                                  [3][4]time.Duration
+	nextOwner                               int
+	invalid                                 bool
+}
+
+func (t *snajpagentPlainSendTiming) elapsed() time.Duration {
+	if t == nil {
+		return 0
+	}
+	return time.Since(t.started)
+}
+
+func (t *snajpagentPlainSendTiming) stage(stage string) {
+	var point *time.Duration
+	switch stage {
+	case "destination_lock":
+		point = &t.destinationLock
+	case "reload_head":
+		point = &t.reloadHead
+	case "selection_policy":
+		point = &t.selectionPolicy
+	case "enrollment":
+		point = &t.enrollment
+	case "timer":
+		point = &t.timer
+	case "controller":
+		point = &t.controller
+	case "pre_commit":
+		point = &t.preCommit
+	case "issue_commit":
+		point = &t.issueCommit
+	case "post_commit":
+		point = &t.postCommit
+	default:
+		return
+	}
+	if *point != 0 {
+		t.invalid = true
+		return
+	}
+	*point = t.elapsed()
+}
+
+func (t *snajpagentPlainSendTiming) ownerCheck(check string) {
+	// Read-only reconciliation after a permitted frame can check custody again.
+	if t.framePermitted != 0 {
+		return
+	}
+	var step int
+	switch check {
+	case "inspect":
+		step = 0
+	case "ready":
+		step = 1
+	case "worker":
+		step = 2
+	case "none":
+		step = 3
+	default:
+		return
+	}
+	if t.nextOwner/4 >= len(t.owners) || t.nextOwner%4 != step {
+		t.invalid = true
+		return
+	}
+	t.owners[t.nextOwner/4][step] = t.elapsed()
+	t.nextOwner++
+}
+
+func (t *snajpagentPlainSendTiming) line() string {
+	if t == nil || t.invalid || t.framePermitted == 0 {
+		return ""
+	}
+	fields := [...]struct {
+		name     string
+		offset   time.Duration
+		optional bool
+	}{
+		{"destination_lock_ms", t.destinationLock, false},
+		{"reload_head_ms", t.reloadHead, false},
+		{"inspect_1_ms", t.owners[0][0], false},
+		{"ready_1_ms", t.owners[0][1], false},
+		{"worker_1_ms", t.owners[0][2], false},
+		{"owner_verified_1_ms", t.owners[0][3], false},
+		{"selection_policy_ms", t.selectionPolicy, false},
+		{"enrollment_ms", t.enrollment, true},
+		{"timer_ms", t.timer, true},
+		{"controller_ms", t.controller, false},
+		{"pre_commit_ms", t.preCommit, false},
+		{"inspect_2_ms", t.owners[1][0], false},
+		{"ready_2_ms", t.owners[1][1], false},
+		{"worker_2_ms", t.owners[1][2], false},
+		{"owner_verified_2_ms", t.owners[1][3], false},
+		{"issue_commit_ms", t.issueCommit, false},
+		{"post_commit_ms", t.postCommit, false},
+		{"inspect_3_ms", t.owners[2][0], false},
+		{"ready_3_ms", t.owners[2][1], false},
+		{"worker_3_ms", t.owners[2][2], false},
+		{"owner_verified_3_ms", t.owners[2][3], false},
+		{"frame_permitted_ms", t.framePermitted, false},
+		{"native_reply_upper_ms", t.nativeReply, true},
+	}
+	var prior time.Duration
+	var line strings.Builder
+	line.WriteString("protected_durable_send_first_issue")
+	for _, field := range fields {
+		ms := field.offset.Milliseconds()
+		if field.offset == 0 && field.optional {
+			ms = -1
+		} else if field.offset == 0 || field.offset < prior {
+			return ""
+		} else {
+			prior = field.offset
+		}
+		line.WriteByte(' ')
+		line.WriteString(field.name)
+		line.WriteByte('=')
+		line.WriteString(strconv.FormatInt(ms, 10))
+	}
+	return line.String()
+}
+
+func snajpagentDurableStage(ctx context.Context, stage string) *snajpagentPlainSendTiming {
 	if hold, _ := ctx.Value(snajpagentDurableHoldKey{}).(*snajpagentDurableHold); hold != nil && hold.outcome == "" {
 		hold.stage, hold.check = stage, "none"
+		if hold.timing != nil {
+			hold.timing.stage(stage)
+		}
+		return hold.timing
 	}
+	return nil
 }
 
 func snajpagentDurableOwnerCheck(ctx context.Context, check string) {
 	if hold, _ := ctx.Value(snajpagentDurableHoldKey{}).(*snajpagentDurableHold); hold != nil && hold.outcome == "" {
 		hold.check = check
+		if hold.timing != nil {
+			hold.timing.ownerCheck(check)
+		}
 	}
 }
 
@@ -166,6 +306,9 @@ func (s *Server) processSnajpagentDurableSend(parent context.Context, discovery 
 	if due.State == inputdelivery.ManagedIntakeQueued && snajpagentDurablePlainHead(due) {
 		budget = snajpagentDurableSendIssueTimeout
 		hold = &snajpagentDurableHold{stage: "custody", check: "none"}
+		if due.Revision == 1 && due.Attempt == 0 && due.NextAttemptMS == 0 {
+			hold.timing = &snajpagentPlainSendTiming{started: started}
+		}
 		parent = context.WithValue(parent, snajpagentDurableHoldKey{}, hold)
 	}
 	ctx, cancel := context.WithTimeout(parent, budget)
@@ -173,12 +316,21 @@ func (s *Server) processSnajpagentDurableSend(parent context.Context, discovery 
 	if hold != nil {
 		var pass *snajpagentPlainSendPass
 		ctx, pass = newSnajpagentPlainSendPass(ctx)
-		defer pass.finish()
+		defer func() {
+			pass.finish()
+			if line := hold.timing.line(); line != "" {
+				s.config.Logger.Print(line)
+			}
+		}()
 	}
 	scope := s.snajpagentHistoryScope(due.Key.Session.Slug)
 	err := s.withSnajpagentDurableHead(ctx, scope, due, func(lead *snajpagentHistoryLead, store *inputdelivery.ManagedStore,
 		row inputdelivery.ManagedIntake,
 	) error {
+		// withSnajpagentDurableHead has verified that the reloaded head equals due.
+		if lead.recovered && hold != nil {
+			hold.timing = nil
+		}
 		return s.advanceSnajpagentDurableSend(ctx, lead, store, row)
 	})
 	snajpagentDurableFailed(ctx, err)
