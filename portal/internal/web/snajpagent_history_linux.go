@@ -1912,6 +1912,9 @@ func (r *snajpagentHistoryRuntime) protectedHandler(handler http.Handler) http.H
 		if accept := req.Header.Values(snajpagentEarlierAcceptHeader); len(accept) == 1 && accept[0] == snajpagentEarlierVersion {
 			ctx = context.WithValue(ctx, snajpagentEarlierHistoryKey{}, true)
 		}
+		if acceptsSnajpagentRecoveryHistory(req.Header) {
+			ctx = context.WithValue(ctx, snajpagentRecoveryHistoryAcceptKey{}, true)
+		}
 		handler.ServeHTTP(transport, req.WithContext(ctx))
 		// An admitted result finishes in the shared handler's Release or
 		// Unlock. An earlier shared error keeps its ordinary HTTP framing
@@ -2978,6 +2981,36 @@ func (s *Server) resolveSnajpagentProtectedHistory(ctx context.Context, slug, re
 	group, err := verifySnajpagentHistoryOwner(ctx, services.host, custody)
 	if err != nil {
 		return target, sessionlaunch.ErrHeld
+	}
+	acceptInterval, _ := ctx.Value(snajpagentRecoveryHistoryAcceptKey{}).(bool)
+	seat := SnajpagentRecoveryHistorySeat{Scope: scope, Lead: custody, Conversation: ref}
+	projection, err := s.openSnajpagentRecoveryHistory(ctx, seat, acceptInterval)
+	if err != nil {
+		return target, err
+	}
+	if projection != nil {
+		id := backend.Identity{BackendID: string(ref.Backend), ScopeKey: grant.scope, ConversationID: ref.NativeID,
+			Directory: custody.Spec.Worker.WorkingDirectory, Generation: audience.handle.Generation}
+		page, err := s.bindSnajpagentRecoveryHistory(ctx, seat, grant, projection, id, transport, readStep, selector,
+			func(ctx context.Context) error {
+				current, err := lead.reopen(ctx, scope)
+				if err != nil || !reflect.DeepEqual(current, custody) {
+					return sessionlaunch.ErrHeld
+				}
+				return ctx.Err()
+			})
+		if err != nil {
+			if projection.Close != nil {
+				projection.Close()
+			}
+			return target, err
+		}
+		return conversation.BackendTarget{Identity: id, Operations: backend.Operations{Verify: page, Page: page},
+			Capabilities: conversation.Capabilities{Read: true, ReadSteps: true}, Release: func() {
+				defer release()
+				defer projection.Close()
+				page.close()
+			}}, nil
 	}
 	writerContinuity, continuity, err := lead.historyWriterContinuity(ctx, group)
 	if err != nil {

@@ -118,6 +118,38 @@ optional user row stays outside the paging cursor. The sealed turn supplies
 the same row ID, and the browser clears the open caption when the proof or
 selection changes.
 
+## Managed recovery interval protocol
+
+The private protected History exchange can validate an explicit recovery
+interval. A request identifies the original lead input or Startup anchor, the
+successor instance, the pinned directory and journal, and the exact settled
+physical head. Its `interval` carries version 1, the recovery operation,
+predecessor instance, authorized configuration digest, and the boundary batch
+watermark. Newest uses `before: 0`. Older uses a proved exclusive group start
+above the boundary at the same head.
+
+The Go exchange accepts only rowless advancing progress or a terminal
+`protected_interval_page` with the exact request echo, head and `gap: true`.
+Every displayed group needs an adjacent v4 receipt for the successor. A
+verified empty page still carries the gap. A missing gap, an unsupported
+helper or a coverage hold yields no rows. Original prefix reads require their
+separate admission. The interval exchange uses the existing 512 KiB reply
+limit and one native request per step, with a larger request envelope only
+for the additional boundary fields.
+
+The protected lead and Ready Startup Messages callers select this exchange
+after a checked recovery projection proves cohort release and the current
+seat. The relay verifies the reader, masks, delivery and file census, exact
+cut and current read authority through progress and page publication. It
+binds Older and progress to that same scope.
+
+The client sends `X-Workspace-History-Accept: interval-v1`. Every successful
+page carries `X-Workspace-History-Projection: interval-v1`, including an
+empty page. The client uses that value to show the prior gap. The transcript
+and continuation formats are unchanged. A held or uncertain recovery cannot
+fall back to the ordinary History reader. The private held-state check
+returns a verdict only and supplies no public read authority.
+
 ## Qualified read steps
 
 The serving package binds `historyReader.readSteps` and

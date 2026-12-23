@@ -222,6 +222,7 @@ type protectedScope struct {
 	sealed           Watermark
 	earlier          Watermark
 	continuityDigest [32]byte
+	intervalDigest   [32]byte
 }
 
 type protectedFork struct {
@@ -958,10 +959,11 @@ type protectedPagingRequest struct {
 	Activity   uint8
 
 	// This proof is held by Go admission and never serialized to the helper.
-	continuity   *ProtectedContinuity
-	memberDirect *MemberDirectInputs
-	forkRole     *forkRoleProof
-	forkSeedOnly bool
+	continuity    *ProtectedContinuity
+	memberDirect  *MemberDirectInputs
+	forkRole      *forkRoleProof
+	forkSeedOnly  bool
+	intervalFloor Watermark
 }
 
 func (req protectedPagingRequest) validForkOrdinal() bool {
