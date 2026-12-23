@@ -257,6 +257,17 @@ func (s *Store) LoadSnajpagent(slug string) (SnajpagentRoster, error) {
 	return r, nil
 }
 
+// LoadSnajpagentRoomRecovery joins the private binding selected by the
+// canonical roster. Callers hold the appropriate Team operation lock for use.
+// Ordinary readers do not read this private state and retain canonical bytes.
+func (s *Store) LoadSnajpagentRoomRecovery(slug string) (SnajpagentRoster, error) {
+	roster, err := s.LoadSnajpagent(slug)
+	if err != nil {
+		return SnajpagentRoster{}, err
+	}
+	return s.projectSnajpagentRoomRecovery(roster)
+}
+
 // PublishSnajpagentRoster accepts one admitted Add or Ready under the caller's
 // transition, runtime and Team EX locks. The short file lock protects the CAS.
 // The verifier joins the current grant and Add or worker/input proof.

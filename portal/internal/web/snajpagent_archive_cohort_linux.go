@@ -386,9 +386,10 @@ func (c SnajpagentArchiveCohort) matchesRosterTransition(current teamruntime.Sna
 		if current.RoomIRC == nil || c.RoomIRC.State == "closing" && current.RoomIRC.State == "enabled" {
 			return false
 		}
-		grant := *c.RoomIRC
-		grant.State = current.RoomIRC.State
-		if !reflect.DeepEqual(*current.RoomIRC, grant) {
+		grant, observed := *c.RoomIRC, *current.RoomIRC
+		grant.State = observed.State
+		grant.Recovery, observed.Recovery = nil, nil
+		if !reflect.DeepEqual(observed, grant) {
 			return false
 		}
 		current.RoomIRC = c.RoomIRC

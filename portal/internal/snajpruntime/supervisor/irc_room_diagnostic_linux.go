@@ -5,6 +5,7 @@ package supervisor
 import (
 	"errors"
 	"log"
+	"strconv"
 )
 
 type IRCRoomLossKind uint8
@@ -97,7 +98,11 @@ func (r *ircRoom) logLoss(fenced, released bool) {
 		release = "released"
 	}
 	loss := r.loss.Load()
-	log.Printf("snajpagent_room_fence reason=%s component=%s event=%s fence=%s release=%s",
+	epoch := ""
+	if r.grant.RecoveryEpoch != 0 {
+		epoch = " epoch=" + strconv.FormatUint(r.grant.RecoveryEpoch, 10)
+	}
+	log.Printf("snajpagent_room_fence reason=%s component=%s event=%s fence=%s release=%s%s",
 		fixedRoomLabel(loss.Kind, []string{
 			"unknown", "watch_setup", "component_changed", "watch_lost", "watch_overflow",
 			"watch_malformed", "watch_drain_limit", "watch_poll", "watch_read", "roster",
@@ -110,5 +115,5 @@ func (r *ircRoom) logLoss(fenced, released bool) {
 		fixedRoomLabel(loss.Event, []string{
 			"unknown", "attribute", "modify", "create", "delete", "move", "unmount", "ignored",
 		}),
-		fence, release)
+		fence, release, epoch)
 }

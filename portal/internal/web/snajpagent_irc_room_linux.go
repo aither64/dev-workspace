@@ -37,6 +37,9 @@ func (s *Server) openSnajpagentIRCRoom(ctx context.Context, config SnajpagentTea
 		return err
 	}
 	defer func() { result = errors.Join(result, op.Close(ctx)) }()
+	if err := op.selectRoomRecovery(ctx); err != nil {
+		return err
+	}
 	config = op.config
 	grant, err := snajpagentRoomCohort(ctx, op, team)
 	if err != nil {
@@ -101,11 +104,28 @@ func (s *Server) openSnajpagentIRCRoom(ctx context.Context, config SnajpagentTea
 	if err != nil {
 		return err
 	}
-	if !reflect.DeepEqual(op.Roster.RoomIRC, &room) {
+	if saved := op.Roster.RoomIRC; saved != nil && saved.Recovery != nil {
+		if config.checkRoomRecovery == nil || !bindSnajpagentRoomEpoch(*op.Roster, lead.Supervisor, &grant) {
+			return teamruntime.ErrSnajpagentTeamHeld
+		}
+		room = *saved
+	} else if !reflect.DeepEqual(op.Roster.RoomIRC, &room) {
 		if statusOnly || op.Roster.RoomIRC != nil || lead.Spec.Worker.Action != supervisor.WorkerStart {
 			return teamruntime.ErrSnajpagentTeamHeld
 		}
-		if _, err := op.teams.WriteSnajpagentIRCRoom(ctx, *op.Roster, room, check); err != nil {
+		if config.checkRoomRecovery != nil {
+			recheck, err := config.checkRoomRecovery(ctx, op, grant, false)
+			if err != nil || recheck == nil {
+				return errors.Join(err, teamruntime.ErrSnajpagentTeamHeld)
+			}
+			published, err := op.teams.WriteInitialSnajpagentIRCRoomRecovery(ctx, *op.Roster, room, func(ctx context.Context) error {
+				return errors.Join(check(ctx), recheck(ctx))
+			})
+			if err != nil {
+				return err
+			}
+			room = *published.RoomIRC
+		} else if _, err := op.teams.WriteSnajpagentIRCRoom(ctx, *op.Roster, room, check); err != nil {
 			return err
 		}
 	}
@@ -182,13 +202,17 @@ func newSnajpagentIRCRoom(roster teamruntime.SnajpagentRoster, host supervisor.O
 	}
 	hostSHA := inputdelivery.Digest(host.WorkerHost())
 	room := teamruntime.SnajpagentIRCRoom{State: "enabled", RosterRevision: roster.Revision, Endpoint: grant.Endpoint,
-		SupervisorSHA256: hostSHA, Generation: inputdelivery.Digest([]string{"full-team-irc-v2", roster.RootCreationID, hostSHA})[:32],
+		SupervisorSHA256: hostSHA, Generation: snajpagentLegacyRoomGeneration(roster.RootCreationID, hostSHA),
 		Owners: make([]teamruntime.SnajpagentIRCRoomOwner, 0, len(grant.Owners))}
 	for _, owner := range grant.Owners {
 		room.Owners = append(room.Owners, teamruntime.SnajpagentIRCRoomOwner{Address: owner.Ref.Member,
 			WorkerSHA256: inputdelivery.Digest(owner.Ref), Session: owner.Owner.SessionID, Instance: owner.Owner.InstanceID})
 	}
 	return room, nil
+}
+
+func snajpagentLegacyRoomGeneration(creation, host string) string {
+	return inputdelivery.Digest([]string{"full-team-irc-v2", creation, host})[:32]
 }
 
 func (op *SnajpagentTeamScope) fullIRCTeam(ctx context.Context) (*snajpagentNewTeam, error) {
@@ -259,6 +283,10 @@ func snajpagentRoomAuthority(config SnajpagentTeamConfig, helper string) supervi
 				return err
 			}
 			defer func() { result = errors.Join(result, op.Close(ctx)) }()
+			if err := op.selectRoomRecovery(ctx); err != nil {
+				return err
+			}
+			scoped = op.config
 			if op.Custody.Supervisor != host || op.Roster == nil || op.Roster.RoomIRC == nil ||
 				op.Roster.RoomIRC.Generation != request.Generation {
 				return teamruntime.ErrSnajpagentTeamHeld
@@ -266,6 +294,13 @@ func snajpagentRoomAuthority(config SnajpagentTeamConfig, helper string) supervi
 			grant, err := snajpagentRoomCohort(ctx, op, nil)
 			if err != nil {
 				return err
+			}
+			if op.Roster.RoomIRC.Recovery != nil {
+				if scoped.checkRoomRecovery == nil || op.Roster.RoomIRC.State != "enabled" ||
+					request.Operation == supervisor.IRCRoomRelease || !bindSnajpagentRoomEpoch(*op.Roster, host, &grant) {
+					return teamruntime.ErrSnajpagentTeamHeld
+				}
+				return issue(grant)
 			}
 			room, err := newSnajpagentIRCRoom(*op.Roster, host, grant)
 			if request.Operation == supervisor.IRCRoomRelease {
@@ -318,6 +353,7 @@ func snajpagentRoomAuthority(config SnajpagentTeamConfig, helper string) supervi
 			_, err = teams.WriteSnajpagentIRCRoom(ctx, roster, room, func(ctx context.Context) error { return ctx.Err() })
 			return err
 		},
+		Recovery: snajpagentRoomRecoveryAuthority(config),
 	}
 }
 
@@ -332,13 +368,17 @@ func (op *SnajpagentTeamScope) fullGoalReceipt() (snajpagentCreationReceipt, err
 }
 
 func (op *SnajpagentTeamScope) checkInitialFullGoalRelease(ctx context.Context) error {
+	return op.checkFullGoalRelease(ctx, true)
+}
+
+func (op *SnajpagentTeamScope) checkFullGoalRelease(ctx context.Context, initial bool) error {
 	receipt, err := op.fullGoalReceipt()
 	if err != nil {
 		return err
 	}
 	saved, err := (userstate.GoalPolicyStore{Root: op.config.Scope.UserStateRoot, Workspace: receipt.Workspace}).
 		Load(snajpagentGoalPreference(receipt, op.Custody.Owner.SessionID))
-	if err != nil || saved.Pending || saved.Enabled != receipt.Request.AutomaticGoal {
+	if err != nil || saved.Pending || initial && saved.Enabled != receipt.Request.AutomaticGoal {
 		return teamruntime.ErrSnajpagentTeamHeld
 	}
 	if saved.Enabled && (op.config.CheckGoalPolicy == nil || op.config.CheckGoalPolicy(ctx) != nil) {
@@ -366,8 +406,14 @@ func watchSnajpagentIRCRoom(ctx context.Context, config SnajpagentTeamConfig, ho
 		if !alive() {
 			return false, ircWatchLoss(supervisor.IRCRoomWatchWriterControl, 0, 0)
 		}
-		roster, err := teams.LoadSnajpagent(slug)
-		if err != nil || !matchesSnajpagentRoomAuthority(roster, host, request) || roster.RoomIRC.State != "enabled" {
+		loadRoster := teams.LoadSnajpagent
+		if config.checkRoomRecovery != nil {
+			loadRoster = teams.LoadSnajpagentRoomRecovery
+		}
+		roster, err := loadRoster(slug)
+		if err != nil || !matchesSnajpagentRoomAuthority(roster, host, request) || roster.RoomIRC.State != "enabled" ||
+			config.checkRoomRecovery != nil && roster.RoomIRC.Recovery == nil &&
+				roster.RoomIRC.Generation != snajpagentLegacyRoomGeneration(roster.RootCreationID, roster.RoomIRC.SupervisorSHA256) {
 			return false, ircWatchLoss(supervisor.IRCRoomWatchRoster, supervisor.IRCRoomComponentRoster, 0)
 		}
 		progress, err := session.PendingLifecycleProgress(workspace, slug)

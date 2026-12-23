@@ -109,6 +109,27 @@ func installedSnajpagentSupervisorTeam(ctx context.Context, instance, auth strin
 			}
 			return checkCurrent(ctx)
 		}}
+	config.RoomRecoveryAuthDirectory = auth
+	config.CheckRoomRecoveryPackage = func(ctx context.Context, candidate string) (bool, error) {
+		if candidate != app {
+			return false, errSnajpagentNewAuthority
+		}
+		return portalweb.CheckSnajpagentRoomRecoveryPackage(ctx, candidate, func(ctx context.Context) error {
+			return checkAuthority(ctx, true)
+		})
+	}
+	if err := config.SelectSnajpagentRoomRecovery(ctx); err != nil {
+		return nil
+	}
+	config.OpenRoomRecoveryEnrollment = func(ctx context.Context) (*portalweb.SnajpagentEnrollmentPin, error) {
+		executable, err := verifySnajpagentEnrollmentPair(app)
+		if err != nil || executable != native {
+			return nil, errSnajpagentEnrollment
+		}
+		return pinSnajpagentEnrollment(ctx, executable, auth, uint32(os.Geteuid()), func(ctx context.Context) error {
+			return checkAuthority(ctx, true)
+		})
+	}
 	return portalweb.SnajpagentSupervisorTeam(config, authority.HostHelper)
 }
 
