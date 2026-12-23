@@ -82,9 +82,17 @@ func (s *workerServer) handle(ctx context.Context, wire WorkerWireRequest) Worke
 		if err != nil {
 			return reply
 		}
-		if memberProof.Release != nil {
-			defer memberProof.Release()
+	} else if s.team != nil && s.team.ResumeReleasedLead != nil {
+		memberProof, err = s.team.ResumeReleasedLead(ctx, s.scope.Host, request)
+		if err != nil || memberProof.ReleasedRecoveryPredecessor == "" || memberProof.Check == nil || memberProof.Release == nil {
+			if memberProof.Release != nil {
+				memberProof.Release()
+			}
+			return reply
 		}
+	}
+	if memberProof.Release != nil {
+		defer memberProof.Release()
 	}
 	if member || request.ManagedNewV1 != "" {
 		// Existing v2 member and managed New attempts are Inspect-only.

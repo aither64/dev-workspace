@@ -212,7 +212,8 @@ func (s *Server) continueSnajpagentCold(ctx context.Context, transition *os.File
 			// Only a fully published previous recovery can be the source of
 			// another one. One interrupted issue cannot authorize a new ID.
 			if phase != sessionlaunch.Ready && (source.Room != nil || phase != sessionlaunch.LeadProved) ||
-				source.Room != nil && (a.roster == nil || a.roster.RoomIRC.State != "enabled" ||
+				source.Room != nil && (a.roster == nil || a.roster.RoomIRC == nil ||
+					source.Released == nil && a.roster.RoomIRC.State != "enabled" ||
 					a.roster.RoomIRC.SupervisorSHA256 != inputdelivery.Digest(progress.Supervisor.WorkerHost())) {
 				return sessionlaunch.ErrHeld
 			}
@@ -262,6 +263,12 @@ func (s *Server) continueSnajpagentCold(ctx context.Context, transition *os.File
 		defer plan.close()
 		source = plan.source
 		trace.set("publish_source", nil)
+		if err := a.check(ctx); err != nil {
+			return err
+		}
+		if plan.released != nil && plan.released.checkRoom(ctx, a, a.check) != nil {
+			return sessionlaunch.ErrHeld
+		}
 		link, err = publishSnajpagentColdSource(ctx, a.scope, source)
 		if err != nil {
 			return err
@@ -292,6 +299,8 @@ func (s *Server) continueSnajpagentCold(ctx context.Context, transition *os.File
 	if plan != nil {
 		files = &plan.files
 	}
+	roomPhase := phase == sessionlaunch.Ready
+	var checkGoalPreference func(context.Context) error
 	checkSource := func(ctx context.Context) error {
 		current, err := readSnajpagentColdSource(ctx, a.scope, link)
 		app := prior.Spec.Descriptor.AppStorePath
@@ -301,8 +310,15 @@ func (s *Server) continueSnajpagentCold(ctx context.Context, transition *os.File
 			// historical recovery arms before selecting this Cold source.
 			checkWriter = s.requireSnajpagentRecoveryCommandWriter
 		}
+		if source.Released != nil && !roomPhase {
+			aware, err := a.teams.LoadSnajpagentRoomRecovery(a.scope.Slug)
+			if err != nil || aware.RoomIRC == nil || !reflect.DeepEqual(*aware.RoomIRC, source.frozenRoom()) {
+				return sessionlaunch.ErrHeld
+			}
+		}
 		if err != nil || !reflect.DeepEqual(current, source) || checkWriter(ctx, app) != nil ||
 			enrollment != nil && enrollment.check(ctx) != nil ||
+			checkGoalPreference != nil && checkGoalPreference(ctx) != nil ||
 			gatewayFallback && installed.checkFixedFallbackProvider(ctx, worker, a.receipt) != nil || files.recheck(ctx) != nil {
 			return sessionlaunch.ErrHeld
 		}
@@ -312,9 +328,18 @@ func (s *Server) continueSnajpagentCold(ctx context.Context, transition *os.File
 		return sessionlaunch.ErrHeld
 	}
 	if found {
-		writers, err := a.controller.ReadColdWriterContinuity(ctx, a.original, link)
-		if err != nil {
-			return err
+		var writers sessionlaunch.WriterContinuity
+		if source.Released != nil {
+			proof, err := releasedColdSeat(ctx, a, source, prior, "lead", checkSource)
+			if err != nil {
+				return err
+			}
+			writers = proof.Writers
+		} else {
+			writers, err = a.controller.ReadColdWriterContinuity(ctx, a.original, link)
+			if err != nil {
+				return err
+			}
 		}
 		var available ownerlaunch.Owner
 		if !verifyLead {
@@ -342,8 +367,16 @@ func (s *Server) continueSnajpagentCold(ctx context.Context, transition *os.File
 		for _, member := range plan.members {
 			pins[member.seal.Worker.Worker.Member] = member.pin
 		}
-	} else if err := reopenSnajpagentColdPins(ctx, source, phase, len(progress.Members), pins, checkSource); err != nil {
-		return err
+	} else {
+		var reprove func(context.Context, sessionlaunch.SealedResumeWriter, *ownerlaunch.StoppedJournalPin) error
+		if source.Released != nil {
+			reprove = func(ctx context.Context, seal sessionlaunch.SealedResumeWriter, pin *ownerlaunch.StoppedJournalPin) error {
+				return s.reproveSnajpagentReleasedColdPin(ctx, a, source, prior, request, seal, pin, checkSource)
+			}
+		}
+		if err := reopenSnajpagentColdPins(ctx, source, phase, len(progress.Members), pins, checkSource, reprove); err != nil {
+			return err
+		}
 	}
 	if pins["lead"] != nil {
 		launch, err := supervisor.ReadWorkerLaunch(prior.Spec.InstanceDirectory, prior.Supervisor, prior.Worker, prior.Owner,
@@ -358,6 +391,33 @@ func (s *Server) continueSnajpagentCold(ctx context.Context, transition *os.File
 			return err
 		}
 	}
+	verifyWriter := func(ctx context.Context, seal sessionlaunch.SealedResumeWriter, owner ownerlaunch.Owner, group string,
+		startup *sessionview.StartupAnchor, worker supervisor.WorkerRequest, savedGoal *bool,
+	) error {
+		var expected *sessionview.ContextRecovery
+		if source.Released != nil {
+			selected, err := releasedColdSeat(ctx, a, source, prior, worker.Member, checkSource)
+			if err != nil {
+				return err
+			}
+			ref, err := prior.Binding.Resolve(worker.Member)
+			if err != nil {
+				return err
+			}
+			interval, err := projectSnajpagentReleasedInterval(ref, selected, worker.ConfigDigest)
+			if err != nil {
+				return err
+			}
+			role := "lead"
+			if startup != nil {
+				role = "startup"
+			}
+			expected = &sessionview.ContextRecovery{Operation: interval.Operation, Predecessor: interval.Predecessor,
+				ConfigSHA256: interval.ConfigSHA256, Role: role, Status: "held",
+				Cut: sessionview.DirectWatermark(interval.Cut), Boundary: sessionview.DirectWatermark(interval.Boundary)}
+		}
+		return verifySnajpagentColdWriter(ctx, seal.Journal, owner, group, startup, worker, enrollment, expected, savedGoal, checkSource)
+	}
 	if request.Cohort != nil {
 		a.controller.ResumeTeam.Check = func(ctx context.Context, frozen sessionlaunch.ManagedResumeSpec) error {
 			if !reflect.DeepEqual(frozen, request) || frozen.Cohort.RosterSHA256 != source.RosterSHA256 {
@@ -371,7 +431,7 @@ func (s *Server) continueSnajpagentCold(ctx context.Context, transition *os.File
 		a.controller.ResumeTeam.VerifyReady = func(ctx context.Context, member sessionlaunch.ManagedResumeMemberCustody) error {
 			for _, seal := range source.Source.Cut.Members {
 				if seal.Worker.Worker.Member == member.Worker.Member && member.Ready.PreviousOwner == seal.Journal.Owner && member.Spec.Startup != nil {
-					return verifySnajpagentColdWriter(ctx, seal.Journal, member.Ready.Owner, prior.Supervisor.ControlGroup, member.Spec.Startup, member.Spec.Request, enrollment, checkSource)
+					return verifyWriter(ctx, seal, member.Ready.Owner, prior.Supervisor.ControlGroup, member.Spec.Startup, member.Spec.Request, nil)
 				}
 			}
 			return sessionlaunch.ErrHeld
@@ -384,7 +444,21 @@ func (s *Server) continueSnajpagentCold(ctx context.Context, transition *os.File
 		return errors.Join(err, sessionlaunch.ErrHeld)
 	}
 	if verifyLead {
-		if err := verifySnajpagentColdWriter(ctx, source.Source.Cut.Lead.Journal, result.Owner, result.Supervisor.ControlGroup, nil, result.Spec.Worker, enrollment, checkSource); err != nil {
+		var savedGoal *bool
+		// Only a previously Ready released lead can have applied the saved
+		// policy while its Room still selects the predecessor creator.
+		if phase == sessionlaunch.Ready && roomPending && source.Released != nil {
+			if !snajpagentFixedGatewayFallback(result.Spec.Worker, a.receipt) ||
+				!matchesSnajpagentLeadCommitment(result, a.receipt) {
+				return sessionlaunch.ErrHeld
+			}
+			saved, recheck, err := snajpagentReleasedColdGoalPreference(ctx, a, result.Owner.SessionID, installed.CheckGoalPolicy)
+			if err != nil {
+				return err
+			}
+			savedGoal, checkGoalPreference = &saved.Enabled, recheck
+		}
+		if err := verifyWriter(ctx, source.Source.Cut.Lead, result.Owner, result.Supervisor.ControlGroup, nil, result.Spec.Worker, savedGoal); err != nil {
 			return err
 		}
 	}
@@ -406,13 +480,18 @@ func (s *Server) continueSnajpagentCold(ctx context.Context, transition *os.File
 	if source.Room == nil {
 		return checkSource(ctx)
 	}
+	roomPhase = true
 	releaseTeam()
 	return s.finishSnajpagentColdRoom(ctx, transition, a, source, link, result, checkSource)
 }
 
 func reopenSnajpagentColdPins(ctx context.Context, source snajpagentColdSource, phase sessionlaunch.Phase, issued int,
 	pins map[string]*ownerlaunch.StoppedJournalPin, check func(context.Context) error,
+	reprove func(context.Context, sessionlaunch.SealedResumeWriter, *ownerlaunch.StoppedJournalPin) error,
 ) error {
+	if (source.Released != nil) != (reprove != nil) {
+		return sessionlaunch.ErrHeld
+	}
 	cuts := source.Source.Cut
 	open := func(seal sessionlaunch.SealedResumeWriter) error {
 		pin, err := ownerlaunch.OpenStoppedJournal(ctx, seal.Journal, func(ctx context.Context, _ ownerlaunch.StoppedJournalSnapshot) error {
@@ -421,8 +500,15 @@ func reopenSnajpagentColdPins(ctx context.Context, source snajpagentColdSource, 
 		if err != nil {
 			return err
 		}
-		bound, _, err := stop.ReadSettledEOF(ctx, seal.Journal)
-		if err != nil || bound != archiveShutdownWatermark(seal.Journal) || pin.Recheck(ctx) != nil {
+		if reprove != nil {
+			err = reprove(ctx, seal, pin)
+		} else {
+			bound, _, readErr := stop.ReadSettledEOF(ctx, seal.Journal)
+			if readErr != nil || bound != archiveShutdownWatermark(seal.Journal) {
+				err = sessionlaunch.ErrHeld
+			}
+		}
+		if err != nil || pin.Recheck(ctx) != nil {
 			pin.Close()
 			return sessionlaunch.ErrHeld
 		}
@@ -447,7 +533,7 @@ func reopenSnajpagentColdPins(ctx context.Context, source snajpagentColdSource, 
 
 func verifySnajpagentColdWriter(ctx context.Context, old ownerlaunch.StoppedJournalSnapshot, owner ownerlaunch.Owner, group string,
 	startup *sessionview.StartupAnchor, worker supervisor.WorkerRequest, enrollment *SnajpagentEnrollmentPin,
-	check func(context.Context) error,
+	expected *sessionview.ContextRecovery, savedGoal *bool, check func(context.Context) error,
 ) error {
 	if owner.SessionID != old.Owner.SessionID || owner.InstanceID == old.Owner.InstanceID || owner.BootID == old.Owner.BootID || check(ctx) != nil {
 		return sessionlaunch.ErrHeld
@@ -459,11 +545,8 @@ func verifySnajpagentColdWriter(ctx context.Context, old ownerlaunch.StoppedJour
 	}
 	defer pin.Close()
 	current, err := pin.Snapshot()
-	if err != nil || current != old.JournalSnapshot || state.Active || state.ActiveTurnID != "" ||
-		startup != nil && (state.Startup != *startup || !state.ManagedNewOffV1 || state.ManagedNewSelectV1) ||
-		(worker.NativeDirect || worker.NativeTeamFallback) && (enrollment == nil || !enrollment.matches(state)) ||
-		!snajpagentGoalMarkerMatches(state, worker.GoalPolicyV1, worker.AllowPrimarySelection) ||
-		worker.GoalPolicyV1 && state.GoalPolicy != (sessionview.ManagedGoalPolicy{Selectable: worker.AllowPrimarySelection, Phase: sessionview.GoalPolicyHeld}) {
+	if err != nil || current != old.JournalSnapshot ||
+		!snajpagentColdWriterState(state, startup, worker, enrollment, expected, savedGoal) {
 		return sessionlaunch.ErrHeld
 	}
 	stopped, err := ownerlaunch.SnapshotStoppedJournal(ctx, current, group)
@@ -471,4 +554,29 @@ func verifySnajpagentColdWriter(ctx context.Context, old ownerlaunch.StoppedJour
 		return sessionlaunch.ErrHeld
 	}
 	return check(ctx)
+}
+
+// The state has already been authenticated by the pinned successor owner.
+func snajpagentColdWriterState(state sessionview.State, startup *sessionview.StartupAnchor,
+	worker supervisor.WorkerRequest, enrollment *SnajpagentEnrollmentPin, expected *sessionview.ContextRecovery,
+	savedGoal *bool,
+) bool {
+	if state.Active || state.ActiveTurnID != "" ||
+		expected != nil && state.ContextRecovery != *expected ||
+		startup != nil && (state.Startup != *startup || !state.ManagedNewOffV1 || state.ManagedNewSelectV1) ||
+		(worker.NativeDirect || worker.NativeTeamFallback) && (enrollment == nil || !enrollment.matches(state)) ||
+		!snajpagentGoalMarkerMatches(state, worker.GoalPolicyV1, worker.AllowPrimarySelection) {
+		return false
+	}
+	initial := sessionview.ManagedGoalPolicy{Selectable: worker.AllowPrimarySelection, Phase: sessionview.GoalPolicyHeld}
+	if !worker.GoalPolicyV1 || state.GoalPolicy == initial {
+		return true
+	}
+	if savedGoal == nil || startup != nil || worker.Member != "lead" || !worker.FixedPrimarySelection ||
+		expected == nil || expected.Role != "lead" || expected.Status != "held" ||
+		state.ActiveGoals.ActiveGoalCount != 0 || state.GoalPolicy.Generation != 1 {
+		return false
+	}
+	_, err := recoveryGoalPolicyActions(state.GoalPolicy, *savedGoal)
+	return err == nil
 }

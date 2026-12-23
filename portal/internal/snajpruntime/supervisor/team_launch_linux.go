@@ -17,12 +17,15 @@ import (
 // policy as appropriate to the wire operation. Neither worker JSON nor the
 // uid of the control socket client supplies this authority.
 type TeamAuthority struct {
-	Contact  ContactAuthority
-	Member   func(context.Context, Observation, WorkerWireRequest, WorkerRequest) (MemberLaunchAdmission, error)
-	Report   MemberReport
-	IRC      func(context.Context, Observation, WorkerRequest) error
-	GrantIRC IRCGrant
-	RoomIRC  IRCRoomAuthority
+	Contact ContactAuthority
+	Member  func(context.Context, Observation, WorkerWireRequest, WorkerRequest) (MemberLaunchAdmission, error)
+	Report  MemberReport
+	// ResumeReleasedLead opens the exact saved issue for a later recovered
+	// supervisor. Other supervisors retain their existing Lead admission.
+	ResumeReleasedLead func(context.Context, Observation, WorkerRequest) (MemberLaunchAdmission, error)
+	IRC                func(context.Context, Observation, WorkerRequest) error
+	GrantIRC           IRCGrant
+	RoomIRC            IRCRoomAuthority
 	// WatchIRC follows only this supervisor's active cohort and returns on
 	// loss or uncertainty in its frozen external authority.
 	WatchIRC func(context.Context, Observation, IRCWireRequest, func(func() error)) error
@@ -36,8 +39,11 @@ type MemberLaunchAdmission struct {
 	Lead          WorkerReceipt
 	Instructions  string
 	ContextSHA256 string
-	Check         func(context.Context) error
-	Release       func()
+	// ReleasedRecoveryPredecessor is local admission data. It never enters
+	// a staged worker or changes an Inspect or replay identity.
+	ReleasedRecoveryPredecessor string
+	Check                       func(context.Context) error
+	Release                     func()
 }
 
 func (s *workerServer) bindTeam(ctx context.Context, team TeamAuthority) {
@@ -179,6 +185,9 @@ func (s *workerServer) launchRequest(ctx context.Context, request WorkerRequest,
 				}
 				return ownerlaunch.Owner{}, createErr
 			}
+		}
+		if proof.ReleasedRecoveryPredecessor != "" {
+			native.ReleasedRecoveryPredecessor = proof.ReleasedRecoveryPredecessor
 		}
 		if proof.Check != nil {
 			if err := proof.Check(ctx); err != nil {

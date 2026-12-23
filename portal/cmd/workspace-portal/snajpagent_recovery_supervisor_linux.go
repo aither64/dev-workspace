@@ -38,8 +38,12 @@ func installedSnajpagentRecoverySupervisor(ctx context.Context, authority snajpa
 		return workspaceRegistrationCheck(paths.Registry)(ctx, scope.WorkspaceName, scope.Workspace)
 	}
 	link, found, err := portalweb.SnajpagentHeldRecoveryLink(ctx, scope, descriptor, checkBase)
-	if err != nil || !found {
+	if err != nil {
 		return nil, nil, nil, found, err
+	}
+	if !found {
+		selected, finish, known, err := installedSnajpagentReleasedColdSupervisor(ctx, authority, paths, options, scope, descriptor, checkBase)
+		return selected, nil, finish, known, err
 	}
 	folder := filepath.Join(userstate.WorkspaceDirectory(paths.UserStateRoot, "snajpagent", scope.Workspace), "recovery", link.OperationID)
 	open := func() (*snajpagentRecoveryBorrow, portalweb.SnajpagentRecoveryInstalledPlan, error) {

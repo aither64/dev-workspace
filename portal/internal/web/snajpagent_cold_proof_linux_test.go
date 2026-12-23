@@ -353,7 +353,7 @@ esac
 				Incarnation: strings.Repeat("8", 64)}, Backend: snajpagentNewBackend, Member: member,
 				Incarnation: strings.Repeat("9", 64), NativeID: owner.SessionID}
 			check := func(ctx context.Context) error { return ctx.Err() }
-			got, _, err := discoverSnajpagentColdWriter(ctx, launch, ref, writers, strings.Repeat("1", 64), sequence, operation, startup, origin, check)
+			got, _, err := discoverSnajpagentColdWriter(ctx, launch, ref, writers, strings.Repeat("1", 64), sequence, operation, startup, origin, check, nil)
 			if tc.interrupted {
 				if !errors.Is(err, sessionlaunch.ErrHeld) || got.pin != nil {
 					t.Fatalf("missing terminal seed proof escaped discovery: %v", err)

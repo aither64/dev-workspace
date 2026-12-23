@@ -40,8 +40,9 @@ func admitSnajpagentColdWorker(ctx context.Context, config SnajpagentTeamConfig,
 		return proof, err
 	}
 	release := func() { creation.Close(); runtime.Close() }
+	retained := wire != nil
 	defer func() {
-		if result != nil || wire == nil {
+		if result != nil || !retained {
 			release()
 		}
 	}()
@@ -80,8 +81,28 @@ func admitSnajpagentColdWorker(ctx context.Context, config SnajpagentTeamConfig,
 	}
 	source, prior, err := a.openSource(ctx, link)
 	if err != nil || source.Source.Host.CurrentBootID != host.BootID || a.roster != nil &&
-		!reflect.DeepEqual(a.roster.RoomIRC, source.Room) {
+		!reflect.DeepEqual(a.roster.RoomIRC, source.Room) ||
+		(source.Released != nil) != config.ReleasedColdSupervisor {
 		return proof, sessionlaunch.ErrHeld
+	}
+	a.boundaries = snajpagentCommandBoundaries(config.RecoveryWriterBoundaries, scope, a.proof.ExpectedReceiptSHA256, a.check)
+	checkSource := func(ctx context.Context) error {
+		if err := a.check(ctx); err != nil {
+			return err
+		}
+		if source.Released == nil {
+			return ctx.Err()
+		}
+		current, err := readSnajpagentColdSource(ctx, scope, link)
+		if err != nil || !reflect.DeepEqual(current, source) || config.CheckRecoveryCommandPackage == nil ||
+			config.CheckRecoveryCommandPackage(ctx, prior.Spec.Descriptor.AppStorePath) != nil {
+			return sessionlaunch.ErrHeld
+		}
+		aware, err := a.teams.LoadSnajpagentRoomRecovery(scope.Slug)
+		if err != nil || aware.RoomIRC == nil || !reflect.DeepEqual(*aware.RoomIRC, source.frozenRoom()) {
+			return sessionlaunch.ErrHeld
+		}
+		return ctx.Err()
 	}
 	inspect := func(ctx context.Context) (sessionlaunch.ManagedResumeProgress, error) {
 		current, found, err := a.controller.InspectManagedColdResume(ctx, prior, link)
@@ -89,11 +110,26 @@ func admitSnajpagentColdWorker(ctx context.Context, config SnajpagentTeamConfig,
 			current.Request.Cohort != nil && current.Request.Cohort.RosterSHA256 != source.RosterSHA256 {
 			return sessionlaunch.ManagedResumeProgress{}, sessionlaunch.ErrHeld
 		}
-		return current, a.check(ctx)
+		return current, checkSource(ctx)
 	}
 	current, err := inspect(ctx)
 	if err != nil {
 		return proof, err
+	}
+	authorize := func(ctx context.Context, seal sessionlaunch.SealedResumeWriter) (string, error) {
+		selected, err := releasedColdSeat(ctx, a, source, prior, request.Member, checkSource)
+		if err != nil {
+			return "", err
+		}
+		return snajpagentReleasedResumePredecessor(ctx, selected, current, host, request, seal,
+			releasedColdAuthRevision(request.ManagedResume.Cut), checkSource)
+	}
+	sameIssue := func(ctx context.Context) error {
+		again, err := inspect(ctx)
+		if err != nil || !reflect.DeepEqual(again, current) {
+			return sessionlaunch.ErrHeld
+		}
+		return checkSource(ctx)
 	}
 	if request.Member == "lead" {
 		ref, err := supervisor.LeadStageRef(host, request)
@@ -102,7 +138,15 @@ func admitSnajpagentColdWorker(ctx context.Context, config SnajpagentTeamConfig,
 			request.ManagedResume.Predecessor != source.Source.Cut.Lead.Worker {
 			return proof, sessionlaunch.ErrHeld
 		}
-		return proof, a.check(ctx)
+		if source.Released == nil {
+			return proof, a.check(ctx)
+		}
+		predecessor, err := authorize(ctx, source.Source.Cut.Lead)
+		if err != nil {
+			return proof, err
+		}
+		retained = true
+		return supervisor.MemberLaunchAdmission{ReleasedRecoveryPredecessor: predecessor, Check: sameIssue, Release: release}, sameIssue(ctx)
 	}
 	if wire == nil || a.roster == nil || current.Request.Cohort == nil ||
 		wire.Host != host.WorkerHost() || wire.Operation != supervisor.WorkerWireResume && wire.Operation != supervisor.WorkerWireInspect ||
@@ -126,22 +170,30 @@ func admitSnajpagentColdWorker(ctx context.Context, config SnajpagentTeamConfig,
 		if err != nil {
 			return proof, err
 		}
-		ready, err := teamruntime.CurrentSnajpagentReadyMember(ctx, store, a.roster.Scope(), m, prior)
+		var ready teamruntime.SnajpagentReadyMember
+		if source.Released != nil {
+			archive := sessionlaunch.ManagedResumeArchive(source.Source.Cut)
+			_, ready, _, err = readSnajpagentCommandMember(ctx, &a.controller, store, *a.roster, prior,
+				m, &archive, a.receipt.Request.WholeFork, a.boundaries)
+		} else {
+			ready, err = teamruntime.CurrentSnajpagentReadyMember(ctx, store, a.roster.Scope(), m, prior)
+		}
 		closeErr := store.Close(context.WithoutCancel(ctx))
 		if err != nil || closeErr != nil || seal.ReadySHA256 != inputdelivery.Digest(ready) ||
 			ready.WorkerRef != seal.Worker.Worker || ready.Worker.Owner != seal.Journal.Owner ||
 			ready.FirstInput != staged.FirstInput || !reflect.DeepEqual(ready.Startup, staged.Startup) || current.Owner.BootID != host.BootID {
 			return proof, sessionlaunch.ErrHeld
 		}
+		var predecessor string
+		if source.Released != nil && wire.Operation == supervisor.WorkerWireResume {
+			predecessor, err = authorize(ctx, seal)
+			if err != nil {
+				return proof, err
+			}
+		}
 		proof = supervisor.MemberLaunchAdmission{LeadRef: current.Worker, Lead: supervisor.WorkerReceipt{RequestID: current.Worker.RequestID,
 			State: supervisor.WorkerReady, Owner: current.Owner, PreviousOwner: prior.Owner}, Instructions: m.Selection.Instructions,
-			ContextSHA256: m.HostContextSHA256, Release: release, Check: func(ctx context.Context) error {
-				again, err := inspect(ctx)
-				if err != nil || !reflect.DeepEqual(again, current) {
-					return sessionlaunch.ErrHeld
-				}
-				return a.check(ctx)
-			}}
+			ContextSHA256: m.HostContextSHA256, ReleasedRecoveryPredecessor: predecessor, Release: release, Check: sameIssue}
 		return proof, proof.Check(ctx)
 	}
 	return proof, sessionlaunch.ErrHeld

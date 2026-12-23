@@ -105,6 +105,9 @@ type SnajpagentTeamConfig struct {
 	// OpenRecovery selects the exact administrative successor independently of
 	// the inbound wire. A known recovery without its current proof must hold.
 	OpenRecovery func(context.Context, supervisor.Observation) (SnajpagentRecoverySupervisorProof, bool, error)
+	// ReleasedColdSupervisor is selected structurally by the installed command.
+	// The private launch proof still needs current locks and the exact issue.
+	ReleasedColdSupervisor bool
 }
 
 func (c SnajpagentTeamConfig) checkWriterPackage(ctx context.Context, app string) error {

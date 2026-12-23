@@ -7,6 +7,7 @@ import (
 	"path/filepath"
 	"reflect"
 
+	"github.com/aither64/dev-workspace/portal/internal/inputdelivery"
 	"github.com/aither64/dev-workspace/portal/internal/snajpruntime/sessionlaunch"
 	"github.com/aither64/dev-workspace/portal/internal/snajpruntime/supervisor"
 	"github.com/aither64/dev-workspace/portal/internal/teamruntime"
@@ -49,9 +50,40 @@ func (s *Server) finishSnajpagentColdRoom(ctx context.Context, transition *os.Fi
 		if err != nil || !reflect.DeepEqual(saved, source) || authority(ctx) != nil {
 			return zero, sessionlaunch.ErrHeld
 		}
-		next, _, err := proveSnajpagentColdRoom(ctx, a, source, link, successor, nil, authority)
+		next, grant, err := proveSnajpagentColdRoom(ctx, a, source, link, successor, nil, authority)
 		if err != nil {
 			return zero, err
+		}
+		if source.Released != nil {
+			check := authority
+			if a.roster.RoomIRC != nil && a.roster.RoomIRC.SupervisorSHA256 == source.Room.SupervisorSHA256 {
+				check = func(ctx context.Context) error {
+					if err := authority(ctx); err != nil {
+						return err
+					}
+					return CheckSnajpagentRoomRecoveryCohort(ctx, successor, grant, installed.AuthDirectory)
+				}
+				if err := check(ctx); err != nil {
+					return zero, err
+				}
+				beforePolicy := func(ctx context.Context) error {
+					if err := check(ctx); err != nil {
+						return err
+					}
+					aware, err := a.teams.LoadSnajpagentRoomRecovery(a.scope.Slug)
+					if err != nil || aware.RoomIRC == nil || inputdelivery.Digest(aware) != inputdelivery.Digest(*a.roster) {
+						return sessionlaunch.ErrHeld
+					}
+					if _, ok := releasedColdRoomRetirement(aware.RootCreationID, source.frozenRoom(), *aware.RoomIRC); !ok {
+						return sessionlaunch.ErrHeld
+					}
+					return ctx.Err()
+				}
+				if err := restoreSnajpagentReleasedColdGoalPolicy(ctx, a, source, link, successor, beforePolicy, installed.CheckGoalPolicy); err != nil {
+					return zero, err
+				}
+			}
+			return publishSnajpagentReleasedColdRoom(ctx, a, source, next, check)
 		}
 		return next, publishSnajpagentColdRoom(ctx, a.teams, a.roster, *source.Room, next, authority)
 	}()
@@ -153,7 +185,13 @@ func proveSnajpagentColdRoom(ctx context.Context, a *snajpagentColdAdmission, so
 		resume.Request.Cohort.BindingSHA256 != source.Source.Cut.BindingSHA256 {
 		return zero, empty, sessionlaunch.ErrHeld
 	}
-	grant, err := snajpagentLifecycleRoomOwners(ctx, a.scope, successor, *a.roster, check, nil)
+	var grant supervisor.IRCRoomGrant
+	var err error
+	if source.Released != nil {
+		grant, err = snajpagentReleasedColdRoomOwners(ctx, a, source, successor, check)
+	} else {
+		grant, err = snajpagentLifecycleRoomOwners(ctx, a.scope, successor, *a.roster, check, nil)
+	}
 	if err != nil {
 		return zero, empty, err
 	}
@@ -191,6 +229,7 @@ func trySnajpagentColdRoom(ctx context.Context, config SnajpagentTeamConfig, hos
 			a.receipt.Request.Team == nil || a.receipt.Request.Team.Preset.CatalogDigest != config.Catalog.CatalogDigest {
 			return sessionlaunch.ErrHeld
 		}
+		a.boundaries = snajpagentCommandBoundaries(config.RecoveryWriterBoundaries, scope, a.proof.ExpectedReceiptSHA256, a.check)
 		source, _, err := a.openSource(ctx, link)
 		if err != nil {
 			return err
@@ -203,7 +242,22 @@ func trySnajpagentColdRoom(ctx context.Context, config SnajpagentTeamConfig, hos
 		// The arm is from this custody open under the same fences. Subsequent
 		// packet admissions reopen it independently.
 		room, grant, err := proveSnajpagentColdRoom(ctx, a, source, link, successor, completed, a.check)
-		if err != nil || !reflect.DeepEqual(a.roster.RoomIRC, &room) || !matchesSnajpagentColdRoomWire(room, wire) {
+		if err != nil {
+			return sessionlaunch.ErrHeld
+		}
+		if source.Released != nil {
+			aware, err := a.teams.LoadSnajpagentRoomRecovery(scope.Slug)
+			if err != nil || config.checkRoomRecovery == nil || aware.RoomIRC == nil ||
+				aware.RoomIRC.State != "enabled" || aware.RoomIRC.Recovery == nil ||
+				aware.RoomIRC.Recovery.Epoch != 1 || !releasedRoomDesired(aware.RootCreationID, *aware.RoomIRC) ||
+				!bindSnajpagentRoomEpoch(aware, host, &grant) {
+				return sessionlaunch.ErrHeld
+			}
+			room = *aware.RoomIRC
+		} else if !reflect.DeepEqual(a.roster.RoomIRC, &room) {
+			return sessionlaunch.ErrHeld
+		}
+		if !matchesSnajpagentColdRoomWire(room, wire) {
 			return sessionlaunch.ErrHeld
 		}
 		if wire.Operation == supervisor.IRCRoomRun && successor.Spec.Worker.NativeDirect &&

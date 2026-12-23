@@ -5,6 +5,7 @@ package web
 import (
 	"bytes"
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"log"
@@ -19,6 +20,7 @@ import (
 	"github.com/aither64/dev-workspace/portal/internal/session"
 	"github.com/aither64/dev-workspace/portal/internal/snajpruntime/hostcontroller"
 	"github.com/aither64/dev-workspace/portal/internal/snajpruntime/sessionlaunch"
+	"github.com/aither64/dev-workspace/portal/internal/teamruntime"
 	"github.com/aither64/dev-workspace/portal/internal/userstate"
 )
 
@@ -70,6 +72,61 @@ func TestSnajpagentColdSourceReopensOnlyExactPrivateBytes(t *testing.T) {
 	link.SourceSHA256 = planDigest(string(raw))
 	if _, err := readSnajpagentColdSource(ctx, scope, link); !errors.Is(err, sessionlaunch.ErrHeld) {
 		t.Fatalf("noncanonical cold source was admitted: %v", err)
+	}
+}
+
+func TestReleasedColdSourceBindsJoinedDesireAndCompletedArm(t *testing.T) {
+	f := newArchiveFixture(t)
+	scope := f.audience.receipt
+	lead := f.lead
+	creator := inputdelivery.Digest(lead.Supervisor.WorkerHost())
+	record := snajpagentColdSource{Schema: 1, Session: f.request.Creation.Session,
+		ReceiptID: f.admitted.ExpectedReceiptID, ReceiptSHA256: f.admitted.ExpectedReceiptSHA256,
+		RosterSHA256: planDigest("roster"), DeliveriesSHA256: planDigest("deliveries"), TeamAttemptsSHA256: planDigest("team"),
+		Released: &sessionlaunch.ManagedRecoveryResumeLink{
+			OperationID: planDigest("operation"), SourceSHA256: planDigest("source"), StoppedSHA256: planDigest("stopped"),
+		},
+		Source: sessionlaunch.ManagedColdResumeSource{
+			Host: hostcontroller.ColdObservation{Predecessor: lead.Running.InvocationRef,
+				CurrentBootID: "dfc8da99-6c8c-47b6-9ed8-7a8a10b1a670"},
+			Cut: sessionlaunch.ManagedResumeCutProof{BindingRevision: 17, BindingSHA256: planDigest("binding"),
+				Lead:    sessionlaunch.SealedResumeWriter{Worker: f.worker, Journal: f.stopped, ReadySHA256: inputdelivery.Digest(lead)},
+				Members: make([]sessionlaunch.SealedResumeWriter, 7),
+				Completed: &sessionlaunch.ManagedResumeRecord{Phase: sessionlaunch.Ready, Request: sessionlaunch.ManagedResumeSpec{
+					Spec: lead.Spec, Cohort: &sessionlaunch.ManagedResumeCohort{},
+				}},
+			},
+		},
+		Room: &teamruntime.SnajpagentIRCRoom{State: "closing", SupervisorSHA256: creator, RosterRevision: 14,
+			Owners: make([]teamruntime.SnajpagentIRCRoomOwner, 8)},
+		RoomRecovery: &teamruntime.SnajpagentIRCRoomRecovery{Epoch: 2, Desired: teamruntime.SnajpagentRoomDesired},
+	}
+	record.Source.Cut.Completed.Request.Spec.Descriptor = f.worker.Host.Descriptor
+	record.Room.Generation = teamruntime.SnajpagentIRCRoomEpochGeneration(record.ReceiptID, creator, 2)
+	record.RoomRecovery.PreviousGeneration = teamruntime.SnajpagentIRCRoomEpochGeneration(record.ReceiptID, creator, 1)
+	raw, err := record.encode()
+	var loaded snajpagentColdSource
+	if err != nil || json.Unmarshal(raw, &loaded) != nil || !loaded.matches(scope, record.operationID()) ||
+		!reflect.DeepEqual(record.frozenRoom(), loaded.frozenRoom()) {
+		t.Fatalf("committed later joined desire did not survive the Cold source: %v", err)
+	}
+	for name, change := range map[string]func(*snajpagentColdSource){
+		"missing desire":     func(r *snajpagentColdSource) { r.RoomRecovery = nil },
+		"withdrawn":          func(r *snajpagentColdSource) { r.RoomRecovery.Desired = teamruntime.SnajpagentRoomWithdrawn },
+		"crossed generation": func(r *snajpagentColdSource) { r.Room.Generation = planDigest("another")[:32] },
+		"incomplete arm":     func(r *snajpagentColdSource) { r.Source.Cut.Completed.Phase = sessionlaunch.WorkerIssued },
+		"same boot":          func(r *snajpagentColdSource) { r.Source.Host.CurrentBootID = r.Source.Host.Predecessor.BootID },
+	} {
+		t.Run(name, func(t *testing.T) {
+			var bad snajpagentColdSource
+			if err := json.Unmarshal(raw, &bad); err != nil {
+				t.Fatal(err)
+			}
+			change(&bad)
+			if bad.matches(scope, bad.operationID()) {
+				t.Fatal("Cold source lost exact effective arm or aware desire")
+			}
+		})
 	}
 }
 

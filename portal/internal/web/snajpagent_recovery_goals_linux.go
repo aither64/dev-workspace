@@ -75,20 +75,28 @@ func restoreSnajpagentRecoveryGoalPolicy(ctx context.Context, scope SnajpagentRe
 	connect := func(ctx context.Context) (*sessionview.Client, func(context.Context) error, error) {
 		return connectSnajpagentRecoverySeat(ctx, pinned, lead)
 	}
+	return restoreSnajpagentHeldGoalPolicy(ctx, connect, pinned.Recheck, pinned.Recovery, saved.Enabled)
+}
+
+// Restore only the retained preference while the native owner remains held.
+// This is shared by the first transfer and later exact Cold startup.
+func restoreSnajpagentHeldGoalPolicy(ctx context.Context, connect snajpagentGoalConnection,
+	recheck func(context.Context) error, recovery sessionview.ContextRecovery, enabled bool,
+) error {
 	client, peer, err := connect(ctx)
 	if err != nil {
 		return err
 	}
 	defer client.Close()
 	sameScope := func(state sessionview.State) bool {
-		return state.ContextRecovery == pinned.Recovery && snajpagentGoalIdle(state, client.Identity()) &&
+		return state.ContextRecovery == recovery && snajpagentGoalIdle(state, client.Identity()) &&
 			state.ActiveGoals.ActiveGoalCount == 0
 	}
 	state, err := client.NextState(ctx)
-	if err != nil || !sameScope(state) || peer(ctx) != nil || pinned.Recheck(ctx) != nil {
+	if err != nil || !sameScope(state) || peer(ctx) != nil || recheck(ctx) != nil {
 		return sessionlaunch.ErrHeld
 	}
-	actions, err := recoveryGoalPolicyActions(state.GoalPolicy, saved.Enabled)
+	actions, err := recoveryGoalPolicyActions(state.GoalPolicy, enabled)
 	if err != nil || len(actions) == 0 {
 		return err
 	}
@@ -97,7 +105,7 @@ func restoreSnajpagentRecoveryGoalPolicy(ctx context.Context, scope SnajpagentRe
 		return err
 	}
 	checked := func(ctx context.Context) error {
-		if peer(ctx) != nil || pinned.Recheck(ctx) != nil {
+		if peer(ctx) != nil || recheck(ctx) != nil {
 			return sessionlaunch.ErrHeld
 		}
 		return ctx.Err()
@@ -109,7 +117,7 @@ func restoreSnajpagentRecoveryGoalPolicy(ctx context.Context, scope SnajpagentRe
 			return sessionlaunch.ErrHeld
 		}
 		request := sessionview.GoalRequest{Owner: client.Identity(), RequestID: id, GoalSetRevision: revision,
-			PolicyGeneration: state.GoalPolicy.Generation, Action: action, Enabled: saved.Enabled}
+			PolicyGeneration: state.GoalPolicy.Generation, Action: action, Enabled: enabled}
 		result, err := issueSnajpagentGoal(ctx, client, controller, request, connect, checked)
 		if err != nil || result.Status != sessionview.Committed || result.Sequence != 0 {
 			return sessionlaunch.ErrHeld
@@ -119,11 +127,11 @@ func restoreSnajpagentRecoveryGoalPolicy(ctx context.Context, scope SnajpagentRe
 			return sessionlaunch.ErrHeld
 		}
 	}
-	if state.GoalPolicy.Phase != sessionview.GoalPolicyActive || state.GoalPolicy.Enabled != saved.Enabled || checked(ctx) != nil {
+	if state.GoalPolicy.Phase != sessionview.GoalPolicyActive || state.GoalPolicy.Enabled != enabled || checked(ctx) != nil {
 		return sessionlaunch.ErrHeld
 	}
 	if err := client.Detach(ctx, controller); err != nil {
 		return err
 	}
-	return pinned.Recheck(ctx)
+	return recheck(ctx)
 }
