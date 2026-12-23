@@ -12,16 +12,25 @@ import (
 	"github.com/aither64/dev-workspace/portal/internal/snajpruntime/sessionview"
 )
 
-const protectedIntervalRequestBytes = 1024
+const (
+	protectedIntervalRequestBytes   = 1024
+	protectedIntervalChainWireBytes = 4096
+)
 
 // The native boundary records the predecessor cut separately from the end of
 // its own batch. The caller must independently authenticate both positions.
 type protectedIntervalScope struct {
-	Version      uint8           `json:"version"`
-	Operation    string          `json:"operation"`
-	Predecessor  string          `json:"predecessor"`
-	ConfigSHA256 string          `json:"config_sha256"`
-	Boundary     helperWatermark `json:"boundary"`
+	Version      uint8                     `json:"version"`
+	Operation    string                    `json:"operation"`
+	Predecessor  string                    `json:"predecessor"`
+	ConfigSHA256 string                    `json:"config_sha256"`
+	Boundary     helperWatermark           `json:"boundary"`
+	Prior        []protectedIntervalIssuer `json:"prior,omitempty"`
+}
+
+type protectedIntervalIssuer struct {
+	Instance string          `json:"instance"`
+	Through  helperWatermark `json:"through"`
 }
 
 type protectedIntervalRequest struct {
@@ -32,13 +41,35 @@ type protectedIntervalRequest struct {
 	Watermark          Watermark
 	Before             uint64
 	Interval           protectedIntervalScope
+	continuity         *ProtectedContinuity
+}
+
+func (req protectedIntervalRequest) validIssuers() bool {
+	scope := req.Interval
+	if scope.Version == 1 {
+		return len(scope.Prior) == 0
+	}
+	if scope.Version != 2 || len(scope.Prior) == 0 {
+		return false
+	}
+	seen := map[string]bool{scope.Predecessor: true, req.Instance: true}
+	prior := Watermark(scope.Boundary)
+	for _, issuer := range scope.Prior {
+		end := Watermark(issuer.Through)
+		if !lowerHex(issuer.Instance, 32) || seen[issuer.Instance] || !end.valid() ||
+			!sameOrLaterBound(end, prior) || !sameOrLaterBound(req.Watermark, end) {
+			return false
+		}
+		seen[issuer.Instance], prior = true, end
+	}
+	return true
 }
 
 func (req protectedIntervalRequest) valid() bool {
 	interval, boundary := req.Interval, Watermark(req.Interval.Boundary)
 	lead := req.Initial.Sequence > 0 && req.Initial.Sequence < boundary.Sequence && lowerHex(req.Initial.ID, 32)
 	startup := req.Startup != (sessionview.StartupAnchor{})
-	return interval.Version == 1 && lowerHex(interval.Operation, 32) && lowerHex(interval.Predecessor, 32) &&
+	return req.validIssuers() && lowerHex(interval.Operation, 32) && lowerHex(interval.Predecessor, 32) &&
 		lowerHex(interval.ConfigSHA256, 64) && lowerHex(req.Instance, 32) && req.Instance != interval.Predecessor &&
 		boundary.valid() && boundary.Sequence >= 3 && boundary.End > binaryHeaderBytes &&
 		req.Watermark.valid() && sameOrLaterBound(req.Watermark, boundary) &&
@@ -46,6 +77,13 @@ func (req protectedIntervalRequest) valid() bool {
 		validIntervalFile(req.Directory) && validIntervalFile(req.Journal) && req.Directory != req.Journal &&
 		(startup && req.Initial == (protectedInitial{}) && req.Startup.Matches(sessionview.DirectWatermark(boundary)) ||
 			!startup && lead)
+}
+
+func (req protectedIntervalRequest) wireLimit() int {
+	if req.Interval.Version == 2 {
+		return protectedIntervalChainWireBytes
+	}
+	return protectedIntervalRequestBytes
 }
 
 func validIntervalFile(id protectedFileID) bool {
@@ -65,7 +103,7 @@ func (req protectedIntervalRequest) MarshalJSON() ([]byte, error) {
 	} else {
 		initial = &req.Initial
 	}
-	return json.Marshal(struct {
+	raw, err := json.Marshal(struct {
 		Turns     uint8                      `json:"turns"`
 		Instance  string                     `json:"instance"`
 		Initial   *protectedInitial          `json:"initial,omitempty"`
@@ -78,16 +116,23 @@ func (req protectedIntervalRequest) MarshalJSON() ([]byte, error) {
 		Interval  protectedIntervalScope     `json:"interval"`
 	}{1, req.Instance, initial, startup, req.Directory, req.Journal, helperWatermark(req.Watermark),
 		req.Watermark.Sequence, req.Before, req.Interval})
+	if err != nil {
+		return nil, err
+	}
+	if len(raw)+1 > req.wireLimit() {
+		return nil, ErrHelperLimit
+	}
+	return raw, nil
 }
 
 func (req protectedIntervalRequest) echoed(raw json.RawMessage) bool {
 	fields := readProtectedObject(raw, 9)
-	interval := readProtectedObject(fields["interval"], 5)
+	interval := readProtectedObject(fields["interval"], 6)
 	boundary, boundaryOK := readHelperWatermark(interval["boundary"])
 	watermark, watermarkOK := readHelperWatermark(fields["watermark"])
 	var turns, version, through, before uint64
 	var instance, operation, predecessor, config string
-	if len(fields) != 9 || len(interval) != 5 || !boundaryOK || !watermarkOK ||
+	if len(fields) != 9 || !req.echoedIssuers(interval) || !boundaryOK || !watermarkOK ||
 		boundary != Watermark(req.Interval.Boundary) || watermark != req.Watermark ||
 		!fields.read("turns", &turns) || turns != 1 ||
 		!fields.read("instance", &instance) || instance != req.Instance ||
@@ -110,6 +155,26 @@ func (req protectedIntervalRequest) echoed(raw json.RawMessage) bool {
 		startup.read("context_sha256", &anchor.ContextSHA256) && anchor == req.Startup
 }
 
+func (req protectedIntervalRequest) echoedIssuers(interval helperFields) bool {
+	if req.Interval.Version == 1 {
+		return len(interval) == 5
+	}
+	var issuers []json.RawMessage
+	if len(interval) != 6 || !interval.read("prior", &issuers) || len(issuers) != len(req.Interval.Prior) {
+		return false
+	}
+	for i, raw := range issuers {
+		fields := readProtectedObject(raw, 2)
+		var instance string
+		through, ok := readHelperWatermark(fields["through"])
+		if len(fields) != 2 || !ok || !fields.read("instance", &instance) ||
+			req.Interval.Prior[i] != (protectedIntervalIssuer{instance, helperWatermark(through)}) {
+			return false
+		}
+	}
+	return true
+}
+
 // A progress reply is rowless. A terminal interval page always carries its
 // explicit gap. Keeping the type distinct avoids reusing whole-prefix results.
 type protectedIntervalResult struct {
@@ -121,7 +186,7 @@ type protectedIntervalResult struct {
 func (child *historyChild) protectedIntervalStep(ref agentbackend.ConversationRef, req protectedIntervalRequest,
 	prior pagingProgress, memberDirect *MemberDirectInputs,
 ) (protectedIntervalResult, error) {
-	fields, err := child.exchangeProtectedLimit(req, protectedIntervalRequestBytes)
+	fields, err := child.exchangeProtectedLimit(req, req.wireLimit())
 	if err != nil {
 		return protectedIntervalResult{}, err
 	}
@@ -158,7 +223,7 @@ func decodeProtectedInterval(fields helperFields, ref agentbackend.ConversationR
 	}
 	floor := Watermark(req.Interval.Boundary)
 	groups := protectedPagingRequest{Instance: req.Instance, Initial: req.Initial, Startup: req.Startup,
-		Before: req.Before, intervalFloor: floor, memberDirect: memberDirect}
+		Before: req.Before, intervalFloor: floor, memberDirect: memberDirect, continuity: req.continuity}
 	rows, first, _, _, _, err := decodeProtectedTurnGroups(fields, bound, groups, "", nil)
 	if err != nil || more && (next != first || first <= floor.Sequence+1) || !more && next != 0 {
 		return result, ErrSourceLost
@@ -187,6 +252,7 @@ type ProtectedIntervalAdmission struct {
 	Cut          Watermark
 	Boundary     Watermark
 	MemberDirect *MemberDirectInputs
+	Chain        *ReleasedIntervalChain
 }
 
 // ProtectedIntervalSource uses a separate lane in the admitted grant's pool.
@@ -197,15 +263,24 @@ type ProtectedIntervalSource struct {
 }
 
 func (p *HelperPool) ProtectedIntervalSource(admission ProtectedIntervalAdmission) (*ProtectedIntervalSource, error) {
-	if admission.Pin == nil || admission.Check == nil || !canonicalPath(admission.Reader) ||
+	if admission.Pin == nil {
+		return nil, ErrSourceLost
+	}
+	snapshot, err := admission.Pin.Snapshot()
+	if err != nil {
+		return nil, ErrSourceLost
+	}
+	return p.protectedIntervalSource(admission, snapshot, ownerlaunch.JournalFileID{}, admission.Pin.Recheck)
+}
+
+func (p *HelperPool) protectedIntervalSource(admission ProtectedIntervalAdmission, snapshot ownerlaunch.JournalSnapshot,
+	stoppedLock ownerlaunch.JournalFileID, recheck func(context.Context) error,
+) (*ProtectedIntervalSource, error) {
+	if admission.Check == nil || snapshot.Owner != admission.Owner || !canonicalPath(admission.Reader) ||
 		!lowerHex(admission.Policy, 64) || !admission.Cut.valid() || admission.Cut.Sequence == 0 ||
 		admission.Cut.Sequence+1 != admission.Boundary.Sequence || admission.Cut.End <= binaryHeaderBytes ||
 		admission.Cut.End >= admission.Boundary.End || admission.InitialSeq > admission.Cut.Sequence ||
 		admission.Startup.Valid() && !admission.Startup.Matches(sessionview.DirectWatermark(admission.Cut)) {
-		return nil, ErrSourceLost
-	}
-	snapshot, err := admission.Pin.Snapshot()
-	if err != nil || snapshot.Owner != admission.Owner {
 		return nil, ErrSourceLost
 	}
 	req := protectedIntervalRequest{
@@ -215,6 +290,9 @@ func (p *HelperPool) ProtectedIntervalSource(admission ProtectedIntervalAdmissio
 			Version: 1, Operation: admission.Operation, Predecessor: admission.Predecessor,
 			ConfigSHA256: admission.ConfigSHA256, Boundary: helperWatermark(admission.Boundary),
 		},
+	}
+	if err := req.bindReleased(admission.Chain, snapshot, stoppedLock); err != nil {
+		return nil, err
 	}
 	if !req.valid() {
 		return nil, ErrSourceLost
@@ -231,9 +309,16 @@ func (p *HelperPool) ProtectedIntervalSource(admission ProtectedIntervalAdmissio
 	if err != nil {
 		return nil, ErrSourceLost
 	}
+	digest := sha256.Sum256(identity)
+	if admission.Chain != nil {
+		digest, err = releasedIntervalDigest(digest, admission.Chain, req.continuity, stoppedLock)
+		if err != nil {
+			return nil, err
+		}
+	}
 	source, err := p.admitProtectedSource(admission.Conversation, admission.Policy, protectedScope{
 		source: snapshot, initial: req.Initial, startup: req.Startup, paging: true, turns: true,
-		intervalDigest: sha256.Sum256(identity),
+		intervalDigest: digest, stoppedLock: stoppedLock,
 	}, false, admission.Reader)
 	if err != nil {
 		return nil, err
@@ -244,7 +329,7 @@ func (p *HelperPool) ProtectedIntervalSource(admission ProtectedIntervalAdmissio
 		if err := admission.Check(ctx); err != nil {
 			return err
 		}
-		return admission.Pin.Recheck(ctx)
+		return recheck(ctx)
 	}
 	return &ProtectedIntervalSource{source: source, request: req}, nil
 }
@@ -317,6 +402,9 @@ func (s *ProtectedIntervalSource) ReadHistoryPage(ctx context.Context, page Page
 // qualification. The owner of the transfer supplies and rechecks the exact
 // held seat and its independent exclusion. No grant or cursor is retained.
 func VerifyHeldProtectedInterval(ctx context.Context, admission ProtectedIntervalAdmission) error {
+	if admission.Chain != nil {
+		return ErrSourceLost
+	}
 	pool := newHelperPool(1, defaultHelperTimeout)
 	defer pool.Close()
 	source, err := pool.ProtectedIntervalSource(admission)
