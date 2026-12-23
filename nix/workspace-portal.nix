@@ -734,7 +734,7 @@ buildGoModule ({
 
   inherit src doCheck;
   modRoot = "portal";
-  vendorHash = "sha256-4VNUluaU7SMvNruKJAaTlqrio5/dW9x26sCs0jzeSAQ=";
+  vendorHash = "sha256-m4/zgu8B7K/7bM9VDvLz1odk6Ib2WsC4CG3R0+ri6JM=";
 
   postPatch = ''
     expected=${lib.escapeShellArg codexWebVersion}
