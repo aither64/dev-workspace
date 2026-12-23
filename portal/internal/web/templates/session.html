@@ -82,7 +82,7 @@
         {{if or .ProtectedStop .ProtectedDirectKey}}{{template "session-composer" .}}{{end}}
       </section>
       {{if .ProtectedTeam}}
-      <section id="team" class="tab-panel" role="tabpanel" aria-labelledby="session-tab-team" data-protected-team="{{.TeamOperatorScope}}" data-protected-roster="{{.TeamManagement.RosterRevision}}"{{if and .TeamIRCAutomatic .TeamIRCGeneration}} data-team-irc="{{.TeamIRCGeneration}}" data-team-irc-automatic{{end}}{{if .TeamIRCClosing}} data-team-irc-closing{{end}}>
+      <section id="team" class="tab-panel" role="tabpanel" aria-labelledby="session-tab-team" data-protected-team="{{.TeamOperatorScope}}" data-protected-roster="{{.TeamManagement.RosterRevision}}"{{if and .TeamIRCAutomatic .TeamIRCGeneration}} data-team-irc="{{.TeamIRCGeneration}}" data-team-irc-automatic{{end}}{{if .TeamIRCClosing}} data-team-irc-closing{{end}}{{with .RoomLanding}} data-room-continuity="{{.Continuity}}" data-room-epoch="{{.Epoch}}" data-room-generation="{{.Generation}}"{{if .PreviousGeneration}} data-room-previous-generation="{{.PreviousGeneration}}"{{end}} data-room-phase="{{.Phase}}"{{end}}>
         <div id="team-member-status">{{template "member-status" .}}</div>
       </section>
       {{end}}

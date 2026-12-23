@@ -1110,19 +1110,42 @@ func readSnajpagentMemberActivity(ctx context.Context, client *sessionview.Clien
 
 // The protected lead already holds registered transition, runtime and Team
 // read admission. Build this panel under that same custody through flush.
-func (s *Server) setSnajpagentTeamPage(ctx context.Context, r *http.Request, data *pageData, lead *snajpagentHistoryLead) {
+func (s *Server) setSnajpagentTeamPage(ctx context.Context, r *http.Request, data *pageData, lead *snajpagentHistoryLead) (*snajpagentRoomLanding, error) {
 	if !s.snajpagentTeamPackageAvailable() || s.checkSnajpagentTeamOperator(ctx, r) != nil ||
 		s.config.SnajpagentNew.CheckTeam(ctx) != nil {
-		return
+		if lead.roomRoster != nil {
+			return nil, teamruntime.ErrSnajpagentTeamHeld
+		}
+		return nil, nil
 	}
 	scope := lead.audience.receipt
-	teams, err := teamruntime.NewStore(scope.UserStateRoot, scope.Workspace)
-	if err != nil {
-		return
-	}
-	roster, err := teams.LoadSnajpagent(scope.Slug)
-	if err != nil && !errors.Is(err, os.ErrNotExist) {
-		return
+	var room *snajpagentRoomLanding
+	var roster teamruntime.SnajpagentRoster
+	if lead.roomRoster != nil {
+		roster = *lead.roomRoster
+		if !matchesSnajpagentRoomLanding(lead, roster) {
+			return nil, teamruntime.ErrSnajpagentTeamHeld
+		}
+		var err error
+		room, err = s.snajpagentHistory.services.roomLanding.read(ctx, lead, roster)
+		if err != nil {
+			return nil, err
+		}
+		if room == nil || !room.valid(roster.RoomIRC) {
+			if room != nil && room.release != nil {
+				room.release()
+			}
+			return nil, teamruntime.ErrSnajpagentTeamHeld
+		}
+	} else {
+		teams, err := teamruntime.NewStore(scope.UserStateRoot, scope.Workspace)
+		if err != nil {
+			return nil, nil
+		}
+		roster, err = teams.LoadSnajpagent(scope.Slug)
+		if err != nil && !errors.Is(err, os.ErrNotExist) {
+			return nil, nil
+		}
 	}
 	writable := s.snajpagentGatewayTurns() == GatewayTurnsWrite && s.requireSnajpagentProviderAdmission(scope.Slug) == nil
 	view := &teamManagementView{RosterRevision: roster.Revision, CanAdd: writable && !lead.custody.Spec.Worker.NativeDirect, Rows: []teamMemberView{{Address: "lead", Role: "lead", State: "ready", StateLabel: "ready", Stats: true,
@@ -1146,7 +1169,11 @@ func (s *Server) setSnajpagentTeamPage(ctx context.Context, r *http.Request, dat
 	data.TeamIRCAutomatic = lead.receipt.Request.Team != nil
 	if data.TeamIRCAutomatic {
 		view.CanAdd = false
-		setSnajpagentRoomPage(data, roster.RoomIRC, lead.custody)
+		if room != nil {
+			room.setPage(data)
+		} else {
+			setSnajpagentRoomPage(data, roster.RoomIRC, lead.custody)
+		}
 	} else if grant := roster.IRC; grant != nil && grant.LeadSession == lead.custody.Owner.SessionID &&
 		grant.LeadInstance == lead.custody.Owner.InstanceID {
 		data.TeamIRCLookupGeneration = grant.Generation
@@ -1163,6 +1190,7 @@ func (s *Server) setSnajpagentTeamPage(ctx context.Context, r *http.Request, dat
 	data.TeamRoles = teamRoles(s.directTeamPresets())
 	data.TeamOperatorScope = SnajpagentTeamScopeKey(lead.binding)
 	data.protectedTeamContinuity = inputdelivery.Digest(roster)
+	return room, nil
 }
 
 // The protected Team landing already holds the roster through publication.

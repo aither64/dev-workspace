@@ -29,7 +29,7 @@ func WithSnajpagentWorktree(ctx context.Context, config Config, runtime *os.File
 	server := &Server{config: config, installedTeams: &teams,
 		snajpagentHistory: &snajpagentHistoryRuntime{services: *services}}
 	scope := server.snajpagentHistoryScope(slug)
-	lead, err := server.openProtectedHistoryLeadFD(ctx, scope, runtime, check, func() {})
+	lead, err := server.openProtectedHistoryLeadFD(ctx, scope, runtime, check, nil, func() {})
 	if err != nil {
 		return sessionlaunch.ErrHeld
 	}

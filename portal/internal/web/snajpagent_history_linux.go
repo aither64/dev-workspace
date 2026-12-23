@@ -33,6 +33,7 @@ import (
 	"github.com/aither64/dev-workspace/portal/internal/snajpruntime/sessionview"
 	"github.com/aither64/dev-workspace/portal/internal/snajpruntime/stop"
 	"github.com/aither64/dev-workspace/portal/internal/snajpruntime/supervisor"
+	"github.com/aither64/dev-workspace/portal/internal/teamruntime"
 	"github.com/aither64/dev-workspace/portal/internal/uploads"
 	"github.com/google/uuid"
 	"golang.org/x/sys/unix"
@@ -48,6 +49,7 @@ type SnajpagentHistoryServices struct {
 	Redaction     func(context.Context, agentbackend.ExecutionHandle) (SnajpagentHistoryRedaction, error)
 	protected     *snajpagentProtectedHistoryServices
 	observeOwner  func(ctx context.Context, dotdir, executable string, owner ownerlaunch.Owner) (sessionview.State, error)
+	roomLanding   *snajpagentRoomLandingServices
 }
 
 // SnajpagentHistoryRedaction authorizes one immutable revision for the exact
@@ -1474,7 +1476,11 @@ func (s *Server) snajpagentHistoryLanding(w http.ResponseWriter, req *http.Reque
 	old, observed := runtime.observedHistoryGrant(scope)
 	ctx := req.Context()
 	hold := func() { s.writeError(w, req, http.StatusConflict, "Conversation backend is unavailable.") }
-	lead, err := s.openProtectedHistoryLead(ctx, scope)
+	var loadRoom snajpagentRoomLandingLoad
+	if room := runtime.services.roomLanding; room != nil && room.read != nil && s.checkSnajpagentTeamOperator(ctx, req) == nil {
+		loadRoom = room.load
+	}
+	lead, err := s.openProtectedHistoryLeadWithRoom(ctx, scope, loadRoom)
 	if err != nil {
 		if errors.Is(err, errSnajpagentHistoryAuthority) && observed != 0 {
 			runtime.clearHistoryGrants(observed, false)
@@ -1559,7 +1565,14 @@ func (s *Server) snajpagentHistoryLanding(w http.ResponseWriter, req *http.Reque
 		data.ProtectedAttachCLI = installed.AttachCLI
 		data.ProtectedAttachWorkspace = s.config.WorkspaceName
 	}
-	s.setSnajpagentTeamPage(ctx, req, &data, lead)
+	room, err := s.setSnajpagentTeamPage(ctx, req, &data, lead)
+	if err != nil {
+		hold()
+		return true
+	}
+	if room != nil && room.release != nil {
+		defer room.release()
+	}
 	if !admitsSnajpagentNavigationMember(member, data.TeamView) {
 		http.NotFound(w, req)
 		return true
@@ -1605,6 +1618,15 @@ func (s *Server) snajpagentHistoryLanding(w http.ResponseWriter, req *http.Reque
 		s.setSnajpagentDurableSendLanding(ctx, &data, grant, lead)
 	}
 	data.ProtectedContinuity = snajpagentLandingContinuity(grant.audience, &data)
+	if room != nil {
+		data.RoomLanding.Continuity = snajpagentRoomLandingContinuity(grant.audience, &data, lead.binding, *lead.roomRoster)
+		transport.checkPublication = func(ctx context.Context) error {
+			if err := s.checkSnajpagentTeamOperator(ctx, req); err != nil {
+				return err
+			}
+			return room.check(ctx)
+		}
+	}
 	s.render(transport, "session", data)
 	transport.finish()
 	return true
@@ -2523,6 +2545,7 @@ type snajpagentHistoryLead struct {
 	admit           SnajpagentReceiptAdmit
 	team            sessionlaunch.TeamBindingRead
 	teamHeld        bool
+	roomRoster      *teamruntime.SnajpagentRoster
 	release         func()
 	authorityLost   bool
 	checkWriter     func(context.Context, string) error
@@ -2595,6 +2618,12 @@ func (s *Server) checkSnajpagentHistoryAuthority(ctx context.Context, transition
 // Open the same historical receipt and ready lead for landing and for the
 // protected page. No probe, native helper or grant creation occurs here.
 func (s *Server) openProtectedHistoryLead(ctx context.Context, scope SnajpagentReceiptScope) (*snajpagentHistoryLead, error) {
+	return s.openProtectedHistoryLeadWithRoom(ctx, scope, nil)
+}
+
+func (s *Server) openProtectedHistoryLeadWithRoom(ctx context.Context, scope SnajpagentReceiptScope,
+	loadRoom snajpagentRoomLandingLoad,
+) (*snajpagentHistoryLead, error) {
 	if !scope.valid() || s.config.TransitionLock == "" {
 		return nil, sessionlaunch.ErrHeld
 	}
@@ -2634,7 +2663,7 @@ func (s *Server) openProtectedHistoryLead(ctx context.Context, scope SnajpagentR
 		}
 		return nil, sessionlaunch.ErrHeld
 	}
-	lead, err := s.openProtectedHistoryLeadLocked(ctx, scope, lock, check)
+	lead, err := s.openProtectedHistoryLeadLockedWithRoom(ctx, scope, lock, check, loadRoom)
 	if err != nil {
 		return nil, err
 	}
@@ -2651,12 +2680,18 @@ func (s *Server) openProtectedHistoryLead(ctx context.Context, scope SnajpagentR
 // The caller owns transition SH. A nil check is used only when Work owns
 // common admission for the whole batch. This function takes the runtime lock.
 func (s *Server) openProtectedHistoryLeadLocked(ctx context.Context, scope SnajpagentReceiptScope, lock *session.RuntimeLock, check func(context.Context) error) (*snajpagentHistoryLead, error) {
+	return s.openProtectedHistoryLeadLockedWithRoom(ctx, scope, lock, check, nil)
+}
+
+func (s *Server) openProtectedHistoryLeadLockedWithRoom(ctx context.Context, scope SnajpagentReceiptScope,
+	lock *session.RuntimeLock, check func(context.Context) error, loadRoom snajpagentRoomLandingLoad,
+) (*snajpagentHistoryLead, error) {
 	file, err := lock.DuplicateForChild()
 	if err != nil {
 		_ = lock.Close()
 		return nil, sessionlaunch.ErrHeld
 	}
-	return s.openProtectedHistoryLeadFD(ctx, scope, file, check, func() {
+	return s.openProtectedHistoryLeadFD(ctx, scope, file, check, loadRoom, func() {
 		_ = file.Close()
 		_ = lock.Close()
 	})
@@ -2664,7 +2699,7 @@ func (s *Server) openProtectedHistoryLeadLocked(ctx context.Context, scope Snajp
 
 // The command path borrows the runtime descriptor from its Ruby parent.
 func (s *Server) openProtectedHistoryLeadFD(ctx context.Context, scope SnajpagentReceiptScope,
-	lockFile *os.File, check func(context.Context) error, release func(),
+	lockFile *os.File, check func(context.Context) error, loadRoom snajpagentRoomLandingLoad, release func(),
 ) (result *snajpagentHistoryLead, err error) {
 	var unlockTeam func()
 	closeRuntime := func() {
@@ -2693,7 +2728,7 @@ func (s *Server) openProtectedHistoryLeadFD(ctx context.Context, scope Snajpagen
 	lead := &snajpagentHistoryLead{binding: binding, release: closeRuntime, runtimeLock: lockFile, checkWriter: s.requireSnajpagentWriter}
 	var verifyTeam sessionlaunch.TeamBindingRead
 	if s.snajpagentTeamPackageAvailable() || check != nil && s.snajpagentHistoryIssuer() != nil {
-		unlockTeam, verifyTeam, err = s.admitSnajpagentLeadTeam(ctx, scope, binding, check != nil)
+		unlockTeam, verifyTeam, lead.roomRoster, err = s.admitSnajpagentLeadTeam(ctx, scope, binding, check != nil, loadRoom)
 		if err != nil {
 			return nil, err
 		}
