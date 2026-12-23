@@ -312,7 +312,7 @@ func (s *Server) bindSnajpagentRecoveryHistory(ctx context.Context, seat Snajpag
 	runtime, installed := s.snajpagentHistory, s.config.SnajpagentNew
 	services := runtime.services.protected
 	admission := projection.Admission
-	if transport == nil || installed == nil || services.openReader == nil || services.checkPair == nil ||
+	if transport == nil || installed == nil || installed.OpenRecoveryIntervalReader == nil || services.checkPair == nil ||
 		installed.CheckOperator == nil || projection.Close == nil || projection.Recheck == nil || admission.Pin == nil ||
 		projection.ReceiptSHA256 != grant.audience.receiptSHA256 ||
 		admission.Conversation != seat.Conversation || admission.Owner.SessionID != seat.Conversation.NativeID ||
@@ -326,8 +326,9 @@ func (s *Server) bindSnajpagentRecoveryHistory(ctx context.Context, seat Snajpag
 	if err != nil || snapshot.Owner != admission.Owner {
 		return nil, sessionlaunch.ErrHeld
 	}
-	reader, err := services.openReader(ctx, snapshot.Executable)
-	if err != nil || !services.historyReadSteps(reader) {
+	app := seat.Lead.Spec.Descriptor.AppStorePath
+	reader, err := installed.OpenRecoveryIntervalReader(ctx, app, snapshot.Executable)
+	if err != nil || reader == "" {
 		return nil, sessionlaunch.ErrHeld
 	}
 	files, err := snajpagentRecoveryHistoryMasks(ctx, seat, admission, snapshot.Executable, services.authDirectory)
@@ -341,8 +342,8 @@ func (s *Server) bindSnajpagentRecoveryHistory(ctx context.Context, seat Snajpag
 			projection.Recheck(ctx) != nil || !files.unchanged() {
 			return sessionlaunch.ErrHeld
 		}
-		current, err := services.openReader(ctx, snapshot.Executable)
-		if err != nil || current != reader || !services.historyReadSteps(current) {
+		current, err := installed.OpenRecoveryIntervalReader(ctx, app, snapshot.Executable)
+		if err != nil || current != reader {
 			return sessionlaunch.ErrHeld
 		}
 		return ctx.Err()

@@ -24,6 +24,10 @@ var portalServingPrimarySessionTimingReader string
 var portalServingSavedNReader string
 var portalServingSavedNReadStepsReader string
 var portalServingSavedNSessionTimingReader string
+var portalServingRecoveryPackage string
+var portalServingRecoveryWriterSHA256 string
+var portalServingRecoveryIntervalReader string
+var portalServingRecoveryIntervalReaderSHA256 string
 
 type portalServingSelection struct {
 	executable, packageRoot, reader, writer           string
@@ -31,7 +35,8 @@ type portalServingSelection struct {
 	pairedWriter, primaryWriter, pairedReader         string
 	declaredPrimary, previousPrimary, savedPrimary    string
 	savedN, savedNWriter                              string
-	recoveryPackage, recoveryWriter                   string
+	recoveryPackage, recoveryWriter, recoveryReader   string
+	updateHost                                        string
 	previousPrimaryWriter, savedPrimaryWriter         string
 	savedNReader, originalSavedNReader                string
 	primaryReader, originalPrimaryReader              string
@@ -124,6 +129,21 @@ func (s *portalServingSelection) openHistoryReader(ctx context.Context, writer s
 		return s.pairedReader, nil
 	}
 	return s.reader, nil
+}
+
+// Only the checked recovered interval uses the recovery reader. Ordinary
+// History and its capability predicates keep their original selection.
+func (s *portalServingSelection) openRecoveryIntervalReader(ctx context.Context, app, writer string) (string, error) {
+	if ctx.Err() != nil || app == "" || app != s.recoveryPackage ||
+		s.recoveryWriter == "" || s.recoveryReader == "" || s.check == nil {
+		return "", errPortalServingSelection
+	}
+	actual, err := filepath.EvalSymlinks(writer)
+	if err != nil || actual != s.recoveryWriter || !matchesServingWriter(writer, actual, s.recoveryPackage) ||
+		s.check() != nil {
+		return "", errPortalServingSelection
+	}
+	return s.recoveryReader, ctx.Err()
 }
 
 // A receipt carries the app's writer link; a different app or alias cannot
