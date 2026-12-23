@@ -18,6 +18,7 @@ import (
 	"github.com/aither64/dev-workspace/portal/internal/inputdelivery"
 	"github.com/aither64/dev-workspace/portal/internal/snajpruntime/sessionlaunch"
 	"github.com/aither64/dev-workspace/portal/internal/snajpruntime/sessionview"
+	"golang.org/x/sys/unix"
 )
 
 func TestSnajpagentDurableComposerRouting(t *testing.T) {
@@ -32,9 +33,7 @@ func TestSnajpagentDurableComposerRouting(t *testing.T) {
 	} {
 		t.Run(test.name, func(t *testing.T) {
 			ctx := t.Context()
-			f := newProtectedDirectHTTPFixture(t, true)
-			f.reopenPaired(t, GatewayTurnsWrite)
-			configureDurableComposerRoute(f)
+			f := newDurableFullComposerFixture(t)
 			f.withStore(t, func(store *inputdelivery.ManagedStore) error { return store.InitializeIntake(ctx) })
 
 			active := strings.Repeat("a", 32)
@@ -84,7 +83,7 @@ func TestSnajpagentDurableComposerRouting(t *testing.T) {
 				}()
 				return w
 			}
-			modes := func(want ...backend.DeliveryMode) {
+			modes := func(want ...backend.DeliveryMode) backend.DeliveryCollectionV2 {
 				t.Helper()
 				w := call(http.MethodGet, "", nil, false)
 				var got backend.DeliveryCollectionV2
@@ -92,6 +91,7 @@ func TestSnajpagentDurableComposerRouting(t *testing.T) {
 					!got.CanEnqueue || !slices.Equal(got.Modes, want) || !messageDigestPattern.MatchString(got.Selection) {
 					t.Fatalf("scoped delivery modes: HTTP %d, modes %v", w.Code, got.Modes)
 				}
+				return got
 			}
 			f.server.config.SnajpagentNew.DurableSendComposer = false
 			modes(backend.DeliverySend)
@@ -106,7 +106,7 @@ func TestSnajpagentDurableComposerRouting(t *testing.T) {
 				t.Fatalf("disabled targeted POST = %d", w.Code)
 			}
 			f.server.config.SnajpagentNew.DurableSendComposer = true
-			modes(backend.DeliverySend, backend.DeliverySteer, backend.DeliveryQueue)
+			originalScope := modes(backend.DeliverySend, backend.DeliverySteer, backend.DeliveryQueue).Scope
 			if f.connects.Load() != 0 {
 				t.Fatal("collection or disabled POST called the native peer")
 			}
@@ -122,7 +122,7 @@ func TestSnajpagentDurableComposerRouting(t *testing.T) {
 					t.Fatal("expected scoped native observation did not finish")
 				}
 			}
-			installDurableComposerPeer(t, f, active, true, features, (*initialInputWirePeer).closed)
+			installDurableFullComposerPeer(t, f, active, true, features, (*initialInputWirePeer).closed)
 			activity := f.mountedRequest(t, "/codex/conversations/"+f.audience.receipt.Slug+"/activity", browserScope, nil)
 			awaitPeer()
 			offer := activity.Header().Get(header)
@@ -130,7 +130,7 @@ func TestSnajpagentDurableComposerRouting(t *testing.T) {
 				t.Fatal("existing Activity did not sign the targeted offer")
 			}
 
-			installDurableComposerPeer(t, f, active, true, features, (*initialInputWirePeer).closed)
+			installDurableFullComposerPeer(t, f, active, true, features, (*initialInputWirePeer).closed)
 			stale := call(http.MethodPost, "", &input, false)
 			awaitPeer()
 			if stale.Code != http.StatusConflict || !strings.Contains(stale.Body.String(), "delivery_selection_changed") {
@@ -145,15 +145,42 @@ func TestSnajpagentDurableComposerRouting(t *testing.T) {
 				return nil
 			})
 			input.Selection = offer
-			installDurableComposerPeer(t, f, active, true, features, (*initialInputWirePeer).closed)
+			installDurableFullComposerPeer(t, f, active, true, features, (*initialInputWirePeer).closed)
 			lost := call(http.MethodPost, "", &input, true)
 			awaitPeer()
 			if lost.Body.Len() != 0 {
 				t.Fatal("did not lose the acknowledged HTTP response")
 			}
 
-			f.reopenPaired(t, GatewayTurnsWrite)
+			installed, teams := *f.server.config.SnajpagentNew, f.server.installedTeams
+			// Start the fixture without its background worker and restore
+			// the serving flags after reopening using the test worker entry.
+			installed.DurableSend, installed.DurableSendComposer = false, false
+			pair := *installed.PairedWriter
+			pair.AllowsFreshDurableComposer = false
+			installed.PairedWriter = &pair
+			f.reopenPaired(t, GatewayTurnsWrite, func(next *SnajpagentNewServices) { *next = installed })
+			f.server.installedTeams = teams
 			configureDurableComposerRoute(f)
+			landing()
+			if currentScope := modes(backend.DeliverySend).Scope; currentScope != originalScope {
+				t.Fatal("permission removal changed the delivery scope")
+			}
+			beforeReplay := f.connects.Load()
+			replay := call(http.MethodPost, "", &input, false)
+			var pending backend.DeliveryStatusV2
+			if replay.Code != http.StatusAccepted || json.Unmarshal(replay.Body.Bytes(), &pending) != nil ||
+				pending.Scope != originalScope || pending.ClientUserMessageID != id ||
+				pending.State != backend.DeliveryQueued || pending.Mode != test.mode || pending.Sequence == 0 {
+				t.Fatalf("permission-off retry lost the original: HTTP %d %s", replay.Code, replay.Body)
+			}
+			changed := input
+			changed.Message += " changed"
+			conflict := call(http.MethodPost, "", &changed, false)
+			if conflict.Code != http.StatusConflict || !strings.Contains(conflict.Body.String(), "delivery_conflict") ||
+				f.connects.Load() != beforeReplay {
+				t.Fatalf("permission-off retry accepted changed input or contacted native: HTTP %d %s", conflict.Code, conflict.Body)
+			}
 			// A browser grant and the operator are not required by the worker.
 			operator := f.server.config.SnajpagentNew.CheckOperator
 			f.server.config.SnajpagentNew.CheckOperator = func(context.Context) error { return sessionlaunch.ErrHeld }
@@ -176,7 +203,7 @@ func TestSnajpagentDurableComposerRouting(t *testing.T) {
 				if test.ended {
 					issueTurn = ""
 				}
-				installDurableComposerPeer(t, f, issueTurn, true, features, func(w *initialInputWirePeer) error {
+				installDurableFullComposerPeer(t, f, issueTurn, true, features, func(w *initialInputWirePeer) error {
 					if test.ended {
 						return w.closed()
 					}
@@ -352,12 +379,140 @@ func TestSnajpagentDurableComposerRouting(t *testing.T) {
 	}
 }
 
+func TestSnajpagentDurableComposerFreshWriterScope(t *testing.T) {
+	for _, name := range []string{"older Full writer", "qualified writer with Solo", "qualified Full Drop"} {
+		t.Run(name, func(t *testing.T) {
+			allowed := name == "qualified Full Drop"
+			var f *protectedDirectHTTPFixture
+			if name == "qualified writer with Solo" {
+				f = newProtectedDirectHTTPFixture(t, true)
+				f.reopenPaired(t, GatewayTurnsWrite)
+				configureDurableComposerRoute(f)
+				f.server.config.SnajpagentNew.PairedWriter.AllowsFreshDurableComposer = true
+			} else {
+				f = newDurableFullComposerFixture(t)
+				f.server.config.SnajpagentNew.PairedWriter.AllowsFreshDurableComposer = allowed
+			}
+			ctx := t.Context()
+			f.withStore(t, func(store *inputdelivery.ManagedStore) error { return store.InitializeIntake(ctx) })
+			slug := f.audience.receipt.Slug
+			f.mountedRequest(t, "/"+slug+"/", "", nil)
+			grant, _ := f.server.snajpagentHistory.observedHistoryGrant(f.audience.receipt)
+			if grant == nil {
+				t.Fatal("protected lead did not receive a grant")
+			}
+			base := "/codex/conversations/" + slug
+			w := f.mountedRequest(t, base+"/deliveries", grant.scope, nil)
+			var collection backend.DeliveryCollectionV2
+			want := []backend.DeliveryMode{backend.DeliverySend}
+			if allowed {
+				want = append(want, backend.DeliverySteer, backend.DeliveryQueue)
+			}
+			if w.Code != http.StatusOK || json.Unmarshal(w.Body.Bytes(), &collection) != nil ||
+				!collection.CanEnqueue || !slices.Equal(collection.Modes, want) {
+				t.Fatalf("delivery modes for %s: HTTP %d %v", name, w.Code, collection.Modes)
+			}
+
+			turn := strings.Repeat("a", 32)
+			features := []string{"observe", "control", "receipts", "steer", "queue", "queue_read"}
+			peer := installDurableFullComposerPeer
+			if name == "qualified writer with Solo" {
+				peer = installDurableComposerPeer
+			}
+			peer(t, f, turn, true, features, (*initialInputWirePeer).closed)
+			activity := f.mountedRequest(t, base+"/activity", grant.scope, nil)
+			awaitInitialInputPeer(t, f.done)
+			steer, queue := activity.Header().Get(snajpagentSteerFrontierHeader), activity.Header().Get(snajpagentQueueFrontierHeader)
+			if activity.Code != http.StatusOK || !messageDigestPattern.MatchString(steer) || !messageDigestPattern.MatchString(queue) {
+				t.Fatalf("legacy Activity offers changed: HTTP %d", activity.Code)
+			}
+			for _, input := range []backend.DeliveryRequestV2{
+				{Version: 2, ClientUserMessageID: directHTTPBrowserID, Mode: backend.DeliverySteer,
+					Message: "same turn", TurnID: turn, Selection: steer},
+				{Version: 2, ClientUserMessageID: "24242424-2424-4424-8424-242424242424", Mode: backend.DeliveryQueue,
+					Message: "after this turn", Selection: queue},
+			} {
+				before := f.connects.Load()
+				if allowed {
+					peer(t, f, turn, true, features, (*initialInputWirePeer).closed)
+				}
+				response := postDurableComposerFixture(t, ctx, f, grant.scope, input)
+				if allowed {
+					awaitInitialInputPeer(t, f.done)
+					if response.Code != http.StatusAccepted {
+						t.Fatalf("qualified fresh %s: HTTP %d %s", input.Mode, response.Code, response.Body)
+					}
+				} else if response.Code != http.StatusForbidden || !strings.Contains(response.Body.String(), "delivery_forbidden") ||
+					f.connects.Load() != before {
+					t.Fatalf("excluded fresh %s: HTTP %d %s", input.Mode, response.Code, response.Body)
+				}
+				f.withStore(t, func(store *inputdelivery.ManagedStore) error {
+					ref := grant.audience.handle.Conversation
+					key := inputdelivery.ManagedIntakeKey{Session: ref.Session, Member: ref.Member,
+						Conversation: ref.Incarnation, ID: input.ClientUserMessageID}
+					saved, err := store.LoadIntake(ctx, key)
+					if allowed && err == nil && saved.State == inputdelivery.ManagedIntakeQueued && saved.Native == nil ||
+						!allowed && errors.Is(err, inputdelivery.ErrNotFound) {
+						return nil
+					}
+					return fmt.Errorf("%s unexpected intake state %s: %v", input.Mode, saved.State, err)
+				})
+				if !allowed {
+					continue
+				}
+				pair := f.server.config.SnajpagentNew.PairedWriter
+				pair.AllowsFreshDurableComposer = false
+				drop := f.mountedRequest(t, base+"/deliveries/"+input.ClientUserMessageID, grant.scope, func(request *http.Request) {
+					request.Method = http.MethodDelete
+					request.Header.Set("Origin", f.config.BaseURL)
+				})
+				retry := postDurableComposerFixture(t, ctx, f, grant.scope, input)
+				if drop.Code != http.StatusOK || retry.Code != http.StatusAccepted ||
+					!strings.Contains(drop.Body.String(), `"state":"withdrawn"`) ||
+					!reflect.DeepEqual(drop.Body.Bytes(), retry.Body.Bytes()) || f.connects.Load() != before+1 {
+					t.Fatalf("permission-off Drop or same-ID retry changed %s: DELETE %d %s, POST %d %s",
+						input.Mode, drop.Code, drop.Body, retry.Code, retry.Body)
+				}
+				pair.AllowsFreshDurableComposer = true
+			}
+		})
+	}
+}
+
+func newDurableFullComposerFixture(t *testing.T) *protectedDirectHTTPFixture {
+	t.Helper()
+	f := retainedFullComposerFixture(t)
+	configureDurableComposerRoute(f)
+	f.server.config.SnajpagentNew.PairedWriter.AllowsFreshDurableComposer = true
+	return f
+}
+
+func installDurableFullComposerPeer(t *testing.T, f *protectedDirectHTTPFixture, turn string, observe bool, features []string,
+	exchange func(*initialInputWirePeer) error, enrich ...func(initialInputFrame),
+) {
+	t.Helper()
+	var auth unix.Stat_t
+	if err := unix.Lstat(f.server.config.SnajpagentNew.AuthDirectory, &auth); err != nil {
+		t.Fatal(err)
+	}
+	features = append(features, sessionview.SelectPrimaryCapability)
+	installDurableComposerPeer(t, f, turn, observe, features, exchange, append([]func(initialInputFrame){func(state initialInputFrame) {
+		state["settings_revision"] = planDigest("fixed composer selection")
+		state["managed_auth_directory_v1"] = initialInputFrame{"dev": fmt.Sprint(auth.Dev), "ino": fmt.Sprint(auth.Ino)}
+	}}, enrich...)...)
+}
+
 func configureDurableComposerRoute(f *protectedDirectHTTPFixture) {
 	s := f.server
 	installed := s.config.SnajpagentNew
 	installed.DurableSend, installed.DurableSendComposer, installed.CheckOperator = true, true, context.Context.Err
-	installed.PairedWriter = &SnajpagentPairedWriter{PackageRoot: f.config.PackageRoot, AllowsDirectReadmission: true}
+	if installed.PairedWriter == nil {
+		installed.PairedWriter = &SnajpagentPairedWriter{PackageRoot: f.config.PackageRoot}
+	}
+	installed.PairedWriter.AllowsDirectReadmission = true
 	s.snajpagentHistory.services.protected.turns = true
-	s.installedTeams = &agentteams.Installed{}
+	if s.installedTeams == nil {
+		s.installedTeams = &agentteams.Installed{}
+	}
 	s.snajpagentDurableSendWake = make(chan struct{}, 1)
 }

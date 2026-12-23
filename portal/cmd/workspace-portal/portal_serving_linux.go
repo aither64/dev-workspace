@@ -934,6 +934,7 @@ func preparePairedSnajpagentWriter(ctx context.Context, options serveOptions, au
 		EarlierHistory:             nativeDigest == originalDWriterSHA256 || nativeDigest == originalHWriterSHA256,
 		AllowsDirectReadmission:    readmission,
 		DurableDirectSnapshotReady: snapshotReady,
+		AllowsFreshDurableComposer: selection.pairedWriterAllowsFreshDurableComposer(app, nativeDigest),
 		CheckFileContinuity: func(ctx context.Context) error {
 			if err := check(ctx); err != nil {
 				return err
@@ -960,6 +961,13 @@ func preparePairedSnajpagentWriter(ctx context.Context, options serveOptions, au
 
 const originalHWriterSHA256 = "0c25f0d216b43dc8204d86b852371c8b0340cdf9e22b5985bf51e65bc5eec8e1" // 971f0d54
 const originalDWriterSHA256 = "576f4bf307bae53acd06040f8fd381dfc4bd025eeacac94f56d4d09a8932dbc3" // 80ab8c29
+const composerSWriterSHA256 = "a15896244fa4c84503c70c81712e5a0551a6e86509d408218cc34ae23f3fe28b" // 2b541f31
+
+func (s *portalServingSelection) pairedWriterAllowsFreshDurableComposer(app, digest string) bool {
+	return app != "" && digest == composerSWriterSHA256 &&
+		(s.ordinaryPredecessor(app) != nil ||
+			s.hasSeparatePrimary() && s.savedR != "" && app == s.primaryPackage())
+}
 
 // The longer chain requires the rebased writer whose packaged transport and
 // History are qualified together. Original D and H keep their Direct grants.
