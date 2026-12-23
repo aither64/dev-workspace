@@ -363,6 +363,7 @@ func submitSnajpagentStart(ctx context.Context, client *http.Client, origin stri
 		return result
 	}
 	result.ReceiptID, result.Attempt = status.ReceiptID, status.Attempt
+	recheckedRoomStartup := false
 	for ctx.Err() == nil {
 		poll, err := http.NewRequestWithContext(ctx, http.MethodGet, endpoint+"/api/session-creations/"+input.RequestID, nil)
 		if err != nil {
@@ -380,10 +381,16 @@ func submitSnajpagentStart(ctx context.Context, client *http.Client, origin stri
 				}
 				return result
 			case "paused":
-				if status.Slug == "" && status.CanonicalURL == "" {
-					result.State = "paused"
+				if status.Slug != "" || status.CanonicalURL != "" {
+					return result
 				}
-				return result
+				// Confirm a retryable Room startup once on the same receipt.
+				// A persistent pause still belongs to the existing recovery path.
+				if recheckedRoomStartup || !status.CanRetry || status.Phase != "initializing" || status.Detail != "room-startup" {
+					result.State = "paused"
+					return result
+				}
+				recheckedRoomStartup = true
 			case "running":
 				if status.Slug != "" || status.CanonicalURL != "" {
 					return result
@@ -409,6 +416,9 @@ type snajpagentStartStatus struct {
 	snajpagentStartResult
 	Backend            string `json:"backend"`
 	PreparationAttempt int    `json:"preparationAttempt"`
+	Phase              string `json:"phase,omitempty"`
+	Detail             string `json:"detail,omitempty"`
+	CanRetry           bool   `json:"canRetry,omitempty"`
 }
 
 func (status snajpagentStartStatus) matches(result snajpagentStartResult) bool {

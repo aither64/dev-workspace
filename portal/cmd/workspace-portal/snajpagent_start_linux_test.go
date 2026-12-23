@@ -111,6 +111,11 @@ func TestSnajpagentStartReceipts(t *testing.T) {
 		{"ready", "ready", 200, 1, 1},
 		{"transient busy", "ready", 200, 1, 2},
 		{"paused", "paused", 200, 1, 1},
+		{"room startup settles", "ready", 200, 1, 2},
+		{"room startup remains paused", "paused", 200, 1, 2},
+		{"room startup terminal", "paused", 200, 1, 1},
+		{"room startup loses authority", "unconfirmed", 200, 1, 2},
+		{"room startup crossed receipt", "unconfirmed", 200, 1, 1},
 		{"crossed receipt", "unconfirmed", 200, 1, 1},
 		{"crossed attempt", "unconfirmed", 200, 1, 1},
 		{"crossed landing", "unconfirmed", 200, 1, 1},
@@ -159,6 +164,19 @@ func TestSnajpagentStartReceipts(t *testing.T) {
 					switch tc.name {
 					case "paused":
 						status.State, status.Slug, status.CanonicalURL = "paused", "", ""
+					case "room startup settles", "room startup remains paused", "room startup terminal", "room startup loses authority", "room startup crossed receipt":
+						if gets == 2 && tc.name == "room startup loses authority" {
+							response.WriteHeader(http.StatusNotFound)
+							return response.Result(), nil
+						}
+						if gets == 1 || tc.name == "room startup remains paused" {
+							status.State, status.Slug, status.CanonicalURL = "paused", "", ""
+							status.Phase, status.Detail = "initializing", "room-startup"
+							status.CanRetry = tc.name != "room startup terminal"
+							if tc.name == "room startup crossed receipt" {
+								status.ReceiptID = strings.Repeat("b", 64)
+							}
+						}
 					case "crossed receipt":
 						status.ReceiptID = strings.Repeat("b", 64)
 					case "crossed attempt":
