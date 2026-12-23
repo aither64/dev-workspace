@@ -114,11 +114,12 @@ let
       reader = servingReader;
       paired = portalServing.pairedPackage or null;
       primary = primaryPackage;
+      recovery = portalServing.recoveryPackage or null;
       ownWriter = portalServing ? useOwnWriter;
     in
     assert lib.assertMsg (
       builtins.isAttrs portalServing
-      && builtins.all (name: builtins.elem name [ "workspaceName" "workspaceRoot" "runtimePackage" "historyReader" "primaryHistoryReader" "savedNHistoryReader" "freshManagedNew" "pairedPackage" "useOwnWriter" "primaryPackage" "previousPrimaryPackage" "aServiceWriter" ]) (builtins.attrNames portalServing)
+      && builtins.all (name: builtins.elem name [ "workspaceName" "workspaceRoot" "runtimePackage" "historyReader" "primaryHistoryReader" "savedNHistoryReader" "freshManagedNew" "pairedPackage" "useOwnWriter" "primaryPackage" "previousPrimaryPackage" "recoveryPackage" "aServiceWriter" ]) (builtins.attrNames portalServing)
       && builtins.isBool (portalServing.freshManagedNew or false)
       && builtins.match "[a-z0-9][a-z0-9-]{0,62}" portalServing.workspaceName != null
       && builtins.match "/[^\n\r]+" portalServing.workspaceRoot != null
@@ -137,6 +138,12 @@ let
         && lib.isDerivation primary
         && toString primary != toString paired
         && toString primary != toString portalServing.runtimePackage
+      ))
+      && (recovery == null || (
+        primary != null && lib.isDerivation recovery
+        && toString recovery != toString primary
+        && toString recovery != toString paired
+        && toString recovery != toString portalServing.runtimePackage
       ))
       && (previousPrimary == null || (
         ownWriter
@@ -190,6 +197,7 @@ let
       // lib.optionalAttrs (paired != null) { pairedPackage = toString paired; }
       // lib.optionalAttrs ownWriter { useOwnWriter = true; }
       // lib.optionalAttrs (primary != null) { primaryPackage = toString primary; }
+      // lib.optionalAttrs (recovery != null) { recoveryPackage = toString recovery; }
       // lib.optionalAttrs (previousPrimary != null) { previousPrimaryPackage = toString previousPrimary; }));
   snajpagentRuntimeManifest = writeText "dev-workspace-snajpagent-runtime.json" (builtins.toJSON {
     schema = 1;

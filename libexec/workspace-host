@@ -2166,6 +2166,10 @@ module DevWorkspaceHost
         if primary_mode && portal_serving_store_path?(primary) && ![root, data['runtimeRoot'], paired].include?(primary) &&
            portal_serving_reader_path?(data['reader'])
           fields << 'primaryPackage'
+          recovery = data['recoveryPackage']
+          if portal_serving_store_path?(recovery) && ![root, data['runtimeRoot'], paired, primary].include?(recovery)
+            fields << 'recoveryPackage'
+          end
         end
         if own_writer && !data.key?('primaryPackage') && portal_serving_reader_path?(data['reader']) &&
            portal_serving_store_path?(previous) && ![root, data['runtimeRoot'], paired].include?(previous)
@@ -2204,15 +2208,15 @@ module DevWorkspaceHost
       selected = declaration.fetch('pairedPackage', package_root)
       if declaration.key?('pairedPackage')
         incumbent, _, unit_file, unit_link = portal_serving_declaration(selected)
-        expected = declaration.reject { |key, _| %w[pairedPackage primaryPackage previousPrimaryPackage useOwnWriter].include?(key) }
+        expected = declaration.reject { |key, _| %w[pairedPackage primaryPackage previousPrimaryPackage useOwnWriter recoveryPackage].include?(key) }
         viewer = declaration.key?('primaryPackage')
         primary_root = declaration.fetch('primaryPackage', package_root)
         if viewer || declaration['useOwnWriter']
           own_writer = expected.merge('pairedPackage' => selected, 'useOwnWriter' => true)
           primary = viewer ? selected_portal_serving_writer(primary_root, own_writer) : declaration
           previous_root = primary['previousPrimaryPackage']
+          applications = [package_root, primary_root, selected, declaration.fetch('runtimeRoot')]
           if previous_root
-            applications = [package_root, primary_root, selected, declaration.fetch('runtimeRoot')]
             if applications.include?(previous_root)
               raise Error, 'portal serving declaration does not match the previous primary'
             end
@@ -2259,6 +2263,12 @@ module DevWorkspaceHost
                 raise Error, 'portal serving declaration has a conflicting viewer reader'
               end
             end
+          end
+        end
+        if (recovery = declaration['recoveryPackage'])
+          unless viewer && !applications.include?(recovery) &&
+                 File.executable?(File.join(recovery, 'bin/workspace-portal'))
+            raise Error, 'portal serving declaration has a conflicting recovery package'
           end
         end
         expected['reader'] = incumbent.fetch('reader')
@@ -2369,7 +2379,10 @@ module DevWorkspaceHost
       return [runtime, package_root] if companion
       return [original, package_root] if primary && previous_root && command == 'worktree'
 
-      [original, (managed_start || paired_daybreak || viewer_command) ? package_root : (primary || package_root)]
+      # Use the viewer's Ruby entry point so its managed Attach resolves
+      # the paired Go helper while the inherited profile stays on A.
+      recovered_attach = command == 'attach' && declaration.key?('recoveryPackage')
+      [original, (managed_start || paired_daybreak || viewer_command || recovered_attach) ? package_root : (primary || package_root)]
     end
 
     def guarded_service_companion
