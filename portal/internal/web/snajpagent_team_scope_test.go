@@ -815,6 +815,25 @@ func TestSnajpagentPrimaryMemberDisplayScope(t *testing.T) {
 	}
 	installed.PreviousPrimaryWriter = installed.PairedWriter
 	installed.PairedWriter = &SnajpagentPairedWriter{PackageRoot: "/fresh"}
+	installed.CheckOperator = context.Context.Err
+	request.paging, request.turns = true, true
+	for _, parked := range []bool{false, true} {
+		original := installed.PreviousPrimaryWriter
+		if parked {
+			installed.SavedPrimaryWriter, installed.PreviousPrimaryWriter = original, nil
+		}
+		prefer := s.prefersSnajpagentPrimaryMemberDisplay(op, ready, request)
+		if s.canRecoverSnajpagentMemberStrict(op, request, prefer, snajpagentMemberHistorySample{}) {
+			t.Fatal("an unrelated writer was admitted to renewal recovery")
+		}
+		original.EarlierHistory = true
+		if !s.canRecoverSnajpagentMemberStrict(op, request, prefer, snajpagentMemberHistorySample{}) ||
+			s.canRecoverSnajpagentMemberStrict(op, request, false, snajpagentMemberHistorySample{}) ||
+			s.canRecoverSnajpagentMemberStrict(op, request, prefer, snajpagentMemberHistorySample{display: &snajpagentPublicHistoryReader{}}) {
+			t.Fatal("renewal recovery lost fresh, unselected D/H Newest scope")
+		}
+		original.EarlierHistory = false
+	}
 	if _, ok := s.qualifiedSnajpagentMemberStartup(op, ready, request, pin, true); !ok {
 		t.Fatal("previous primary Startup member was excluded from display")
 	}
@@ -878,6 +897,9 @@ func TestSnajpagentMemberPublicProjectionPublication(t *testing.T) {
 	if latest := grant.memberTiming.load(4, page.ThreadID); returned.Code != http.StatusOK || returned.flushes != 1 ||
 		returned.Header().Get(snajpagentPublicHistoryHeader) != snajpagentStrictHistoryVersion || latest.display != nil || !latest.strict {
 		t.Fatal("proved strict Newest did not retire the display through publication")
+	}
+	if grant.memberTiming.selectStrictFrom(4, page.ThreadID, nil, true) {
+		t.Fatal("a competing selection admitted renewal recovery")
 	}
 	grant.memberTiming.remember(4, page.ThreadID, snajpagentMemberHistorySample{
 		timing: &snajpagentHistoryTiming{}, proof: snajpagentMemberHistoryProof{display: chosen.reader},

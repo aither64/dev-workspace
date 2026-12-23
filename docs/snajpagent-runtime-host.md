@@ -408,6 +408,16 @@ cursor out of parked seats and saved reading positions. A fresh ordinary
 History response replaces the earlier rows and cursor together.
 Older clients continue to receive ordinary History responses or refusals.
 
+For the qualified retained `971f0d54` writer in the primary or saved-primary
+role, a fresh stepped Newest can use the protected turns reader when the
+launch login changed and the exact idle cut is fully covered.
+The viewer checks the original launch, source files, settled delivery proofs
+and absence of queued intake for that lead before choosing strict. An opted-in
+Earlier result keeps precedence. An existing public selection keeps its lane.
+A gap or a changed proof before body publication holds the request. The final
+check selects strict before any rows are written. A successful strict page has
+ordinary strict cursors and carries no Send offer from this read.
+
 A qualified retained reader can also verify the predecessor of one
 unchanged older Direct with no receipt. The predecessor must equal the
 sealed prefix or be a verified batch end between that prefix and the
@@ -454,6 +464,16 @@ private workspace authority directory in `snajpagent-display.witness` (mode
 `0600`). A current login or a file timestamp alone cannot establish the original
 revision. The reader checks the owner and login on each read. This recovery
 applies only to display. Send, Archive and Revive retain their own checks.
+
+For a retained fixed-gateway Full Team with the qualified earlier History
+writer, a fresh selected Member read can use the strict protected reader
+when the original Startup witness proves that the named login changed.
+The Member must be idle and have no issued or pending Member input.
+The portal checks the original owner, journal cut, files and delivery
+scope again for every continuation and before publication. The strict
+reader must cover the selected Member's journal. A generic display
+failure supplies no recovery proof, and a selected display cursor keeps
+its original projection.
 
 On a fixed-gateway Full Team, protected History can remain readable after a
 verified provider failure. Deploy matching versions of the native writer,
