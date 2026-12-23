@@ -202,10 +202,14 @@ suffix in covered Resume cuts.
 
 The recovery-only protocol requires a qualified launching pair. The Team
 roster retains the ordered cohort, creator and endpoint. Its Room record
-adds the desired membership, a strictly increasing epoch and the immediate
-predecessor generation. The ordinary roster and replacement paths refuse
-this shape. The paired selector and every retained-state consumer must
-qualify before a launcher writes it.
+continues to store the authoritative grant and phase in the legacy encoding.
+The capable launcher separately syncs a compact, private desired-membership
+and epoch binding before the roster CAS. The committed grant selects the
+matching binding. Retained inventory, receipt and archive consumers see the
+canonical roster. The aware Room projection additionally verifies the
+binding and the matched package. Fresh capable publication requires all
+owners to advertise the native capability. The marker is installed only by
+a separately qualified pair. There is no conversion of earlier grants.
 
 Whole watch loss shuts down the epoch's shared native latch before cutting
 the streams. The supervisor owns this transition even without a portal tab.
@@ -215,7 +219,9 @@ epoch RELEASE, lead last, then closes the controller's old streams before
 recording revocation. A fresh Full admission
 gates each successor and native effect. Busy work can wait with bounded
 backoff. Withdrawal, changed custody or an unresolved effect holds the
-attempt. Peer-only repair leaves the epoch and latch in place.
+attempt. The exact lifecycle Release can durably withdraw the original
+epoch and retire it under its own lifecycle authority. Peer-only repair
+leaves the epoch and latch in place.
 
 Each successor uses a new latch and fresh streams. Joined agent and operator
 roles and current RUN on every seat must precede latch activation. The

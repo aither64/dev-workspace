@@ -3,12 +3,13 @@ package teamruntime
 import (
 	"bytes"
 	"context"
-	"encoding/json"
 	"errors"
+	"os"
 	"reflect"
 	"strings"
 	"testing"
 
+	"github.com/aither64/dev-workspace/portal/internal/inputdelivery"
 	"github.com/aither64/dev-workspace/portal/internal/monitoroperation"
 )
 
@@ -66,35 +67,74 @@ func TestSnajpagentIRCRoomRecoveryCAS(t *testing.T) {
 	if _, err := store.WriteSnajpagentIRCRoom(ctx, roster, first, check); err == nil {
 		t.Fatal("ordinary Room writer enabled the capable shape")
 	}
-	firstRoster := write(roster, first)
-	if _, err := store.LoadSnajpagent(roster.Slug); err == nil {
-		t.Fatal("ordinary roster reader accepted the capable record")
+	firstRoster, err := store.WriteInitialSnajpagentIRCRoomRecovery(ctx, roster, grant, check)
+	if err != nil || !reflect.DeepEqual(firstRoster.RoomIRC, &first) {
+		t.Fatalf("initial capable policy: %v", err)
+	}
+	legacy, err := store.LoadSnajpagent(roster.Slug)
+	if err != nil || legacy.RoomIRC.Recovery != nil ||
+		inputdelivery.Digest(legacy) != inputdelivery.Digest(firstRoster) {
+		t.Fatalf("changed canonical roster or digest: %v", err)
 	}
 	refuse("stale empty roster", roster, first)
-	encoded, err := json.Marshal(firstRoster)
+	encoded, err := os.ReadFile(store.path(roster.Slug))
 	if err != nil {
 		t.Fatal(err)
 	}
-	if _, err := DecodeRosterRecord(encoded); err == nil {
-		t.Fatal("ordinary inventory decoder accepted the capable record")
+	record, err := DecodeRosterRecord(encoded)
+	if err != nil || !reflect.DeepEqual(record.Snajpagent, &legacy) || bytes.Contains(encoded, []byte(`"recovery"`)) {
+		t.Fatalf("ordinary inventory cannot read canonical bytes: %v", err)
+	}
+	nested := bytes.Replace(encoded, []byte(`"roomIrc":{`),
+		[]byte(`"roomIrc":{"recovery":{"epoch":1,"desired":"joined"},`), 1)
+	if _, err := DecodeRosterRecord(nested); err == nil {
+		t.Fatal("strict inventory accepted the retired nested format")
+	}
+	private, err := os.ReadFile(store.snajpagentRoomBindingPath(roster))
+	if err != nil {
+		t.Fatal(err)
 	}
 	for _, invalid := range [][2]string{
 		{`"epoch":1`, `"epoch":0`}, {`"epoch":1`, `"epoch":1,"epoch":1`},
 		{`"epoch":1`, `"epoch":2`}, {`"epoch":1`, `"epoch":"1"`},
 		{`"desired":"joined"`, `"desired":"withdrawn"`}, {`"desired":"joined"`, `"enabled":true`},
 		{`"desired":"joined"`, `"desired":null`},
+		{first.Generation, strings.Repeat("0", 32)},
 	} {
-		var decoded SnajpagentRoster
-		bad := bytes.Replace(encoded, []byte(invalid[0]), []byte(invalid[1]), 1)
-		if err := monitoroperation.DecodePiRecord(bad, &decoded, maxRosterBytes); err == nil && decoded.Validate() == nil {
-			t.Fatalf("accepted malformed capable Room %s", invalid[1])
+		bad := bytes.Replace(private, []byte(invalid[0]), []byte(invalid[1]), 1)
+		if err := os.WriteFile(store.snajpagentRoomBindingPath(roster), bad, 0600); err != nil {
+			t.Fatal(err)
 		}
+		if _, err := store.LoadSnajpagentRoomRecovery(roster.Slug); err == nil {
+			t.Fatalf("accepted malformed or crossed private binding %s", invalid[1])
+		}
+		if _, err := store.LoadSnajpagent(roster.Slug); err != nil {
+			t.Fatalf("private damage affected ordinary reader: %v", err)
+		}
+	}
+	if err := os.WriteFile(store.snajpagentRoomBindingPath(roster), private, 0600); err != nil {
+		t.Fatal(err)
 	}
 	for epoch := uint64(1); epoch <= 2; epoch++ {
 		active := *firstRoster.RoomIRC
 		closing := active
 		closing.State = "closing"
-		closed := write(firstRoster, closing)
+		var closed SnajpagentRoster
+		if epoch == 2 {
+			// A legacy lifecycle coordinator can change only the canonical
+			// phase while the original aware owner retains the same binding.
+			raw := firstRoster
+			raw.RoomIRC = &closing
+			if err := monitoroperation.WritePiRecord(store.path(roster.Slug), raw, maxRosterBytes); err != nil {
+				t.Fatal(err)
+			}
+			closed, err = store.LoadSnajpagentRoomRecovery(roster.Slug)
+			if err != nil || !reflect.DeepEqual(closed, raw) {
+				t.Fatalf("canonical closing lost the original binding: %v", err)
+			}
+		} else {
+			closed = write(firstRoster, closing)
+		}
 		finished := closing
 		finished.State = "revoked"
 		if _, err := store.WriteSnajpagentIRCRoomRecovery(ctx, closed, finished, func(context.Context) error {
@@ -102,7 +142,49 @@ func TestSnajpagentIRCRoomRecoveryCAS(t *testing.T) {
 		}); err == nil {
 			t.Fatal("revoked without the release verifier")
 		}
+		if epoch == 2 {
+			recovery := *closing.Recovery
+			recovery.Desired = SnajpagentRoomWithdrawn
+			closing.Recovery = &recovery
+			withdrawn := write(closed, closing)
+			if inputdelivery.Digest(withdrawn) != inputdelivery.Digest(closed) {
+				t.Fatal("withdrawal changed the canonical roster")
+			}
+			slots, err := store.readSnajpagentRoomBindings(roster)
+			if err != nil {
+				t.Fatal(err)
+			}
+			reversed := slots
+			reversed.Prior, reversed.Prepared = reversed.Prepared, reversed.Prior
+			if err := monitoroperation.WritePiRecord(store.snajpagentRoomBindingPath(roster), reversed, maxSnajpagentRoomBindingBytes); err != nil {
+				t.Fatal(err)
+			}
+			if _, err := store.LoadSnajpagentRoomRecovery(roster.Slug); err == nil {
+				t.Fatal("reversed withdrawal slots resurrected a joined desire")
+			}
+			if err := monitoroperation.WritePiRecord(store.snajpagentRoomBindingPath(roster), slots, maxSnajpagentRoomBindingBytes); err != nil {
+				t.Fatal(err)
+			}
+			finished.Recovery = &recovery
+			closed = withdrawn
+		}
 		retired := write(closed, finished)
+		if epoch == 2 {
+			if _, err := NextSnajpagentIRCRoomEpoch(retired, grant); err == nil {
+				t.Fatal("override of explicit withdrawal")
+			}
+			if _, err := store.WriteInitialSnajpagentIRCRoomRecovery(ctx, retired, grant, check); err == nil {
+				t.Fatal("same creator used the explicit new launch path")
+			}
+			newCreator := grant
+			newCreator.SupervisorSHA256 = strings.Repeat("7", 64)
+			replaced, err := store.WriteInitialSnajpagentIRCRoomRecovery(ctx, retired, newCreator, check)
+			if err != nil || replaced.RoomIRC.Recovery.Epoch != 1 || replaced.RoomIRC.Recovery.PreviousGeneration != "" ||
+				replaced.RoomIRC.Generation == retired.RoomIRC.Generation {
+				t.Fatalf("authorized fresh successor could not publish epoch one: %v", err)
+			}
+			break
+		}
 		next := derive(retired)
 		if next.Recovery.Epoch != epoch+1 || next.Recovery.PreviousGeneration != active.Generation ||
 			next.Generation == active.Generation || next.RosterRevision != active.RosterRevision || !reflect.DeepEqual(next.Owners, active.Owners) {
@@ -114,15 +196,20 @@ func TestSnajpagentIRCRoomRecoveryCAS(t *testing.T) {
 		wrong.Owners = append([]SnajpagentIRCRoomOwner(nil), wrong.Owners...)
 		wrong.Owners[0].Instance = strings.Repeat("0", 32)
 		refuse("crossed owner", retired, wrong)
-		if epoch == 2 {
-			withdrawn := finished
-			recovery := *withdrawn.Recovery
-			recovery.Desired = SnajpagentRoomWithdrawn
-			withdrawn.Recovery = &recovery
-			terminal := write(retired, withdrawn)
-			refuse("stale CAS after withdrawal", retired, next)
-			refuse("override of explicit withdrawal", terminal, next)
-			break
+
+		checks := 0
+		interrupt := errors.New("stop after private sync")
+		if _, err := store.WriteSnajpagentIRCRoomRecovery(ctx, retired, next, func(context.Context) error {
+			checks++
+			if checks == 3 {
+				return interrupt
+			}
+			return nil
+		}); !errors.Is(err, interrupt) {
+			t.Fatalf("interrupted publication did not stop after private sync: %v", err)
+		}
+		if observed, err := store.LoadSnajpagentRoomRecovery(roster.Slug); err != nil || !reflect.DeepEqual(observed, retired) {
+			t.Fatalf("prepared generation displaced the committed one: %v", err)
 		}
 		firstRoster = write(retired, next)
 	}

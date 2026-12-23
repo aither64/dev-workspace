@@ -241,16 +241,6 @@ func (r SnajpagentRoster) binding(original session.BackendBinding) (session.Back
 }
 
 func (s *Store) LoadSnajpagent(slug string) (SnajpagentRoster, error) {
-	return s.loadSnajpagent(slug, false)
-}
-
-// LoadSnajpagentRoomRecovery is for a qualified recovery authority. Ordinary
-// roster, lifecycle and initialization callers must keep the legacy reader.
-func (s *Store) LoadSnajpagentRoomRecovery(slug string) (SnajpagentRoster, error) {
-	return s.loadSnajpagent(slug, true)
-}
-
-func (s *Store) loadSnajpagent(slug string, allowRoomRecovery bool) (SnajpagentRoster, error) {
 	var r SnajpagentRoster
 	if !session.ValidSlug(slug) {
 		return r, errSnajpagentRosterConflict
@@ -261,11 +251,21 @@ func (s *Store) loadSnajpagent(slug string, allowRoomRecovery bool) (SnajpagentR
 	if err := r.Validate(); err != nil {
 		return SnajpagentRoster{}, err
 	}
-	if r.Workspace != s.workspace || r.Slug != slug ||
-		(!allowRoomRecovery && r.RoomIRC != nil && r.RoomIRC.Recovery != nil) {
+	if r.Workspace != s.workspace || r.Slug != slug {
 		return SnajpagentRoster{}, errSnajpagentRosterConflict
 	}
 	return r, nil
+}
+
+// LoadSnajpagentRoomRecovery joins the private binding selected by the
+// canonical roster. Callers hold the appropriate Team operation lock for use.
+// Ordinary readers do not read this private state and retain canonical bytes.
+func (s *Store) LoadSnajpagentRoomRecovery(slug string) (SnajpagentRoster, error) {
+	roster, err := s.LoadSnajpagent(slug)
+	if err != nil {
+		return SnajpagentRoster{}, err
+	}
+	return s.projectSnajpagentRoomRecovery(roster)
 }
 
 // PublishSnajpagentRoster accepts one admitted Add or Ready under the caller's

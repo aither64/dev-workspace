@@ -101,6 +101,36 @@ func (n ircRoomWireRecovery) release(ctx context.Context, room *ircRoom, admit a
 	return nil
 }
 
+// The exact legacy lifecycle request already passed its dedicated admission.
+// Repeat that authority at every scoped command; the ordinary recovery
+// allowance is unavailable once the durable withdrawal has won.
+func (s *workerServer) releaseLifecycleIRCRoomEpoch(ctx context.Context, room *ircRoom,
+	request IRCWireRequest, authority IRCRoomAuthority,
+) error {
+	room.cutStreams()
+	room.stop()
+	if room.released {
+		return nil
+	}
+	admit := func(ctx context.Context, issue func() error) error {
+		return authority.Admit(ctx, s.scope.Host, request, func(grant IRCRoomGrant) error {
+			if !room.matches(grant) || grant.RecoveryEpoch != room.grant.RecoveryEpoch ||
+				!s.roomRecoveryWritersLive(grant) {
+				return ErrIdentity
+			}
+			return issue()
+		})
+	}
+	if err := authority.recoveryNative.hold(ctx, room, admit); err != nil {
+		return err
+	}
+	if err := authority.recoveryNative.release(ctx, room, admit); err != nil {
+		return err
+	}
+	room.released = true
+	return nil
+}
+
 func (n ircRoomWireRecovery) rejoin(ctx context.Context, room *ircRoom, admit admitIRCEffect) error {
 	s := n.server
 	// All seats must attest the negotiated capability and old ceiling before

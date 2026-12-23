@@ -20,7 +20,7 @@ type SnajpagentIRCRoom struct {
 	RosterRevision   uint64                     `json:"rosterRevision"`
 	SupervisorSHA256 string                     `json:"supervisorSha256"`
 	Owners           []SnajpagentIRCRoomOwner   `json:"owners"`
-	Recovery         *SnajpagentIRCRoomRecovery `json:"recovery,omitempty"`
+	Recovery         *SnajpagentIRCRoomRecovery `json:"-"` // aware projection only
 }
 
 type SnajpagentIRCRoomOwner struct {
@@ -99,14 +99,27 @@ func (s *Store) compareSnajpagentIRCRoom(ctx context.Context, roster SnajpagentR
 		return zero, err
 	}
 	defer release()
-	current, err := s.loadSnajpagent(roster.Slug, next.Recovery != nil)
+	// The aware projection protects capable grants even when an ordinary
+	// caller supplies the canonical roster instead.
+	current, err := s.LoadSnajpagentRoomRecovery(roster.Slug)
 	if err != nil || !reflect.DeepEqual(current, roster) {
 		return zero, errors.Join(err, errSnajpagentRosterConflict)
 	}
 	if err := check(ctx); err != nil {
 		return zero, err
 	}
+	before := roster
 	roster.RoomIRC = &next
+	if next.Recovery != nil {
+		if err := s.stageSnajpagentRoomRecovery(before, roster); err != nil {
+			return zero, err
+		}
+	} else if err := s.checkSnajpagentRoomLegacyWrite(before, roster); err != nil {
+		return zero, err
+	}
+	if err := check(ctx); err != nil {
+		return zero, err
+	}
 	if err := monitoroperation.WritePiRecord(s.path(roster.Slug), roster, maxRosterBytes); err != nil {
 		return zero, err
 	}

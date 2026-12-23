@@ -194,7 +194,13 @@ func (s *workerServer) handleIRCRoomRequest(ctx context.Context, request IRCWire
 		return reply
 	}
 	if grant.RecoveryEpoch != 0 {
-		if !authority.canRecover() || request.Operation == IRCRoomRelease {
+		if !authority.canRecover() {
+			return reply
+		}
+		if request.Operation == IRCRoomRelease {
+			if room != nil && s.releaseLifecycleIRCRoomEpoch(ctx, room, request, authority) == nil {
+				reply.Outcome = "released"
+			}
 			return reply
 		}
 		// The initial Full launcher must already have written the capable

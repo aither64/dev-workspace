@@ -161,6 +161,12 @@ func ReadNativeTeamMarker(app string) (bool, error) {
 	return readManagedMarker(app, "snajpagent-native-team.json", "{\"schema\":1,\"native_team_contract\":1}\n", true)
 }
 
+// ReadRoomRecoveryMarker checks the installed capability of the launching
+// pair. Writer/reader selection and live cohort proof remain separate.
+func ReadRoomRecoveryMarker(app string) (bool, error) {
+	return readManagedMarker(app, "snajpagent-room-recovery.json", "{\"schema\":1,\"room_recovery_contract\":1}\n", true)
+}
+
 // ReadNativeTeamFallbackMarker checks the package proof for native fallback
 // on managed Team writers. The caller also checks the base Team qualification.
 func ReadNativeTeamFallbackMarker(app string) (bool, error) {

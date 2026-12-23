@@ -70,6 +70,28 @@ func NextSnajpagentIRCRoomEpoch(roster SnajpagentRoster, grant SnajpagentIRCRoom
 	return grant, nil
 }
 
+// WriteInitialSnajpagentIRCRoomRecovery starts epoch one for a qualified
+// launch. An explicit fresh successor may replace the exact revoked room;
+// this is distinct from automatic same-creator recovery.
+func (s *Store) WriteInitialSnajpagentIRCRoomRecovery(ctx context.Context, roster SnajpagentRoster, grant SnajpagentIRCRoom,
+	check func(context.Context) error,
+) (SnajpagentRoster, error) {
+	if check == nil || roster.Workspace != s.workspace || roster.Validate() != nil ||
+		roster.IRC != nil || grant.State != "enabled" || grant.Recovery != nil || !grant.valid(roster) {
+		return SnajpagentRoster{}, errSnajpagentRosterConflict
+	}
+	if previous := roster.RoomIRC; previous != nil && (previous.State != "revoked" ||
+		previous.SupervisorSHA256 == grant.SupervisorSHA256 || previous.Endpoint != grant.Endpoint) {
+		return SnajpagentRoster{}, errSnajpagentRosterConflict
+	}
+	grant.Generation = SnajpagentIRCRoomEpochGeneration(roster.RootCreationID, grant.SupervisorSHA256, 1)
+	grant.Recovery = &SnajpagentIRCRoomRecovery{Epoch: 1, Desired: SnajpagentRoomDesired}
+	if !grant.valid(roster) {
+		return SnajpagentRoster{}, errSnajpagentRosterConflict
+	}
+	return s.compareSnajpagentIRCRoom(ctx, roster, grant, check)
+}
+
 // WriteSnajpagentIRCRoomRecovery is separate from ordinary replacement.
 // Callers hold the Team operation lock. The verifier binds the negotiated
 // launch for the initial grant, authenticated joint Release for retirement,

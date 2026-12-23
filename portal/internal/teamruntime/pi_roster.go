@@ -235,9 +235,6 @@ func DecodeRosterRecord(data []byte) (RosterRecord, error) {
 		if err == nil {
 			err = r.Validate()
 		}
-		if err == nil && r.RoomIRC != nil && r.RoomIRC.Recovery != nil {
-			err = errSnajpagentRosterConflict
-		}
 		return RosterRecord{Snajpagent: &r}, err
 	}
 	var r Roster

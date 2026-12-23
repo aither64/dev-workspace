@@ -169,7 +169,7 @@ func revokeSnajpagentArchiveIRC(ctx context.Context, options SnajpagentArchivePr
 		return zero, errors.Join(err, sessionlaunch.ErrHeld)
 	}
 	load := func() (teamruntime.SnajpagentRoster, error) {
-		roster, err := teams.LoadSnajpagent(options.Slug)
+		roster, err := teams.LoadSnajpagentRoomRecovery(options.Slug)
 		if err != nil || check(ctx) != nil || !c.matchesRosterTransition(roster) {
 			return zero, sessionlaunch.ErrHeld
 		}
@@ -190,6 +190,9 @@ func revokeSnajpagentArchiveIRC(ctx context.Context, options SnajpagentArchivePr
 		if roster.RoomIRC != nil {
 			next := *roster.RoomIRC
 			next.State = state
+			if next.Recovery != nil {
+				return teams.WriteSnajpagentIRCRoomRecovery(ctx, roster, next, check)
+			}
 			return teams.WriteSnajpagentIRCRoom(ctx, roster, next, check)
 		}
 		next := *roster.IRC
@@ -233,8 +236,15 @@ func revokeSnajpagentArchiveIRC(ctx context.Context, options SnajpagentArchivePr
 	}
 	defer lock()
 	current, err := load()
-	if err != nil || !reflect.DeepEqual(current, roster) {
+	if err != nil || inputdelivery.Digest(current) != inputdelivery.Digest(roster) {
 		return zero, errors.Join(err, sessionlaunch.ErrHeld)
+	}
+	if roster.RoomIRC != nil && roster.RoomIRC.Recovery != nil {
+		want := *roster.RoomIRC.Recovery
+		want.Desired = teamruntime.SnajpagentRoomWithdrawn
+		if current.RoomIRC.Recovery == nil || *current.RoomIRC.Recovery != want {
+			return zero, sessionlaunch.ErrHeld
+		}
 	}
 	return write(current, "revoked")
 }

@@ -81,7 +81,7 @@ func admitSnajpagentLifecycleIRCRoomRelease(ctx context.Context, config Snajpage
 			}
 			return authority(ctx)
 		}
-		store, roster, lead, unlock, err := openSnajpagentLifecycleRoomCohort(ctx, scope, record, check,
+		store, roster, lead, unlock, err := openSnajpagentLifecycleRoomCohort(ctx, scope, record, check, true,
 			func(r teamruntime.SnajpagentRoster) bool {
 				return r.RoomIRC != nil && r.RoomIRC.State == "closing" && cohort.matchesRosterTransition(r)
 			})
@@ -97,16 +97,31 @@ func admitSnajpagentLifecycleIRCRoomRelease(ctx context.Context, config Snajpage
 		if err != nil {
 			return err
 		}
-		if current, err := store.LoadSnajpagent(scope.Slug); err != nil || !reflect.DeepEqual(current, roster) || check(ctx) != nil {
+		current, err := store.LoadSnajpagentRoomRecovery(scope.Slug)
+		if err != nil || !reflect.DeepEqual(current, roster) || check(ctx) != nil {
 			return sessionlaunch.ErrHeld
 		}
 		grant.Endpoint = roster.RoomIRC.Endpoint
+		if roster.RoomIRC.Recovery != nil {
+			if config.checkRoomRecovery == nil || !bindSnajpagentRoomEpoch(roster, host, &grant) {
+				return sessionlaunch.ErrHeld
+			}
+			if roster.RoomIRC.Recovery.Desired != teamruntime.SnajpagentRoomWithdrawn {
+				next := *roster.RoomIRC
+				recovery := *next.Recovery
+				recovery.Desired = teamruntime.SnajpagentRoomWithdrawn
+				next.Recovery = &recovery
+				if _, err := store.WriteSnajpagentIRCRoomRecovery(ctx, roster, next, check); err != nil {
+					return err
+				}
+			}
+		}
 		return issue(grant)
 	})
 }
 
 func openSnajpagentLifecycleRoomCohort(ctx context.Context, scope SnajpagentReceiptScope, record SnajpagentArchiveRecord,
-	check func(context.Context) error, allowed func(teamruntime.SnajpagentRoster) bool,
+	check func(context.Context) error, withdraw bool, allowed func(teamruntime.SnajpagentRoster) bool,
 ) (*teamruntime.Store, teamruntime.SnajpagentRoster, sessionlaunch.LeadCustody, func(), error) {
 	fail := func() (*teamruntime.Store, teamruntime.SnajpagentRoster, sessionlaunch.LeadCustody, func(), error) {
 		return nil, teamruntime.SnajpagentRoster{}, sessionlaunch.LeadCustody{}, nil, sessionlaunch.ErrHeld
@@ -115,11 +130,16 @@ func openSnajpagentLifecycleRoomCohort(ctx context.Context, scope SnajpagentRece
 	if err != nil {
 		return fail()
 	}
-	unlock, err := store.LockOperationShared(ctx, scope.Slug)
+	lock := store.LockOperationShared
+	load := store.LoadSnajpagent
+	if withdraw {
+		lock, load = store.LockOperation, store.LoadSnajpagentRoomRecovery
+	}
+	unlock, err := lock(ctx, scope.Slug)
 	if err != nil {
 		return fail()
 	}
-	r, err := store.LoadSnajpagent(scope.Slug)
+	r, err := load(scope.Slug)
 	b, bindErr := (session.BackendBindingStore{Root: scope.UserStateRoot, Workspace: scope.Workspace}).LoadRetained(scope.Slug)
 	if err != nil || bindErr != nil || !allowed(r) || b.Revision != record.Sample.Target.BindingRevision ||
 		inputdelivery.Digest(b) != record.Sample.Target.BindingDigest {
@@ -262,7 +282,7 @@ func proveSnajpagentLifecycleIRCRoomRevive(ctx context.Context, config Snajpagen
 			}
 			return authority(ctx)
 		}
-		store, roster, lead, unlock, err := openSnajpagentLifecycleRoomCohort(ctx, scope, record, check, func(r teamruntime.SnajpagentRoster) bool {
+		store, roster, lead, unlock, err := openSnajpagentLifecycleRoomCohort(ctx, scope, record, check, false, func(r teamruntime.SnajpagentRoster) bool {
 			_, ok := snajpagentRoomRevivePredecessor(record, r)
 			return ok && r.RoomIRC != nil && r.RoomIRC.State == "enabled" && r.RoomIRC.Generation == wire.Generation
 		})

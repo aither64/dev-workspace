@@ -245,3 +245,50 @@ func TestIRCRoomRecoveryFromWatch(t *testing.T) {
 		})
 	}
 }
+
+func TestIRCRoomLifecycleWithdrawalUsesScopedRetirement(t *testing.T) {
+	ctx := t.Context()
+	lead, _ := rejoinTestWriter(t, 11, "a")
+	member, _ := rejoinTestWriter(t, 12, "b")
+	server := &workerServer{teamContext: ctx, ircWriters: map[string]*ircWriter{"lead": lead, "implementer0": member}}
+	grant := IRCRoomGrant{Endpoint: "team/aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa", RecoveryEpoch: 1,
+		Owners: []IRCRoomOwner{{Ref: WorkerRequestRef{Member: "lead"}, Owner: lead.owner},
+			{Ref: WorkerRequestRef{Member: "implementer0"}, Owner: member.owner}}}
+	server.managedReady.Store(&workerOutcomeWitness{ref: grant.Owners[0].Ref, receipt: WorkerReceipt{State: WorkerReady, Owner: lead.owner}})
+	server.memberOutcomes.Store("implementer0", workerOutcomeWitness{ref: grant.Owners[1].Ref, receipt: WorkerReceipt{State: WorkerReady, Owner: member.owner}})
+	request := IRCWireRequest{Version: 2, Operation: IRCRoomRelease, Generation: "00000000000000000000000000000001"}
+	room := server.newIRCRoom(request, grant)
+	defer room.stop()
+	defer room.cutStreams()
+	steps := []string{}
+	admitted := false
+	phase := func(name string) func(context.Context, *ircRoom, admitIRCEffect) error {
+		return func(ctx context.Context, current *ircRoom, admit admitIRCEffect) error {
+			if current != room || current.live() {
+				t.Fatal("lifecycle attempted retirement before cutting the old epoch")
+			}
+			return issueIRCEffect(ctx, admit, func() error { steps = append(steps, name); return nil })
+		}
+	}
+	authority := IRCRoomAuthority{
+		Admit: func(_ context.Context, _ Observation, got IRCWireRequest, use func(IRCRoomGrant) error) error {
+			if !admitted || got != request {
+				return ErrIdentity
+			}
+			return use(grant)
+		},
+		recoveryNative: fakeRoomRecoveryControl{h: phase("hold"), r: phase("scoped release")},
+	}
+	if err := server.releaseLifecycleIRCRoomEpoch(ctx, room, request, authority); !errors.Is(err, ErrIdentity) || len(steps) != 0 {
+		t.Fatalf("lifecycle effects escaped dedicated admission: %v", err)
+	}
+	admitted = true
+	for range 2 {
+		if err := server.releaseLifecycleIRCRoomEpoch(ctx, room, request, authority); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if !reflect.DeepEqual(steps, []string{"hold", "scoped release"}) {
+		t.Fatalf("lifecycle did not settle once in scope: %v", steps)
+	}
+}
