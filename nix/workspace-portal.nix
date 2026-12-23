@@ -283,8 +283,18 @@ let
   nativeTeamPackage = lockedLinuxNative "native Team" snajpagentNativeTeamRevision;
   nativeTeamGoalsPackage = lockedLinuxNative "native Team goals" snajpagentNativeTeamGoalsRevision;
   nativeDirectPackage = lockedLinuxNative "native direct subscription" snajpagentNativeDirectRevision;
+  lastingRecoveryWriterRevision = "8e8ef2fae56a90ac33ac387b2c4603079dd4a09b";
   lastingRecoveryReaderRevision = "b96ad210236d75b5c06dc92677c16fb04b9c61fe";
+  lastingRecoveryProof = {
+    writer = "/nix/store/46k7qk9q65alahs16nvvzvsxx2d0njjy-snajpagent-0.99.9-8e8ef2fa";
+    writerSHA256 = "684248eda4282f185fa35fa1bfd9b2524ba72da9c7712e5fa9dea7c093450b02";
+    decoderSHA256 = "517c93d4c2c4712d9bec8f5be5a03d4b2517b5469036eaa49ad6c0943d60dbc5";
+    ownReader = "/nix/store/lqsmlqnz856ywr4ncknljgfnl5d5gwzv-snajpagent-0.99.9-a1794748";
+    passiveReader = "/nix/store/gvfpf6h153cx9f0nqwihjl7fpdlx6kwq-snajpagent-0.99.9-b96ad210";
+    passiveReaderSHA256 = "9453f477c4d5ec8a8593c5eecdfa484637d6b3a5276b642acbbfb839bc4ecdfb";
+  };
   recoveryReaderRevisions = {
+    "${lastingRecoveryWriterRevision}" = lastingRecoveryReaderRevision;
     "c241cc855afcca9b3729ee65edcfbd1de4fa2bd7" = "ad9f7708577e7394db2a16f4f55287a0d11aa9de";
   };
   recoverySourceH = "/nix/store/apissamx13yn1waqccfdsrwga104wap2-dev-workspace-0.2.0";
@@ -350,6 +360,16 @@ let
     && validSHA256 proof.writerSHA256 && validSHA256 proof.decoderSHA256
     && validRecoveryReader "a17947484e2e88c959052ae3b2dc05c2a26ab9da" proof.ownReader
     && validRecoveryReader readerRevision proof.passiveReader
+    && (writerRevision != lastingRecoveryWriterRevision || (
+      proof ? sourcePackages
+      && toString proof.writer == lastingRecoveryProof.writer
+      && proof.writerSHA256 == lastingRecoveryProof.writerSHA256
+      && proof.decoderSHA256 == lastingRecoveryProof.decoderSHA256
+      && toString proof.ownReader.package == lastingRecoveryProof.ownReader
+      && proof.ownReader.sha256 == ordinaryOwnReaderProof.sha256
+      && toString proof.passiveReader.package == lastingRecoveryProof.passiveReader
+      && proof.passiveReader.sha256 == lastingRecoveryProof.passiveReaderSHA256
+    ))
     && builtins.length (lib.unique (map toString [ proof.writer proof.ownReader.package proof.passiveReader.package ])) == 3;
   recoveryOwner =
     if snajpagentRoomRecovery == null then null else
