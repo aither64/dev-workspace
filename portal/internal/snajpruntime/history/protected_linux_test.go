@@ -476,6 +476,10 @@ func fakeProtectedHelper(dotdir, session string) int {
 	case "paging-stopped-fork-rotated":
 		limit = sealedForkRequestBytes
 	}
+	if strings.HasPrefix(scenario, "paging-stopped-interval-") {
+		scanner.Buffer(make([]byte, protectedIntervalChainWireBytes), protectedIntervalChainWireBytes)
+		return fakeStoppedIntervalPager(scanner, out, log, scenario, session)
+	}
 	scanner.Buffer(make([]byte, limit), limit)
 	if strings.HasPrefix(scenario, "paging-") {
 		return fakeProtectedPager(scanner, out, log, scenario, session)

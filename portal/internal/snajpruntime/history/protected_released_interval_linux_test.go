@@ -3,6 +3,7 @@
 package history
 
 import (
+	"bufio"
 	"context"
 	"encoding/json"
 	"errors"
@@ -145,6 +146,121 @@ func TestProtectedReleasedIntervalFrameLimit(t *testing.T) {
 	if _, err := req.MarshalJSON(); !errors.Is(err, ErrHelperLimit) {
 		t.Fatalf("oversized chain: %v", err)
 	}
+}
+
+func TestProtectedReleasedIntervalStoppedProgress(t *testing.T) {
+	for _, tc := range []struct {
+		name  string
+		reads int
+		want  error
+	}{
+		{"settled", 3, nil},
+		{"stalled", 2, ErrSourceLost},
+		{"crossed", 2, ErrSourceLost},
+		{"withdrew", 1, ErrSourceLost},
+		{"pin-lost", 1, ErrSourceLost},
+		{"canceled", 1, context.Canceled},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			fixture, stopped, admissionCheck := stoppedPagingFixture(t, "interval-"+tc.name)
+			snapshot := stopped.Journal
+			alias := filepath.Join(snapshot.Dotdir, "sessions", snapshot.Owner.SessionID, "lock.recovery")
+			if err := os.Link(filepath.Join(filepath.Dir(alias), "lock"), alias); err != nil {
+				t.Fatal(err)
+			}
+			ctx, cancel := context.WithCancel(t.Context())
+			defer cancel()
+			pin, err := ownerlaunch.OpenStoppedJournal(ctx, snapshot, func(ctx context.Context, now ownerlaunch.StoppedJournalSnapshot) error {
+				candidate := stopped
+				candidate.Journal = now
+				return admissionCheck(ctx, candidate)
+			})
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer pin.Close()
+			pool := NewHelperPool()
+			defer pool.Close()
+			checks, afterFirst := 0, 0
+			req := intervalTestRequest()
+			source, err := pool.StoppedProtectedIntervalSource(ctx, ProtectedIntervalAdmission{
+				Conversation: fixture.Conversation, Owner: snapshot.Owner, Reader: fixture.Executable,
+				Policy: strings.Repeat("a", 64), Chain: &ReleasedIntervalChain{BoundaryOwner: snapshot.Owner, Lock: snapshot.Lock},
+				InitialSeq: req.Initial.Sequence, InitialID: req.Initial.ID, Operation: req.Interval.Operation,
+				Predecessor: req.Interval.Predecessor, ConfigSHA256: req.Interval.ConfigSHA256,
+				Cut: Watermark{Sequence: 21, End: 2100, SHA256: strings.Repeat("9", 64)}, Boundary: Watermark(req.Interval.Boundary),
+				Check: func(ctx context.Context) error {
+					checks++
+					log, err := os.ReadFile(filepath.Join(fixture.Dotdir, "traffic"))
+					if err != nil && !errors.Is(err, os.ErrNotExist) {
+						t.Fatal(err)
+					}
+					if strings.Count(string(log), "interval-read") == 1 {
+						afterFirst++
+					}
+					if afterFirst == 2 {
+						switch tc.name {
+						case "withdrew":
+							return ErrSourceLost
+						case "pin-lost":
+							if err := os.Remove(alias); err != nil {
+								t.Fatal(err)
+							}
+						case "canceled":
+							cancel()
+						}
+					}
+					return ctx.Err()
+				},
+			}, pin)
+			if err != nil {
+				t.Fatal(err)
+			}
+			bound := source.Watermark()
+			page, err := source.ReadHistoryPage(ctx, PageRequest{Target: fixture.Conversation, Watermark: bound, Before: bound.Sequence + 1})
+			if !errors.Is(err, tc.want) || len(page.Rows) != 0 || tc.want == nil && (page.More || page.Watermark != bound || checks < 7) {
+				t.Fatalf("stopped progress page: %+v, checks=%d: %v", page, checks, err)
+			}
+			log := traffic(t, fixture)
+			if strings.Count(log, "protected-start") != 1 || strings.Count(log, "interval-read") != tc.reads {
+				t.Fatalf("unexpected stopped helper exchanges: %q", log)
+			}
+		})
+	}
+}
+
+func fakeStoppedIntervalPager(input *bufio.Scanner, output *json.Encoder, log *os.File, scenario, session string) int {
+	var first string
+	for reads := 1; input.Scan(); reads++ {
+		if reads == 1 {
+			first = input.Text()
+		} else if input.Text() != first {
+			return 2
+		}
+		var frame map[string]json.RawMessage
+		if json.Unmarshal(input.Bytes(), &frame) != nil {
+			return 2
+		}
+		fmt.Fprintln(log, "interval-read")
+		reply := map[string]any{"session": session, "request": frame, "rows": []string{}}
+		if reads < 3 {
+			advance := reads
+			if strings.HasSuffix(scenario, "-stalled") {
+				advance = 1
+			}
+			if reads == 2 && strings.HasSuffix(scenario, "-crossed") {
+				frame["before"] = json.RawMessage("30")
+			}
+			reply["type"], reply["staged"], reply["checked"] = "protected_progress", 10*advance, 8*advance
+		} else {
+			reply["type"], reply["gap"], reply["page_watermark"] = "protected_interval_page", true, frame["watermark"]
+			reply["more"], reply["next_before"], reply["proofs"] = false, 0, []any{}
+		}
+		if output.Encode(reply) != nil {
+			return 2
+		}
+	}
+	return 0
 }
 
 func TestProtectedReleasedIntervalStoppedHelper(t *testing.T) {

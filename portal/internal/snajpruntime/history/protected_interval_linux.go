@@ -348,6 +348,13 @@ func (s *ProtectedIntervalSource) CursorKey(key [32]byte) [32]byte {
 }
 
 func (s *ProtectedIntervalSource) ReadHistoryPage(ctx context.Context, page PageRequest) (NativePage, error) {
+	if s.source.key.protected.stoppedLock.Inode != 0 {
+		return s.readStoppedHistoryPage(ctx, page)
+	}
+	return s.readHistoryPage(ctx, page)
+}
+
+func (s *ProtectedIntervalSource) readHistoryPage(ctx context.Context, page PageRequest) (NativePage, error) {
 	source, req := s.source, s.request
 	step := activeReadStep(ctx)
 	if step != nil && step.slot != nil && (step.Lane() != ReadStepInterval || step.cursor.cut != req.Watermark) {

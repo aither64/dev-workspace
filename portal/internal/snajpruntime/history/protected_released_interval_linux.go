@@ -6,6 +6,7 @@ import (
 	"context"
 	"crypto/sha256"
 	"encoding/json"
+	"errors"
 
 	"github.com/aither64/dev-workspace/portal/internal/snajpruntime/ownerlaunch"
 )
@@ -34,6 +35,35 @@ func (p *HelperPool) StoppedProtectedIntervalSource(ctx context.Context, admissi
 		return nil, ErrSourceLost
 	}
 	return p.protectedIntervalSource(admission, stopped.JournalSnapshot, stopped.Lock, pin.Recheck)
+}
+
+// Keep progress in the local stopped read. Each exchange consumes the prior
+// step under the same caller and OFD pin checks and advances the same page.
+func (s *ProtectedIntervalSource) readStoppedHistoryPage(ctx context.Context, page PageRequest) (NativePage, error) {
+	scope := s.source.key.protected.intervalDigest
+	handle := "1"
+	var progress *ReadProgress
+	for {
+		step, err := s.source.pool.BeginReadStep(ctx, handle, scope)
+		if err != nil {
+			if progress != nil {
+				progress.Discard()
+			}
+			return NativePage{}, err
+		}
+		result, err := s.readHistoryPage(step.Context(ctx), page)
+		step.Discard()
+		if !errors.As(err, &progress) {
+			return result, err
+		}
+		// The child has passed the post-exchange check. Admit its exact
+		// next step locally without exposing intermediate rows or a cursor.
+		if err := progress.FinishPublication(); err != nil {
+			progress.Discard()
+			return NativePage{}, err
+		}
+		handle = progress.Continuation
+	}
 }
 
 func (req *protectedIntervalRequest) bindReleased(chain *ReleasedIntervalChain,
