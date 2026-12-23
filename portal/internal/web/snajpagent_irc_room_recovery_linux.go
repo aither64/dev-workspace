@@ -73,6 +73,24 @@ func (op *SnajpagentTeamScope) selectRoomRecovery(ctx context.Context) error {
 	return nil
 }
 
+// Choose the initial protocol from the admitted launch as well as the package.
+// Saved Rooms keep their original protocol, including the staged handback.
+func (op *SnajpagentTeamScope) selectInitialRoomRecovery(ctx context.Context, receipt snajpagentCreationReceipt) error {
+	if op.Roster == nil || op.Roster.RoomIRC != nil {
+		return op.selectRoomRecovery(ctx)
+	}
+	lead := op.Custody
+	worker := lead.Spec.Worker
+	if lead.Phase != sessionlaunch.InputProved || worker.Action != supervisor.WorkerStart ||
+		!worker.ManagedResume.IsZero() || !worker.ForkRole.IsZero() || !snajpagentFixedIRCWorker(worker) ||
+		receipt.Request.Kind != "new" || receipt.Request.Plan != nil || receipt.Request.WholeFork != nil ||
+		receipt.Snajpagent.IRCControlVersion != 2 || !snajpagentFixedGatewayFallback(worker, receipt) {
+		op.config.checkRoomRecovery = nil
+		return ctx.Err()
+	}
+	return op.selectRoomRecovery(ctx)
+}
+
 func checkSnajpagentRoomRecovery(ctx context.Context, op *SnajpagentTeamScope, grant supervisor.IRCRoomGrant,
 	closing bool,
 ) (func(context.Context) error, error) {
@@ -110,7 +128,8 @@ func checkSnajpagentRoomRecovery(ctx context.Context, op *SnajpagentTeamScope, g
 		return nil, err
 	}
 	if fresh {
-		if initial && (worker.Action != supervisor.WorkerStart || !worker.FixedPrimarySelection || closing) {
+		if initial && (worker.Action != supervisor.WorkerStart || !worker.FixedPrimarySelection || closing ||
+			!snajpagentInitialRoomRecoveryStartup(*op.Roster, op.Custody.Spec.Descriptor.AppStorePath)) {
 			return nil, teamruntime.ErrSnajpagentTeamHeld
 		}
 		if pending, err := op.store.HasIntakeWork(ctx, op.Roster.Scope()); err != nil || pending {
@@ -136,6 +155,16 @@ func checkSnajpagentRoomRecovery(ctx context.Context, op *SnajpagentTeamScope, g
 		}
 	}
 	return check, nil
+}
+
+func snajpagentInitialRoomRecoveryStartup(roster teamruntime.SnajpagentRoster, app string) bool {
+	for _, seat := range roster.Members {
+		if seat.PackageRoot != app || seat.HostContextSHA256 == "" || seat.Ready == nil ||
+			seat.Ready.Startup == nil || !seat.Ready.Startup.Valid() || seat.Ready.Startup.ContextSHA256 != seat.HostContextSHA256 {
+			return false
+		}
+	}
+	return len(roster.Members) != 0
 }
 
 // CheckSnajpagentRoomRecoveryCohort is the prepublication passive check for an
