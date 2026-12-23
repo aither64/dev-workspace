@@ -23,7 +23,7 @@ func (c fakeRoomRecoveryControl) release(ctx context.Context, room *ircRoom, adm
 	return c.r(ctx, room, admit)
 }
 
-func (c fakeRoomRecoveryControl) rejoin(ctx context.Context, room *ircRoom, admit admitIRCEffect) error {
+func (c fakeRoomRecoveryControl) rejoin(ctx context.Context, room *ircRoom, admit admitIRCEffect, _ bool) error {
 	return c.j(ctx, room, admit)
 }
 

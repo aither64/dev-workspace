@@ -47,7 +47,7 @@ type IRCRoomRecoveryAuthority struct {
 type ircRoomRecoveryNative interface {
 	hold(context.Context, *ircRoom, admitIRCEffect) error
 	release(context.Context, *ircRoom, admitIRCEffect) error
-	rejoin(context.Context, *ircRoom, admitIRCEffect) error
+	rejoin(context.Context, *ircRoom, admitIRCEffect, bool) error
 }
 
 func (a IRCRoomAuthority) canRecover() bool {
@@ -84,7 +84,7 @@ func (s *workerServer) recoverCutIRCRoom(room *ircRoom, request IRCWireRequest, 
 				if s.ircRoom != next || !next.live() {
 					return ErrIdentity
 				}
-				return s.restoreIRCRoomEpoch(step, next, authority)
+				return s.restoreIRCRoomEpoch(step, next, authority, true)
 			}
 			if s.ircRoom != room || room.live() {
 				return ErrIdentity
@@ -100,6 +100,7 @@ func (s *workerServer) recoverCutIRCRoom(room *ircRoom, request IRCWireRequest, 
 			if room.recoveryBlocked || !s.roomRecoveryWritersLive(room.grant) {
 				return ErrIdentity
 			}
+			retiredThisPass := !revoked
 			admit := s.admitIRCRoomRecovery(room, authority, true)
 			if !held {
 				if err := authority.recoveryNative.hold(step, room, admit); err != nil {
@@ -123,7 +124,10 @@ func (s *workerServer) recoverCutIRCRoom(room *ircRoom, request IRCWireRequest, 
 			if key.Epoch == math.MaxUint64 {
 				return ErrIdentity
 			}
-			if step.Err() != nil || !wasRunning && time.Now().Before(nextAllowed) {
+			// A pass that already completed retirement can step aside.
+			// Its successor must be allowed to advance in a fresh pass.
+			if step.Err() != nil || retiredThisPass && !roomRecoveryHasTime(step, ircControlWait) ||
+				!wasRunning && time.Now().Before(nextAllowed) {
 				return ErrIRCRoomRecoveryWait
 			}
 			if !s.roomRecoveryWritersLive(room.grant) {
@@ -146,7 +150,12 @@ func (s *workerServer) recoverCutIRCRoom(room *ircRoom, request IRCWireRequest, 
 				go s.recoverCutIRCRoom(next, request, authority)
 				return ErrIdentity
 			}
-			return s.restoreIRCRoomEpoch(step, next, authority)
+			if !roomRecoveryHasTime(step, ircControlWait) {
+				// Publication itself used the tail of this pass. Keep the
+				// armed successor and begin its first unit on the next pass.
+				return ErrIRCRoomRecoveryWait
+			}
+			return s.restoreIRCRoomEpoch(step, next, authority, true)
 		})
 	})
 }
@@ -177,7 +186,10 @@ func (s *workerServer) activateInitialIRCRoomEpoch(ctx context.Context, request 
 		go s.recoverCutIRCRoom(room, request, authority)
 		return room, ErrIdentity
 	}
-	err := s.restoreIRCRoomEpoch(ctx, room, authority)
+	// A replacement can still borrow the synchronous caller's authority.
+	// Do not introduce cooperative yields in that first activation.
+	yieldBetweenUnits := s.scope.Host.Descriptor.ReplacesRequestID == ""
+	err := s.restoreIRCRoomEpoch(ctx, room, authority, yieldBetweenUnits)
 	if onlyRoomRecoveryError(err, ErrIRCRoomRecoveryWait) {
 		go retryIRCRoomRecovery(s.teamContext, authority.Recovery.Wake, func() error {
 			return s.withIRCRoomRecoverySlot(func() error {
@@ -186,7 +198,7 @@ func (s *workerServer) activateInitialIRCRoomEpoch(ctx context.Context, request 
 				}
 				step, cancel := context.WithTimeout(s.teamContext, ircRoomRecoveryPass)
 				defer cancel()
-				return s.restoreIRCRoomEpoch(step, room, authority)
+				return s.restoreIRCRoomEpoch(step, room, authority, yieldBetweenUnits)
 			})
 		})
 	}
@@ -252,9 +264,9 @@ func (s *workerServer) roomRecoveryWritersLive(grant IRCRoomGrant) bool {
 	return true
 }
 
-func (s *workerServer) restoreIRCRoomEpoch(ctx context.Context, room *ircRoom, authority IRCRoomAuthority) error {
+func (s *workerServer) restoreIRCRoomEpoch(ctx context.Context, room *ircRoom, authority IRCRoomAuthority, yieldBetweenUnits bool) error {
 	admit := s.admitIRCRoomRecovery(room, authority, false)
-	err := authority.recoveryNative.rejoin(ctx, room, admit)
+	err := authority.recoveryNative.rejoin(ctx, room, admit, yieldBetweenUnits)
 	if err == nil {
 		err = issueIRCEffect(ctx, admit, func() error {
 			room.streamMu.Lock()

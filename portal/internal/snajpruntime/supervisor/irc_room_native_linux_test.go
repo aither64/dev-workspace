@@ -32,14 +32,21 @@ func TestIRCRoomRecoveryWithNativeWriters(t *testing.T) {
 	}
 	for _, delayRelease := range []bool{false, true} {
 		t.Run(map[bool]string{false: "joined_pair", true: "delayed_pair_release"}[delayRelease], func(t *testing.T) {
-			testNativeRoomRecovery(t, binary, delayRelease)
+			testNativeRoomRecovery(t, binary, delayRelease, false)
 		})
 	}
+	t.Run("slow_eight_owner_cohort", func(t *testing.T) {
+		testNativeRoomRecovery(t, binary, false, true)
+	})
 }
 
-func testNativeRoomRecovery(t *testing.T, binary string, delayRelease bool) {
+func testNativeRoomRecovery(t *testing.T, binary string, delayRelease, slowCohort bool) {
 	t.Helper()
-	ctx, cancel := context.WithTimeout(t.Context(), 25*time.Second)
+	timeout := 25 * time.Second
+	if slowCohort {
+		timeout = 72 * time.Second
+	}
+	ctx, cancel := context.WithTimeout(t.Context(), timeout)
 	defer cancel()
 	const seed = "One original synthetic input"
 	inputs := []string{seed, "One fresh synthetic input in epoch two", "One fresh synthetic input in epoch three"}
@@ -110,7 +117,11 @@ func testNativeRoomRecovery(t *testing.T, binary string, delayRelease bool) {
 	}
 	seedID := strings.Repeat("a", 32)
 	grant := IRCRoomGrant{Endpoint: "team/aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa", RecoveryEpoch: 1}
-	for _, name := range []string{"lead", "implementer0"} {
+	names := []string{"lead", "implementer0"}
+	if slowCohort {
+		names = []string{"lead", "architect0", "implementer0", "implementer1", "implementer2", "implementer3", "implementer4", "implementer5"}
+	}
+	for _, name := range names {
 		owner := startRoomFixtureOwner(t, ctx, server.scope, name, key, gateway.URL, seedID, seed)
 		grant.Owners = append(grant.Owners, IRCRoomOwner{Ref: WorkerRequestRef{Member: name}, Owner: owner.owner})
 		server.ircWriters[name] = owner
@@ -135,6 +146,17 @@ func testNativeRoomRecovery(t *testing.T, binary string, delayRelease bool) {
 	controller, err := lead.AcquireController(ctx)
 	if err != nil {
 		t.Fatal(err)
+	}
+	reopenLead := func() {
+		t.Helper()
+		// The longer passes deliberately leave the original View idle.
+		// Reopen on the same proved owner before the next observation.
+		_ = lead.Close()
+		lead = connect("lead")
+		controller, err = lead.AcquireController(ctx)
+		if err != nil {
+			t.Fatalf("reopen fixture lead controller: %v", err)
+		}
 	}
 	submit := func(id, text string) sessionview.Receipt {
 		t.Helper()
@@ -167,6 +189,7 @@ func testNativeRoomRecovery(t *testing.T, binary string, delayRelease bool) {
 	generation := func(epoch uint64) string { return fmt.Sprintf("%032x", epoch) }
 	phase := "enabled"
 	var retirement []string
+	admissions := make(map[uint64]int)
 	var pending *ircPair
 	resume := func() {}
 	wire := ircRoomWireRecovery{server: &server}
@@ -175,6 +198,16 @@ func testNativeRoomRecovery(t *testing.T, binary string, delayRelease bool) {
 			arm(func() error { return nil })
 			<-ctx.Done()
 			return ctx.Err()
+		},
+		Admit: func(ctx context.Context, _ Observation, req IRCWireRequest, use func(IRCRoomGrant) error) error {
+			if req.Generation != generation(grant.RecoveryEpoch) || phase != "enabled" || ctx.Err() != nil {
+				return ErrIdentity
+			}
+			return use(grant)
+		},
+		Fence: func(context.Context, Observation, IRCWireRequest) error {
+			t.Error("capable fixture unexpectedly used legacy Fence")
+			return ErrIdentity
 		},
 		Recovery: &IRCRoomRecoveryAuthority{
 			Fence: func(_ context.Context, _ Observation, key IRCRoomRecoveryEpoch) error {
@@ -185,33 +218,55 @@ func testNativeRoomRecovery(t *testing.T, binary string, delayRelease bool) {
 				resume()
 				return nil
 			},
-			Admit: func(_ context.Context, _ Observation, key IRCRoomRecoveryEpoch, closing bool, issue func(IRCRoomGrant) error) error {
+			Admit: func(ctx context.Context, _ Observation, key IRCRoomRecoveryEpoch, closing bool, issue func(IRCRoomGrant) error) error {
 				if key.Generation != generation(key.Epoch) || key.Epoch != grant.RecoveryEpoch ||
 					closing && phase != "closing" || !closing && phase != "enabled" {
 					return ErrIdentity
 				}
-				var before [2]*ircPair
+				if !closing {
+					admissions[key.Epoch]++
+					if slowCohort {
+						delay := 560 * time.Millisecond
+						if key.Epoch == 1 {
+							switch {
+							case admissions[1] <= 20:
+								delay = 650 * time.Millisecond
+							case admissions[1] == 21:
+								delay = 2800 * time.Millisecond
+							default:
+								delay = 20 * time.Millisecond
+							}
+						}
+						timer := time.NewTimer(delay)
+						defer timer.Stop()
+						select {
+						case <-timer.C:
+						case <-ctx.Done():
+							return ctx.Err()
+						}
+					}
+					return issue(grant)
+				}
+				before := make([]*ircPair, len(grant.Owners))
 				for i, seat := range grant.Owners {
 					before[i] = server.ircWriters[seat.Ref.Member].pendingRelease
 				}
 				err := issue(grant)
-				if closing {
-					for i, seat := range grant.Owners {
-						name := seat.Ref.Member
-						writer := server.ircWriters[name]
-						if writer.pendingRelease != nil && writer.pendingRelease != before[i] {
-							retirement = append(retirement, "ordinary RELEASE "+name)
+				for i, seat := range grant.Owners {
+					name := seat.Ref.Member
+					writer := server.ircWriters[name]
+					if writer.pendingRelease != nil && writer.pendingRelease != before[i] {
+						retirement = append(retirement, "ordinary RELEASE "+name)
+					}
+					state := server.ircRoom.epochWriters[name]
+					switch writer.pendingRun {
+					case &state.hold.ircRoomCommand:
+						retirement = append(retirement, "HOLD "+name)
+						if pending != nil && !pending.releaseProved[1] {
+							t.Error("HOLD issued before the pending member RELEASE was proved")
 						}
-						state := server.ircRoom.epochWriters[name]
-						switch writer.pendingRun {
-						case &state.hold.ircRoomCommand:
-							retirement = append(retirement, "HOLD "+name)
-							if pending != nil && !pending.releaseProved[1] {
-								t.Error("HOLD issued before the pending member RELEASE was proved")
-							}
-						case &state.release.ircRoomCommand:
-							retirement = append(retirement, "scoped RELEASE "+name)
-						}
+					case &state.release.ircRoomCommand:
+						retirement = append(retirement, "scoped RELEASE "+name)
 					}
 				}
 				return err
@@ -234,11 +289,7 @@ func testNativeRoomRecovery(t *testing.T, binary string, delayRelease bool) {
 		},
 		recoveryNative: wire,
 	}
-	start := IRCWireRequest{Version: 2, Generation: generation(1)}
-	server.ircRoom = server.startIRCRoom(ctx, start, grant, authority)
-	if server.ircRoom == nil {
-		t.Fatal("first epoch did not arm")
-	}
+	start := IRCWireRequest{Version: 2, Host: server.scope.Host.WorkerHost(), Generation: generation(1)}
 	defer func() {
 		if room := server.ircRoom; room != nil {
 			room.cutStreams()
@@ -248,15 +299,52 @@ func testNativeRoomRecovery(t *testing.T, binary string, delayRelease bool) {
 			}
 		}
 	}()
-	if err := server.restoreIRCRoomEpoch(ctx, server.ircRoom, authority); err != nil {
-		t.Fatalf("first native join: %v", err)
+	if slowCohort {
+		server.team = &TeamAuthority{RoomIRC: authority}
+		start.Operation, start.Member = IRCRoomAttach, names[1]
+		firstAttach := time.Now()
+		reply := server.handleIRCRoom(ctx, start)
+		if reply.Outcome != "held" || calls.Load() != 0 {
+			t.Fatalf("first Attach must yield before RUN and provider work: %s provider=%d", reply.Outcome, calls.Load())
+		}
+		firstRoom := server.ircRoom
+		for status := start; ; {
+			status.Operation, status.Member = IRCRoomStatus, ""
+			if reply := server.handleIRCRoom(ctx, status); reply.Outcome == "running" {
+				break
+			}
+			select {
+			case <-ctx.Done():
+				t.Fatal("ordinary first Room did not finish through the same-epoch task")
+			case <-time.After(25 * time.Millisecond):
+			}
+		}
+		if server.ircRoom != firstRoom || phase != "enabled" || len(retirement) != 0 ||
+			len(firstRoom.pairs) != 7 || server.ircWriters["lead"].transfer != 7 || admissions[1] != 59 {
+			t.Fatalf("initial cohort must finish once on the same epoch: phase=%s retirement=%v admissions=%d",
+				phase, retirement, admissions[1])
+		}
+		t.Logf("first Attach yielded and original epoch reached running Status after %s", time.Since(firstAttach).Round(time.Millisecond))
+		reopenLead()
+	} else {
+		server.ircRoom = server.startIRCRoom(ctx, start, grant, authority)
+		if server.ircRoom == nil {
+			t.Fatal("first epoch did not arm")
+		}
+		if err := server.restoreIRCRoomEpoch(ctx, server.ircRoom, authority, true); err != nil {
+			t.Fatalf("first native join: %v", err)
+		}
 	}
 	complete(original.Sequence)
 	if calls.Load() != 1 {
 		t.Fatalf("seed provider calls: %d", calls.Load())
 	}
 
-	for epoch := uint64(1); epoch <= 2; epoch++ {
+	cuts := uint64(2)
+	if slowCohort {
+		cuts = 1
+	}
+	for epoch := uint64(1); epoch <= cuts; epoch++ {
 		room := server.ircRoom
 		oldPair := room.pairs["implementer0"]
 		oldControls := [2]*ircWriter{server.ircWriters["lead"], server.ircWriters["implementer0"]}
@@ -279,13 +367,29 @@ func testNativeRoomRecovery(t *testing.T, binary string, delayRelease bool) {
 		// test can enter the normal recovery loop synchronously.
 		room.cutStreams()
 		room.stop()
+		recoveryStart := time.Now()
 		server.recoverCutIRCRoom(room, room.recoveryRequest(server.scope.Host), authority)
 		if phase != "enabled" || grant.RecoveryEpoch != epoch+1 || server.ircRoom == room {
 			t.Fatalf("epoch %d stayed %s: retirement=%v lead-control=%v member-control=%v", epoch, phase, retirement,
 				writerChannelOpen(server.ircWriters["lead"].channel), writerChannelOpen(server.ircWriters["implementer0"].channel))
 		}
-		if want := []string{"HOLD lead", "HOLD implementer0", "scoped RELEASE implementer0", "scoped RELEASE lead"}; !reflect.DeepEqual(retirement, want) {
+		want := make([]string, 0, 2*len(names))
+		for _, name := range names {
+			want = append(want, "HOLD "+name)
+		}
+		for _, name := range append(append([]string(nil), names[1:]...), "lead") {
+			want = append(want, "scoped RELEASE "+name)
+		}
+		if !reflect.DeepEqual(retirement, want) {
 			t.Fatalf("epoch %d retirement = %v, want %v", epoch, retirement, want)
+		}
+		if slowCohort && (admissions[2] != 59 || server.ircWriters["lead"].transfer != 14 || len(server.ircRoom.pairs) != 7) {
+			t.Fatalf("successor epoch duplicated or omitted a unit: admissions=%d lead transfers=%d pairs=%d",
+				admissions[2], server.ircWriters["lead"].transfer, len(server.ircRoom.pairs))
+		}
+		if slowCohort {
+			t.Logf("later epoch reached all eight RUNs after %s", time.Since(recoveryStart).Round(time.Millisecond))
+			reopenLead()
 		}
 		if err := server.ircRoom.verifyEpochReady(ctx); err != nil {
 			t.Fatalf("epoch %d did not reopen: %v", epoch+1, err)

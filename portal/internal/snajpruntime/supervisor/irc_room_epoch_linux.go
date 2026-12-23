@@ -7,6 +7,7 @@ import (
 	"errors"
 	"path/filepath"
 	"slices"
+	"time"
 
 	"github.com/aither64/dev-workspace/portal/internal/snajpruntime/ownerlaunch"
 	"github.com/aither64/dev-workspace/portal/internal/snajpruntime/sessionview"
@@ -131,7 +132,18 @@ func (s *workerServer) releaseLifecycleIRCRoomEpoch(ctx context.Context, room *i
 	return nil
 }
 
-func (n ircRoomWireRecovery) rejoin(ctx context.Context, room *ircRoom, admit admitIRCEffect) error {
+func roomRecoveryHasTime(ctx context.Context, allowance time.Duration) bool {
+	deadline, bounded := ctx.Deadline()
+	return ctx.Err() == nil && (!bounded || time.Until(deadline) > allowance)
+}
+
+func (n ircRoomWireRecovery) rejoin(ctx context.Context, room *ircRoom, admit admitIRCEffect, yieldBetweenUnits bool) error {
+	// Yield only between complete native effects. Each pass gets a chance
+	// to advance; read-only route checks aren't progress toward that limit.
+	advanced := false
+	shouldYield := func(allowance time.Duration) bool {
+		return yieldBetweenUnits && advanced && !roomRecoveryHasTime(ctx, allowance)
+	}
 	s := n.server
 	// All seats must attest the negotiated capability and old ceiling before
 	// selecting the capability on the first native control.
@@ -148,15 +160,27 @@ func (n ircRoomWireRecovery) rejoin(ctx context.Context, room *ircRoom, admit ad
 	for side, owner := range room.grant.Owners {
 		address := owner.Ref.Member
 		state := room.epochWriters[address]
+		if state.prepare.proved {
+			continue
+		}
+		if shouldYield(ircControlWait) {
+			return ErrIRCRoomRecoveryWait
+		}
 		if err := state.prepare.exchange(ctx, room, s.ircWriters[address], roomEpochSide(side == 0), ircRoomPrepare, ircRoomPrepared, ircRoomPrepareBusy, admit); err != nil {
 			return err
 		}
+		advanced = true
 	}
+	pairAllowance := ircControlWait
 	for _, owner := range room.grant.Owners[1:] {
 		address := owner.Ref.Member
 		if pair := room.pairs[address]; pair != nil && pair.streamsLive() {
 			continue
 		}
+		if shouldYield(pairAllowance) {
+			return ErrIRCRoomRecoveryWait
+		}
+		start := time.Now()
 		_, err := activateIRCPair(ctx, s.ircWriters["lead"], s.ircWriters[address], room.grant.Endpoint, admit,
 			func(pair *ircPair) {
 				pair.epochRoom = room
@@ -169,6 +193,11 @@ func (n ircRoomWireRecovery) rejoin(ctx context.Context, room *ircRoom, admit ad
 			}
 			return err
 		}
+		advanced = true
+		pairAllowance = max(pairAllowance, time.Since(start))
+	}
+	if shouldYield(ircControlWait) {
+		return ErrIRCRoomRecoveryWait
 	}
 	directory, err := n.proveRoutes(ctx, room)
 	if err != nil {
@@ -188,12 +217,25 @@ func (n ircRoomWireRecovery) rejoin(ctx context.Context, room *ircRoom, admit ad
 	for _, owner := range roomEpochLeadLast(room) {
 		address := owner.Ref.Member
 		state := room.epochWriters[address]
+		if state.run.proved {
+			continue
+		}
+		if shouldYield(ircControlWait) {
+			return ErrIRCRoomRecoveryWait
+		}
 		if err := state.run.exchange(ctx, room, s.ircWriters[address], roomEpochSide(address == "lead"), ircRoomRun, ircRoomRunning, ircRoomRunBusy, runAdmit); err != nil {
 			return err
 		}
+		advanced = true
+	}
+	if shouldYield(ircControlWait) {
+		return ErrIRCRoomRecoveryWait
 	}
 	if _, err := n.proveRoutes(ctx, room); err != nil {
 		return err
+	}
+	if shouldYield(ircControlWait) {
+		return ErrIRCRoomRecoveryWait
 	}
 	for _, owner := range room.grant.Owners {
 		address := owner.Ref.Member
