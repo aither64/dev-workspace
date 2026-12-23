@@ -1,5 +1,5 @@
 # Evaluation of the package interfaces with symbolic outputs. No builds.
-{ lib, measured ? { }, workerRoots ? null, liveWorkspaceRoot ? null }:
+{ lib, measured ? { }, workerRoots ? null, liveWorkspace ? null }:
 let
   fake = name: revision:
     rec {
@@ -150,21 +150,23 @@ let
   fixtureApp = fixtureOwner [ fixtureH fixtureD ];
   dualMarker = emitted dualApp;
   fixtureMarker = emitted fixtureApp;
-  fixtureViewerScope = {
+  fixtureViewerScope = basePair // {
     pairedPackage = fixturePriorB;
     runtimePackage = store "/nix/store/k4cyrpi5mq3miki7izpiic9mqlv1sjli-dev-workspace-0.2.0";
   };
-  liveViewerScope = {
+  liveViewerScope = basePair // {
     pairedPackage = livePriorB;
     runtimePackage = store "/nix/store/n8j73jgpzpv239kjmblp2bnis9j92xjl-dev-workspace-0.2.0";
-    workspaceName = "vpsfree-cz";
-    workspaceRoot = liveWorkspaceRoot;
+  } // lib.optionalAttrs (liveWorkspace != null) {
+    inherit (liveWorkspace) workspaceName workspaceRoot;
   };
   updateHost = fake "linked-update-host" null;
-  orderedViewer = scope: app: viewer (scope // {
-    inherit updateHost;
-    recoveryPackage = recovery // { roomRecovery = app.passthru.roomRecovery; };
-  });
+  orderedViewer = scope: app: package {
+    portalServing = scope // {
+      inherit updateHost;
+      recoveryPackage = recovery // { roomRecovery = app.passthru.roomRecovery; };
+    };
+  };
   fixtureViewer = orderedViewer fixtureViewerScope fixtureApp;
   liveViewer = orderedViewer liveViewerScope dualApp;
 
@@ -235,7 +237,7 @@ assert lib.hasInfix "${fixtureH}/bin/snajpagent" fixtureApp.postFixup;
 assert lib.hasInfix "${fixtureD}/bin/snajpagent" fixtureApp.postFixup;
 assert !(lib.hasInfix ordinaryUpdateMarker fixtureApp.postFixup);
 assert lib.hasInfix declaration fixtureViewer.postFixup && lib.hasInfix (toString updateHost) fixtureViewer.postFixup;
-assert liveWorkspaceRoot == null || (lib.hasInfix declaration liveViewer.postFixup && lib.hasInfix (toString updateHost) liveViewer.postFixup);
+assert liveWorkspace == null || (lib.hasInfix declaration liveViewer.postFixup && lib.hasInfix (toString updateHost) liveViewer.postFixup);
 assert rejected (liveOwner [ liveD liveH ]).postFixup;
 assert rejected (liveOwner [ liveH ]).postFixup;
 assert rejected (liveOwner [ liveD ]).postFixup;
@@ -253,11 +255,17 @@ assert rejected (fixtureOwner [ fixtureH fixtureH ]).postFixup;
 assert rejected (orderedOwner fixturePriorB liveCompanion [ fixtureH fixtureD ]).postFixup;
 assert rejected (orderedOwner livePriorB fixtureCompanion [ liveH liveD ]).postFixup;
 assert rejected (orderedViewer fixtureViewerScope dualApp).postFixup;
-assert liveWorkspaceRoot == null || rejected (orderedViewer liveViewerScope fixtureApp).postFixup;
+assert liveWorkspace == null || rejected (orderedViewer liveViewerScope fixtureApp).postFixup;
 assert rejected (orderedViewer (fixtureViewerScope // { inherit (liveViewerScope) pairedPackage; }) fixtureApp).postFixup;
 assert rejected (orderedViewer (fixtureViewerScope // { inherit (liveViewerScope) runtimePackage; }) fixtureApp).postFixup;
-assert rejected (orderedViewer (fixtureViewerScope // { workspaceName = "vpsfree-cz"; }) fixtureApp).postFixup;
+assert rejected (orderedViewer (fixtureViewerScope // { workspaceName = "other-workspace"; }) fixtureApp).postFixup;
 assert rejected (orderedViewer (fixtureViewerScope // { workspaceRoot = "/wrong-workspace"; }) fixtureApp).postFixup;
+assert rejected (orderedViewer (builtins.removeAttrs fixtureViewerScope [ "workspaceName" ]) fixtureApp).postFixup;
+assert rejected (orderedViewer (builtins.removeAttrs fixtureViewerScope [ "workspaceRoot" ]) fixtureApp).postFixup;
+assert liveWorkspace == null || rejected (orderedViewer (liveViewerScope // { inherit (fixtureViewerScope) workspaceName; }) dualApp).postFixup;
+assert liveWorkspace == null || rejected (orderedViewer (liveViewerScope // { inherit (fixtureViewerScope) workspaceRoot; }) dualApp).postFixup;
+assert liveWorkspace == null || rejected (orderedViewer (builtins.removeAttrs liveViewerScope [ "workspaceName" ]) dualApp).postFixup;
+assert liveWorkspace == null || rejected (orderedViewer (builtins.removeAttrs liveViewerScope [ "workspaceRoot" ]) dualApp).postFixup;
 assert rejected (orderedViewer fixtureViewerScope (fixtureOwner [ fixtureD fixtureH ])).postFixup;
 assert rejected (owner (rootOptions // {
   snajpagentRoomRecovery = proof // { sourcePackage = liveH; sourcePackages = [ liveH liveD ]; };
@@ -267,8 +275,8 @@ assert rejected (owner { snajpagentRoomRecovery = proof // { sourcePackages = [ 
   owner = "qualified marker and exact tuple";
   viewer = "passive interval reader, no owner marker";
   legacy = "no recovery reader or marker";
-  dualSourceViewers = if liveWorkspaceRoot == null then [ "fixture" ] else [ "fixture" "live" ];
-  negative = if liveWorkspaceRoot == null then 42 else 43;
+  dualSourceViewers = if liveWorkspace == null then [ "fixture" ] else [ "fixture" "live" ];
+  negative = if liveWorkspace == null then 44 else 49;
   ownerFixup = lib.optionalString (workerRoots != null) workerOwner.postFixup;
   schema2 = liveMarker;
   schema2HD = dualMarker;
