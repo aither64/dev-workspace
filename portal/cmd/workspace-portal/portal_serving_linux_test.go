@@ -1274,6 +1274,30 @@ func TestPortalServingFailedDirectReaderModes(t *testing.T) {
 	digests["/legacy"] = legacy
 	selection.loadFailedDirectReaders(digest)
 
+	t.Run("saved ordinary receipt", func(t *testing.T) {
+		savedApp := filepath.Join(root, "s-app")
+		savedWriter := filepath.Join(root, "s-native")
+		if err := os.WriteFile(savedWriter, nil, 0700); err != nil {
+			t.Fatal(err)
+		}
+		savedLink := makeLink(savedApp, savedWriter)
+		savedAlias := makeLink(filepath.Join(root, "s-unselected"), savedWriter)
+		selection.ordinaryPredecessors = []portalServingOrdinaryPredecessor{{App: savedApp, writer: savedWriter, BoundFailedDirect: true}}
+		defer func() { selection.ordinaryPredecessors = nil }()
+		reader, err := selection.openHistoryReader(t.Context(), savedLink)
+		if err != nil || reader != selection.primaryReader {
+			t.Fatalf("saved ordinary History route = %q, %v", reader, err)
+		}
+		assertMode(savedLink, reader, history.FailedDirectBound)
+		assertMode(savedLink, selection.pairedReader, 0)
+		for _, alias := range []string{savedWriter, savedAlias} {
+			if _, err := selection.openHistoryReader(t.Context(), alias); !errors.Is(err, errPortalServingSelection) {
+				t.Fatalf("alias %s admitted to saved History: %v", alias, err)
+			}
+			assertMode(alias, reader, 0)
+		}
+	})
+
 	for _, crossed := range []struct {
 		link, target string
 	}{
@@ -1652,8 +1676,11 @@ func TestPortalServingOrdinaryChain(t *testing.T) {
 	read := func(letter string) string { return store(letter, "reader") + "/bin/snajpagent" }
 	a, b, d, h := store("a", "runtime"), store("b", "retained"), store("d", "previous"), store("h", "saved")
 	n, r, current, viewer := store("n", "saved-n"), store("r", "saved-r"), store("s", "successor"), store("v", "viewer")
+	savedS := store("t", "saved-ordinary")
+	savedSDigest := strings.Repeat("a", 64)
 	for _, name := range []string{"viewer", "command", "own", "missing R", "extra", "loop", "crossed reader",
-		"stale CLI", "mixed recovery", "missing R reader", "crossed writer digest", "half Direct proof", "Direct proof"} {
+		"stale CLI", "mixed recovery", "missing R reader", "crossed writer digest", "half Direct proof", "Direct proof",
+		"S viewer", "S missing", "S wrong pin", "S crossed reader", "S crossed digest", "S missing timing"} {
 		t.Run(name, func(t *testing.T) {
 			options := serveOptions{workspaceName: "fixture", workspace: "/workspace/fixture", packageRoot: a,
 				devSession: filepath.Join(current, "bin", "dev-session"), pairedCommand: name == "command"}
@@ -1683,10 +1710,35 @@ func TestPortalServingOrdinaryChain(t *testing.T) {
 				&portalServingSavedNFailedDirectReaderSHA256: originalNViewerReaderSHA256,
 				&portalServingBoundFailedDirectWriterSHA256:  "",
 				&portalServingBoundFailedDirectReaderSHA256:  "",
+				&portalServingPrimaryReadStepsReader:         "",
+				&portalServingPrimarySessionTimingReader:     "",
 			} {
 				prior := *setting
 				*setting = value
 				t.Cleanup(func() { *setting = prior })
+			}
+			var predecessors []portalServingOrdinaryPredecessor
+			if strings.HasPrefix(name, "S ") {
+				pin := portalServingOrdinaryPredecessor{App: savedS, WriterSHA256: savedSDigest, BoundFailedDirect: true}
+				if name == "S wrong pin" {
+					pin.App = r
+				}
+				if name != "S missing" {
+					declarations[savedS] = declarations[current]
+					decl := declarations[current]
+					decl.PreviousPrimaryPackage = savedS
+					declarations[current] = decl
+				}
+				if name == "S crossed reader" {
+					decl := declarations[savedS]
+					decl.Reader = read("t")
+					declarations[savedS] = decl
+				}
+				portalServingPrimaryReadStepsReader = read("w")
+				if name != "S missing timing" {
+					portalServingPrimarySessionTimingReader = read("w")
+				}
+				predecessors = []portalServingOrdinaryPredecessor{pin}
 			}
 			switch name {
 			case "own":
@@ -1723,16 +1775,16 @@ func TestPortalServingOrdinaryChain(t *testing.T) {
 				portalServingBoundFailedDirectReaderSHA256 = "ordinary-viewer"
 			}
 			reads := 0
-			s, err := readPortalServingPackage(options, executable, name == "viewer", func(root string) ([]byte, error) {
+			s, err := readPortalServingPackageWithPredecessors(options, executable, name == "viewer" || name == "S viewer", func(root string) ([]byte, error) {
 				reads++
 				decl, ok := declarations[root]
 				if !ok {
 					return nil, os.ErrNotExist
 				}
 				return json.Marshal(decl)
-			})
+			}, predecessors)
 			switch name {
-			case "viewer", "command", "own", "crossed writer digest", "half Direct proof", "Direct proof":
+			case "viewer", "command", "own", "crossed writer digest", "half Direct proof", "Direct proof", "S viewer", "S crossed digest", "S missing timing":
 				if err != nil {
 					t.Fatal(err)
 				}
@@ -1743,12 +1795,22 @@ func TestPortalServingOrdinaryChain(t *testing.T) {
 				return
 			}
 			wantReads := 7
+			intake := []string{current, r, n, h, d, b}
+			if len(predecessors) != 0 {
+				wantReads++
+				intake = []string{current, savedS, r, n, h, d, b}
+				predecessor := s.ordinaryPredecessor(savedS)
+				if predecessor == nil || predecessor.previous != r || len(s.intakePackages(savedS)) != 0 || !s.includesPairedPackage(savedS) {
+					t.Fatal("saved S must be retained without fresh intake")
+				}
+				predecessor.writer = "S"
+			}
 			if name == "own" {
 				wantReads--
 			}
 			if reads != wantReads || s.primaryPackage() != current || s.savedR != r || s.savedN != n ||
 				s.savedPrimary != h || s.previousPrimary != d || s.originalSavedRReader != read("r") ||
-				!slices.Equal(s.intakePackages(current), []string{current, r, n, h, d, b}) ||
+				!slices.Equal(s.intakePackages(current), intake) ||
 				!slices.Equal(s.intakePackages(d), []string{d, b}) || len(s.intakePackages(r)) != 0 ||
 				s.includesPairedPackage(a) || s.includesPairedPackage(viewer) {
 				t.Fatalf("wrong roles or number of reads (%d): %+v", reads, s)
@@ -1761,12 +1823,16 @@ func TestPortalServingOrdinaryChain(t *testing.T) {
 				read("s"): "ordinary-own", read("w"): "ordinary-viewer", read("r"): rebasedOwnReaderSHA256,
 				read("x"): rebasedViewerReaderSHA256, read("n"): originalNOwnReaderSHA256, read("y"): originalNViewerReaderSHA256,
 			}
+			digests["S"] = savedSDigest
+			if name == "S crossed digest" {
+				digests["S"] = rebasedWriterSHA256
+			}
 			if name == "crossed writer digest" {
 				digests["R"] = originalNWriterSHA256
 			}
 			digest := func(path string) string { return digests[path] }
 			err = s.checkPrimaryHistoryReader(digest)
-			if name == "crossed writer digest" || name == "half Direct proof" {
+			if name == "crossed writer digest" || name == "half Direct proof" || name == "S crossed digest" || name == "S missing timing" {
 				if err == nil {
 					t.Fatal("accepted crossed writer or incomplete proof")
 				}
@@ -1777,6 +1843,14 @@ func TestPortalServingOrdinaryChain(t *testing.T) {
 			}
 			if name == "own" {
 				return
+			}
+			if name == "S viewer" {
+				if readmit, _, err := s.pairedWriterDirectCapabilities(savedS, savedSDigest); err != nil || !readmit {
+					t.Fatalf("saved S readmission: %v", err)
+				}
+				if _, _, err := s.pairedWriterDirectCapabilities(r, savedSDigest); err == nil {
+					t.Fatal("saved S proof crossed onto R")
+				}
 			}
 			s.loadFailedDirectReaders(digest)
 			if s.savedRFailedDirectReader != read("x") || s.savedNFailedDirectReader != read("y") ||

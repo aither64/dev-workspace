@@ -282,7 +282,7 @@ func TestManagedNewCLIConfirmsLostHandoff(t *testing.T) {
 }
 
 func TestManagedNewCLIConfirmsLostSavedWriter(t *testing.T) {
-	for _, role := range []string{"N", "R"} {
+	for _, role := range []string{"N", "R", "S"} {
 		t.Run(role, func(t *testing.T) { testManagedNewCLIConfirmsLostSavedWriter(t, role) })
 	}
 }
@@ -338,6 +338,10 @@ func testManagedNewCLIConfirmsLostSavedWriter(t *testing.T, role string) {
 	savedSlot := &installed.SavedNWriter
 	if role == "R" {
 		savedSlot = &installed.SavedRWriter
+	}
+	if role == "S" {
+		installed.SavedOrdinaryWriters = make([]*SnajpagentPairedWriter, 1)
+		savedSlot = &installed.SavedOrdinaryWriters[0]
 	}
 	*savedSlot = saved
 	installed.PairedWriter = &SnajpagentPairedWriter{

@@ -1187,7 +1187,7 @@ func serve(args []string) error {
 			}
 		}
 		if selection.freshManagedNew {
-			paired, retained, previous, saved, savedN, savedR, err := loadServePairedSnajpagentWriters(stopContext, *options, selection)
+			paired, retained, previous, saved, savedN, savedR, ordinary, err := loadServePairedSnajpagentWriters(stopContext, *options, selection)
 			if err != nil {
 				return err
 			}
@@ -1197,6 +1197,7 @@ func serve(args []string) error {
 			snajpagentNew.SavedPrimaryWriter = saved
 			snajpagentNew.SavedNWriter = savedN
 			snajpagentNew.SavedRWriter = savedR
+			snajpagentNew.SavedOrdinaryWriters = ordinary
 			snajpagentNew.FailedDirectReaderMode = selection.failedDirectReaderMode
 			attachPackage := filepath.Dir(filepath.Dir(selection.executable))
 			if selection.declaredPrimary != "" {

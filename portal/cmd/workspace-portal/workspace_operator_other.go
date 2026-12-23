@@ -18,8 +18,10 @@ func installedPortalOperatorConnection(serveOptions) func(context.Context, net.C
 	return nil
 }
 
-func loadServePairedSnajpagentWriters(context.Context, serveOptions, *portalServingSelection) (*portalweb.SnajpagentPairedWriter, *portalweb.SnajpagentPairedWriter, *portalweb.SnajpagentPairedWriter, *portalweb.SnajpagentPairedWriter, *portalweb.SnajpagentPairedWriter, *portalweb.SnajpagentPairedWriter, error) {
-	return nil, nil, nil, nil, nil, nil, errPortalServingSelection
+func loadServePairedSnajpagentWriters(context.Context, serveOptions, *portalServingSelection) (
+	primary, retained, previous, saved, savedN, savedR *portalweb.SnajpagentPairedWriter, ordinary []*portalweb.SnajpagentPairedWriter, err error,
+) {
+	return nil, nil, nil, nil, nil, nil, nil, errPortalServingSelection
 }
 
 func openPortalServingSelection(options serveOptions, _ bool) (*portalServingSelection, error) {

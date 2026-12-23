@@ -608,6 +608,14 @@ its exact saved package. Native Direct qualifications remain executable-specific
 The current own-writer CLI can participate in the longer chain, and the viewer
 with both passive reader bindings supplies the server for that shape.
 
+An ordinary successor can retain an ordered prefix of earlier ordinary owners
+before the fixed R, N, H and D chain. Its package pins the exact predecessor
+applications and writer digests. Only the current owner admits fresh New.
+Readiness still covers every retained owner, and Whole Fork keeps its existing
+D destination. A retained ordinary owner may share the same canonical reader
+in the same role after the exact writer and reader pair is qualified for the
+same capabilities, including Steps and session timing.
+
 When the exact previous writer is selected for saved New requests, the current
 CLI can confirm a handoff whose reply was lost during the cut. Use the original
 `--request-id`, the exact dated slug with `--as-is`, and the same input and launch

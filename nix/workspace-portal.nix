@@ -117,14 +117,35 @@ let
     && managedSessionPackage.sourceRevision == rebasedPrimaryWriterRevision;
   ordinaryPrimaryOwnWriter = (portalServing.useOwnWriter or false)
     && managedSessionPackage != null
-    && managedSessionPackage.sourceRevision == ordinaryPrimaryWriterRevision;
+    && (managedSessionPackage.sourceRevision == ordinaryPrimaryWriterRevision
+        || (nativeProofs.${managedSessionPackage.sourceRevision} or { }) ? ordinaryReaders);
   rebasedPrimaryViewer = savedNServingReader != null;
   ordinaryPrimaryViewer = savedRServingReader != null;
+  ordinaryPredecessors =
+    if ordinaryPrimaryViewer then primaryPackage.ordinaryNewPredecessors or [ ]
+    else portalServing.ordinaryPredecessors or [ ];
+  ordinarySelectionRevision =
+    if ordinaryPrimaryOwnWriter then managedSessionPackage.sourceRevision
+    else primaryPackage.ordinaryNewWriterRevision or ordinaryPrimaryWriterRevision;
   savedRPackage =
-    if ordinaryPrimaryOwnWriter then previousPrimary
+    if ordinaryPrimaryOwnWriter then
+      if ordinaryPredecessors == [ ] then previousPrimary
+      else (lib.last ordinaryPredecessors).package.ordinaryNewSavedR or null
     else if ordinaryPrimaryViewer then primaryPackage.ordinaryNewSavedR or null
     else null;
-  ordinaryWriterProof = nativeProofs.${ordinaryPrimaryWriterRevision} or { };
+  ordinaryWriterProof = nativeProofs.${ordinarySelectionRevision} or { };
+  validOrdinaryPredecessor = pin:
+    builtins.isAttrs pin && builtins.attrNames pin == [ "package" "writerRevision" ]
+    && lib.isDerivation pin.package
+    && pin.writerRevision == (pin.package.ordinaryNewWriterRevision or ordinaryPrimaryWriterRevision)
+    && (pin.writerRevision == ordinaryPrimaryWriterRevision || (nativeProofs.${pin.writerRevision} or { }) ? ordinaryReaders)
+    && validSHA256 (nativeProofs.${pin.writerRevision}.sha256 or null);
+  ordinaryPredecessorPins = if ordinaryPredecessors == [ ] then null else
+    writeText "portal-serving-ordinary-predecessors.json" (builtins.toJSON (map (pin: {
+      app = toString pin.package;
+      writerSHA256 = nativeProofs.${pin.writerRevision}.sha256;
+      boundFailedDirect = nativeProofs.${pin.writerRevision}.boundFailedDirect or false;
+    }) ordinaryPredecessors));
   ordinaryWriterQualified =
     validSHA256 (ordinaryWriterProof.sha256 or null)
     && validSHA256 (ordinaryWriterProof.testStoreSHA256 or null)
@@ -158,7 +179,7 @@ let
     in
     assert lib.assertMsg (
       builtins.isAttrs portalServing
-      && builtins.all (name: builtins.elem name [ "workspaceName" "workspaceRoot" "runtimePackage" "historyReader" "primaryHistoryReader" "savedNHistoryReader" "savedRHistoryReader" "freshManagedNew" "pairedPackage" "useOwnWriter" "primaryPackage" "previousPrimaryPackage" "recoveryPackage" "updateHost" "aServiceWriter" ]) (builtins.attrNames portalServing)
+      && builtins.all (name: builtins.elem name [ "workspaceName" "workspaceRoot" "runtimePackage" "historyReader" "primaryHistoryReader" "savedNHistoryReader" "savedRHistoryReader" "freshManagedNew" "pairedPackage" "useOwnWriter" "primaryPackage" "previousPrimaryPackage" "ordinaryPredecessors" "recoveryPackage" "updateHost" "aServiceWriter" ]) (builtins.attrNames portalServing)
       && builtins.isBool (portalServing.freshManagedNew or false)
       && builtins.match "[a-z0-9][a-z0-9-]{0,62}" portalServing.workspaceName != null
       && builtins.match "/[^\n\r]+" portalServing.workspaceRoot != null
@@ -206,6 +227,21 @@ let
       ))
       && (!(ordinaryPrimaryOwnWriter || ordinaryPrimaryViewer) || (
         lib.isDerivation savedRPackage && builtins.elem (toString savedRPackage) savedRPackages
+      ))
+      && (!(portalServing ? ordinaryPredecessors) || ordinaryPrimaryOwnWriter && ordinaryPredecessors != [ ])
+      && (!(ordinaryWriterProof ? ordinaryReaders) || ordinaryPredecessors != [ ])
+      && (ordinaryPredecessors == [ ] || (
+        ordinaryWriterProof ? ordinaryReaders
+        && builtins.isList ordinaryPredecessors
+        && builtins.all validOrdinaryPredecessor ordinaryPredecessors
+        && (let roots = map (pin: toString pin.package) ordinaryPredecessors;
+            in roots == lib.unique roots && !builtins.elem (toString savedRPackage) roots)
+        && (!ordinaryPrimaryOwnWriter || toString previousPrimary == toString (builtins.head ordinaryPredecessors).package)
+        && (!ordinaryPrimaryOwnWriter || toString reader.package == ordinaryWriterProof.ordinaryReaders.own)
+        && (!ordinaryPrimaryViewer || (
+          toString primaryServingReader.package == ordinaryWriterProof.ordinaryReaders.viewer
+          && (primaryServingReader.readSteps or false) && (primaryServingReader.sessionTiming or false)
+        ))
       ))
       && (!ordinaryPrimaryOwnWriter || (
         reader.revision == ordinaryOwnReaderProof.revision
@@ -428,6 +464,23 @@ let
       roomRecovery = true;
       # The ordinary viewer proof is for this exact writer and reader pair.
       boundFailedDirect = true;
+    };
+    "4007e3928ebc4a248815b7f3af4d13d73a1cceb0" = {
+      sha256 = "4d93dcef9fab035bade8a962845b70d5ee52bc5892064b7ed13f019036ee2ede";
+      testStoreSHA256 = "6860c337d9db426f20c850075fd952eb8231c9ba3e84de798dc4d27979abbbd8";
+      teamFallback = true;
+      fixedPrimarySelection = true;
+      directSubscription = true;
+      fileContinuity = true;
+      wholeFork = true;
+      wholeForkDirectV1 = true;
+      roomRecovery = true;
+      boundFailedDirect = true;
+      # Independently qualified for this writer in the same roles as S.
+      ordinaryReaders = {
+        own = "/nix/store/lqsmlqnz856ywr4ncknljgfnl5d5gwzv-snajpagent-0.99.9-a1794748";
+        viewer = "/nix/store/05rw3a3xz0xmrhbd31bxrdwg062j05j3-snajpagent-0.99.9-ad9f7708";
+      };
     };
   };
   nativeProof =
@@ -966,7 +1019,9 @@ buildGoModule ({
   ) ++ lib.optionals (ordinaryPrimaryOwnWriter || ordinaryPrimaryViewer) [
     "-X main.portalServingOrdinaryWriterSHA256=${ordinaryWriterProof.sha256}"
     "-X main.portalServingOrdinaryOwnReaderSHA256=${ordinaryOwnReaderProof.sha256}"
-  ] ++ lib.optionals (recoverySelection != null) [
+  ] ++ lib.optional (ordinaryPredecessorPins != null)
+    "-X main.portalServingOrdinaryPredecessorFile=${ordinaryPredecessorPins}"
+  ++ lib.optionals (recoverySelection != null) [
     "-X main.portalServingRecoveryPackage=${recoveryPackage}"
     "-X main.portalServingRecoveryWriterSHA256=${recoverySelection.writerSHA256}"
     "-X main.portalServingRecoveryIntervalReader=${recoverySelection.passiveReader.package}/bin/snajpagent"
@@ -1676,7 +1731,7 @@ buildGoModule ({
             ordinaryOwnReaderProof.sha256
             (if savedRServingReader == null then "" else "${savedRServingReader.package}/bin/snajpagent")
             rebasedViewerReaderProof.sha256
-          ]
+          ] ++ lib.optional (ordinaryPredecessorPins != null) (toString ordinaryPredecessorPins)
         )}
       ''}
       ${lib.optionalString (recoverySelection != null) ''
@@ -1690,6 +1745,9 @@ buildGoModule ({
           ${coreutils}/bin/sha256sum --check
       ''}
       install -Dm444 ${servingDeclaration} "$out/share/dev-workspace/portal-serving.json"
+      ${lib.optionalString (ordinaryPredecessorPins != null) ''
+        install -Dm444 ${ordinaryPredecessorPins} "$out/share/dev-workspace/portal-serving-ordinary-predecessors.json"
+      ''}
       ${lib.optionalString (portalServing ? updateHost) ''
         test -x "${portalServing.updateHost}/bin/workspace-snajpagent-update-host"
         test -f "${portalServing.updateHost}/share/dev-workspace/snajpagent-update-policy.json"
@@ -1720,7 +1778,11 @@ buildGoModule ({
       ruby-essential-verification = rubyChecks.essential;
     };
   } // lib.optionalAttrs (recoveryOwner != null) { roomRecovery = recoveryOwner; }
-    // lib.optionalAttrs ordinaryPrimaryOwnWriter { ordinaryNewSavedR = savedRPackage; };
+    // lib.optionalAttrs ordinaryPrimaryOwnWriter {
+      ordinaryNewSavedR = savedRPackage;
+      ordinaryNewWriterRevision = ordinarySelectionRevision;
+      ordinaryNewPredecessors = ordinaryPredecessors;
+    };
 
   meta = {
     description = "Persistent development workspaces backed by Codex App Server";

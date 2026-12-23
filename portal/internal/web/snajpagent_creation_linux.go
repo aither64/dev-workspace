@@ -365,6 +365,11 @@ func (installed *SnajpagentNewServices) primaryPairedWriter(app string) *Snajpag
 			return pair
 		}
 	}
+	for _, pair := range installed.SavedOrdinaryWriters {
+		if pair != nil && pair.PackageRoot == app {
+			return pair
+		}
+	}
 	return nil
 }
 

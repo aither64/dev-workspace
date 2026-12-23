@@ -32,6 +32,14 @@ var portalServingRecoveryWriterSHA256 string
 var portalServingRecoveryIntervalReader string
 var portalServingRecoveryIntervalReaderSHA256 string
 
+type portalServingOrdinaryPredecessor struct {
+	App               string `json:"app"`
+	WriterSHA256      string `json:"writerSHA256"`
+	BoundFailedDirect bool   `json:"boundFailedDirect"`
+	writer            string
+	previous          string
+}
+
 type portalServingSelection struct {
 	executable, packageRoot, reader, writer           string
 	freshManagedNew, useOwnWriter                     bool
@@ -39,6 +47,7 @@ type portalServingSelection struct {
 	declaredPrimary, previousPrimary, savedPrimary    string
 	savedR, savedRWriter                              string
 	savedN, savedNWriter                              string
+	ordinaryPredecessors                              []portalServingOrdinaryPredecessor
 	recoveryPackage, recoveryWriter, recoveryReader   string
 	updateHost                                        string
 	previousPrimaryWriter, savedPrimaryWriter         string
@@ -66,7 +75,16 @@ func (s *portalServingSelection) primaryPackage() string {
 }
 
 func (s *portalServingSelection) includesPairedPackage(app string) bool {
-	return app != "" && (app == s.packageRoot || app == s.primaryPackage() || app == s.previousPrimary || app == s.savedPrimary || app == s.savedN || app == s.savedR)
+	return app != "" && (app == s.packageRoot || app == s.primaryPackage() || app == s.previousPrimary || app == s.savedPrimary || app == s.savedN || app == s.savedR || s.ordinaryPredecessor(app) != nil)
+}
+
+func (s *portalServingSelection) ordinaryPredecessor(app string) *portalServingOrdinaryPredecessor {
+	for i := range s.ordinaryPredecessors {
+		if s.ordinaryPredecessors[i].App == app {
+			return &s.ordinaryPredecessors[i]
+		}
+	}
+	return nil
 }
 
 // Intake is owned by the fresh primary for New and by the previous
@@ -77,6 +95,9 @@ func (s *portalServingSelection) intakePackages(app string) []string {
 	}
 	packages := []string{app}
 	if app == s.primaryPackage() {
+		for _, predecessor := range s.ordinaryPredecessors {
+			packages = append(packages, predecessor.App)
+		}
 		if s.savedR != "" {
 			packages = append(packages, s.savedR)
 		}
@@ -112,6 +133,17 @@ func (s *portalServingSelection) openHistoryReader(ctx context.Context, writer s
 		return "", err
 	}
 	actual, err := filepath.EvalSymlinks(writer)
+	if err == nil {
+		for _, predecessor := range s.ordinaryPredecessors {
+			if actual == predecessor.writer || writer == filepath.Join(predecessor.App, "bin", "snajpagent") {
+				if actual != predecessor.writer || writer != filepath.Join(predecessor.App, "bin", "snajpagent") ||
+					!s.supportsPrimaryHistoryReader(s.primaryReader) || s.check() != nil {
+					return "", errPortalServingSelection
+				}
+				return s.primaryReader, nil
+			}
+		}
+	}
 	if err != nil || actual != s.writer && actual != s.pairedWriter &&
 		actual != s.primaryWriter && actual != s.previousPrimaryWriter &&
 		actual != s.savedPrimaryWriter && actual != s.savedNWriter && actual != s.savedRWriter ||
@@ -135,7 +167,7 @@ func (s *portalServingSelection) openHistoryReader(ctx context.Context, writer s
 		}
 		return s.savedNReader, nil
 	case actual == s.primaryWriter && s.savedPrimary != "":
-		if !matchesServingWriter(writer, actual, s.primaryPackage()) || !s.supportsPrimaryHistoryReader(s.primaryReader) {
+		if !s.matchesPrimaryHistoryWriter(writer, actual) || !s.supportsPrimaryHistoryReader(s.primaryReader) {
 			return "", errPortalServingSelection
 		}
 		return s.primaryReader, nil
@@ -144,6 +176,13 @@ func (s *portalServingSelection) openHistoryReader(ctx context.Context, writer s
 		return s.pairedReader, nil
 	}
 	return s.reader, nil
+}
+
+func (s *portalServingSelection) matchesPrimaryHistoryWriter(writer, actual string) bool {
+	if len(s.ordinaryPredecessors) != 0 {
+		return writer == filepath.Join(s.primaryPackage(), "bin", "snajpagent")
+	}
+	return matchesServingWriter(writer, actual, s.primaryPackage())
 }
 
 // Only the checked recovered interval uses the recovery reader. Ordinary
@@ -175,6 +214,15 @@ func (s *portalServingSelection) failedDirectReaderMode(writer, reader string) h
 	if err != nil {
 		return 0
 	}
+	for _, predecessor := range s.ordinaryPredecessors {
+		if actual == predecessor.writer {
+			if predecessor.BoundFailedDirect && reader == s.primaryReader &&
+				s.supportsPrimaryHistoryReader(reader) && writer == filepath.Join(predecessor.App, "bin", "snajpagent") {
+				return history.FailedDirectBound
+			}
+			return 0
+		}
+	}
 	// The receipt pin carries the app's writer link. Keep it tied to its
 	// own slot even if it now resolves to another qualified writer.
 	switch {
@@ -182,7 +230,7 @@ func (s *portalServingSelection) failedDirectReaderMode(writer, reader string) h
 		matchesServingWriter(writer, actual, s.packageRoot):
 		return history.FailedDirectLegacy
 	case actual == s.primaryWriter && reader == s.boundFailedDirectReader &&
-		matchesServingWriter(writer, actual, s.primaryPackage()):
+		s.matchesPrimaryHistoryWriter(writer, actual):
 		return history.FailedDirectBound
 	case s.savedR != "" && actual == s.savedRWriter && reader == s.savedRFailedDirectReader &&
 		matchesServingWriter(writer, actual, s.savedR):
