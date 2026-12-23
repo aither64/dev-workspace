@@ -45,6 +45,7 @@ type SnajpagentInventoryScope struct {
 	RequireForeignSoloArchive bool
 	ReadArchivedNative        func(app string) (string, error)
 	ReleaseApp                string
+	ReleaseRecoveryApp        string
 	CheckReleasedRecovery     SnajpagentReleasedRecoveryCheck
 }
 
@@ -125,6 +126,10 @@ func ReadSnajpagentInventory(ctx context.Context, scope SnajpagentInventoryScope
 	if scope.Workspace == "/" || !(SnajpagentReceiptScope{WorkspaceName: scope.WorkspaceName, Workspace: scope.Workspace, UserStateRoot: scope.UserStateRoot, Slug: "inventory"}).valid() || ctx.Err() != nil || admit == nil || admit(ctx) != nil {
 		return unknown
 	}
+	if scope.ReleaseRecoveryApp != "" && (scope.ReleaseApp == "" || scope.ReleaseRecoveryApp == scope.ReleaseApp ||
+		!snajpagentAppStorePath.MatchString(scope.ReleaseRecoveryApp) || scope.CheckReleasedRecovery == nil) {
+		return unknown
+	}
 	inv := retainedInventory{ctx: ctx, SnajpagentInventoryScope: scope, admit: admit,
 		seal: map[string]inventoryStamp{}, facts: map[string]*retainedSession{}, phases: map[string]bool{}, recoveryApps: map[string]bool{}}
 	if scope.RecoveryNative != "" {
@@ -141,16 +146,20 @@ func ReadSnajpagentInventory(ctx context.Context, scope SnajpagentInventoryScope
 		return unknown
 	}
 	if scope.ReleaseApp != "" {
-		if inv.recoveryApps[scope.ReleaseApp] {
-			return SnajpagentInventoryResult{Version: 1, Disposition: "retained", Phases: []string{"receipt-accepted"}, Reason: "retained"}
+		isReleased := func(app string) bool {
+			return app != "" && (app == scope.ReleaseApp || app == scope.ReleaseRecoveryApp)
+		}
+		retained := SnajpagentInventoryResult{Version: 1, Disposition: "retained", Phases: []string{"receipt-accepted"}, Reason: "retained"}
+		if inv.recoveryApps[scope.ReleaseApp] || inv.recoveryApps[scope.ReleaseRecoveryApp] {
+			return retained
 		}
 		for _, fact := range inv.facts {
-			if (fact.prepared != nil && fact.prepared.Managed.Package == scope.ReleaseApp) ||
+			if (fact.prepared != nil && isReleased(fact.prepared.Managed.Package)) ||
 				(fact.record != nil && fact.record.Request.WholeFork != nil &&
-					fact.record.Request.WholeFork.DestinationApp == scope.ReleaseApp) ||
-				(fact.lead != nil && fact.lead.Spec.Descriptor.AppStorePath == scope.ReleaseApp) ||
-				(fact.current != nil && fact.current.Spec.Descriptor.AppStorePath == scope.ReleaseApp) {
-				return SnajpagentInventoryResult{Version: 1, Disposition: "retained", Phases: []string{"receipt-accepted"}, Reason: "retained"}
+					isReleased(fact.record.Request.WholeFork.DestinationApp)) ||
+				(fact.lead != nil && isReleased(fact.lead.Spec.Descriptor.AppStorePath)) ||
+				(fact.current != nil && isReleased(fact.current.Spec.Descriptor.AppStorePath)) {
+				return retained
 			}
 		}
 		return SnajpagentInventoryResult{Version: 1, Disposition: "absent", Phases: []string{}}

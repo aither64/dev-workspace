@@ -85,6 +85,9 @@ type Controller struct {
 	// VerifyRecovery joins a resolved recovery arm to independently retained
 	// handback evidence. Held transfer callers prove their separate custody.
 	VerifyRecovery func(context.Context, ManagedRecoveryResumeSource, ManagedResumeRecord) error
+	// BindRecoveryObservation checks and binds the inspected same-boot host
+	// to the current synchronous borrower before any native worker exchange.
+	BindRecoveryObservation func(context.Context, supervisor.Observation) error
 
 	retiredContinuation string
 

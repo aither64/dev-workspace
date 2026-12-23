@@ -55,20 +55,22 @@ type WriterContinuity struct {
 }
 
 type WriterInterval struct {
-	Owner        ownerlaunch.Owner
-	Worker       supervisor.WorkerRequestRef
-	ControlGroup string
-	Supervisor   supervisor.Observation
-	FromRevision uint64
-	Binding      session.BackendBinding
-	Incoming     *ownerlaunch.StoppedJournalSnapshot
-	Outgoing     *ownerlaunch.StoppedJournalSnapshot
+	Owner            ownerlaunch.Owner
+	Worker           supervisor.WorkerRequestRef
+	ControlGroup     string
+	Supervisor       supervisor.Observation
+	FromRevision     uint64
+	Binding          session.BackendBinding
+	Incoming         *ownerlaunch.StoppedJournalSnapshot
+	Outgoing         *ownerlaunch.StoppedJournalSnapshot
+	RecoveryBoundary *sessionview.DirectWatermark
 }
 
 // Contains reports whether a sequence belongs to this issuer. Only a live
 // interval uses the supplied through bound from the caller's authenticated pin.
 func (i WriterInterval) Contains(sequence, through uint64) bool {
-	if i.Incoming != nil && sequence <= i.Incoming.Sequence {
+	if i.Incoming != nil && sequence <= i.Incoming.Sequence ||
+		i.RecoveryBoundary != nil && sequence <= i.RecoveryBoundary.Sequence {
 		return false
 	}
 	if i.Outgoing != nil {
@@ -100,6 +102,7 @@ func (p WriterContinuity) ClaimedBy(sessionID, instanceID string) (WriterInterva
 func (i WriterInterval) ContainsFrontier(bound sessionview.DirectWatermark) bool {
 	proposed := ownerlaunch.JournalSnapshot{Sequence: bound.Sequence, End: bound.End, SHA256: bound.SHA256}
 	return (i.Incoming == nil || advancesJournal(i.Incoming.JournalSnapshot, proposed)) &&
+		(i.RecoveryBoundary == nil || advancesJournal(recoveryJournalCoordinate(*i.RecoveryBoundary), proposed)) &&
 		(i.Outgoing == nil || advancesJournal(proposed, i.Outgoing.JournalSnapshot))
 }
 
@@ -109,7 +112,11 @@ func (p WriterContinuity) Through(pin ownerlaunch.JournalSnapshot) bool {
 	if p.Owner != pin.Owner || len(p.Intervals) == 0 || p.Intervals[len(p.Intervals)-1].Owner != pin.Owner {
 		return false
 	}
-	if outgoing := p.Intervals[len(p.Intervals)-1].Outgoing; outgoing != nil {
+	last := p.Intervals[len(p.Intervals)-1]
+	if last.RecoveryBoundary != nil && !advancesJournal(recoveryJournalCoordinate(*last.RecoveryBoundary), pin) {
+		return false
+	}
+	if outgoing := last.Outgoing; outgoing != nil {
 		return outgoing.JournalSnapshot == pin
 	}
 	if p.Incoming == nil {
@@ -326,9 +333,13 @@ func (c *Controller) resolveResumeChain(ctx context.Context, original continuati
 		current.Binding, current.Outgoing = prefix, &cut
 		lead = r.custody(lead, prefix)
 		owners[lead.Owner.InstanceID] = true
-		writer.Owner, writer.Incoming = lead.Owner, &cut
+		incoming, err := step.incoming(cut)
+		if err != nil {
+			return zero, empty, nil, err
+		}
+		writer.Owner, writer.Incoming = lead.Owner, &incoming
 		writer.Intervals = append(writer.Intervals, WriterInterval{Owner: lead.Owner, Worker: lead.Worker,
-			ControlGroup: lead.Supervisor.ControlGroup, Supervisor: lead.Supervisor, FromRevision: prefix.Revision, Binding: prefix, Incoming: &cut})
+			ControlGroup: lead.Supervisor.ControlGroup, Supervisor: lead.Supervisor, FromRevision: prefix.Revision, Binding: prefix, Incoming: &incoming})
 		transfers = append(transfers, step)
 	}
 	lead.Binding = binding
@@ -364,6 +375,12 @@ func (a ManagedResumeCutProof) matches(request ManagedResumeSpec, binding sessio
 // ReadWriterContinuity reopens the original continuation under an already
 // admitted read. Exact current custody is compared before returning evidence.
 func (c *Controller) ReadWriterContinuity(ctx context.Context, current LeadCustody, archive *ManagedResumeArchive) (WriterContinuity, error) {
+	return c.readWriterContinuity(ctx, current, archive, nil)
+}
+
+func (c *Controller) readWriterContinuity(ctx context.Context, current LeadCustody, archive *ManagedResumeArchive,
+	boundaries *recoveryWriterBoundaries,
+) (WriterContinuity, error) {
 	r, err := c.loadOriginalForCustody(current)
 	if err != nil {
 		return WriterContinuity{}, err
@@ -373,8 +390,13 @@ func (c *Controller) ReadWriterContinuity(ctx context.Context, current LeadCusto
 		last = archive.Completed
 	}
 	lead, proof, transfers, err := c.resolveResumeChain(ctx, *r, current.Binding, last)
-	if err != nil || !reflect.DeepEqual(lead, current) || recoveryInResumeChain(transfers) {
+	if err != nil || !reflect.DeepEqual(lead, current) || boundaries == nil && recoveryInResumeChain(transfers) {
 		return WriterContinuity{}, ErrHeld
+	}
+	if boundaries != nil {
+		if err := boundaries.bind(&proof); err != nil {
+			return WriterContinuity{}, err
+		}
 	}
 	if archive != nil {
 		return proof.Seal(archive.Lead.Journal)
@@ -496,6 +518,15 @@ func (c *Controller) ReadMemberWriterContinuity(ctx context.Context, lead LeadCu
 	input sessionview.Receipt, readyRevision uint64, digest func(supervisor.WorkerRequestRef, supervisor.WorkerReceipt) string,
 	startup *sessionview.StartupAnchor, forkRoles ...ownerlaunch.ForkRoleRef,
 ) (WriterContinuity, error) {
+	return c.readMemberWriterContinuity(ctx, lead, archive, nil, firstRef, first, current, currentRef, input, readyRevision, digest, startup, forkRoles...)
+}
+
+func (c *Controller) readMemberWriterContinuity(ctx context.Context, lead LeadCustody, archive *ManagedResumeArchive,
+	boundaries *recoveryWriterBoundaries, firstRef supervisor.WorkerRequestRef, first, current supervisor.WorkerReceipt,
+	currentRef supervisor.WorkerRequestRef, input sessionview.Receipt, readyRevision uint64,
+	digest func(supervisor.WorkerRequestRef, supervisor.WorkerReceipt) string, startup *sessionview.StartupAnchor,
+	forkRoles ...ownerlaunch.ForkRoleRef,
+) (WriterContinuity, error) {
 	var zero WriterContinuity
 	record, err := c.loadOriginalForCustody(lead)
 	if err != nil || digest == nil || startup == nil && !inputMatches(input, input.RequestID) ||
@@ -526,7 +557,7 @@ func (c *Controller) ReadMemberWriterContinuity(ctx context.Context, lead LeadCu
 		last = archive.Completed
 	}
 	got, _, transfers, err := c.resolveResumeChain(ctx, *record, lead.Binding, last)
-	if err != nil || !reflect.DeepEqual(got, lead) || recoveryInResumeChain(transfers) {
+	if err != nil || !reflect.DeepEqual(got, lead) || boundaries == nil && recoveryInResumeChain(transfers) {
 		return zero, ErrConflict
 	}
 	proof := WriterContinuity{FirstOwner: first.Owner, FirstInput: input, Startup: startup, ForkOrigin: fork}
@@ -558,7 +589,11 @@ func (c *Controller) ReadMemberWriterContinuity(ctx context.Context, lead LeadCu
 				}
 				proof.Intervals = append(proof.Intervals, WriterInterval{Owner: ready.Owner, Worker: ref,
 					ControlGroup: host.ControlGroup, Supervisor: host, FromRevision: fromRevision, Binding: prefix, Incoming: proof.Incoming, Outgoing: &cut})
-				proof.Incoming = &cut
+				incoming, err := step.incoming(cut)
+				if err != nil {
+					return zero, err
+				}
+				proof.Incoming = &incoming
 				fromRevision = prefix.Revision
 				ready, ref = *next.Ready, next.Worker
 				seenOwners[ready.Owner.InstanceID] = true
@@ -574,6 +609,11 @@ func (c *Controller) ReadMemberWriterContinuity(ctx context.Context, lead LeadCu
 	proof.Owner = ready.Owner
 	proof.Intervals = append(proof.Intervals, WriterInterval{Owner: ready.Owner, Worker: ref,
 		ControlGroup: host.ControlGroup, Supervisor: host, FromRevision: fromRevision, Binding: lead.Binding, Incoming: proof.Incoming})
+	if boundaries != nil {
+		if err := boundaries.bind(&proof); err != nil {
+			return zero, err
+		}
+	}
 	if archive != nil {
 		for _, member := range archive.Members {
 			if member.Worker.Worker == ref && member.Worker.Host == host && member.ReadySHA256 == digest(ref, ready) {

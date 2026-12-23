@@ -398,7 +398,7 @@ func servePeer(ctx context.Context, conn *net.UnixConn, data []byte, worker *wor
 	if _, err := reader.ReadByte(); err != io.EOF {
 		return
 	}
-	ctx = context.WithValue(ctx, recoveryRequestPeerKey{}, *peer)
+	ctx = context.WithValue(ctx, recoveryRequestPeerKey{}, recoveryRequestPeer{conn, *peer})
 	var reply any
 	var request WorkerWireRequest
 	if len(fds) == 0 && decodeWorkerJSON(input, WorkerWireLimit, &request) == nil && request.valid() {

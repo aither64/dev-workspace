@@ -126,6 +126,11 @@ func (r ManagedResumeSpec) validateShape(original Spec) error {
 				return ErrConflict
 			}
 		}
+	}
+	// A later linked lifecycle arm stays on its actual predecessor's
+	// effective package. The ordered source resolver still has to prove
+	// that predecessor, including the earlier recovery transfer.
+	if recovering || r.Archive != nil || r.Cold != nil {
 		next.Descriptor.AppStorePath = old.Descriptor.AppStorePath
 	}
 	if original.isWholeTeamFork() {
@@ -406,6 +411,11 @@ func (c *Controller) resumeManaged(ctx context.Context, predecessor LeadCustody,
 		if err := c.admission(ctx, original); err != nil {
 			return LeadCustody{}, err
 		}
+		if request.Recovery != nil {
+			if record.Resume.Supervisor == nil || c.BindRecoveryObservation(ctx, *record.Resume.Supervisor) != nil {
+				return LeadCustody{}, ErrHeld
+			}
+		}
 		return c.currentCustody(ctx, record, binding)
 	}
 	if c.RequireInstalledStartAdmission || request.Recovery != nil {
@@ -419,6 +429,11 @@ func (c *Controller) resumeManaged(ctx context.Context, predecessor LeadCustody,
 	running, ready, err := c.continueManagedResumeHost(ctx, record, predecessor, source)
 	if err != nil {
 		return LeadCustody{}, err
+	}
+	if request.Recovery != nil {
+		if err := c.BindRecoveryObservation(ctx, ready); err != nil {
+			return LeadCustody{}, err
+		}
 	}
 	owner, err := c.continueManagedResumeWorker(ctx, record, predecessor, running, ready, releaseStopped)
 	if err != nil {

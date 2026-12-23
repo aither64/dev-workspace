@@ -104,6 +104,9 @@ func (c *Controller) ResumeManagedRecovery(ctx context.Context, predecessor Lead
 	if request.Recovery == nil || request.Archive != nil || request.Cold != nil {
 		return LeadCustody{}, ErrConflict
 	}
+	if c.BindRecoveryObservation == nil {
+		return LeadCustody{}, ErrHeld
+	}
 	return c.beginManagedResume(ctx, predecessor, request, releaseStopped)
 }
 
