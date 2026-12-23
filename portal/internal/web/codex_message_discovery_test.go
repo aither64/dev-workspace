@@ -20,7 +20,8 @@ import (
 
 func TestCodexMessageDiscoveryHTTP(t *testing.T) {
 	const route = "/codex/conversations/example/message/discovery"
-	for _, mode := range []string{"cold Send", "fast", "slow", "late slow page", "late authority loss", "canceled", "late cancellation",
+	for _, mode := range []string{"cold Send", "fast", "slow", "one slow page", "short parent expiry",
+		"late slow page", "late authority loss", "canceled", "late cancellation",
 		"reconnect", "reconnect with replaced rollout", "same generation replaced rollout", "reconnect local denial",
 		"reconnect member held", "disconnect during authority loss"} {
 		t.Run(mode, func(t *testing.T) {
@@ -122,14 +123,22 @@ func TestCodexMessageDiscoveryHTTP(t *testing.T) {
 				return slices.Clone(seen)
 			}
 			budget := 10 * time.Second
+			singleSlow := mode == "one slow page"
 			reconnect := strings.HasPrefix(mode, "reconnect")
 			replaced := strings.HasSuffix(mode, "replaced rollout")
-			partial := mode == "slow" || mode == "late slow page" || reconnect || replaced
+			partial := singleSlow || mode == "slow" || mode == "late slow page" || reconnect || replaced
 			if partial {
 				budget = 4100 * time.Millisecond
 			}
+			if singleSlow {
+				budget = 35 * time.Second
+			}
+			if mode == "short parent expiry" {
+				budget = 4 * time.Second
+			}
 			ctx, stop := context.WithTimeout(t.Context(), budget)
 			defer stop()
+			pageEntered, answerPage := make(chan struct{}), make(chan struct{})
 			f.wire.mu.Lock()
 			f.wire.discoveryPage = func(cursor string) ([]any, any) {
 				pageMu.Lock()
@@ -138,10 +147,10 @@ func TestCodexMessageDiscoveryHTTP(t *testing.T) {
 				pageMu.Unlock()
 				if call == 1 && mode != "cold Send" {
 					// Withdrawal can take the runtime while the read is on the wire.
-					exclusive, err := session.LockRuntimeExclusive(f.s.config.AuthorityDir, "example")
-					if err != nil {
-						t.Error("discovery held runtime ownership during native paging", err)
-					} else {
+					exclusive, lockErr := session.LockRuntimeExclusive(f.s.config.AuthorityDir, "example")
+					if lockErr != nil {
+						t.Error("discovery held runtime ownership during native paging", lockErr)
+					} else if mode != "disconnect during authority loss" {
 						defer exclusive.Close()
 					}
 					if mode == "late authority loss" || mode == "disconnect during authority loss" {
@@ -150,6 +159,12 @@ func TestCodexMessageDiscoveryHTTP(t *testing.T) {
 						}
 					}
 					if mode == "disconnect during authority loss" {
+						// The reconnect's scope check must see the withdrawal after runtime EX ends.
+						if lockErr == nil {
+							if err := exclusive.Close(); err != nil {
+								t.Error("release runtime ownership before closing the discovery socket", err)
+							}
+						}
 						f.wire.mu.Lock()
 						conn := f.wire.discoveryConn
 						f.wire.mu.Unlock()
@@ -165,6 +180,17 @@ func TestCodexMessageDiscoveryHTTP(t *testing.T) {
 					stop()
 				}
 				if call == 2 && mode == "late slow page" {
+					deadline, _ := ctx.Deadline()
+					time.Sleep(time.Until(deadline.Add(-codexMessageDiscoveryScopeTime)) + 100*time.Millisecond)
+				}
+				if call == 1 && singleSlow {
+					close(pageEntered)
+					select {
+					case <-answerPage:
+					case <-ctx.Done():
+					}
+				}
+				if call == 1 && mode == "short parent expiry" {
 					deadline, _ := ctx.Deadline()
 					time.Sleep(time.Until(deadline.Add(-codexMessageDiscoveryScopeTime)) + 100*time.Millisecond)
 				}
@@ -225,7 +251,45 @@ func TestCodexMessageDiscoveryHTTP(t *testing.T) {
 				}
 				return
 			}
-			w := read(ctx, "")
+			noSubmission := func() {
+				t.Helper()
+				f.wire.mu.Lock()
+				loads, starts, resumes, queue := f.wire.loads, f.wire.starts, f.wire.resumes, f.wire.queues
+				f.wire.mu.Unlock()
+				if _, err := os.Stat(f.ledger); !errors.Is(err, os.ErrNotExist) ||
+					loads != 0 || starts != 0 || resumes != 0 || queue != 0 {
+					t.Fatalf("discovery had submission effects: storage=%v load=%d send=%d resume=%d queue=%d",
+						err, loads, starts, resumes, queue)
+				}
+			}
+			var w *httptest.ResponseRecorder
+			if singleSlow {
+				readResult := make(chan *httptest.ResponseRecorder, 1)
+				go func() { readResult <- read(ctx, "") }()
+				select {
+				case <-pageEntered:
+				case <-ctx.Done():
+					t.Fatal("scoped discovery did not reach the native page")
+				}
+				// The first native page can finish after the old 7 s window
+				// for starting work. Release this same outstanding request.
+				<-time.After(7*time.Second + 150*time.Millisecond)
+				noSubmission()
+				if !slices.Equal(cursors(), []string{""}) {
+					t.Fatalf("held GET made extra calls: %v", cursors())
+				}
+				close(answerPage)
+				select {
+				case w = <-readResult:
+				case <-ctx.Done():
+					t.Fatal("released native discovery did not finish")
+				}
+				if w.Code != http.StatusOK {
+					t.Fatalf("one late native page: HTTP %d %s, cursors=%v", w.Code, w.Body, cursors())
+				}
+			} else {
+				w = read(ctx, "")
+			}
 			stop()
 			if w.Header().Get("Cache-Control") != "no-store" {
 				t.Fatal("discovery response is cacheable")
@@ -356,15 +420,15 @@ func TestCodexMessageDiscoveryHTTP(t *testing.T) {
 				}
 			}
 			switch mode {
-			case "canceled", "late cancellation":
+			case "canceled", "late cancellation", "short parent expiry":
 				if w.Code != http.StatusServiceUnavailable {
-					t.Fatalf("canceled discovery: %d %s", w.Code, w.Body)
+					t.Fatalf("expired or canceled discovery: %d %s", w.Code, w.Body)
 				}
 			case "late authority loss", "disconnect during authority loss":
 				if w.Code != http.StatusPreconditionFailed {
 					t.Fatalf("late authority loss: %d %s", w.Code, w.Body)
 				}
-			case "slow", "late slow page", "fast":
+			case "slow", "one slow page", "late slow page", "fast":
 				expected := "{\"complete\":true}\n"
 				if partial {
 					expected = "{\"complete\":false}\n"
@@ -391,27 +455,43 @@ func TestCodexMessageDiscoveryHTTP(t *testing.T) {
 					t.Fatalf("one backfill across successful reads: %v", cursors())
 				}
 			}
-			f.wire.mu.Lock()
-			loads, starts, resumes, queue := f.wire.loads, f.wire.starts, f.wire.resumes, f.wire.queues
-			f.wire.mu.Unlock()
-			if _, err := os.Stat(f.ledger); !errors.Is(err, os.ErrNotExist) || loads != 0 || starts != 0 || resumes != 0 || queue != 0 {
-				t.Fatalf("discovery had submission effects: storage=%v load=%d send=%d resume=%d queue=%d", err, loads, starts, resumes, queue)
-			}
+			noSubmission()
 			if memberCase || mode != "fast" && !partial {
 				return
 			}
 			// A normal Send must refresh the native head; the final request
 			// can only complete within its budget if it reuses the full fill.
 			warmPages := len(cursors())
+			if singleSlow {
+				f.wire.mu.Lock()
+				nativePage := f.wire.discoveryPage
+				f.wire.discoveryPage = func(cursor string) ([]any, any) {
+					time.Sleep(350 * time.Millisecond)
+					return nativePage(cursor)
+				}
+				f.wire.mu.Unlock()
+			}
 			w = send(planDeliveryID, "manual message")
 			f.wire.mu.Lock()
-			starts, queue = f.wire.starts, f.wire.queues
+			starts, queue := f.wire.starts, f.wire.queues
 			f.wire.mu.Unlock()
 			if w.Code != http.StatusAccepted || !strings.Contains(w.Body.String(), planDeliveryID) || starts != 1 || queue != 0 {
 				t.Fatalf("ordinary Send: %d %s, input=%d queue=%d, cursors=%v", w.Code, w.Body, starts, queue, cursors())
 			}
 			if !slices.Equal(cursors()[warmPages:], []string{""}) {
 				t.Fatalf("Send must check the fresh head without another backfill: %v", cursors())
+			}
+			if singleSlow {
+				again := request(t.Context(), http.MethodPost, strings.TrimSuffix(route, "/discovery"),
+					fmt.Sprintf(`{"message":"manual message","clientUserMessageId":%q,"retry":true}`, planDeliveryID),
+					f.s.config.BaseURL, "")
+				f.wire.mu.Lock()
+				inputs, nativeID, nativeText := f.wire.starts, f.wire.messageID, f.wire.message
+				f.wire.mu.Unlock()
+				if again.Code != http.StatusAccepted || again.Body.String() != w.Body.String() ||
+					inputs != 1 || nativeID != planDeliveryID || nativeText != "manual message" {
+					t.Fatalf("guarded receipt did not confirm the same original: HTTP=%d inputs=%d", again.Code, inputs)
+				}
 			}
 			if reconnect {
 				// Validate the exact receipt and confirm an identical request

@@ -18,14 +18,15 @@ import (
 const (
 	codexMessageDiscoveryOperation = "message/discovery"
 	codexMessageDiscoveryCursor    = "X-Workspace-Message-Discovery"
-	codexMessageDiscoveryBudget    = 10 * time.Second
+	codexMessageDiscoveryBudget    = 30 * time.Second // The conversation operation window.
+	codexMessageDiscoveryStartTime = 7 * time.Second
 	codexMessageDiscoveryScopeTime = 3 * time.Second
 )
 
 type codexMessageDiscoveryClient interface {
 	SupportsMessageDiscovery() bool
 	ReadyReadContext() func(context.Context) context.Context
-	AdvanceConversationMessageIndex(context.Context, time.Time, workspacecodex.MessageDiscoveryScope, string, [32]byte) (string, error)
+	AdvanceConversationMessageIndex(context.Context, time.Time, time.Time, workspacecodex.MessageDiscoveryScope, string, [32]byte) (string, error)
 }
 
 func (s *Server) codexMessageDiscoveryClient() codexMessageDiscoveryClient {
@@ -42,6 +43,7 @@ func codexDiscoveryReadUnavailable(err error) bool {
 }
 
 func (s *Server) codexMessageDiscovery(w http.ResponseWriter, r *http.Request, slug, member string) {
+	entry := time.Now()
 	w.Header().Set("Cache-Control", "no-store")
 	client := s.codexMessageDiscoveryClient()
 	conditions, origins := r.Header.Values("X-Workspace-Worker-Condition"), r.Header.Values("Origin")
@@ -61,7 +63,7 @@ func (s *Server) codexMessageDiscovery(w http.ResponseWriter, r *http.Request, s
 		return
 	}
 
-	ctx, cancel := context.WithTimeout(client.ReadyReadContext()(r.Context()), codexMessageDiscoveryBudget)
+	ctx, cancel := context.WithDeadline(client.ReadyReadContext()(r.Context()), entry.Add(codexMessageDiscoveryBudget))
 	defer cancel()
 	stop := context.AfterFunc(s.operationContext, cancel)
 	defer stop()
@@ -84,7 +86,7 @@ func (s *Server) codexMessageDiscovery(w http.ResponseWriter, r *http.Request, s
 	}
 	deadline, _ := ctx.Deadline()
 	scope := workspacecodex.MessageDiscoveryScope{Slug: slug, Member: member, Owner: owner, Thread: claimed}
-	next, err := client.AdvanceConversationMessageIndex(ctx, deadline.Add(-codexMessageDiscoveryScopeTime),
+	next, err := client.AdvanceConversationMessageIndex(ctx, entry.Add(codexMessageDiscoveryStartTime), deadline.Add(-codexMessageDiscoveryScopeTime),
 		scope, r.Header.Get(codexMessageDiscoveryCursor), s.messageDiscoveryKey)
 	if err != nil {
 		if codexDiscoveryReadUnavailable(err) {

@@ -77,6 +77,24 @@ described in the [development instructions](../../README.md#development).
 Run the application check with `nix build --no-link --print-build-logs
 .#checks.x86_64-linux.package` after the required review.
 
+## Codex Send discovery
+
+Before a waiting Send starts, the paired viewer may request scoped discovery
+on the ready Codex client. Each discovery step must enter the SDK within
+seven seconds of GET entry. The GET can yield earlier using the longest
+completed step. Queue wait, source checks and at most one native page share
+one deadline, at most 27 seconds from GET entry. Native I/O may begin after the
+seven-second cutoff. The 30-second conversation window reserves the final
+three seconds for the scope check, and an earlier caller deadline shortens
+the available time. An incomplete reply carries only validated progress
+bound to the current worker, ordered lineage and connection.
+
+An admitted call can delay other same-thread SDK work while it holds the
+thread queue. Transition, runtime and Team locks apply during the scope
+checks. The GET leaves attachment and submission storage alone. The
+following Send still verifies fresh heads and admission within its
+original POST deadline.
+
 ## Conversation return
 
 Measure the first visible transcript separately from the fresh History
