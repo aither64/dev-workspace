@@ -14,6 +14,7 @@ import (
 	"time"
 
 	"github.com/aither64/codex-web/codex"
+	"github.com/aither64/dev-workspace/portal/internal/codexproviders"
 	"github.com/coder/websocket"
 )
 
@@ -110,6 +111,167 @@ func TestAssignmentPreflightFailureDoesNotReserveOrSend(t *testing.T) {
 	after, readErr := os.ReadFile(store.path("one"))
 	if !errors.Is(err, context.DeadlineExceeded) || readErr != nil || string(before) != string(after) || len(client.sends) != 0 || len(client.compactPrefixes) != 0 {
 		t.Fatal("failed preflight mutated authority or entered submission", err, readErr, client.sends, client.compactPrefixes)
+	}
+}
+
+func TestCLIAssignmentHistoryPreflightKeepsOriginalAuthority(t *testing.T) {
+	for _, outcome := range []string{"selected", "changed roster", "failed read", "compacted", "late owner"} {
+		t.Run(outcome, func(t *testing.T) {
+			store, err := NewStore(t.TempDir(), t.TempDir())
+			if err != nil {
+				t.Fatal(err)
+			}
+			boundLineageFixture(t, store, 1)
+			const slug, root = "bound", "origin-root"
+			const id, message = "00000000-0000-4000-8000-000000000098", "fixture report"
+			client := &assignmentOptionsClient{
+				deadlineAssignmentClient: &deadlineAssignmentClient{testClient: &testClient{}, t: t},
+				store:                    store, slug: slug, thread: "current-root", id: id, compacted: outcome == "compacted",
+			}
+			service := Service{Store: store, Client: client, ExpectedReporterThread: "current-member"}
+			parent, cancel := context.WithTimeout(t.Context(), 30*time.Second)
+			defer cancel()
+			readFailed := errors.New("fixture history unavailable")
+			warmed, rechecked := false, false
+			service.PreflightAssignment = func(ctx context.Context, thread, text, key, action string, current *codexproviders.ResolvedBinding) (func(context.Context) (context.Context, error), error) {
+				warmed = true
+				if client.lookups != 1 || ctx != parent || thread != "current-root" || key != id || current == nil || current.ThreadID != thread ||
+					text != teamAssignmentEnvelope("implementer0", "lead", message) || action != "team:bound:implementer0:lead" {
+					t.Fatal("preflight changed the original route, context or message")
+				}
+				// Taking both locks proves the preflight received neither.
+				if err := store.withOperationLock(ctx, slug, func() error {
+					unlock, err := store.LockConversation(ctx, slug, thread)
+					if err != nil {
+						return err
+					}
+					defer unlock()
+					if outcome == "changed roster" {
+						_, err = store.Update(ctx, slug, root, false, func(roster *Roster) error {
+							roster.Members[0].State = "archived"
+							return nil
+						})
+					}
+					return err
+				}); err != nil {
+					t.Fatal("preflight was not outside delivery exclusion:", err)
+				}
+				if outcome == "failed read" {
+					return nil, readFailed
+				}
+				if outcome == "late owner" {
+					client.compacted = true
+				}
+				return func(locked context.Context) (context.Context, error) {
+					rechecked = true
+					if deadline, ok := locked.Deadline(); !ok || time.Until(deadline) > assignmentTimeout {
+						t.Fatal("history revalidation escaped the dispatch budget")
+					}
+					return locked, nil
+				}, nil
+			}
+			receipt, err := service.Assign(parent, slug, root, "implementer0", "lead", message, "", "", id)
+			if warmed != (outcome != "compacted") || rechecked != (outcome == "selected" || outcome == "late owner") {
+				t.Fatalf("unexpected history phases: warm=%t recheck=%t", warmed, rechecked)
+			}
+			wantLookups := 1
+			if rechecked {
+				wantLookups = 2
+			}
+			if client.lookups != wantLookups {
+				t.Fatalf("options reads=%d, want %d", client.lookups, wantLookups)
+			}
+			switch outcome {
+			case "changed roster":
+				if err == nil || len(client.compactPrefixes) != 0 {
+					t.Fatal("changed reporter entered dispatch", err)
+				}
+			case "failed read":
+				if !errors.Is(err, readFailed) || len(client.compactPrefixes) != 0 {
+					t.Fatal("a selected read failure fell into dispatch", err)
+				}
+			case "compacted", "late owner":
+				if err != nil || receipt.ClientUserMessageID != id || receipt.TurnID != "original-turn" || len(client.compactPrefixes) != 0 {
+					t.Fatal("compacted owner did not retain the original receipt", receipt, err)
+				}
+			default:
+				var unknown *codex.UnknownSendOutcomeError
+				if !errors.As(err, &unknown) || receipt.ClientUserMessageID != id || len(client.compactPrefixes) != 1 {
+					t.Fatal("assignment lost its original ambiguous outcome", receipt, err)
+				}
+			}
+			if outcome == "selected" {
+				// A caller that did not opt in uses the original path even
+				// when it shares the very same client.
+				service.PreflightAssignment = nil
+				client.id = "00000000-0000-4000-8000-000000000100"
+				receipt, err := service.Assign(parent, slug, root, "implementer0", "lead", message, "", "", client.id)
+				var unknown *codex.UnknownSendOutcomeError
+				if !errors.As(err, &unknown) || receipt.ClientUserMessageID != client.id || client.lookups != 3 || len(client.compactPrefixes) != 2 {
+					t.Fatal("unselected caller inherited the CLI preflight", receipt, err)
+				}
+			}
+		})
+	}
+}
+
+type assignmentOptionsClient struct {
+	*deadlineAssignmentClient
+	store            *Store
+	slug, thread, id string
+	lookups          int
+	compacted        bool
+}
+
+func (c *assignmentOptionsClient) OriginalSendOptions(thread, _, id, _ string) (codex.TurnOptions, bool, error) {
+	c.lookups++
+	if thread != c.thread || id != c.id {
+		c.t.Fatal("options lookup changed the exact recipient or ID")
+	}
+	ctx, cancel := context.WithTimeout(c.t.Context(), 25*time.Millisecond)
+	defer cancel()
+	if release, err := c.store.TryLockConversationShared(ctx, c.slug, c.thread); err == nil {
+		release()
+		c.t.Fatal("options lookup ran outside recipient exclusion")
+	}
+	if release, err := c.store.TryLockOperation(c.slug); err == nil {
+		release()
+		c.t.Fatal("options lookup ran outside Team exclusion")
+	}
+	if c.compacted {
+		return codex.TurnOptions{}, false, errors.New("original message options are unavailable")
+	}
+	return codex.TurnOptions{}, false, nil
+}
+
+func (c *assignmentOptionsClient) ReconcileSendWithOptions(_ context.Context, thread, _, id, _ string, _ codex.TurnOptions) (codex.SendReceipt, bool, error) {
+	if !c.compacted || thread != c.thread || id != c.id {
+		c.t.Fatal("unexpected options receipt reconciliation")
+	}
+	return codex.SendReceipt{ClientUserMessageID: id, TurnID: "original-turn"}, true, nil
+}
+
+func TestCLIAssignmentHistoryRechecksMemberMaterialization(t *testing.T) {
+	store, err := NewStore(t.TempDir(), t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	client := &testClient{}
+	service := Service{Store: store, Client: client, Workspace: store.workspace}
+	ctx := t.Context()
+	const slug, root = "one", "root-one"
+	if _, err := service.Add(ctx, slug, root, filepath.Join(store.workspace, "work", slug), nil, "implementer", "gpt-6-sol", "high"); err != nil {
+		t.Fatal(err)
+	}
+	thread := client.threads[0].ID
+	client.disappearOnCheck = map[string]int{thread: 2}
+	service.PreflightAssignment = func(context.Context, string, string, string, string, *codexproviders.ResolvedBinding) (func(context.Context) (context.Context, error), error) {
+		return func(ctx context.Context) (context.Context, error) { return ctx, nil }, nil
+	}
+	_, err = service.Assign(ctx, slug, root, "lead", "implementer0", "original message", "", "", "00000000-0000-4000-8000-000000000099")
+	if err == nil || !strings.Contains(err.Error(), "no longer materialized") || client.materializedChecks[thread] != 2 ||
+		len(client.sends) != 0 || len(client.compactPrefixes) != 0 || len(client.deleted) != 0 {
+		t.Fatal("materialization drift reached replacement or dispatch:", err)
 	}
 }
 
