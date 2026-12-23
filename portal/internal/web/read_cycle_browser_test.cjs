@@ -81,7 +81,7 @@ function protectedTranscriptFixture() {
     protectedProvisionalInput, entries, transcript: null, history: {rows: []}, historyStale: false, earlierHistory: null, workingCaption: null,
     workingRows: () => state.workingCaption ? [state.workingCaption] : [], visible: () => true,
     filter: "all", turns: true, roomRows: [], sessionRows: [], showSessions: () => true, showRoom: () => true,
-    roomRechecking: false, composer: {reconcileVisible: () => reconciled++},
+    roomEpoch: null, priorRoomRows: [], roomRechecking: false, composer: {reconcileVisible: () => reconciled++},
     page: {createElement: element, createTextNode: textContent => Object.assign(element(), {textContent})},
     assets: {
       formatTranscriptTimestamp(entry) {
