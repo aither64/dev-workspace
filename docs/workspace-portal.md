@@ -194,7 +194,7 @@ operation is pending, use the session’s lifecycle controls.
 
 ### Attach to the managed lead
 
-If Messages or Goals can’t load, open **Handoff**. If you see **Attach to the lead**,
+If Handoff is available, open it for terminal access. If you see **Attach to the lead**,
 copy the command and run it in a private terminal. Only one terminal can control
 the lead at a time. Attaching can delay portal messages. If the session is busy
 or refuses the connection, stop. Leave pending messages in the queue and don’t
