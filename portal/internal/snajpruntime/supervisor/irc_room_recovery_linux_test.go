@@ -12,7 +12,8 @@ import (
 )
 
 type fakeRoomRecoveryControl struct {
-	h, r, j func(context.Context, *ircRoom, admitIRCEffect) error
+	h, r func(context.Context, *ircRoom, admitIRCEffect) error
+	j    func(context.Context, *ircRoom, admitIRCEffect, bool) error
 }
 
 func (c fakeRoomRecoveryControl) hold(ctx context.Context, room *ircRoom, admit admitIRCEffect) error {
@@ -23,8 +24,8 @@ func (c fakeRoomRecoveryControl) release(ctx context.Context, room *ircRoom, adm
 	return c.r(ctx, room, admit)
 }
 
-func (c fakeRoomRecoveryControl) rejoin(ctx context.Context, room *ircRoom, admit admitIRCEffect, _ bool) error {
-	return c.j(ctx, room, admit)
+func (c fakeRoomRecoveryControl) rejoin(ctx context.Context, room *ircRoom, admit admitIRCEffect, yieldBetweenUnits bool) error {
+	return c.j(ctx, room, admit, yieldBetweenUnits)
 }
 
 func TestIRCRoomRecoveryFromWatch(t *testing.T) {
@@ -165,7 +166,7 @@ func TestIRCRoomRecoveryFromWatch(t *testing.T) {
 						events <- "exact released reply"
 						return nil
 					},
-					j: func(ctx context.Context, room *ircRoom, admit admitIRCEffect) error {
+					j: func(ctx context.Context, room *ircRoom, admit admitIRCEffect, _ bool) error {
 						switch {
 						case mode == "cut during rejoin" && room.grant.RecoveryEpoch == 2:
 							return ErrIRCRoomRecoveryWait

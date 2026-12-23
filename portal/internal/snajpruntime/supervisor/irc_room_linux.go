@@ -42,6 +42,9 @@ type IRCRoomGrant struct {
 	Endpoint      string
 	Owners        []IRCRoomOwner // lead, then immutable preset order
 	RecoveryEpoch uint64         // zero for the legacy, terminal-cut protocol
+	// HeldInitialAdmit belongs to the original synchronous recovery request.
+	// Clear it before retaining the grant in a room or starting its watch.
+	HeldInitialAdmit func(context.Context, func(IRCRoomGrant) error) error `json:"-"`
 }
 
 type IRCRoomAuthority struct {
@@ -189,6 +192,11 @@ func (s *workerServer) handleIRCRoomRequest(ctx context.Context, request IRCWire
 	}); err != nil || len(grant.Owners) < 2 {
 		return reply
 	}
+	heldInitial := grant.HeldInitialAdmit
+	grant.HeldInitialAdmit = nil
+	if heldInitial != nil && (grant.RecoveryEpoch != 1 || request.Operation != IRCRoomAttach) {
+		return reply
+	}
 	room := s.ircRoom
 	if room != nil && (room.generation != request.Generation || !room.matches(grant) || room.grant.RecoveryEpoch != grant.RecoveryEpoch) {
 		return reply
@@ -207,7 +215,7 @@ func (s *workerServer) handleIRCRoomRequest(ctx context.Context, request IRCWire
 		// grant. An ordinary request cannot restart or rebind a later epoch.
 		if room == nil && grant.RecoveryEpoch == 1 && request.Operation == IRCRoomAttach && s.ircPair == nil {
 			var err error
-			room, err = s.activateInitialIRCRoomEpoch(ctx, request, grant, authority)
+			room, err = s.activateInitialIRCRoomEpoch(ctx, request, grant, authority, heldInitial)
 			if err != nil {
 				return reply
 			}
