@@ -10,9 +10,11 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"syscall"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"encoding/json"
@@ -400,6 +402,184 @@ func configureDurableWorkerPin(f *protectedDirectHTTPFixture, activeGoalHold boo
 		}
 		return snajpagentDirectPin{snapshot: pinned.snapshot, initial: state, observe: pinned.observe, close: pinned.close}, nil
 	}
+}
+
+func TestSnajpagentDurableSendDestinationWait(t *testing.T) {
+	for _, outcome := range []string{"transient", "timeout", "Stop"} {
+		t.Run(outcome, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				testSnajpagentDurableSendDestinationWait(t, outcome)
+			})
+		})
+	}
+}
+
+func testSnajpagentDurableSendDestinationWait(t *testing.T, outcome string) {
+	t.Helper()
+	f := newProtectedDirectHTTPFixture(t, true)
+	f.reopenPaired(t, GatewayTurnsWrite)
+	ctx, s := t.Context(), f.server
+	installed := s.config.SnajpagentNew
+	installed.DurableSend = true
+	installed.PairedWriter = &SnajpagentPairedWriter{PackageRoot: f.config.PackageRoot, AllowsDirectReadmission: true}
+	s.installedTeams = &agentteams.Installed{}
+	configureDurableWorkerPin(f, false)
+
+	f.withStore(t, func(store *inputdelivery.ManagedStore) error {
+		if err := store.InitializeIntake(ctx); err != nil {
+			return err
+		}
+		lead, err := s.openProtectedHistoryLead(ctx, f.audience.receipt)
+		if err != nil {
+			return err
+		}
+		handle := lead.audience.handle
+		ref := handle.Conversation
+		settings, policy, _, err := s.snajpagentDurableLeadFingerprints(ctx, lead, store)
+		dest := inputdelivery.ManagedIntakeDestination{
+			Handle: handle, ReceiptID: lead.receipt.ReceiptID, ReceiptSHA256: lead.audience.receiptSHA256,
+			BindingRevision: lead.originalBinding.Revision, DeletionEpoch: lead.audience.deletionEpoch,
+			OwnerInstance: lead.custody.Owner.InstanceID, SettingsSHA256: settings, PolicySHA256: policy,
+		}
+		lead.release()
+		if err != nil {
+			return err
+		}
+		key := inputdelivery.ManagedIntakeKey{Session: ref.Session, Member: ref.Member, Conversation: ref.Incarnation, ID: directHTTPBrowserID}
+		follower := key
+		follower.ID = "c2467666-efd9-4c62-9d99-a76e2124dffe"
+		request := inputdelivery.ManagedIntakeRequest{
+			Mode: inputdelivery.ManagedIntakeSend, Message: directHTTPText,
+			SelectionSHA256: planDigest("synthetic local selection"),
+		}
+		first, err := store.AdmitIntake(ctx, key, dest, request, context.Context.Err)
+		if err != nil {
+			return err
+		}
+		const followerText = "synthetic follower input"
+		request.Message = followerText
+		second, err := store.AdmitIntake(ctx, follower, dest, request, context.Context.Err)
+		if err != nil {
+			return err
+		}
+		var submitted atomic.Int32
+		f.peer = func(w *initialInputWirePeer) error {
+			text := directHTTPText
+			if submitted.Load() != 0 {
+				text = followerText
+			}
+			wire := f.directFixture(text)
+			proved, err := acceptDurableWorkerDirect(w, wire)
+			if err != nil {
+				return err
+			}
+			submitted.Add(1)
+			if err := w.reply(proved.reply(sessionview.Committed, wire.intent.Frontier.Sequence+1, "input_received")); err != nil {
+				return err
+			}
+			return w.closed()
+		}
+
+		unlock, err := s.lockSnajpagentDeliveryConversation(ctx, ref, false)
+		if err != nil {
+			return err
+		}
+		unlock = sync.OnceFunc(unlock)
+		workerCtx, cancel := context.WithCancel(ctx)
+		processed := make(chan struct{})
+		defer func() {
+			cancel()
+			unlock()
+			<-processed
+		}()
+		start := time.Now()
+		go func() {
+			defer close(processed)
+			s.processSnajpagentDurableSend(workerCtx, store, first)
+		}()
+		synctest.Wait()
+		if !s.snajpagentPlainSendPriority.hasYieldableWorker(handle) {
+			return errors.New("plain worker did not enter the destination wait")
+		}
+		time.Sleep(100 * time.Millisecond)
+		synctest.Wait()
+		select {
+		case <-processed:
+			return errors.New("plain worker deferred before the transient 100 ms hold cleared")
+		default:
+		}
+		if submitted.Load() != 0 || f.connects.Load() != 0 {
+			return errors.New("plain worker crossed the held destination")
+		}
+
+		switch outcome {
+		case "transient":
+			unlock()
+		case "Stop":
+			stopWaiting := s.snajpagentPlainSendPriority.awaitStop(handle)
+			<-processed
+			stopWaiting()
+		}
+		<-processed
+		if outcome != "transient" {
+			wantWait := 200 * time.Millisecond
+			if outcome == "Stop" {
+				wantWait = 100 * time.Millisecond
+			}
+			if time.Since(start) != wantWait {
+				return fmt.Errorf("destination hold lasted %s, want %s", time.Since(start), wantWait)
+			}
+			saved, err := store.LoadIntake(ctx, key)
+			if err != nil || saved.State != inputdelivery.ManagedIntakeQueued || saved.Revision != first.Revision+1 ||
+				saved.Attempt != 0 || saved.Native != nil || saved.NextAttemptMS != time.Now().Add(2*time.Second).UnixMilli() ||
+				submitted.Load() != 0 || f.connects.Load() != 0 {
+				return fmt.Errorf("destination hold failed to defer the original unissued head: %v", err)
+			}
+			next, err := store.LoadIntake(ctx, follower)
+			if err != nil || next.Sequence != second.Sequence || next.Head || next.Attempt != 0 {
+				return fmt.Errorf("follower crossed the held head: %v", err)
+			}
+			return nil
+		}
+
+		if f.connects.Load() != 1 {
+			return errors.New("first worker pass did not connect exactly once")
+		}
+		awaitInitialInputPeer(t, f.done)
+		next, err := store.LoadIntake(ctx, follower)
+		if err != nil || !next.Head || next.Sequence != second.Sequence || next.Revision != second.Revision+1 ||
+			next.Attempt != 0 || submitted.Load() != 1 {
+			return fmt.Errorf("first settlement did not release the original follower: %v", err)
+		}
+		f.checkpoint.Store(true)
+		s.processSnajpagentDurableSend(ctx, store, next)
+		if f.connects.Load() != 2 {
+			return errors.New("follower did not connect exactly once")
+		}
+		awaitInitialInputPeer(t, f.done)
+		s.processSnajpagentDurableSend(ctx, store, first)
+
+		var prior *inputdelivery.ManagedClaim
+		for i, queued := range []inputdelivery.ManagedIntake{first, next} {
+			row, err := store.LoadIntake(ctx, queued.Key)
+			if err != nil || row.Sequence != queued.Sequence || row.State != inputdelivery.ManagedIntakeSent ||
+				row.Revision != queued.Revision+2 || row.Attempt != 1 || row.Native == nil || row.Destination != dest {
+				return fmt.Errorf("did not preserve the exact sent intake at position %d: %v", i, err)
+			}
+			attempt, err := store.LoadIntakeAttempt(ctx, row)
+			if err != nil || attempt.InputProof.State != inputdelivery.ManagedProofAccepted ||
+				attempt.InputProof.Sequence != f.initialSeq+18+uint64(i) ||
+				!attempt.InputIssued || attempt.Claim == nil || *attempt.Claim != *row.Native ||
+				prior != nil && *prior == *attempt.Claim {
+				return fmt.Errorf("did not keep distinct accepted input proofs in FIFO order: %v", err)
+			}
+			prior = attempt.Claim
+		}
+		if submitted.Load() != 2 || f.connects.Load() != 2 {
+			return errors.New("expected exactly one native effect per intake")
+		}
+		return nil
+	})
 }
 
 func TestSnajpagentDurableSendWorkerPushedSettlement(t *testing.T) {
