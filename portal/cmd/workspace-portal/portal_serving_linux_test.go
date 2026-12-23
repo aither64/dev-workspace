@@ -1094,6 +1094,42 @@ func TestPortalServingSavedPrimaryIntake(t *testing.T) {
 	}
 }
 
+func TestPortalServingFreshDurableComposerWriter(t *testing.T) {
+	activeS := portalServingSelection{declaredPrimary: "S", savedR: "R", savedN: "N", savedPrimary: "H", previousPrimary: "D", packageRoot: "B"}
+	savedS := activeS
+	savedS.declaredPrimary = "successor"
+	savedS.ordinaryPredecessors = []portalServingOrdinaryPredecessor{{App: "S", WriterSHA256: composerSWriterSHA256}}
+	legacy := portalServingSelection{declaredPrimary: "N", savedPrimary: "H", previousPrimary: "D", packageRoot: "B"}
+	display := portalServingSelection{packageRoot: "B"}
+	for _, tt := range []struct {
+		name        string
+		selection   portalServingSelection
+		app, digest string
+		allowed     bool
+	}{
+		{"S primary", activeS, "S", composerSWriterSHA256, true},
+		{"S saved", savedS, "S", composerSWriterSHA256, true},
+		{"S primary crossed writer", activeS, "S", rebasedWriterSHA256, false},
+		{"S saved crossed writer", savedS, "S", originalNWriterSHA256, false},
+		{"S saved missing hash", savedS, "S", "", false},
+		{"new head", savedS, "successor", "4d93dcef9fab035bade8a962845b70d5ee52bc5892064b7ed13f019036ee2ede", false},
+		{"R crossed S writer", savedS, "R", composerSWriterSHA256, false},
+		{"N crossed S writer", savedS, "N", composerSWriterSHA256, false},
+		{"H crossed S writer", savedS, "H", composerSWriterSHA256, false},
+		{"D crossed S writer", savedS, "D", composerSWriterSHA256, false},
+		{"B crossed S writer", savedS, "B", composerSWriterSHA256, false},
+		{"unselected S", legacy, "S", composerSWriterSHA256, false},
+		{"older primary crossed S writer", legacy, "N", composerSWriterSHA256, false},
+		{"display pair crossed S writer", display, "B", composerSWriterSHA256, false},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			if got := tt.selection.pairedWriterAllowsFreshDurableComposer(tt.app, tt.digest); got != tt.allowed {
+				t.Fatalf("fresh durable Composer = %t, want %t", got, tt.allowed)
+			}
+		})
+	}
+}
+
 func checkPortalServingPrimaryIntake(t *testing.T, primary, savedN string) {
 	t.Helper()
 	dir := t.TempDir()

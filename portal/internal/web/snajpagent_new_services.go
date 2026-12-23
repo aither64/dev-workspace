@@ -226,6 +226,8 @@ type SnajpagentPairedWriter struct {
 	// DurableDirectSnapshotReady qualifies the original Direct writer for
 	// typed refusal retry and its positive native timer proof before issue.
 	DurableDirectSnapshotReady bool
+	// AllowsFreshDurableComposer qualifies new targeted admissions for this writer.
+	AllowsFreshDurableComposer bool
 	// Fresh validates intake and returns the release function for its serving lock.
 	Fresh func(context.Context) (release func(), err error)
 	// CheckFileContinuity revalidates the retained pair and its writer's file

@@ -19,9 +19,7 @@ import (
 
 func TestSnajpagentDurableComposerAdmissionDuringNativeReply(t *testing.T) {
 	ctx := t.Context()
-	f := newProtectedDirectHTTPFixture(t, true)
-	f.reopenPaired(t, GatewayTurnsWrite)
-	configureDurableComposerRoute(f)
+	f := newDurableFullComposerFixture(t)
 	f.withStore(t, func(store *inputdelivery.ManagedStore) error { return store.InitializeIntake(ctx) })
 	f.mountedRequest(t, "/"+f.audience.receipt.Slug+"/", "", nil)
 	grant, _ := f.server.snajpagentHistory.observedHistoryGrant(f.audience.receipt)
@@ -31,7 +29,7 @@ func TestSnajpagentDurableComposerAdmissionDuringNativeReply(t *testing.T) {
 	basePath := "/codex/conversations/" + f.audience.receipt.Slug
 	turn := strings.Repeat("a", 32)
 	features := []string{"observe", "control", "receipts", "steer", "queue", "queue_read"}
-	installDurableComposerPeer(t, f, turn, true, features, (*initialInputWirePeer).closed)
+	installDurableFullComposerPeer(t, f, turn, true, features, (*initialInputWirePeer).closed)
 	activity := f.mountedRequest(t, basePath+"/activity", grant.scope, nil)
 	awaitInitialInputPeer(t, f.done)
 	offer := activity.Header().Get(snajpagentSteerFrontierHeader)
@@ -57,7 +55,7 @@ func TestSnajpagentDurableComposerAdmissionDuringNativeReply(t *testing.T) {
 	}
 	first := backend.DeliveryRequestV2{Version: 2, ClientUserMessageID: directHTTPBrowserID, Mode: backend.DeliverySteer,
 		TurnID: turn, Message: directHTTPText, Selection: offer}
-	installDurableComposerPeer(t, f, turn, true, features, (*initialInputWirePeer).closed)
+	installDurableFullComposerPeer(t, f, turn, true, features, (*initialInputWirePeer).closed)
 	firstStatus, err := queued(post(ctx, first), first)
 	if err != nil {
 		t.Fatal(err)
@@ -72,7 +70,7 @@ func TestSnajpagentDurableComposerAdmissionDuringNativeReply(t *testing.T) {
 			return err
 		}
 		frameReceived, releaseReply, workerDone := make(chan struct{}), make(chan struct{}), make(chan struct{})
-		installDurableComposerPeer(t, f, turn, true, features, func(w *initialInputWirePeer) error {
+		installDurableFullComposerPeer(t, f, turn, true, features, func(w *initialInputWirePeer) error {
 			if err := f.directFixture(first.Message).bindWire(w); err != nil {
 				return err
 			}
@@ -136,7 +134,7 @@ func TestSnajpagentDurableComposerAdmissionDuringNativeReply(t *testing.T) {
 
 		second := first
 		second.ClientUserMessageID, second.Message = "35353535-3535-4535-8535-353535353535", "second Steer"
-		installDurableComposerPeer(t, f, turn, true, features, (*initialInputWirePeer).closed)
+		installDurableFullComposerPeer(t, f, turn, true, features, (*initialInputWirePeer).closed)
 		secondCtx, cancelSecond := context.WithTimeout(ctx, 1200*time.Millisecond)
 		secondStatus, err := queued(post(secondCtx, second), second)
 		cancelSecond()
@@ -155,9 +153,7 @@ func TestSnajpagentDurableComposerAdmissionDuringNativeReply(t *testing.T) {
 
 func TestSnajpagentDurableComposerAdmitsBehindWaitingSend(t *testing.T) {
 	ctx := t.Context()
-	f := newProtectedDirectHTTPFixture(t, true)
-	f.reopenPaired(t, GatewayTurnsWrite)
-	configureDurableComposerRoute(f)
+	f := newDurableFullComposerFixture(t)
 	f.withStore(t, func(store *inputdelivery.ManagedStore) error { return store.InitializeIntake(ctx) })
 
 	base := "/codex/conversations/" + f.audience.receipt.Slug
@@ -192,7 +188,7 @@ func TestSnajpagentDurableComposerAdmitsBehindWaitingSend(t *testing.T) {
 
 	turn := strings.Repeat("a", 32)
 	features := []string{"observe", "control", "receipts", "steer", "queue", "queue_read"}
-	installDurableComposerPeer(t, f, turn, true, features, (*initialInputWirePeer).closed)
+	installDurableFullComposerPeer(t, f, turn, true, features, (*initialInputWirePeer).closed)
 	activity := f.mountedRequest(t, base+"/activity", grant.scope, nil)
 	awaitInitialInputPeer(t, f.done)
 	if activity.Code != http.StatusOK {
@@ -207,7 +203,7 @@ func TestSnajpagentDurableComposerAdmitsBehindWaitingSend(t *testing.T) {
 		if request.Selection == "" {
 			t.Fatalf("Activity did not sign the %s offer", request.Mode)
 		}
-		installDurableComposerPeer(t, f, turn, true, features, (*initialInputWirePeer).closed)
+		installDurableFullComposerPeer(t, f, turn, true, features, (*initialInputWirePeer).closed)
 		statuses = append(statuses, post(request))
 		awaitInitialInputPeer(t, f.done)
 	}
@@ -260,12 +256,10 @@ func postDurableComposerFixture(t *testing.T, ctx context.Context, f *protectedD
 }
 
 func TestSnajpagentDurableComposerAdmissionRechecksAfterObservation(t *testing.T) {
-	for _, change := range []string{"Drop", "Stop", "grant loss", "authority drift"} {
+	for _, change := range []string{"Drop", "Stop", "grant loss", "authority drift", "writer permission loss"} {
 		t.Run(change, func(t *testing.T) {
 			ctx := t.Context()
-			f := newProtectedDirectHTTPFixture(t, true)
-			f.reopenPaired(t, GatewayTurnsWrite)
-			configureDurableComposerRoute(f)
+			f := newDurableFullComposerFixture(t)
 			f.withStore(t, func(store *inputdelivery.ManagedStore) error { return store.InitializeIntake(ctx) })
 			f.mountedRequest(t, "/"+f.audience.receipt.Slug+"/", "", nil)
 			grant, _ := f.server.snajpagentHistory.observedHistoryGrant(f.audience.receipt)
@@ -275,7 +269,7 @@ func TestSnajpagentDurableComposerAdmissionRechecksAfterObservation(t *testing.T
 			basePath := "/codex/conversations/" + f.audience.receipt.Slug
 			turn := strings.Repeat("a", 32)
 			features := []string{"observe", "control", "receipts", "steer"}
-			installDurableComposerPeer(t, f, turn, true, features, (*initialInputWirePeer).closed)
+			installDurableFullComposerPeer(t, f, turn, true, features, (*initialInputWirePeer).closed)
 			activity := f.mountedRequest(t, basePath+"/activity", grant.scope, nil)
 			awaitInitialInputPeer(t, f.done)
 			offer := activity.Header().Get(snajpagentSteerFrontierHeader)
@@ -290,7 +284,7 @@ func TestSnajpagentDurableComposerAdmissionRechecksAfterObservation(t *testing.T
 					close(resume)
 				}
 			}()
-			installDurableComposerPeer(t, f, turn, true, features, (*initialInputWirePeer).closed, func(initialInputFrame) {
+			installDurableFullComposerPeer(t, f, turn, true, features, (*initialInputWirePeer).closed, func(initialInputFrame) {
 				close(readStarted)
 				<-resume
 			})
@@ -329,6 +323,8 @@ func TestSnajpagentDurableComposerAdmissionRechecksAfterObservation(t *testing.T
 				f.server.snajpagentHistory.retireHistoryGrant(grant)
 			case "authority drift":
 				f.send.Store(false)
+			case "writer permission loss":
+				f.server.config.SnajpagentNew.PairedWriter.AllowsFreshDurableComposer = false
 			}
 			close(resume)
 			select {

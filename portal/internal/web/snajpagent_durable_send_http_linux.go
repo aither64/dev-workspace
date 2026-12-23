@@ -408,9 +408,16 @@ func (op *snajpagentDurableSendRequest) DeliveryV2(ctx context.Context, _ backen
 }
 
 func (op *snajpagentDurableSendRequest) composerAllowed(mode backend.DeliveryMode) bool {
+	if op.recoveredSend != nil {
+		return false
+	}
 	installed := op.server.config.SnajpagentNew
-	return op.recoveredSend == nil && installed.DurableSendComposer && op.server.snajpagentProtectedComposer() &&
-		(mode != backend.DeliveryQueue || installed.composerEnqueueAllowed(op.lead.custody))
+	custody := op.lead.custody
+	writer := installed.primaryPairedWriter(custody.Spec.Descriptor.AppStorePath)
+	return installed.DurableSendComposer && op.server.snajpagentProtectedComposer() &&
+		writer != nil && writer.AllowsFreshDurableComposer &&
+		snajpagentFixedGatewayFallback(custody.Spec.Worker, op.lead.receipt) &&
+		(mode != backend.DeliveryQueue || installed.composerEnqueueAllowed(custody))
 }
 
 func (op *snajpagentDurableSendRequest) savedComposerIntake(ctx context.Context, key inputdelivery.ManagedIntakeKey,
