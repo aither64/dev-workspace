@@ -419,6 +419,15 @@ let
     "${ordinaryPrimaryWriterRevision}" = {
       sha256 = "a15896244fa4c84503c70c81712e5a0551a6e86509d408218cc34ae23f3fe28b";
       testStoreSHA256 = "1f370ea9e5d6f0e3a33d414f653c371b075ad676fe671cc213e4408316262870";
+      teamFallback = true;
+      fixedPrimarySelection = true;
+      directSubscription = true;
+      fileContinuity = true;
+      wholeFork = true;
+      wholeForkDirectV1 = true;
+      roomRecovery = true;
+      # The ordinary viewer proof is for this exact writer and reader pair.
+      boundFailedDirect = true;
     };
   };
   nativeProof =
