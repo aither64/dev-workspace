@@ -374,7 +374,9 @@ func ResumeSnajpagentArchivedLead(ctx context.Context, options SnajpagentManaged
 	if err != nil {
 		return zero, sessionlaunch.ErrHeld
 	}
-	predecessor, err = openSnajpagentArchivedPredecessor(ctx, scope, predecessor, record)
+	controller := snajpagentCommandContinuity(scope, facts.ReceiptSHA256, check, installed.CheckReleasedRecovery)
+	archive := record.resumeArchive()
+	predecessor, err = controller.ArchivedLead(ctx, predecessor, archive)
 	if err != nil {
 		return zero, err
 	}
@@ -414,8 +416,8 @@ func ResumeSnajpagentArchivedLead(ctx context.Context, options SnajpagentManaged
 		}
 	}
 	if fullRoom && teamRead.roster.RoomIRC != nil && teamRead.roster.RoomIRC.State == "enabled" {
-		current, err := OpenSnajpagentTeamLead(ctx, scope, binding, admit, teamRead.verify)
-		if err != nil || !matchesSnajpagentRoomReviveLink(ctx, scope, current, record, options.OperationID, archiveSHA256) {
+		current, err := openSnajpagentCommandTeamLead(ctx, scope, binding, admit, teamRead.verify, installed.CheckReleasedRecovery)
+		if err != nil || !matchesSnajpagentRoomReviveLink(ctx, &controller, current, record, options.OperationID, archiveSHA256) {
 			return zero, sessionlaunch.ErrHeld
 		}
 		releaseTeam()
@@ -423,13 +425,13 @@ func ResumeSnajpagentArchivedLead(ctx context.Context, options SnajpagentManaged
 		runningRoom = true
 		return current, finishSnajpagentRoomRevive(ctx, options, scope, current, record, check)
 	}
-	continuity, err := loadSnajpagentLeadWriterContinuity(ctx, scope, predecessor, &record)
+	boundaries := snajpagentCommandBoundaries(installed.RecoveryWriterBoundaries, scope, facts.ReceiptSHA256, check)
+	continuity, err := readSnajpagentCommandWriterIssuers(ctx, &controller, predecessor, &archive, boundaries)
 	files := snajpagentArchiveFiles{epoch: facts.DeletionHistorySHA256, storeVersion: installed.deliveryStoreVersion()}
 	if err != nil || checkSnajpagentArchiveDeliveries(ctx, scope, sample, check, &files, record.Cohort != nil, continuity) != nil ||
 		installed.ManagedSessionV1 && verifySnajpagentArchivedCommunication(ctx, scope, sample, continuity, check, installed.deliveryStoreVersion()) != nil {
 		return zero, sessionlaunch.ErrHeld
 	}
-	controller := snajpagentContinuityController(scope)
 	controller.Host, controller.Worker, controller.RequireInstalledStartAdmission = host, host, true
 	controller.Admit = func(ctx context.Context, selected agentbackend.SessionRef, id string) error {
 		if selected != facts.Creation.Session || id != facts.Creation.ReceiptID || check(ctx) != nil {
@@ -441,7 +443,7 @@ func ResumeSnajpagentArchivedLead(ctx context.Context, options SnajpagentManaged
 	link := sessionlaunch.ManagedResumeLink{ArchiveOperation: options.ArchiveOperationID, ArchiveSHA256: archiveSHA256}
 	var teamPins *snajpagentResumeTeamPins
 	if teamRead != nil {
-		if err := checkSnajpagentArchiveCohortAttempts(ctx, scope, predecessor, teamRead, record, check, nil); err != nil {
+		if err := checkSnajpagentArchiveCohortAttempts(ctx, scope, predecessor, teamRead, record, check, nil, installed.CheckReleasedRecovery, installed.RecoveryWriterBoundaries); err != nil {
 			return zero, err
 		}
 		teamPins = &snajpagentResumeTeamPins{record: record, check: check, executable: sample.Journal.Executable, enrollment: enrolled}
@@ -564,7 +566,7 @@ func ResumeSnajpagentArchivedLead(ctx context.Context, options SnajpagentManaged
 		return zero, err
 	}
 	if fullRoom {
-		if !matchesSnajpagentRoomReviveLink(ctx, scope, result, record, options.OperationID, archiveSHA256) {
+		if !matchesSnajpagentRoomReviveLink(ctx, &controller, result, record, options.OperationID, archiveSHA256) {
 			return zero, sessionlaunch.ErrHeld
 		}
 		releaseTeam()

@@ -488,7 +488,11 @@ func (s *Server) openSnajpagentArchivedHistoryLocked(ctx context.Context, scope 
 		SessionIncarnation: retained.receipt.Snajpagent.SessionIncarnation, CreationReceiptID: retained.receipt.ReceiptID,
 		Revision: 3, State: "ready", Conversations: []session.BackendConversation{{Address: "lead",
 			Incarnation: record.Sample.LeadIncarnation, State: "ready", NativeID: record.Sample.Owner.SessionID}}}
-	controller := snajpagentContinuityController(scope)
+	var recovery SnajpagentReleasedRecoveryCheck
+	if installed != nil {
+		recovery = installed.CheckReleasedRecovery
+	}
+	controller := snajpagentCommandContinuity(scope, retained.facts.ReceiptSHA256, checkFrozen, recovery)
 	full, err := controller.Bindings.LoadRetained(scope.Slug)
 	if err != nil {
 		return nil, err
@@ -530,14 +534,15 @@ func (s *Server) openSnajpagentArchivedHistoryLocked(ctx context.Context, scope 
 	if closeErr != nil {
 		return nil, sessionlaunch.ErrHeld
 	}
-	lead, err := openSnajpagentArchivedPredecessor(ctx, scope, original, record)
+	cut := record.resumeArchive()
+	lead, err := controller.ArchivedLead(ctx, original, cut)
 	if err != nil {
 		return nil, err
 	}
 	if !record.matchesProvider(lead.Spec.Worker) {
 		return nil, sessionlaunch.ErrHeld
 	}
-	archived.leadContinuity, err = loadSnajpagentLeadWriterContinuity(ctx, scope, lead, &record)
+	archived.leadContinuity, err = controller.ReadWriterContinuity(ctx, lead, &cut)
 	if err != nil {
 		return nil, err
 	}
@@ -582,7 +587,8 @@ func (s *Server) openSnajpagentArchivedHistoryLocked(ctx context.Context, scope 
 			if err != nil {
 				return zero, err
 			}
-			proof, readErr := readSnajpagentMemberContinuity(ctx, scope, lead, roster, store, address, &record)
+			controller := snajpagentCommandContinuity(scope, retained.facts.ReceiptSHA256, checkFrozen, recovery)
+			proof, readErr := readSnajpagentMemberContinuityWith(ctx, &controller, scope, lead, roster, store, address, &record)
 			return proof, errors.Join(readErr, store.Close(context.WithoutCancel(ctx)))
 		}
 	}

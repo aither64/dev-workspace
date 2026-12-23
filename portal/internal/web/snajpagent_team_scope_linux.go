@@ -78,16 +78,18 @@ func (s *Server) admitSnajpagentLeadTeam(ctx context.Context, scope SnajpagentRe
 }
 
 type SnajpagentTeamConfig struct {
-	Scope                   SnajpagentReceiptScope
-	PackageRoot             string
-	HostStateRoot           string
-	AuthorityDir            string
-	Catalog                 *agentteams.Catalog
-	Check                   func(context.Context, *os.File, bool) error
-	CheckWriterPackage      func(context.Context, string) error
-	CheckReleasedRecovery   SnajpagentReleasedRecoveryCheck
-	CheckGoalPolicy         func(context.Context) error
-	CheckDirectProviderMenu func(context.Context) error
+	Scope                       SnajpagentReceiptScope
+	PackageRoot                 string
+	HostStateRoot               string
+	AuthorityDir                string
+	Catalog                     *agentteams.Catalog
+	Check                       func(context.Context, *os.File, bool) error
+	CheckWriterPackage          func(context.Context, string) error
+	CheckReleasedRecovery       SnajpagentReleasedRecoveryCheck
+	CheckRecoveryCommandPackage func(context.Context, string) error
+	RecoveryWriterBoundaries    SnajpagentRecoveryWriterBoundaries
+	CheckGoalPolicy             func(context.Context) error
+	CheckDirectProviderMenu     func(context.Context) error
 	// Select only a separately qualified Room recovery launcher and readers.
 	CheckRoomRecoveryPackage   func(context.Context, string) (bool, error)
 	RoomRecoveryAuthDirectory  string
@@ -137,6 +139,8 @@ type SnajpagentTeamScope struct {
 	Original           session.BackendBinding
 	Custody            sessionlaunch.LeadCustody
 	admit              SnajpagentReceiptAdmit
+	admitReceipt       SnajpagentReceiptAdmit
+	recovery           SnajpagentRecoveryPackages
 	write              bool
 	partialReady       *teamruntime.SnajpagentRoster
 	partialPeerAdd     bool
@@ -240,11 +244,11 @@ func openSnajpagentTeamScopeLocked(ctx context.Context, config SnajpagentTeamCon
 		return nil, err
 	}
 	frozen := SnajpagentReceiptAdmission{ExpectedReceiptID: binding.CreationReceiptID, DeletionHistorySHA256: epoch}
-	operation.admit = func(ctx context.Context, requested SnajpagentReceiptScope) (SnajpagentReceiptAdmission, error) {
+	admitWithCheck := func(ctx context.Context, requested SnajpagentReceiptScope, check func(context.Context) error) (SnajpagentReceiptAdmission, error) {
 		if requested != scope {
 			return SnajpagentReceiptAdmission{}, teamruntime.ErrSnajpagentTeamPolicy
 		}
-		if err := operation.Check(ctx); err != nil {
+		if err := check(ctx); err != nil {
 			return SnajpagentReceiptAdmission{}, err
 		}
 		current, err := session.CompletedRemovalHistory(scope.Workspace, scope.Slug, scope.UserStateRoot)
@@ -252,6 +256,12 @@ func openSnajpagentTeamScopeLocked(ctx context.Context, config SnajpagentTeamCon
 			return SnajpagentReceiptAdmission{}, teamruntime.ErrSnajpagentTeamHeld
 		}
 		return frozen, nil
+	}
+	operation.admitReceipt = func(ctx context.Context, requested SnajpagentReceiptScope) (SnajpagentReceiptAdmission, error) {
+		return admitWithCheck(ctx, requested, operation.checkAuthority)
+	}
+	operation.admit = func(ctx context.Context, requested SnajpagentReceiptScope) (SnajpagentReceiptAdmission, error) {
+		return admitWithCheck(ctx, requested, operation.Check)
 	}
 	roster, err := operation.teams.LoadSnajpagent(scope.Slug)
 	if err == nil {
@@ -300,23 +310,50 @@ func openSnajpagentTeamScopeLocked(ctx context.Context, config SnajpagentTeamCon
 		}
 	}
 	startup := snajpagentForkPeerStartup{roster: operation.Roster, address: startupAddress, addID: addID}
-	operation.Custody, _, err = openSnajpagentLeadCustodyWithResume(ctx, scope, binding, operation.admit, false,
+	operation.Custody, _, err = openSnajpagentLeadCustodyWithResume(ctx, scope, binding, operation.admitReceipt, false,
 		verifyTeam, qualifyReceipt, startup, config.CheckReleasedRecovery)
 	if err != nil {
 		return nil, err
 	}
 	spec := operation.Custody.Spec
-	if config.checkWriterPackage(ctx, spec.Descriptor.AppStorePath) != nil || spec.WorkspaceUID != uint32(os.Geteuid()) ||
+	if spec.WorkspaceUID != uint32(os.Geteuid()) ||
 		spec.InstanceDirectory != filepath.Join(config.HostStateRoot, "instances", spec.Descriptor.InstanceID) ||
 		spec.Worker.WorkingDirectory != filepath.Join(scope.Workspace, "work", scope.Slug) {
 		return nil, teamruntime.ErrSnajpagentTeamHeld
 	}
+	if err := operation.checkAuthority(ctx); err != nil {
+		return nil, err
+	}
+	operation.recovery, err = operation.checkCustodyPackage(ctx)
+	if err != nil {
+		return nil, err
+	}
 	operation.config.PackageRoot = spec.Descriptor.AppStorePath
-
-	return operation, operation.Check(ctx)
+	return operation, nil
 }
 
 func (s *SnajpagentTeamScope) Check(ctx context.Context) error {
+	if err := s.checkAuthority(ctx); err != nil {
+		return err
+	}
+	if s.Custody.Spec.Descriptor.AppStorePath != "" {
+		packages, err := s.checkCustodyPackage(ctx)
+		if err != nil {
+			return err
+		}
+		if !reflect.DeepEqual(packages, s.recovery) {
+			return teamruntime.ErrSnajpagentTeamHeld
+		}
+	}
+	return ctx.Err()
+}
+
+func (s *SnajpagentTeamScope) checkCustodyPackage(ctx context.Context) (SnajpagentRecoveryPackages, error) {
+	return checkSnajpagentRetainedPackage(ctx, s.config.Scope, s.Custody, s.admitReceipt, s.config.CheckReleasedRecovery,
+		s.config.checkWriterPackage, s.config.CheckRecoveryCommandPackage)
+}
+
+func (s *SnajpagentTeamScope) checkAuthority(ctx context.Context) error {
 	scope := s.config.Scope
 	if ctx.Err() != nil || !sameSnajpagentHistoryLock(s.transition, filepath.Join(scope.UserStateRoot, "transition.lock")) ||
 		!sameSnajpagentHistoryLock(s.runtime, filepath.Join(s.config.AuthorityDir, scope.Slug+".lock")) {
@@ -324,11 +361,6 @@ func (s *SnajpagentTeamScope) Check(ctx context.Context) error {
 	}
 	if err := s.config.Check(ctx, s.transition, s.write); err != nil {
 		return err
-	}
-	if app := s.Custody.Spec.Descriptor.AppStorePath; app != "" {
-		if err := s.config.checkWriterPackage(ctx, app); err != nil {
-			return err
-		}
 	}
 	if lifecycle, err := session.PendingLifecycle(scope.Workspace, scope.Slug); err != nil || lifecycle != "" ||
 		session.RequireNoPendingRemoval(scope.Workspace, scope.Slug, scope.UserStateRoot) != nil {

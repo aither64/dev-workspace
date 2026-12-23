@@ -89,7 +89,6 @@ func (s *Server) snajpagentTeamConfig(slug string) SnajpagentTeamConfig {
 				return errors.Join(s.requireSnajpagentWriter(ctx, app), installed.CheckAuthority(ctx), installed.CheckTeam(ctx))
 			})
 		},
-		CheckReleasedRecovery: installed.CheckReleasedRecovery,
 		Check: func(ctx context.Context, transition *os.File, write bool) error {
 			if err := s.checkSnajpagentHistoryAuthority(ctx, transition, false); err != nil {
 				return err
@@ -125,6 +124,18 @@ func (s *Server) snajpagentTeamRequestConfig(r *http.Request, slug string) Snajp
 		config.Check = func(ctx context.Context, transition *os.File, write bool) error {
 			return errors.Join(s.checkSnajpagentTeamOperator(ctx, r), check(ctx, transition, write))
 		}
+	}
+	return config
+}
+
+// These retained reads may qualify a released recovery. Team delivery and
+// ordinary writes still use snajpagentTeamRequestConfig.
+func (s *Server) snajpagentTeamRetainedReadConfig(r *http.Request, slug string) SnajpagentTeamConfig {
+	config := s.snajpagentTeamRequestConfig(r, slug)
+	if installed := s.config.SnajpagentNew; installed != nil && installed.CheckRecoveryCommandPackage != nil {
+		config.CheckReleasedRecovery = installed.CheckReleasedRecovery
+		config.CheckRecoveryCommandPackage = installed.CheckRecoveryCommandPackage
+		config.RecoveryWriterBoundaries = installed.RecoveryWriterBoundaries
 	}
 	return config
 }

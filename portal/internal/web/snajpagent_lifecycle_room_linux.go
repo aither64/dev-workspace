@@ -81,7 +81,7 @@ func admitSnajpagentLifecycleIRCRoomRelease(ctx context.Context, config Snajpage
 			}
 			return authority(ctx)
 		}
-		store, roster, lead, unlock, err := openSnajpagentLifecycleRoomCohort(ctx, scope, record, check, true,
+		store, roster, lead, unlock, err := openSnajpagentLifecycleRoomCohort(ctx, scope, record, check, config.CheckReleasedRecovery, true,
 			func(r teamruntime.SnajpagentRoster) bool {
 				return r.RoomIRC != nil && r.RoomIRC.State == "closing" && cohort.matchesRosterTransition(r)
 			})
@@ -115,7 +115,7 @@ func admitSnajpagentLifecycleIRCRoomRelease(ctx context.Context, config Snajpage
 }
 
 func openSnajpagentLifecycleRoomCohort(ctx context.Context, scope SnajpagentReceiptScope, record SnajpagentArchiveRecord,
-	check func(context.Context) error, withdraw bool, allowed func(teamruntime.SnajpagentRoster) bool,
+	check func(context.Context) error, recovery SnajpagentReleasedRecoveryCheck, withdraw bool, allowed func(teamruntime.SnajpagentRoster) bool,
 ) (*teamruntime.Store, teamruntime.SnajpagentRoster, sessionlaunch.LeadCustody, func(), error) {
 	fail := func() (*teamruntime.Store, teamruntime.SnajpagentRoster, sessionlaunch.LeadCustody, func(), error) {
 		return nil, teamruntime.SnajpagentRoster{}, sessionlaunch.LeadCustody{}, nil, sessionlaunch.ErrHeld
@@ -148,9 +148,9 @@ func openSnajpagentLifecycleRoomCohort(ctx context.Context, scope SnajpagentRece
 		return SnajpagentReceiptAdmission{DeletionHistorySHA256: epoch, ExpectedReceiptID: record.Sample.ReceiptID,
 			ExpectedReceiptSHA256: record.Sample.ReceiptSHA256}, err
 	}
-	lead, err := OpenSnajpagentTeamLead(ctx, scope, b, admit, func(_ context.Context, original, current session.BackendBinding) error {
+	lead, err := openSnajpagentCommandTeamLead(ctx, scope, b, admit, func(_ context.Context, original, current session.BackendBinding) error {
 		return r.VerifyBinding(original, current)
-	})
+	}, recovery)
 	receipt, raw, receiptErr := readSnajpagentLifecycleReceipt(scope)
 	if err != nil || receiptErr != nil || planDigest(string(raw)) != record.Sample.ReceiptSHA256 ||
 		!matchesSnajpagentFullLifecycleRoster(receipt, r) || !matchesSnajpagentLeadCommitment(lead, receipt) ||
@@ -276,7 +276,7 @@ func proveSnajpagentLifecycleIRCRoomRevive(ctx context.Context, config Snajpagen
 			}
 			return authority(ctx)
 		}
-		store, roster, lead, unlock, err := openSnajpagentLifecycleRoomCohort(ctx, scope, record, check, false, func(r teamruntime.SnajpagentRoster) bool {
+		store, roster, lead, unlock, err := openSnajpagentLifecycleRoomCohort(ctx, scope, record, check, config.CheckReleasedRecovery, false, func(r teamruntime.SnajpagentRoster) bool {
 			_, ok := snajpagentRoomRevivePredecessor(record, r)
 			return ok && r.RoomIRC != nil && r.RoomIRC.State == "enabled" && r.RoomIRC.Generation == wire.Generation
 		})
@@ -284,7 +284,8 @@ func proveSnajpagentLifecycleIRCRoomRevive(ctx context.Context, config Snajpagen
 			return err
 		}
 		defer unlock()
-		if lead.Supervisor != host || !matchesSnajpagentRoomReviveLink(ctx, scope, lead, record, progress.JournalID, digest) {
+		controller := snajpagentCommandContinuity(scope, record.Sample.ReceiptSHA256, check, config.CheckReleasedRecovery)
+		if lead.Supervisor != host || !matchesSnajpagentRoomReviveLink(ctx, &controller, lead, record, progress.JournalID, digest) {
 			return sessionlaunch.ErrHeld
 		}
 		grant, err := snajpagentLifecycleRoomOwners(ctx, scope, lead, roster, check, nil)
@@ -307,10 +308,9 @@ func proveSnajpagentLifecycleIRCRoomRevive(ctx context.Context, config Snajpagen
 	})
 }
 
-func matchesSnajpagentRoomReviveLink(ctx context.Context, scope SnajpagentReceiptScope, lead sessionlaunch.LeadCustody,
+func matchesSnajpagentRoomReviveLink(ctx context.Context, controller *sessionlaunch.Controller, lead sessionlaunch.LeadCustody,
 	record SnajpagentArchiveRecord, operation, digest string,
 ) bool {
-	controller := snajpagentContinuityController(scope)
 	resume, err := controller.CompletedResume(ctx, lead)
 	return err == nil && resume != nil && resume.Phase == sessionlaunch.Ready && resume.Request.OperationID == operation &&
 		resume.Request.Archive != nil && resume.Request.Archive.ArchiveOperation == record.OperationID &&

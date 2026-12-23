@@ -140,6 +140,7 @@ func runSnajpagentAttach(ctx context.Context, o snajpagentAttachOptions, executa
 	defer cancel()
 	install := o.install
 	install.pairedCommand = true
+	install.registrationMarker = o.registry
 	invocation := communicationAdmission{
 		options: communicationAdmissionOptions{packageRoot: install.packageRoot, profile: install.hostProfile, lockPath: install.transitionLock},
 		fd:      int(transition.Fd()), profile: o.profile, executable: executable,
@@ -198,7 +199,7 @@ func runSnajpagentAttach(ctx context.Context, o snajpagentAttachOptions, executa
 		if err != nil {
 			return leadattach.ErrHeld
 		}
-		app, err = resolveSnajpagentLifecyclePackage(ctx, selection, install, authority, o.slug, checkInvocation)
+		app, err = resolveSnajpagentLifecyclePackage(ctx, selection, install, authority, o.slug, "", checkInvocation, services)
 		if err != nil {
 			return leadattach.ErrHeld
 		}

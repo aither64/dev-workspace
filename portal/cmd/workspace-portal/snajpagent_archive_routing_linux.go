@@ -25,15 +25,27 @@ func selectSnajpagentLifecycleCommand(options serveOptions, executable string) (
 }
 
 func resolveSnajpagentLifecyclePackage(ctx context.Context, selection *portalServingSelection, options serveOptions,
-	authority snajpagentNewAuthority, slug string, check func(context.Context) error,
+	authority snajpagentNewAuthority, slug, archivedFrom string, check func(context.Context) error,
+	services *portalweb.SnajpagentNewServices,
 ) (string, error) {
 	if selection == nil {
 		return options.packageRoot, nil
 	}
 	scope := portalweb.SnajpagentReceiptScope{Workspace: options.workspace, WorkspaceName: options.workspaceName,
 		UserStateRoot: options.userStateRoot, Slug: slug}
+	var recovery *portalweb.SnajpagentLifecyclePackageRecovery
+	if selection.recoveryPackage != "" {
+		pair, terminal, err := composeSnajpagentCommandRecovery(options, authority, selection, check)
+		if err != nil {
+			return "", err
+		}
+		services.CheckReleasedRecovery = terminal
+		services.CheckRecoveryCommandPackage = pair.checkPackage
+		services.RecoveryWriterBoundaries = pair.writerBoundaries
+		recovery = &portalweb.SnajpagentLifecyclePackageRecovery{ArchivedFrom: archivedFrom, Verify: terminal, Check: pair.checkPackages}
+	}
 	return portalweb.ResolveSnajpagentLifecyclePackage(ctx, scope, authority.StateRoot, authority.HostHelper, authority.NixStore,
 		check, func(ctx context.Context, app string) error {
 			return checkInstalledSnajpagentWriter(ctx, options, authority, selection, app)
-		})
+		}, recovery)
 }

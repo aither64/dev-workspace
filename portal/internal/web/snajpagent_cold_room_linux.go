@@ -181,7 +181,7 @@ func trySnajpagentColdRoom(ctx context.Context, config SnajpagentTeamConfig, hos
 			return err
 		}
 		defer unlock()
-		a, err := openSnajpagentColdAdmission(ctx, scope, check)
+		a, err := openSnajpagentColdCommandAdmission(ctx, scope, check, config.CheckReleasedRecovery)
 		if err != nil {
 			return err
 		}
@@ -196,7 +196,7 @@ func trySnajpagentColdRoom(ctx context.Context, config SnajpagentTeamConfig, hos
 			return err
 		}
 		successor, completed, err := openSnajpagentLeadCustodyWithResume(ctx, scope, a.original.Binding, a.admit, false,
-			a.verifyTeam, snajpagentColdReceiptSupported, snajpagentForkPeerStartup{}, config.CheckReleasedRecovery)
+			a.verifyTeam, snajpagentColdReceiptSupported, snajpagentForkPeerStartup{}, a.recovery)
 		if err != nil || completed == nil || successor.Supervisor != host {
 			return sessionlaunch.ErrHeld
 		}

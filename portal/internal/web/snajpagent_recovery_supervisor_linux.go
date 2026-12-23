@@ -153,6 +153,9 @@ func trySnajpagentRecoveryRoom(ctx context.Context, config SnajpagentTeamConfig,
 		return found, err
 	}
 	defer proof.Close()
+	if wire.Operation != supervisor.IRCRoomAttach && wire.Operation != supervisor.IRCRoomRun && wire.Operation != supervisor.IRCRoomStatus {
+		return true, sessionlaunch.ErrHeld
+	}
 	members := len(proof.Source.Cut.Members)
 	if proof.Grant == nil || proof.Progress.Phase != sessionlaunch.Ready || wire.Host != host.WorkerHost() ||
 		issue == nil || proof.Roster.RoomIRC == nil || len(proof.Grant.Owners) != members+1 ||
@@ -178,16 +181,27 @@ func trySnajpagentRecoveryRoom(ctx context.Context, config SnajpagentTeamConfig,
 			return true, sessionlaunch.ErrHeld
 		}
 	}
-	room, err := newSnajpagentIRCRoom(proof.Roster, host, *proof.Grant)
-	if err != nil || !reflect.DeepEqual(room, *proof.Roster.RoomIRC) || !matchesSnajpagentColdRoomWire(room, wire) {
+	store, err := teamruntime.NewStore(config.Scope.UserStateRoot, config.Scope.Workspace)
+	if err != nil {
+		return true, err
+	}
+	grant := *proof.Grant
+	aware, err := store.LoadSnajpagentRoomRecovery(proof.Roster.Slug)
+	if err != nil || aware.RoomIRC == nil || aware.RoomIRC.Recovery == nil ||
+		!matchesSnajpagentColdRoomWire(*aware.RoomIRC, wire) || !bindSnajpagentRoomEpoch(aware, host, &grant) {
 		return true, sessionlaunch.ErrHeld
 	}
 	if wire.Operation == supervisor.IRCRoomRun && proof.Progress.Request.Spec.Worker.NativeDirect &&
 		(config.CheckDirectProviderMenu == nil || config.CheckDirectProviderMenu(ctx) != nil) {
 		return true, sessionlaunch.ErrHeld
 	}
+	if wire.Operation == supervisor.IRCRoomAttach || wire.Operation == supervisor.IRCRoomRun {
+		if err := checkSnajpagentRecoveryGoalBeforeRoom(ctx, config, proof); err != nil {
+			return true, err
+		}
+	}
 	if err := proof.Check(ctx); err != nil {
 		return true, err
 	}
-	return true, issue(*proof.Grant)
+	return true, issue(grant)
 }
