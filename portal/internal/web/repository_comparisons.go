@@ -294,6 +294,57 @@ func (s *repositoryReviewService) loadReview(slug, repo, scope, id string) (*sav
 	return &record, nil
 }
 
+// latestSavedReview locates a durable branch review only when a retained card
+// requests history. The directory is per session and repository, while each
+// descriptor carries the exact registration scope.
+func (s *repositoryReviewService) latestSavedReview(ctx context.Context, slug, repo, scope string) (string, error) {
+	unavailable := reviewError(404, "No saved comparison is available for this branch.")
+	dir, err := os.Open(filepath.Dir(s.reviewPath(slug, repo, "")))
+	if errors.Is(err, os.ErrNotExist) {
+		return "", unavailable
+	}
+	if err != nil {
+		return "", err
+	}
+	defer dir.Close()
+
+	var latest string
+	var savedAt time.Time
+	for {
+		if err := ctx.Err(); err != nil {
+			return "", err
+		}
+		entries, err := dir.ReadDir(64)
+		if errors.Is(err, io.EOF) {
+			break
+		}
+		if err != nil {
+			return "", err
+		}
+		for _, entry := range entries {
+			id, ok := strings.CutSuffix(entry.Name(), ".json")
+			if !ok || !entry.Type().IsRegular() || !reviewToken(id) {
+				continue
+			}
+			info, err := entry.Info()
+			if err != nil {
+				continue
+			}
+			modified := info.ModTime()
+			if latest != "" && (modified.Before(savedAt) || modified.Equal(savedAt) && id <= latest) {
+				continue
+			}
+			if _, err := s.loadReview(slug, repo, scope, id); err == nil {
+				latest, savedAt = id, modified
+			}
+		}
+	}
+	if latest == "" {
+		return "", unavailable
+	}
+	return latest, nil
+}
+
 // CaptureRepositoryComparison is the CLI entry point for the portal-owned store.
 // Both CLI captures and browser observations use the same validation and writer.
 func CaptureRepositoryComparison(ctx context.Context, workspace, stateRoot, slug, name, base, head string) (repository.ReviewPair, error) {

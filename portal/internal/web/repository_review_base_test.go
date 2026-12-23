@@ -99,6 +99,56 @@ func TestRepositoryExplicitBasePreservesLinksAndAutomaticCapture(t *testing.T) {
 	}
 }
 
+func TestRepositoryExplicitCompareLeavesAutomaticFallbackUnset(t *testing.T) {
+	for _, name := range []string{"explicit snapshot", "retained saved link"} {
+		t.Run(name, func(t *testing.T) {
+			s, bare, worktree, _ := reviewWebFixture(t)
+			explicitBase := strings.TrimSpace(webGitOutput(t, "-C", worktree, "rev-parse", "HEAD"))
+			runWebGit(t, "-C", worktree, "commit", "--allow-empty", "-m", "after explicit base")
+			head := strings.TrimSpace(webGitOutput(t, "-C", worktree, "rev-parse", "HEAD"))
+			setBase := func(base string, clear bool) {
+				t.Helper()
+				if _, err := RepositoryReviewBase(t.Context(), s.config.Workspace, s.config.UserStateRoot, "example", "project", base, clear); err != nil {
+					t.Fatal(err)
+				}
+			}
+			repoID := repository.ReviewID("project")
+			assertNoFallback := func() {
+				t.Helper()
+				if pair, err := s.reviews().loadComparison("example", repoID, head); pair != nil || err != nil {
+					t.Fatalf("unexpected automatic fallback: %#v, %v", pair, err)
+				}
+			}
+			endpoint := "/api/sessions/example/repository-"
+			query := "?repository=" + repoID
+			setBase(explicitBase, false)
+			var original reviewHistoryResponse
+			decodeReview(t, reviewRequest(t, s, "GET", endpoint+"history"+query, "", 200), &original)
+			setBase("", true)
+			assertNoFallback()
+
+			var compared reviewComparisonResponse
+			if name == "retained saved link" {
+				runWebGit(t, "--git-dir="+bare, "worktree", "remove", worktree)
+				var retained reviewHistoryResponse
+				decodeReview(t, reviewRequest(t, s, "GET", endpoint+"history"+query+"&saved=1", "", 200), &retained)
+				if retained.Review != original.Review || retained.Pair != original.Pair {
+					t.Fatalf("retained history = %#v, want saved review %s", retained, original.Review)
+				}
+				assertNoFallback()
+				decodeReview(t, reviewRequest(t, s, "GET", endpoint+"comparison"+query+"&review="+retained.Review, "", 200), &compared)
+			} else {
+				body := fmt.Sprintf(`{"snapshot":%q}`, original.Snapshot)
+				decodeReview(t, reviewRequest(t, s, "POST", endpoint+"comparison"+query, body, 200), &compared)
+			}
+			if compared.Review != original.Review || compared.Pair.Base != explicitBase || compared.Pair.Head != head {
+				t.Fatalf("comparison lost the saved pair: %#v", compared)
+			}
+			assertNoFallback()
+		})
+	}
+}
+
 func TestRepositoryReviewBaseScopeArchiveAndInvalidInputs(t *testing.T) {
 	s, _, worktree, base := reviewWebFixture(t)
 	set := func(value string, clear bool) error {

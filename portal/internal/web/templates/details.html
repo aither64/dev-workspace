@@ -49,7 +49,7 @@
             </div>
             <div class="repository-review-actions"><button type="button" data-review-branch disabled>Compare</button>{{if and (not .Archived) (not .CheckoutAbsent)}}<button type="button" class="quiet" data-review-worktree="staged">Staged changes</button><button type="button" class="quiet" data-review-worktree="unstaged">Unstaged changes</button>{{end}}<button type="button" class="quiet" data-review-refresh{{if .CheckoutAbsent}} hidden{{end}}>Refresh commits</button></div>
             <p class="repository-head-change notice warning" hidden>The branch has changed. Refresh commits to review it.</p>
-            <details class="repository-history"{{if .CheckoutAbsent}} hidden{{end}}>
+            <details class="repository-history">
               <summary>Local commits <span class="repository-history-summary muted" data-repository-history-summary>Loading totals…</span></summary>
               <div data-repository-commits><p class="muted">Loading local commits…</p></div>
             </details>

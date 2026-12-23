@@ -164,9 +164,11 @@ export function mount({slug, nonce, element, createCopyButton, requestReview = r
     for (const record of active.sections.values()) { ++record.generation; record.editor?.destroy(); }
   };
   const markChanged = (state, head) => {
-    state.latestHead = head;
+    state.latestHead = state.card.hasAttribute("data-checkout-absent") ? "" : head;
     state.card.querySelector(".repository-head-change").hidden = true;
-    if (active?.state === state) active.changed.hidden = Boolean(active.kind) || !head || active.historyHead === head;
+    if (active?.state === state) {
+      active.changed.hidden = Boolean(active.kind) || !state.latestHead || active.historyHead === state.latestHead;
+    }
   };
   const observeHead = (state, head, ticket, version = head) => {
     if (!head || ticket < (state.observedAt || 0)) return;
@@ -284,23 +286,28 @@ export function mount({slug, nonce, element, createCopyButton, requestReview = r
     state.loading = value; state.card.querySelector("[data-review-refresh]").disabled = value;
     if (!value && state.refreshAgain) {
       state.refreshAgain = false;
-      if (state.loadedVersion !== state.latestVersion) queueHistory(state);
+      if (!state.attempted || state.loadedVersion !== state.latestVersion) queueHistory(state);
     }
   };
   const loadHistory = async (state, page = 0, refresh = false) => {
-    if (state.loading || destroyed || paused) return false;
-    const generation = readGeneration, ticket = ++observation;
+    if (state.loading || destroyed || paused || (!refresh && !state.snapshot)) return false;
+    const generation = readGeneration, ticket = ++observation, checkoutEpoch = state.checkoutEpoch;
+    const saved = state.card.hasAttribute("data-checkout-absent");
+    const isCurrent = () => states.get(state.id) === state && !destroyed && !paused &&
+      generation === readGeneration && checkoutEpoch === state.checkoutEpoch;
     loadingHistory(state, true);
     state.attempted = true; state.attemptedVersion = state.latestVersion || state.latestHead;
     try {
-      const payload = await read(url("history", state.id, {page, snapshot: refresh ? "" : state.snapshot}));
-      if (!states.has(state.id) || destroyed || paused || generation !== readGeneration) return false;
-      if (refresh) observeHead(state, payload.pair.head, ticket, payload.comparisonVersion);
-      if (refresh && state.latestVersion !== (payload.comparisonVersion || payload.pair.head)) { state.refreshAgain = true; return false; }
+      const payload = await read(url("history", state.id, {page, snapshot: refresh ? "" : state.snapshot, saved: saved ? "1" : ""}));
+      if (!isCurrent()) return false;
+      if (refresh && !saved) {
+        observeHead(state, payload.pair.head, ticket, payload.comparisonVersion);
+        if (state.latestVersion !== (payload.comparisonVersion || payload.pair.head)) { state.refreshAgain = true; return false; }
+      }
       state.attemptedVersion = payload.comparisonVersion || payload.pair.head;
       renderHistory(state, payload);
       return true;
-    } catch (error) { if (!paused && !destroyed && generation === readGeneration) historyFailure(state, error); return false; }
+    } catch (error) { if (isCurrent()) historyFailure(state, error); return false; }
     finally { loadingHistory(state, false); }
   };
   const captureWorktree = async (state, kind) => {
@@ -348,13 +355,15 @@ export function mount({slug, nonce, element, createCopyButton, requestReview = r
       }
     }
   };
+  const historyVisible = state => state.visible && (!state.card.hasAttribute("data-checkout-absent") ||
+    !state.card.closest('details[data-repository-section="retained"]:not([open])'));
   const flushHistories = () => {
     historyScheduled = false;
     if (paused || destroyed) return;
     for (const state of historyQueue) {
       if (historyJobs >= 2) break;
       historyQueue.delete(state);
-      if (!states.has(state.id) || !state.visible || state.loading || state.card.hasAttribute("data-checkout-absent")) continue;
+      if (!states.has(state.id) || !historyVisible(state) || state.loading) continue;
       historyJobs++;
       void loadHistory(state, 0, true).finally(() => {
         historyJobs--;
@@ -365,12 +374,21 @@ export function mount({slug, nonce, element, createCopyButton, requestReview = r
     }
   };
   const queueHistory = state => {
-    if (!state.visible || state.card.hasAttribute("data-checkout-absent")) return;
+    if (!historyVisible(state)) return;
     if (state.loading) { state.refreshAgain = true; return; }
     historyQueue.add(state);
     if (!historyScheduled && !paused && !destroyed) { historyScheduled = true; queueMicrotask(flushHistories); }
   };
   const needsHistory = state => !state.attempted || Boolean(state.latestVersion && state.attemptedVersion !== state.latestVersion);
+  // IntersectionObserver normally schedules the first read when the retained
+  // disclosure opens. Keep the same lazy boundary in the no-observer fallback.
+  const onDisclosure = event => {
+    if (!event.target.matches('details[data-repository-section="retained"][open]')) return;
+    for (const card of event.target.querySelectorAll("[data-repository-id]")) {
+      const state = states.get(card.dataset.repositoryId);
+      if (state && needsHistory(state)) queueHistory(state);
+    }
+  };
   const cardObserver = typeof IntersectionObserver === "undefined" ? null : new IntersectionObserver(entries => {
     for (const entry of entries) {
       const state = states.get(entry.target.dataset.repositoryId);
@@ -919,7 +937,7 @@ export function mount({slug, nonce, element, createCopyButton, requestReview = r
     const id = card.dataset.repositoryId;
     if (!id || states.has(id)) return;
     const state = {id, name: card.dataset.repositoryName, card, snapshot: null, review: null, pair: null,
-      latestHead: card.dataset.repositoryHead || "", loading: false, visible: !cardObserver, attempted: false};
+      latestHead: card.dataset.repositoryHead || "", checkoutEpoch: 0, loading: false, visible: !cardObserver, attempted: false};
     states.set(id, state);
     historySummaryTarget(state);
     card.querySelector("[data-review-branch]").addEventListener("click", event => {
@@ -933,6 +951,7 @@ export function mount({slug, nonce, element, createCopyButton, requestReview = r
     });
     if (cardObserver) cardObserver.observe(card); else queueHistory(state);
   };
+  if (!cardObserver) overview.addEventListener("toggle", onDisclosure, true);
   for (const card of overview.querySelectorAll("[data-repository-id]")) hydrate(card);
   const checkHeads = async () => {
     if (checking || destroyed || paused || document.hidden || !element.classList.contains("active")) return;
@@ -941,11 +960,16 @@ export function mount({slug, nonce, element, createCopyButton, requestReview = r
     try {
       const items = [...states.values()].filter(state => !state.card.hasAttribute("data-checkout-absent"));
       for (let offset = 0; offset < items.length; offset += 32) {
+        const batch = new Map(items.slice(offset, offset + 32)
+          .filter(state => states.get(state.id) === state && !state.card.hasAttribute("data-checkout-absent"))
+          .map(state => [state.id, state.checkoutEpoch]));
+        if (!batch.size) continue;
         const ticket = ++observation;
-        const payload = await read(url("states", null, {repository: items.slice(offset, offset + 32).map(state => state.id)}));
+        const payload = await read(url("states", null, {repository: [...batch.keys()]}));
         if (paused || destroyed || generation !== readGeneration) return;
-        for (const result of payload.repositories) if (result.head && states.has(result.repository)) {
+        for (const result of payload.repositories) {
           const state = states.get(result.repository);
+          if (!result.head || !state || state.checkoutEpoch !== batch.get(result.repository)) continue;
           const firstVersion = !state.latestVersion;
           const sameHead = !state.latestHead || state.latestHead === result.head;
           observeHead(state, result.head, ticket, result.comparisonVersion);
@@ -976,6 +1000,7 @@ export function mount({slug, nonce, element, createCopyButton, requestReview = r
       const incoming = new Map([...candidate.querySelectorAll("[data-repository-id]")].map(card => [card.dataset.repositoryId, card]));
       const layoutChanged = panelLayout(overview) !== panelLayout(candidate);
       let focused = overview.contains(document.activeElement) ? document.activeElement : null;
+      const moved = [];
       for (const [id, state] of states) {
         const fresh = incoming.get(id);
         if (!fresh) { cardObserver?.unobserve(state.card); historyQueue.delete(state); state.card.remove(); states.delete(id); if (active?.state === state) restore(); continue; }
@@ -1011,13 +1036,18 @@ export function mount({slug, nonce, element, createCopyButton, requestReview = r
         const absent = fresh.hasAttribute("data-checkout-absent");
         if (state.card.hasAttribute("data-checkout-absent") !== absent) {
           state.card.toggleAttribute("data-checkout-absent", absent);
+          ++state.checkoutEpoch;
+          state.snapshot = null;
+          state.pendingSummary = null;
+          state.attempted = false;
+          state.latestVersion = "";
+          markChanged(state, fresh.dataset.repositoryHead || "");
           if (absent && state.capture === latestCapture) latestCapture = null;
           const refresh = state.card.querySelector("[data-review-refresh]");
           refresh.hidden = absent;
-          state.card.querySelector(".repository-history").hidden = absent;
           for (const control of state.card.querySelectorAll("[data-review-worktree]")) control.remove();
           refresh.before(...fresh.querySelectorAll("[data-review-worktree]"));
-          if (!absent) queueHistory(state);
+          moved.push(state);
         }
         // Details HTML can predate the latest history read. Poll heads separately.
         if (layoutChanged) fresh.replaceWith(state.card);
@@ -1038,6 +1068,7 @@ export function mount({slug, nonce, element, createCopyButton, requestReview = r
         if (warning) overview.prepend(warning);
       }
       for (const card of incoming.values()) if (overview.contains(card)) hydrate(card);
+      for (const state of moved) queueHistory(state);
       const heading = overview.querySelector(".section-heading span"); if (heading) heading.textContent = String(states.size);
       void checkHeads();
     },
@@ -1065,6 +1096,7 @@ export function mount({slug, nonce, element, createCopyButton, requestReview = r
       paused = true; ++readGeneration; for (const abort of reads) abort.abort();
       destroyed = true; cardObserver?.disconnect(); ++sequence; clearInterval(interval); onComparisonChange(false);
       document.removeEventListener("session-section-change", onSection);
+      overview.removeEventListener("toggle", onDisclosure, true);
       removeEventListener("popstate", onURL); removeEventListener("hashchange", onURL); destroyEditors();
     },
   };

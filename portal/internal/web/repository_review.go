@@ -34,6 +34,11 @@ type repositoryReviewSnapshot struct {
 	Worktree                           *repository.WorktreeCapture
 	Readers                            int
 }
+
+func (snapshot *repositoryReviewSnapshot) canSaveAutomaticComparison() bool {
+	return snapshot.Branch && !snapshot.ExplicitBase && snapshot.Repo.Worktree != ""
+}
+
 type repositoryReviewService struct {
 	reader                repository.ReviewReader
 	lifetime              context.Context
@@ -323,7 +328,7 @@ func (s *Server) repositoryReviewAPI(w http.ResponseWriter, r *http.Request, sum
 			}
 			page = parsed
 		}
-		payload, err := s.reviewHistory(ctx, summary, registration, scope, r.URL.Query().Get("snapshot"), page)
+		payload, err := s.reviewHistory(ctx, summary, registration, scope, r.URL.Query().Get("snapshot"), page, r.URL.Query().Get("saved") == "1")
 		if err != nil {
 			s.writeReviewError(w, summary, err)
 		} else {
@@ -499,12 +504,25 @@ func (service *repositoryReviewService) getForSession(id string, summary *sessio
 	return snapshot
 }
 
-func (s *Server) reviewHistory(ctx context.Context, summary *session.Summary, registration session.Repository, scope, snapshotID string, page int) (reviewHistoryResponse, error) {
+func (s *Server) reviewHistory(ctx context.Context, summary *session.Summary, registration session.Repository, scope, snapshotID string, page int, savedOnly bool) (reviewHistoryResponse, error) {
 	service := s.reviews()
 	repoID := repository.ReviewID(registration.Name)
 	snapshot := service.getForSession(snapshotID, summary, repoID, scope)
 	if snapshot != nil && snapshot.Worktree != nil {
 		return reviewHistoryResponse{}, expiredWorktreeReview()
+	}
+	if savedOnly && snapshot != nil && snapshot.Repo.Worktree != "" {
+		return reviewHistoryResponse{}, reviewError(409, "Reload the saved comparison before reading more history.")
+	}
+	if savedOnly && snapshot == nil && snapshotID == "" {
+		id, err := service.latestSavedReview(ctx, summary.Slug, repoID, scope)
+		if err != nil {
+			return reviewHistoryResponse{}, err
+		}
+		snapshot, err = s.restoreReview(ctx, summary, registration, scope, id)
+		if err != nil {
+			return reviewHistoryResponse{}, err
+		}
 	}
 	if snapshot == nil {
 		if snapshotID != "" {
@@ -537,7 +555,7 @@ func (s *Server) reviewHistory(ctx context.Context, summary *session.Summary, re
 	if err != nil {
 		return reviewHistoryResponse{}, err
 	}
-	if snapshot.Branch && !snapshot.ExplicitBase {
+	if !savedOnly && snapshot.canSaveAutomaticComparison() {
 		if err := service.saveComparison(ctx, summary.Slug, repositoryIncarnationKey(snapshot.Incarnation, repoID), snapshot.Pair); err != nil {
 			s.config.Logger.Printf("save comparison for %s/%s: %v", summary.Slug, repoID, err)
 		}
@@ -698,7 +716,11 @@ func (s *Server) reviewComparison(ctx context.Context, summary *session.Summary,
 			return false
 		}
 		if !contains(files) && !snapshot.LegacyFiles {
-			legacy := &repositoryReviewSnapshot{Review: snapshot.Review, Slug: snapshot.Slug, Incarnation: snapshot.Incarnation, Scope: snapshot.Scope, Repo: snapshot.Repo, Pair: snapshot.Pair, CommitSHA: snapshot.CommitSHA, Branch: snapshot.Branch, LegacyFiles: true}
+			legacy := &repositoryReviewSnapshot{
+				Review: snapshot.Review, Slug: snapshot.Slug, Incarnation: snapshot.Incarnation, Scope: snapshot.Scope,
+				Repo: snapshot.Repo, Pair: snapshot.Pair, CommitSHA: snapshot.CommitSHA, Branch: snapshot.Branch,
+				ExplicitBase: snapshot.ExplicitBase, ComparisonVersion: snapshot.ComparisonVersion, LegacyFiles: true,
+			}
 			files, err = service.comparisonFiles(ctx, legacy)
 			if err != nil {
 				return reviewComparisonResponse{}, err
@@ -715,7 +737,7 @@ func (s *Server) reviewComparison(ctx context.Context, summary *session.Summary,
 		}
 	}
 
-	if snapshot.Branch {
+	if snapshot.canSaveAutomaticComparison() {
 		if err := service.saveComparison(ctx, summary.Slug, repositoryIncarnationKey(snapshot.Incarnation, snapshot.Repo.ID), snapshot.Pair); err != nil {
 			s.config.Logger.Printf("save comparison for %s/%s: %v", summary.Slug, snapshot.Repo.ID, err)
 		}

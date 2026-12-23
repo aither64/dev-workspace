@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"net/http"
 	"net/http/httptest"
 	"os"
 	"os/exec"
@@ -157,6 +158,105 @@ func TestRepositoryReviewBatchesAndDirectRegistrationAvoidDiscovery(t *testing.T
 	decodeReview(t, partial["repositories"], &states)
 	if len(states) != 2 || states[0]["head"] == "" || states[1]["error"] == "" {
 		t.Fatalf("partial batch=%#v", states)
+	}
+}
+
+func TestRepositoryReviewRetainedHistory(t *testing.T) {
+	s, bare, worktree, base := reviewWebFixture(t)
+	query := "?repository=" + repository.ReviewID("project")
+	endpoint := "/api/sessions/example/repository-"
+	var original reviewHistoryResponse
+	decodeReview(t, reviewRequest(t, s, "GET", endpoint+"history"+query, "", 200), &original)
+	service := s.reviews()
+	// A later descriptor in the same directory can belong to a replaced
+	// registration. Its presence must not make it the selected comparison.
+	repoID := repository.ReviewID("project")
+	crossed, err := service.saveReview("example", repoID, repository.ReviewID("old scope"),
+		repository.ReviewPair{Base: base, Head: base})
+	if err != nil {
+		t.Fatal(err)
+	}
+	later := time.Now().Add(time.Hour)
+	if err := os.Chtimes(service.reviewPath("example", repoID, crossed), later, later); err != nil {
+		t.Fatal(err)
+	}
+	runWebGit(t, "--git-dir="+bare, "worktree", "remove", worktree)
+	runWebGit(t, "--git-dir="+bare, "update-ref", "refs/heads/feature", base)
+	reviewRequest(t, s, "GET", endpoint+"history"+query+"&saved=1&snapshot="+original.Snapshot, "", 409)
+	fresh, err := New(s.config)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer fresh.Close()
+
+	var retained reviewHistoryResponse
+	decodeReview(t, reviewRequest(t, fresh, "GET", endpoint+"history"+query+"&saved=1", "", 200), &retained)
+	if retained.Review != original.Review || retained.Pair != original.Pair ||
+		len(retained.History.Commits) != 1 || retained.History.Commits[0].SHA != original.Pair.Head {
+		t.Fatalf("retained history = %#v, want exact saved comparison %#v", retained, original.Pair)
+	}
+	reviewRequest(t, fresh, "GET", endpoint+"history"+query+"&saved=1&snapshot="+retained.Snapshot, "", 200)
+	reviewRequest(t, fresh, "GET", endpoint+"comparison"+query+"&review="+retained.Review, "", 200)
+	reviewRequest(t, fresh, "GET", "/api/sessions/other/repository-history"+query+"&saved=1", "", 404)
+}
+
+func TestRepositoryReviewRetainedBrowser(t *testing.T) {
+	if os.Getenv("PORTAL_BROWSER_TEST") != "1" {
+		t.Skip("set PORTAL_BROWSER_TEST=1 to run the Playwright repository regression")
+	}
+	s, bare, worktree, base := reviewWebFixture(t)
+	repoID := repository.ReviewID("project")
+	query := "?repository=" + repoID
+	history := reviewRequest(t, s, "GET", "/api/sessions/example/repository-history"+query, "", 200)
+	review := reviewString(t, history["review"])
+	summary, err := session.Find(s.config.Workspace, "example")
+	if err != nil {
+		t.Fatal(err)
+	}
+	scope, err := repositoryReviewScope(summary, summary.Repositories[0])
+	if err != nil {
+		t.Fatal(err)
+	}
+	service := s.reviews()
+	olderReview, err := service.saveReview("example", repoID, scope,
+		repository.ReviewPair{Base: base, Head: base, BaseLabel: "Earlier saved comparison"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	earlier := time.Now().Add(-time.Hour)
+	if err := os.Chtimes(service.reviewPath("example", repoID, olderReview), earlier, earlier); err != nil {
+		t.Fatal(err)
+	}
+	runWebGit(t, "--git-dir="+bare, "worktree", "remove", worktree)
+	fresh, err := New(s.config)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer fresh.Close()
+	handler := fresh.Handler()
+	server := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Method == http.MethodPost && r.URL.Path == "/fixture/checkout" {
+			args := []string{"--git-dir=" + bare, "worktree", "remove", worktree}
+			if r.URL.Query().Get("present") == "1" {
+				args = []string{"--git-dir=" + bare, "worktree", "add", worktree, "feature"}
+			}
+			if output, err := exec.Command("git", args...).CombinedOutput(); err != nil {
+				http.Error(w, fmt.Sprintf("%v: %s", err, output), 500)
+				return
+			}
+			service := fresh.reviews()
+			service.discoveryMu.Lock()
+			service.discoveryAt = time.Time{}
+			service.discoveryMu.Unlock()
+			w.WriteHeader(204)
+			return
+		}
+		handler.ServeHTTP(w, r)
+	}))
+	defer server.Close()
+	command := exec.Command("node", "repository_review_retained_browser_test.cjs", server.URL, review, olderReview)
+	if output, err := command.CombinedOutput(); err != nil {
+		t.Fatalf("retained comparison browser: %v\n%s", err, output)
 	}
 }
 

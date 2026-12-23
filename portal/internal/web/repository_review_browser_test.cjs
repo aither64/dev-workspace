@@ -125,7 +125,15 @@ const fs = require("node:fs");
       if (selector.startsWith(".")) return selector.slice(1).split(".").every(name => this.classList.contains(name));
       return selector === this.tag;
     }
+    closest(selector) {
+      for (let element = this; element; element = element.parentNode) {
+        if (element.matches(selector)) return element;
+      }
+      return null;
+    }
     addEventListener() {}
+    removeEventListener() {}
+    hasAttribute(name) { return this.matches("[" + name + "]"); }
     getAttribute(name) { return name === "href" ? this.href || null : null; }
     get innerHTML() {
       return this._html ?? this.childNodes.map(child =>
