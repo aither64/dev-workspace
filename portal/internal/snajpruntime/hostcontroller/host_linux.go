@@ -81,6 +81,7 @@ type Controller struct {
 	storeDir       string
 	helper         string
 	recoveryHelper string
+	recoveryRun    helperRunner
 	run            helperRunner
 
 	admitStart func(context.Context) error
@@ -295,11 +296,14 @@ func (c *Controller) exchange(ctx context.Context, args []string) ([]byte, int, 
 			return nil, 0, err
 		}
 	}
-	helper := c.helper
+	var output []byte
+	var exitCode int
+	var err error
 	if args[0] == "start-update" {
-		helper = c.recoveryHelper
+		output, exitCode, err = c.runRecoveryHelper(ctx, args)
+	} else {
+		output, exitCode, err = c.run(ctx, c.helper, args)
 	}
-	output, exitCode, err := c.run(ctx, helper, args)
 	if ctx.Err() != nil {
 		return nil, 0, errors.Join(ErrUnavailable, ctx.Err())
 	}

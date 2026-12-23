@@ -65,10 +65,15 @@ func handleSnajpagentRecoveryContinue(args []string) error {
 	if err != nil {
 		return sessionlaunch.ErrHeld
 	}
+	assistance, err := hostcontroller.OpenRecoveryAssistance(os.Stdin)
+	if err != nil {
+		return sessionlaunch.ErrHeld
+	}
+	defer assistance.Close()
 	if err := borrow.take(ctx); err != nil {
 		return sessionlaunch.ErrHeld
 	}
-	run, err := openInstalledSnajpagentRecoveryContinue(ctx, authority, paths, options, selection, borrow)
+	run, err := openInstalledSnajpagentRecoveryContinue(ctx, authority, paths, options, selection, borrow, assistance)
 	if err != nil || run.Borrowed != borrow.files ||
 		run.Scope.Workspace != authority.WorkspaceRoot || run.Scope.WorkspaceName != authority.WorkspaceName ||
 		run.Scope.UserStateRoot != paths.UserStateRoot || run.Scope.Slug != borrow.slug ||

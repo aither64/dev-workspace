@@ -71,6 +71,7 @@ func openInstalledSnajpagentRecoveryFinish(ctx context.Context, authority snajpa
 // descriptions that the command owns until its verification readback.
 func openInstalledSnajpagentRecoveryContinue(ctx context.Context, authority snajpagentNewAuthority,
 	paths snajpagentTeamPaths, options serveOptions, selected *portalServingSelection, borrow *snajpagentRecoveryBorrow,
+	assistance *hostcontroller.RecoveryAssistance,
 ) (portalweb.SnajpagentRecoveryContinueRun, error) {
 	var zero portalweb.SnajpagentRecoveryContinueRun
 	if borrow == nil || borrow.attempt == nil || selected == nil || authority.GatewayTurns != "write" || !authority.GoalPolicy {
@@ -105,7 +106,7 @@ func openInstalledSnajpagentRecoveryContinue(ctx context.Context, authority snaj
 	if err != nil || reader != marker.Reader {
 		return zero, sessionlaunch.ErrHeld
 	}
-	host, err := openInstalledSnajpagentRecoveryHost(authority, selected.updateHost, check)
+	host, err := openInstalledSnajpagentRecoveryHost(authority, selected.updateHost, check, assistance)
 	if err != nil {
 		return zero, err
 	}
@@ -225,7 +226,7 @@ func checkSnajpagentRecoverySources(selected *portalServingSelection, source, ta
 // Keep incumbent inspection and Stop on the original controller and bind
 // only the StartUpdate program already checked by the held selector.
 func openInstalledSnajpagentRecoveryHost(authority snajpagentNewAuthority, helper string,
-	check func(context.Context) error,
+	check func(context.Context) error, assistance *hostcontroller.RecoveryAssistance,
 ) (*hostcontroller.Controller, error) {
 	host, err := hostcontroller.New(authority.StateRoot, authority.HostHelper)
 	if err != nil {
@@ -235,7 +236,7 @@ func openInstalledSnajpagentRecoveryHost(authority snajpagentNewAuthority, helpe
 	if err != nil {
 		return nil, err
 	}
-	return host.WithRecoveryHelper(helper)
+	return host.WithAssistedRecoveryHelper(helper, assistance)
 }
 
 func checkSnajpagentHostUpdatePolicy(data []byte, authority snajpagentNewAuthority, target string, sources []string) error {
