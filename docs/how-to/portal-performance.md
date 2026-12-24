@@ -93,7 +93,19 @@ An admitted call can delay other same-thread SDK work while it holds the
 thread queue. Transition, runtime and Team locks apply during the scope
 checks. The GET leaves attachment and submission storage alone. The
 following Send still verifies fresh heads and admission within its
-original POST deadline.
+original POST deadline. For a live Send that follows discovery, the viewer
+supplies the worker condition and requests Send explicitly with
+`X-Workspace-Message-Discovery: send` and `retry: false`. The server
+rechecks the owner and thread under the mutation locks. It limits each
+identity scan to 25 seconds within the remaining operation window.
+
+If a scan times out before submission, the server can return HTTP 409
+with `message_delivery_unknown` and `X-Workspace-Message-Discovery` set
+to `continue/` followed by the client message ID. Only the matching
+waiting Send can use this reply to resume discovery. A lost reply,
+a different ID or a receipt lookup never authorizes another Send.
+Older servers reject the conditioned Send. Older clients keep their
+ordinary POST and receipt checks.
 
 ## Conversation return
 

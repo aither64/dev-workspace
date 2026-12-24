@@ -833,12 +833,17 @@ the [host guide](snajpagent-runtime-host.md#compatible-portal-serving).
 In Codex, reloading the same tab retains submission order. A saved message that has not
 been dispatched resumes automatically when the current conversation is ready.
 The portal keeps its original action, ID, text, attachments and delivery mode.
+If the portal needs more time to check history before sending, the message
+can return to **Waiting to send**. It resumes automatically if the worker,
+turn, saved message and sending order still match. Later messages keep
+their place.
+
 If the portal loses the response to a Codex Send, the message shows
 **Checking delivery**. When the conversation is available, the portal checks
 whether Codex received the message and its attachments. Once it confirms
 delivery, the portal sends the next message in this tab’s queue.
-**Drop message** stops the checks in this tab. The original message may still
-arrive.
+**Drop message** stops the checks in this tab and lets later messages
+through. The original message may still arrive.
 If the portal can no longer check delivery, it keeps the original message in
 the queue. It won’t send another copy.
 
