@@ -3,12 +3,12 @@
 package main
 
 import (
-	"context"
 	"encoding/json"
 	"os"
 	"time"
 
 	"github.com/aither64/dev-workspace/portal/internal/session"
+	"github.com/aither64/dev-workspace/portal/internal/snajpruntime/supervisor"
 	portalweb "github.com/aither64/dev-workspace/portal/internal/web"
 )
 
@@ -57,25 +57,17 @@ func handleSnajpagentManagedResume(args []string, preflight bool) error {
 }
 
 func (s *snajpagentArchiveCommandScope) extendReviveDeadline(binding session.BackendBinding, preflight bool) {
-	if s.ctx.Err() != nil {
-		return
-	}
-	// Opening admission must finish in its original budget. Any longer
-	// deadline still runs from the original command entry.
-	var budget time.Duration
-	switch {
-	case snajpagentFullLifecycleBudgetBinding(binding):
-		budget = 180 * time.Second
-		if preflight {
-			budget = 60 * time.Second
+	budget := 60 * time.Second
+	if snajpagentFullLifecycleBudgetBinding(binding) {
+		writers := time.Duration(len(binding.Conversations))
+		budget = writers * snajpagentFullStoppedProofPerWriter
+		if !preflight {
+			budget = 180*time.Second + writers*supervisor.WorkerWireLaunchWait
 		}
-	case !preflight && binding.Backend == "snajpagent" && binding.State == "ready" &&
-		binding.Revision == 3 && len(binding.Conversations) == 1 &&
-		binding.Conversations[0].Address == "lead" && binding.Conversations[0].State == "ready":
-		budget = 60 * time.Second
-	default:
+	} else if preflight || binding.Backend != "snajpagent" || binding.State != "ready" ||
+		binding.Revision != 3 || len(binding.Conversations) != 1 ||
+		binding.Conversations[0].Address != "lead" || binding.Conversations[0].State != "ready" {
 		return
 	}
-	s.cancel()
-	s.ctx, s.cancel = context.WithDeadline(context.Background(), s.started.Add(budget))
+	s.extendDeadline(budget)
 }

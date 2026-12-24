@@ -55,6 +55,9 @@ func handleSnajpagentArchiveContinue(args []string) error {
 		if err != nil || sidecar.value["completed"] != true {
 			return errSnajpagentArchive
 		}
+		if budget := snajpagentArchiveBudget(options, &sidecar.record); budget > 30*time.Second {
+			scope.extendDeadline(budget)
+		}
 		proof := scope.preflightOptions(nil)
 		proof.ArchivedFrom = options.operation
 		archived, err := portalweb.ProveSnajpagentArchivedStopped(scope.ctx, proof)

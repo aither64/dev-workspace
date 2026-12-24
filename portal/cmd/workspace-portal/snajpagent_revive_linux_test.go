@@ -19,6 +19,7 @@ func TestSnajpagentManagedResumeDeadline(t *testing.T) {
 		preflight bool
 		binding   session.BackendBinding
 		elapsed   time.Duration
+		lateProof time.Duration
 		cancel    bool
 		want      time.Duration
 	}
@@ -55,11 +56,14 @@ func TestSnajpagentManagedResumeDeadline(t *testing.T) {
 	}
 	for writers := 6; writers <= 10; writers++ {
 		binding := snajpagentReadyLifecycleBinding(writers)
+		// The stopped preflight can spend eight seconds per seat plus
+		// two stopped observations. Continuation also joins the new Room.
+		preflightProof := time.Duration(8*writers+5) * time.Second
 		cases = append(cases,
 			testCase{name: fmt.Sprintf("%d writers preflight", writers), preflight: true,
-				binding: binding, elapsed: 28 * time.Second, want: 60 * time.Second},
+				binding: binding, elapsed: 28 * time.Second, lateProof: preflightProof, want: time.Duration(10*writers) * time.Second},
 			testCase{name: fmt.Sprintf("%d writers continuation", writers),
-				binding: binding, elapsed: 28 * time.Second, want: 180 * time.Second},
+				binding: binding, elapsed: 28 * time.Second, lateProof: 200 * time.Second, want: time.Duration(180+18*writers) * time.Second},
 		)
 	}
 	for _, tc := range cases {
@@ -93,7 +97,17 @@ func TestSnajpagentManagedResumeDeadline(t *testing.T) {
 					t.Fatalf("live allowance expired early: %v", scope.ctx.Err())
 				}
 				if tc.want > opening {
-					time.Sleep(time.Until(started.Add(37 * time.Second)))
+					child, stopChild := context.WithTimeout(scope.ctx, 8*time.Second)
+					defer stopChild()
+					<-child.Done()
+					if !errors.Is(child.Err(), context.DeadlineExceeded) || scope.ctx.Err() != nil {
+						t.Fatalf("shorter child deadline was lost: child %v, parent %v", child.Err(), scope.ctx.Err())
+					}
+					lateProof := tc.lateProof
+					if lateProof == 0 {
+						lateProof = 37 * time.Second
+					}
+					time.Sleep(time.Until(started.Add(lateProof)))
 					if scope.ctx.Err() != nil {
 						t.Fatalf("managed Revive proof lost its allowance after the opening deadline: %v", scope.ctx.Err())
 					}

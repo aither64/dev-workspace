@@ -269,10 +269,14 @@ func openSnajpagentArchiveCommand(options snajpagentArchiveOptions) (*snajpagent
 	// is read-only. Reconciliation still waits for installed admission.
 	var pair *snajpagentArchivePair
 	var pairErr error
+	var record *snajpagentArchiveRecord
 	if options.continuation {
 		pair, pairErr = loadSnajpagentShutdownPair(options)
+		if pair != nil {
+			record = &pair.sidecar.record
+		}
 	}
-	ctx, cancel := context.WithDeadline(context.Background(), started.Add(snajpagentArchiveBudget(options, pair)))
+	ctx, cancel := context.WithDeadline(context.Background(), started.Add(snajpagentArchiveBudget(options, record)))
 	registration := workspaceRegistrationCheck(options.registry)
 	check := func(ctx context.Context) error {
 		identity, err := readCommunicationProfileIdentity(options.hostProfile)
@@ -438,8 +442,9 @@ func (s *snajpagentArchiveCommandScope) close() {
 }
 
 const (
-	snajpagentLifecycleMinWriters = 6
-	snajpagentLifecycleMaxWriters = 10
+	snajpagentLifecycleMinWriters       = 6
+	snajpagentLifecycleMaxWriters       = 10
+	snajpagentFullStoppedProofPerWriter = 10 * time.Second
 )
 
 // snajpagentFullLifecycleBudgetBinding sizes command deadlines from a validated
@@ -462,32 +467,42 @@ func snajpagentFullLifecycleBudgetBinding(binding session.BackendBinding) bool {
 func (s *snajpagentArchiveCommandScope) extendArchiveSampleDeadline(binding session.BackendBinding) {
 	options := s.options
 	if options.kind != "archive" || options.continuation || options.worktree || options.archivedFrom != "" ||
-		!snajpagentFullLifecycleBudgetBinding(binding) || s.ctx.Err() != nil {
+		!snajpagentFullLifecycleBudgetBinding(binding) {
 		return
 	}
-	// Opening admission had its own shorter allowance. The sample still
-	// expires relative to the original command entry.
-	s.cancel()
-	s.ctx, s.cancel = context.WithDeadline(context.Background(), s.started.Add(45*time.Second))
+	s.extendDeadline(45 * time.Second)
 }
 
-func snajpagentArchiveBudget(options snajpagentArchiveOptions, pair *snajpagentArchivePair) time.Duration {
+func (s *snajpagentArchiveCommandScope) extendDeadline(budget time.Duration) {
+	if s.ctx.Err() != nil {
+		return
+	}
+	// The larger allowance still starts at command entry.
+	s.cancel()
+	s.ctx, s.cancel = context.WithDeadline(context.Background(), s.started.Add(budget))
+}
+
+// record is the validated shutdown pair's sidecar record or the separately
+// validated completed Archive sidecar record.
+func snajpagentArchiveBudget(options snajpagentArchiveOptions, record *snajpagentArchiveRecord) time.Duration {
 	if options.continuation && !options.worktree && options.archivedFrom == "" &&
-		(options.kind == "archive" || options.kind == "delete") && pair != nil {
-		record := pair.sidecar.record
-		cohort := record.Cohort
-		fullRoom := options.kind == "archive" && cohort != nil && cohort.RoomIRC != nil &&
-			len(cohort.Members) >= snajpagentLifecycleMinWriters-1 &&
-			len(cohort.Members) <= snajpagentLifecycleMaxWriters-1
+		(options.kind == "archive" || options.kind == "delete") && record != nil {
+		var fullWriters time.Duration
+		if cohort := record.Cohort; options.kind == "archive" && cohort != nil && cohort.RoomIRC != nil {
+			writers := len(cohort.Members) + 1
+			if writers >= snajpagentLifecycleMinWriters && writers <= snajpagentLifecycleMaxWriters {
+				fullWriters = time.Duration(writers)
+			}
+		}
 		switch record.Phase {
 		case "sampled", "quiescing", "bound", "prepared", "draining":
-			if fullRoom {
-				return 180 * time.Second
+			if fullWriters != 0 {
+				return fullWriters * 30 * time.Second
 			}
 			return 90 * time.Second
 		case "drained":
-			if fullRoom {
-				return 60 * time.Second
+			if fullWriters != 0 {
+				return fullWriters * snajpagentFullStoppedProofPerWriter
 			}
 		}
 	}
