@@ -550,6 +550,7 @@ func (s *Server) runRestartUpdateJob(started lifecycleOperation, allowInterrupt,
 		if !restartUpdateUnresolved(current) {
 			return nil
 		}
+		original := current
 		current.State = "paused"
 		if current.Error == errSnajpagentRestartInterrupted.Error() || errors.Is(workerErr, errSnajpagentRestartInterrupted) {
 			current.Error = errSnajpagentRestartInterrupted.Error()
@@ -569,14 +570,23 @@ func (s *Server) runRestartUpdateJob(started lifecycleOperation, allowInterrupt,
 		}
 		now := time.Now().UTC().Format(time.RFC3339Nano)
 		current.UpdatedAt, current.FinishedAt = now, now
-		proof, cancelProof := context.WithTimeout(s.operationContext, 5*time.Second)
-		defer cancelProof()
-		current = s.observeRestartUpdate(proof, current)
+		if workerErr == nil {
+			// Confirm the released successor within the existing job deadline.
+			current = s.observeRestartUpdateWithin(ctx, current)
+		} else {
+			current = s.observeRestartUpdate(s.operationContext, current)
+		}
 		s.operationMu.Lock()
 		defer s.operationMu.Unlock()
-		live, exists := s.operations[slug]
-		if !exists || !sameLifecycleRequest(live, started) {
-			return errors.New(restartUpdateUnproved)
+		live, exists, err := s.currentRestartUpdateReceipt(slug)
+		if err != nil {
+			return err
+		}
+		if !exists || !sameLifecycleOperation(live, original) {
+			return nil
+		}
+		if workerErr == nil && current.State == "complete" && ctx.Err() != nil {
+			return ctx.Err()
 		}
 		return s.replaceLifecycleOperationLocked(slug, current)
 	})
@@ -584,7 +594,7 @@ func (s *Server) runRestartUpdateJob(started lifecycleOperation, allowInterrupt,
 		s.config.Logger.Printf("persist restart update for %s: %v", slug, err)
 		s.operationMu.Lock()
 		current, exists := s.operations[slug]
-		if exists && sameLifecycleRequest(current, started) {
+		if exists && restartUpdateUnresolved(current) && sameLifecycleRequest(current, started) {
 			current.State = "paused"
 			if current.Error == errSnajpagentRestartInterrupted.Error() || errors.Is(workerErr, errSnajpagentRestartInterrupted) {
 				current.Error = errSnajpagentRestartInterrupted.Error()
@@ -602,9 +612,27 @@ func (s *Server) runRestartUpdateJob(started lifecycleOperation, allowInterrupt,
 
 // A stopped landing may precede the first background refresh after the
 // portal restarts. Coalesce with that refresh through the same receipt CAS.
-func (s *Server) refreshRestartUpdateStatus(ctx context.Context, viewed lifecycleOperation) lifecycleOperation {
+func (s *Server) refreshRestartUpdateStatus(ctx context.Context, viewed lifecycleOperation, explicit bool) lifecycleOperation {
 	original, exists, revision := s.captureLifecycleOperation(viewed.Slug)
-	if !exists || original.State != "paused" || !sameLifecycleRequest(viewed, original) {
+	if !exists || !sameLifecycleRequest(viewed, original) {
+		return viewed
+	}
+	if explicit {
+		if viewed.State != "paused" || viewed.Phase != "stopping" || !sameRestartUpdateStatusCut(viewed, original) {
+			return viewed
+		}
+		proof, cancel := context.WithTimeout(ctx, 60*time.Second)
+		defer cancel()
+		observed := original
+		if original.State == "paused" && original.Phase == "stopping" {
+			observed = s.observeRestartUpdateWithin(proof, original)
+		}
+		if current, ok := s.finishExplicitRestartUpdateStatus(proof, original, observed); ok {
+			return current
+		}
+		return viewed
+	}
+	if original.State != "paused" {
 		return viewed
 	}
 	proof, cancel := context.WithTimeout(ctx, time.Second)
@@ -620,9 +648,61 @@ func (s *Server) refreshRestartUpdateStatus(ctx context.Context, viewed lifecycl
 	return updated
 }
 
+func sameRestartUpdateStatusCut(a, b lifecycleOperation) bool {
+	return a.Kind == restartUpdateKind && sameLifecycleRequest(a, b) && a.Options.JournalExpected && b.Options.JournalExpected &&
+		messageDigestPattern.MatchString(a.Options.JournalEvidence) && a.Options.JournalEvidence == b.Options.JournalEvidence
+}
+
+func (s *Server) finishExplicitRestartUpdateStatus(ctx context.Context, original, observed lifecycleOperation) (lifecycleOperation, bool) {
+	s.operationMu.Lock()
+	defer s.operationMu.Unlock()
+	current, exists := s.operations[original.Slug]
+	if !exists || !sameRestartUpdateStatusCut(original, current) || !sameRestartUpdateStatusCut(original, observed) ||
+		(current.State != "paused" || current.Phase != "stopping") && (current.State != "complete" || current.Phase != "complete") {
+		return lifecycleOperation{}, false
+	}
+	saved, found, err := readSnajpagentUpdateReceipt(s.snajpagentHistoryScope(original.Slug))
+	_, cli := managedNewCLI(ctx)
+	if err != nil || !found || !sameLifecycleOperation(saved, current) || !cli || !s.restartUpdateOperator(ctx) ||
+		s.restartUpdateSessionTarget(original.Slug) != original.Options.SessionTargetID || ctx.Err() != nil {
+		return lifecycleOperation{}, false
+	}
+	if current.State == "complete" {
+		return current, true
+	}
+	if original.State != "paused" || original.Phase != "stopping" {
+		return lifecycleOperation{}, false
+	}
+	// The display worker may have refreshed diagnostics on this cut while
+	// Status proved completion. Keep the current warning and reuse that proof.
+	if observed.State == "complete" && observed.Phase == "complete" {
+		current.State, current.Phase = observed.State, observed.Phase
+		current.UpdatedAt, current.FinishedAt = observed.UpdatedAt, observed.FinishedAt
+		current.UpdateRetryable = false
+		if !snajpagentRestartMayHaveInterrupted(current) {
+			current.Error = ""
+		}
+	} else if sameLifecycleOperation(current, original) {
+		current = observed
+	}
+	if !sameLifecycleOperation(saved, current) {
+		if ctx.Err() != nil || s.replaceLifecycleOperationLocked(current.Slug, current) != nil {
+			return lifecycleOperation{}, false
+		}
+		s.publishLifecycleSnapshot(current.Slug, current, time.Now().UTC())
+	}
+	return current, true
+}
+
 // Status checks only reconcile the exact accepted request. They never start a
 // worker or convert absent native state into the success of an operation.
 func (s *Server) observeRestartUpdate(ctx context.Context, op lifecycleOperation) lifecycleOperation {
+	ctx, cancel := context.WithTimeout(ctx, 5*time.Second)
+	defer cancel()
+	return s.observeRestartUpdateWithin(ctx, op)
+}
+
+func (s *Server) observeRestartUpdateWithin(ctx context.Context, op lifecycleOperation) lifecycleOperation {
 	if ctx.Err() != nil {
 		return op
 	}
@@ -656,7 +736,7 @@ func (s *Server) observeRestartUpdate(ctx context.Context, op lifecycleOperation
 				return op
 			}
 			complete, err := s.readSnajpagentUpdateComplete(ctx, s.snajpagentHistoryScope(op.Slug), op.Options.JournalID, op.Options.TargetID)
-			if err == nil && complete {
+			if err == nil && complete && ctx.Err() == nil {
 				op.State, op.Phase = "complete", "complete"
 				if !snajpagentRestartMayHaveInterrupted(op) {
 					op.Error = ""

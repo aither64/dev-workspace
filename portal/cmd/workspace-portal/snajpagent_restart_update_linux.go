@@ -101,7 +101,7 @@ func requestSnajpagentRestartUpdate(ctx context.Context, client *http.Client, or
 			AllowGoalResume bool   `json:"allowGoalResume,omitempty"`
 		}{input.TargetID, input.ReceiptID, input.AllowInterrupt, input.AllowGoalResume})
 	}
-	data, code, err := readRestartUpdateResponse(ctx, client, origin, base+endpoint, method, payload)
+	data, code, err := readRestartUpdateResponse(ctx, client, origin, base+endpoint, method, payload, input.Action == "status")
 	if err != nil || input.Action != "submit" || code != http.StatusAccepted {
 		return data, err
 	}
@@ -125,7 +125,7 @@ func requestSnajpagentRestartUpdate(ctx context.Context, client *http.Client, or
 			return data, nil // The initial receipt remains valid after local interruption.
 		case <-ticker.C:
 		}
-		next, code, err := readRestartUpdateResponse(ctx, client, origin, base+"operation", http.MethodGet, nil)
+		next, code, err := readRestartUpdateResponse(ctx, client, origin, base+"operation", http.MethodGet, nil, false)
 		if err != nil || code != http.StatusOK {
 			return data, nil
 		}
@@ -149,13 +149,16 @@ func requestSnajpagentRestartUpdate(ctx context.Context, client *http.Client, or
 	}
 }
 
-func readRestartUpdateResponse(ctx context.Context, client *http.Client, origin, endpoint, method string, body []byte) (json.RawMessage, int, error) {
+func readRestartUpdateResponse(ctx context.Context, client *http.Client, origin, endpoint, method string, body []byte, explicitStatus bool) (json.RawMessage, int, error) {
 	req, err := http.NewRequestWithContext(ctx, method, endpoint, bytes.NewReader(body))
 	if err != nil {
 		return nil, 0, err
 	}
 	req.Header.Set("Accept", "application/json")
 	req.Header.Set("Origin", origin)
+	if explicitStatus {
+		req.Header.Set("Prefer", "wait=60")
+	}
 	if method == http.MethodPost {
 		req.Header.Set("Content-Type", "application/json")
 	}

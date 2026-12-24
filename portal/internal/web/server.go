@@ -4469,8 +4469,14 @@ func (s *Server) lifecycleStatus(w http.ResponseWriter, slug string, request ...
 		}
 	}
 	if snapshot.operation.Kind == restartUpdateKind {
-		if len(request) == 1 && snapshot.operation.State == "paused" && snapshot.checkedAt.IsZero() {
-			snapshot.operation = s.refreshRestartUpdateStatus(request[0].Context(), snapshot.operation)
+		if len(request) == 1 && snapshot.operation.State == "paused" {
+			r := request[0]
+			_, cli := managedNewCLI(r.Context())
+			prefer := r.Header.Values("Prefer")
+			explicit := cli && snapshot.operation.Phase == "stopping" && len(prefer) == 1 && prefer[0] == "wait=60"
+			if explicit || snapshot.checkedAt.IsZero() {
+				snapshot.operation = s.refreshRestartUpdateStatus(r.Context(), snapshot.operation, explicit)
+			}
 		}
 		if len(request) == 1 {
 			s.writeJSON(w, http.StatusOK, s.restartUpdateStatusProjection(snapshot.operation))

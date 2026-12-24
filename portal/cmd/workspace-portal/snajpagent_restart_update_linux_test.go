@@ -27,15 +27,15 @@ func TestSnajpagentRestartUpdateUnix(t *testing.T) {
 	}
 	running, paused, complete := result("running", 1), result("paused", 1), result("complete", 2)
 	exchanges := []struct {
-		method, path, body string
-		code               int
-		response           string
+		method, path, body, prefer string
+		code                       int
+		response                   string
 	}{
-		{http.MethodGet, restart, "", http.StatusOK, offer},
-		{http.MethodPost, restart, fmt.Sprintf(`{"targetId":%q,"allowInterrupt":true}`, target), http.StatusAccepted, running},
-		{http.MethodGet, operation, "", http.StatusOK, paused},
-		{http.MethodGet, operation, "", http.StatusOK, paused},
-		{http.MethodPost, restart, fmt.Sprintf(`{"targetId":%q,"receiptId":%q}`, target, receipt), http.StatusAccepted, complete},
+		{http.MethodGet, restart, "", "", http.StatusOK, offer},
+		{http.MethodPost, restart, fmt.Sprintf(`{"targetId":%q,"allowInterrupt":true}`, target), "", http.StatusAccepted, running},
+		{http.MethodGet, operation, "", "", http.StatusOK, paused},
+		{http.MethodGet, operation, "", "wait=60", http.StatusOK, paused},
+		{http.MethodPost, restart, fmt.Sprintf(`{"targetId":%q,"receiptId":%q}`, target, receipt), "", http.StatusAccepted, complete},
 	}
 	// Keep the socket path short under Nix's TMPDIR.
 	root, err := os.MkdirTemp("", "upd-cli-")
@@ -65,6 +65,11 @@ func TestSnajpagentRestartUpdateUnix(t *testing.T) {
 		if err != nil || r.Host != "portal.fixture" || r.Header.Get("Origin") != origin ||
 			r.Method != want.method || r.URL.RequestURI() != want.path || string(body) != want.body {
 			t.Errorf("request %d: %s %s host=%q origin=%q body=%q read=%v", i, r.Method, r.URL.RequestURI(), r.Host, r.Header.Get("Origin"), body, err)
+		}
+		preferences := r.Header.Values("Prefer")
+		if want.prefer == "" && len(preferences) != 0 ||
+			want.prefer != "" && (len(preferences) != 1 || preferences[0] != want.prefer) {
+			t.Errorf("request %d: Prefer = %q, want %q", i, preferences, want.prefer)
 		}
 		w.WriteHeader(want.code)
 		_, _ = io.WriteString(w, want.response)

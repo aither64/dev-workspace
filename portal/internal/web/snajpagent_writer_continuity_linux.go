@@ -295,7 +295,9 @@ func readSnajpagentCommandMember(ctx context.Context, controller *sessionlaunch.
 	var proof sessionlaunch.WriterContinuity
 	var first teamruntime.SnajpagentReadyMember
 	app := lead.Spec.Descriptor.AppStorePath
-	if member.PackageRoot != app {
+	update, adopted := lead.AdoptedUpdate()
+	ordinaryUpdate := adopted && update.SourceApp == member.PackageRoot && update.TargetApp == app
+	if member.PackageRoot != app && !ordinaryUpdate {
 		if read == nil {
 			return zero, zero, proof, sessionlaunch.ErrHeld
 		}

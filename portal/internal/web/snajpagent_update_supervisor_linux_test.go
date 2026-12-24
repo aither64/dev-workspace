@@ -351,6 +351,49 @@ func TestSnajpagentDetachedUpdateSupervisorAdmitsExactIssue(t *testing.T) {
 			}); err != nil {
 				t.Fatal("first Room status:", err)
 			}
+			f.withStore(t, func(store *inputdelivery.ManagedStore) error {
+				member := pending.roster.Members[0]
+				read := func(lead sessionlaunch.LeadCustody, member teamruntime.SnajpagentRosterMember) error {
+					original, current, writers, err := readSnajpagentCommandMember(ctx, &pending.controller, store,
+						*pending.roster, lead, member, nil, nil, nil)
+					if err != nil {
+						return err
+					}
+					seal := source.Update.Cut.Members[0].Journal
+					issuer, found := writers.Issuer(seal.Owner)
+					if original.Worker.Owner != seal.Owner || current.WorkerRef != first.Worker ||
+						current.Worker != *first.Ready || !found || issuer.Outgoing == nil || *issuer.Outgoing != seal {
+						return sessionlaunch.ErrHeld
+					}
+					return nil
+				}
+				if err := read(successor, member); err != nil {
+					t.Fatal("adopted first peer continuity:", err)
+				}
+				crossedRoot := member
+				crossedRoot.PackageRoot = targetApp
+				crossedTarget := successor
+				crossedTarget.Spec.Descriptor.AppStorePath = sourceApp
+				crossedSupervisor := successor
+				crossedSupervisor.Supervisor = lead.Supervisor
+				crossedStage := member
+				crossedStage.AddID = pending.roster.Members[1].AddID
+				if read(successor, crossedRoot) == nil || read(crossedTarget, member) == nil ||
+					read(crossedSupervisor, member) == nil || read(successor, crossedStage) == nil {
+					t.Fatal("crossed adopted peer acquired continuity")
+				}
+				return nil
+			})
+			updateLink := arm.Request.Update
+			crossedLink := *updateLink
+			crossedLink.SourceSHA256 = planDigest("different update source")
+			arm.Request.Update = &crossedLink
+			saveArm()
+			if _, err := pending.openLead(ctx, pending.original.Binding, false); err == nil {
+				t.Fatal("crossed Update link acquired adopted custody")
+			}
+			arm.Request.Update = updateLink
+			saveArm()
 			op.State, op.Phase, op.FinishedAt = "complete", "complete", op.UpdatedAt
 			if err := store.restartUpdateStore().saveOperation(scope.Slug, &op); err != nil {
 				t.Fatal(err)

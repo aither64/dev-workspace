@@ -11,6 +11,8 @@ import (
 	"strings"
 	"testing"
 	"time"
+
+	"github.com/aither64/dev-workspace/portal/internal/session"
 )
 
 func restartUpdateFixtureOperation(slug string) lifecycleOperation {
@@ -400,7 +402,7 @@ func TestRestartUpdateStaleRetryAndStatusCannotExtendInterruptedGrace(t *testing
 				if reply.Code != http.StatusConflict || !strings.Contains(reply.Body.String(), op.Error) {
 					t.Fatalf("stale retry = %d, %s", reply.Code, reply.Body.String())
 				}
-			} else if status := s.refreshRestartUpdateStatus(t.Context(), op); status.UpdateRetryable || status.Phase != "not_started" {
+			} else if status := s.refreshRestartUpdateStatus(t.Context(), op, false); status.UpdateRetryable || status.Phase != "not_started" {
 				t.Fatalf("status still offers Retry: %+v", status)
 			}
 			saved, found, err := readSnajpagentUpdateReceipt(scope)
@@ -521,5 +523,231 @@ func TestRestartUpdateGoalUncertaintyRequiresExactInterruptedStop(t *testing.T) 
 	s.operations = map[string]lifecycleOperation{op.Slug: other}
 	if got, ok := s.restartUpdateStatusProjection(other).(restartUpdateResponse); !ok || got.GoalResumeOutcome != "unconfirmed" {
 		t.Fatalf("stale notice crossed an attempt: %+v", got)
+	}
+}
+
+func TestRestartUpdateExplicitStatusReconcilesCachedPausedReceipt(t *testing.T) {
+	for _, tc := range []struct {
+		name     string
+		phase    string
+		prefer   []string
+		uncached bool
+		unproved bool
+		stale    bool
+		during   string
+		browser  bool
+		capWait  bool
+		calls    int
+		wantCode int
+		wantDone bool
+	}{
+		{name: "cached explicit", prefer: []string{"wait=60"}, calls: 1},
+		{name: "uncached explicit", prefer: []string{"wait=60"}, uncached: true, calls: 1},
+		{name: "submit poll"},
+		{name: "duplicate preference", prefer: []string{"wait=60", "wait=60"}},
+		{name: "unproved CLI", prefer: []string{"wait=60"}, unproved: true, wantCode: http.StatusNotFound},
+		{name: "stale attempt", prefer: []string{"wait=60"}, stale: true},
+		{name: "starting", phase: "starting", prefer: []string{"wait=60"}},
+		{name: "wait cap", prefer: []string{"wait=60"}, capWait: true, calls: 1},
+		{name: "browser preference", prefer: []string{"wait=60"}, browser: true},
+		{name: "canceled proof", prefer: []string{"wait=60"}, during: "cancel", calls: 1},
+		{name: "revoked peer", prefer: []string{"wait=60"}, during: "revoke", calls: 1},
+		{name: "lost write race", prefer: []string{"wait=60"}, during: "new attempt", calls: 1},
+		{name: "display completed same receipt", prefer: []string{"wait=60"}, during: "display complete", calls: 1, wantDone: true},
+		{name: "display completed crossed cut", prefer: []string{"wait=60"}, during: "crossed cut", calls: 1},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			fixture := newArchiveFixture(t)
+			scope := fixture.audience.receipt
+			// Use the prepared tracking and receipt store without a background
+			// display worker competing with the foreground pass being tested.
+			s := &Server{
+				config: fixture.server.config, operationStore: fixture.server.operationStore,
+				operations: make(map[string]lifecycleOperation), operationRevisions: make(map[string]uint64),
+			}
+			op := restartUpdateFixtureOperation(scope.Slug)
+			op.State, op.Phase = "paused", "stopping"
+			if tc.phase != "" {
+				op.Phase = tc.phase
+			} else {
+				op.Options.JournalExpected = true
+				op.Options.JournalEvidence = strings.Repeat("e", 64)
+			}
+			op.Options.SessionTargetID = s.restartUpdateSessionTarget(scope.Slug)
+			if err := s.replaceLifecycleOperationLocked(scope.Slug, op); err != nil {
+				t.Fatal(err)
+			}
+			viewed := op
+			if tc.stale {
+				viewed.Attempt++
+			}
+			checked := time.Now()
+			if tc.uncached {
+				checked = time.Time{}
+			}
+			s.publishLifecycleSnapshot(scope.Slug, viewed, checked)
+			runtime, err := session.LockRuntimeShared(s.config.AuthorityDir, scope.Slug)
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer runtime.Close()
+			transition, err := os.CreateTemp(t.TempDir(), "transition-")
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer transition.Close()
+			s.config.TransitionLock = transition.Name()
+			app := s.config.PackageRoot
+			s.config.SnajpagentNew = &SnajpagentNewServices{
+				PairedWriter:  &SnajpagentPairedWriter{PackageRoot: app},
+				CheckUpdate:   func(context.Context, string, string) error { return nil },
+				CheckOperator: func(context.Context) error { return nil },
+			}
+			wantDeadline := time.Now().Add(20 * time.Second)
+			if tc.capWait {
+				wantDeadline = time.Now().Add(2 * time.Minute)
+			}
+			ctx, cancel := context.WithDeadline(t.Context(), wantDeadline)
+			defer cancel()
+			calls := 0
+			verified := !tc.unproved
+			current := op
+			var entered time.Time
+			s.config.CheckSnajpagentColdAdmission = func(proof context.Context, _ *os.File) error {
+				calls++
+				// Check the deadline without waiting for a real helper timeout.
+				got, ok := proof.Deadline()
+				if tc.capWait {
+					if !ok || got.Before(entered.Add(60*time.Second)) || got.After(time.Now().Add(60*time.Second)) {
+						t.Errorf("proof deadline = %v, want the 60-second Status cap", got)
+					}
+				} else if !ok || !got.Equal(wantDeadline) {
+					t.Errorf("proof deadline = %v, want inherited %v", got, wantDeadline)
+				}
+				switch tc.during {
+				case "cancel":
+					cancel()
+				case "revoke":
+					verified = false
+				case "new attempt":
+					current.Attempt++
+					if err := s.replaceLifecycleOperationLocked(scope.Slug, current); err != nil {
+						t.Fatal(err)
+					}
+				case "display complete", "crossed cut":
+					current.State, current.Phase, current.FinishedAt = "complete", "complete", op.UpdatedAt
+					if tc.during == "crossed cut" {
+						current.Options.JournalEvidence = strings.Repeat("f", 64)
+					}
+					saved, err := s.acceptLifecycleReconciliation(scope.Slug, op, true, 0, current, true, current)
+					if err != nil || !saved {
+						t.Fatal("competing display result did not persist:", err)
+					}
+				}
+				return errors.New("fixture cannot prove completion")
+			}
+			if !tc.browser {
+				ctx = WithManagedNewCLI(ctx, app, func(context.Context) error {
+					if !verified {
+						return errors.New("crossed peer")
+					}
+					return nil
+				})
+			}
+			request := httptest.NewRequest(http.MethodGet, s.config.BaseURL+"/api/sessions/"+scope.Slug+"/operation", nil).WithContext(ctx)
+			request.Header["Prefer"] = tc.prefer
+			reply := httptest.NewRecorder()
+			entered = time.Now()
+			s.lifecycleStatus(reply, scope.Slug, request)
+			code := tc.wantCode
+			if code == 0 {
+				code = http.StatusOK
+			}
+			if reply.Code != code || calls != tc.calls {
+				t.Errorf("Status response = %d, proof calls = %d, want %d and %d", reply.Code, calls, code, tc.calls)
+			}
+			if code == http.StatusOK {
+				var status lifecycleOperation
+				if err := json.Unmarshal(reply.Body.Bytes(), &status); err != nil || !sameLifecycleRequest(status, viewed) ||
+					(status.State == "complete") != tc.wantDone || status.Options.JournalEvidence != viewed.Options.JournalEvidence {
+					t.Errorf("Status returned %s for the saved observation, want complete = %v", status.State, tc.wantDone)
+				}
+			}
+			raw, found, err := readSnajpagentUpdateReceipt(scope)
+			if err != nil || !found || !sameLifecycleRequest(raw, current) || raw.State != current.State ||
+				raw.Phase != current.Phase || raw.UpdateRetryable != (tc.calls == 1 && tc.during == "") {
+				t.Errorf("Status replaced or completed the original receipt: %+v, %v", raw, err)
+			}
+		})
+	}
+}
+
+func TestRestartUpdateExplicitStatusGuardsCompletionWrite(t *testing.T) {
+	for _, name := range []string{"display diagnostics", "canceled waiting for write", "peer revoked", "tracking changed", "durable cut changed"} {
+		t.Run(name, func(t *testing.T) {
+			fixture := newArchiveFixture(t)
+			scope := fixture.audience.receipt
+			s := &Server{
+				config: fixture.server.config, operationStore: fixture.server.operationStore,
+				operations: make(map[string]lifecycleOperation), operationRevisions: make(map[string]uint64),
+			}
+			app := s.config.PackageRoot
+			s.config.SnajpagentNew = &SnajpagentNewServices{PairedWriter: &SnajpagentPairedWriter{PackageRoot: app}}
+			original := restartUpdateFixtureOperation(scope.Slug)
+			original.State, original.Phase, original.FinishedAt = "paused", "stopping", original.UpdatedAt
+			original.Options.SessionTargetID = s.restartUpdateSessionTarget(scope.Slug)
+			original.Options.JournalExpected, original.Options.JournalEvidence = true, strings.Repeat("e", 64)
+			if name == "tracking changed" {
+				original.Options.SessionTargetID = strings.Repeat("f", 64)
+			}
+			proved := original
+			proved.State, proved.Phase = "complete", "complete"
+			current := original
+			if name == "display diagnostics" {
+				current.Error = errSnajpagentRestartInterrupted.Error()
+				current.UpdateRetryable = true
+			}
+			if err := s.replaceLifecycleOperationLocked(scope.Slug, current); err != nil {
+				t.Fatal(err)
+			}
+			if name == "durable cut changed" {
+				current.Options.JournalEvidence = strings.Repeat("f", 64)
+				if err := s.operationStore.restartUpdateStore().saveOperation(scope.Slug, &current); err != nil {
+					t.Fatal(err)
+				}
+			}
+			ctx, cancel := context.WithCancel(t.Context())
+			defer cancel()
+			ctx = WithManagedNewCLI(ctx, app, func(ctx context.Context) error {
+				if name == "peer revoked" {
+					return errors.New("fixture peer left")
+				}
+				return ctx.Err()
+			})
+			started := make(chan struct{})
+			result := make(chan bool, 1)
+			s.operationMu.Lock()
+			go func() {
+				close(started)
+				_, ok := s.finishExplicitRestartUpdateStatus(ctx, original, proved)
+				result <- ok
+			}()
+			<-started
+			if name == "canceled waiting for write" {
+				cancel()
+			}
+			s.operationMu.Unlock()
+			wantComplete := name == "display diagnostics"
+			if ok := <-result; ok != wantComplete {
+				t.Fatalf("completion write admitted = %v, want %v", ok, wantComplete)
+			}
+			if wantComplete {
+				current.State, current.Phase, current.UpdateRetryable = "complete", "complete", false
+			}
+			saved, found, err := readSnajpagentUpdateReceipt(scope)
+			if err != nil || !found || !sameLifecycleOperation(saved, current) {
+				t.Fatal("durable receipt did not preserve the expected completion or hold:", err)
+			}
+		})
 	}
 }

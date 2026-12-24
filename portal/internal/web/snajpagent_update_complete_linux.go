@@ -7,7 +7,6 @@ import (
 	"errors"
 	"path/filepath"
 	"reflect"
-	"time"
 
 	"github.com/aither64/dev-workspace/portal/internal/session"
 	"github.com/aither64/dev-workspace/portal/internal/snajpruntime/hostcontroller"
@@ -19,12 +18,10 @@ import (
 
 // A persisted Room projection precedes RUN. Observe the actual joined
 // supervisor before treating a lost executor reply as a completed restart.
-func (s *Server) readSnajpagentUpdateComplete(parent context.Context, scope SnajpagentReceiptScope, operationID, targetID string) (bool, error) {
+func (s *Server) readSnajpagentUpdateComplete(ctx context.Context, scope SnajpagentReceiptScope, operationID, targetID string) (bool, error) {
 	if !scope.valid() || !messageDigestPattern.MatchString(operationID) || !messageDigestPattern.MatchString(targetID) {
 		return false, sessionlaunch.ErrHeld
 	}
-	ctx, cancel := context.WithTimeout(parent, 5*time.Second)
-	defer cancel()
 	installed := s.config.SnajpagentNew
 	if installed == nil || installed.CheckUpdate == nil || s.config.CheckSnajpagentColdAdmission == nil {
 		return false, sessionlaunch.ErrHeld
