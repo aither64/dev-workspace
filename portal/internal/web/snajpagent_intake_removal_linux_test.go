@@ -177,8 +177,13 @@ func testCompletedFullNewRemoval(t *testing.T, composer bool, modes []inputdeliv
 
 func fullNewLeadRetirementFixture(t *testing.T) (*protectedDirectHTTPFixture, snajpagentCreationReceipt, sessionlaunch.LeadCustody, teamruntime.SnajpagentRoster, inputdelivery.ManagedIntakeDestination) {
 	t.Helper()
+	return fullNewLeadRetirementFixtureWithTeam(t, 1)
+}
+
+func fullNewLeadRetirementFixtureWithTeam(t *testing.T, implementers int) (*protectedDirectHTTPFixture, snajpagentCreationReceipt, sessionlaunch.LeadCustody, teamruntime.SnajpagentRoster, inputdelivery.ManagedIntakeDestination) {
+	t.Helper()
 	app := "/nix/store/" + strings.Repeat("a", 32) + "-fixture"
-	f, _ := retainedFullComposerFixtureForApp(t, app, false)
+	f, _ := retainedFullComposerFixtureForApp(t, app, implementers, false)
 	s, ctx := f.server, t.Context()
 	installed := s.config.SnajpagentNew
 	installed.DurableSend, installed.CheckOperator = true, context.Context.Err
@@ -233,6 +238,7 @@ func fullNewLeadRetirementFixture(t *testing.T) (*protectedDirectHTTPFixture, sn
 			return ctx.Err()
 		}
 		prove := func(ctx context.Context, _ teamruntime.SnajpagentRosterMember) error { return ctx.Err() }
+		indices := make(map[string]uint64)
 		for i, selected := range receipt.Request.Team.Preset.Members {
 			config := selectableProviderConfig(*menu)
 			config.Primary.Model = providerconfig.Model{ID: selected.Model, Effort: selected.Effort}
@@ -240,7 +246,7 @@ func fullNewLeadRetirementFixture(t *testing.T) (*protectedDirectHTTPFixture, sn
 			if err != nil {
 				return err
 			}
-			member := teamruntime.SnajpagentRosterMember{Selection: selected, AddID: receipt.Request.Team.AddIDs[i],
+			member := teamruntime.SnajpagentRosterMember{Selection: selected, Index: indices[selected.Role], AddID: receipt.Request.Team.AddIDs[i],
 				Incarnation: planDigest(selected.Address), AddedAt: time.Now().UTC(), PriorRosterRevision: roster.Revision,
 				PriorBindingRevision: roster.Revision + 3, GrantDigest: planDigest("grant"), CatalogDigest: receipt.Request.Team.Preset.CatalogDigest,
 				PackageRoot: custody.Spec.Descriptor.AppStorePath, ExecutionAccess: "full_access", ConfigDigest: planDigest(string(ini)),
@@ -250,6 +256,7 @@ func fullNewLeadRetirementFixture(t *testing.T) (*protectedDirectHTTPFixture, sn
 				return err
 			}
 			member.HostContextSHA256 = digest
+			indices[selected.Role]++
 			added := roster
 			added.Revision++
 			added.Members = append(append([]teamruntime.SnajpagentRosterMember(nil), roster.Members...), member)

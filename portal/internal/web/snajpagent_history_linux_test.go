@@ -469,7 +469,6 @@ func newProtectedHistoryFixtureWithPeer(t *testing.T, sensitive, attachments, co
 	prepared.Preparation.Snapshot.Input.Sensitive = sensitive
 	if len(gateway) == 1 {
 		receipt.Request.HostProvider = gateway[0]
-		prepared.Preparation.Snapshot.Input.Provider = gateway[0]
 	}
 	if !attachments {
 		receipt.Request.InitialInput.AttachmentIDs = []string{}
@@ -479,9 +478,6 @@ func newProtectedHistoryFixtureWithPeer(t *testing.T, sensitive, attachments, co
 		receipt.Request.InitialInput.WireSHA256 = planDigest(prepared.Wire)
 	}
 	receipt.Request.InitialInput.PayloadDigest = receipt.Request.InitialInput.digest()
-	prepared.Preparation.InputDigest = versionedPreparationDigest(prepared.Preparation.Snapshot.Input, prepared.Preparation.InputVersion)
-	prepared.Preparation.SnapshotDigest = preparationDigest(prepared.Preparation.Snapshot)
-	receipt.Request.PreparationDigest = prepared.Preparation.SnapshotDigest
 	spec.Descriptor.AppStorePath = s.config.PackageRoot
 	if peer.launchAppStorePath != "" {
 		spec.Descriptor.AppStorePath = peer.launchAppStorePath
@@ -494,6 +490,10 @@ func newProtectedHistoryFixtureWithPeer(t *testing.T, sensitive, attachments, co
 	if peer.configureRetained != nil {
 		peer.configureRetained(&receipt, &spec)
 	}
+	prepared.Preparation.Snapshot.Input.Provider = receipt.Request.preparedProvider()
+	prepared.Preparation.InputDigest = versionedPreparationDigest(prepared.Preparation.Snapshot.Input, prepared.Preparation.InputVersion)
+	prepared.Preparation.SnapshotDigest = preparationDigest(prepared.Preparation.Snapshot)
+	receipt.Request.PreparationDigest = prepared.Preparation.SnapshotDigest
 	progress := seedProtectedHistoryLead(t, s, prepared, receipt, spec, peer)
 	slug := receipt.Request.Slug
 

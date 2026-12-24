@@ -163,9 +163,9 @@ func (s *Server) interruptSnajpagentRestart(ctx context.Context, op lifecycleOpe
 func (s *Server) checkSnajpagentInterruptBlockers(ctx context.Context, a *snajpagentColdAdmission,
 	lead sessionlaunch.LeadCustody, version int,
 ) (result error) {
-	ref, err := lead.Binding.Resolve("lead")
-	if err != nil || ref.NativeID != lead.Owner.SessionID {
-		return sessionlaunch.ErrHeld
+	ref, err := snajpagentUpdateLeadRef(a, lead)
+	if err != nil {
+		return err
 	}
 	if err := s.checkSnajpagentUpdateIntake(ctx, a, lead); err != nil {
 		return err
@@ -221,9 +221,9 @@ func (s *Server) checkSnajpagentInterruptBlockers(ctx context.Context, a *snajpa
 }
 
 func snajpagentUpdateSettledStop(a *snajpagentColdAdmission, lead sessionlaunch.LeadCustody) (stop.Settled, error) {
-	ref, err := lead.Binding.Resolve("lead")
-	if err != nil || ref.NativeID != lead.Owner.SessionID {
-		return stop.Settled{}, sessionlaunch.ErrHeld
+	ref, err := snajpagentUpdateLeadRef(a, lead)
+	if err != nil {
+		return stop.Settled{}, err
 	}
 	issued := lead.Binding.Revision
 	if a.roster != nil {

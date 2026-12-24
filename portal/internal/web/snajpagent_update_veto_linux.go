@@ -32,12 +32,31 @@ func snajpagentRestartShape(receipt snajpagentCreationReceipt, lead sessionlaunc
 	return request.Team == nil && receipt.Snajpagent.IRCControlVersion == 1 && receipt.Snajpagent.NativeDirect && worker.NativeDirect
 }
 
+// Project the lead from admitted retained custody. Full admission has already
+// verified the ordered Team binding against the original Ready lead.
+func snajpagentUpdateLeadRef(a *snajpagentColdAdmission, lead sessionlaunch.LeadCustody) (agentbackend.ConversationRef, error) {
+	creation := retainedSnajpagentCreationRef(a.receipt)
+	ref := agentbackend.ConversationRef{Session: creation.Session, Backend: snajpagentNewBackend,
+		Member: "lead", Incarnation: creation.LeadIncarnation, NativeID: lead.Owner.SessionID}
+	original := a.original.Binding
+	if a.roster != nil {
+		original = a.initialBinding
+	}
+	if ref.NativeID == "" || ref.Session.Workspace != a.scope.Workspace || ref.Session.Slug != a.scope.Slug ||
+		a.receipt.WorkspaceName != a.scope.WorkspaceName ||
+		lead.Spec.LeadIncarnation != ref.Incarnation || lead.Spec.ReceiptID != creation.ReceiptID ||
+		lead.Binding.CreationReceiptID != creation.ReceiptID || !snajpagentLeadBindingPrefix(lead.Binding, original, ref) {
+		return agentbackend.ConversationRef{}, sessionlaunch.ErrHeld
+	}
+	return ref, nil
+}
+
 // Caller holds the destination and (for Full) Team guards. An offer borrows
 // the shared runtime guard. Every effect boundary repeats this census in EX.
 func (s *Server) checkSnajpagentUpdateIntake(ctx context.Context, a *snajpagentColdAdmission, lead sessionlaunch.LeadCustody) error {
 	installed := s.config.SnajpagentNew
-	ref, err := lead.Binding.Resolve("lead")
-	if err != nil || ref.NativeID != lead.Owner.SessionID || installed.deliveryStoreVersion() != 2 {
+	ref, err := snajpagentUpdateLeadRef(a, lead)
+	if err != nil || installed.deliveryStoreVersion() != 2 {
 		return errSnajpagentRestartIntakeUnproved
 	}
 	// Check the provisioned companion even when the current viewer has

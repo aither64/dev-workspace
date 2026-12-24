@@ -10,17 +10,21 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"reflect"
+	"slices"
 	"strings"
 	"testing"
 	"time"
 
 	"github.com/aither64/dev-workspace/portal/internal/agentbackend"
 	"github.com/aither64/dev-workspace/portal/internal/inputdelivery"
+	"github.com/aither64/dev-workspace/portal/internal/snajpruntime/history"
 	"github.com/aither64/dev-workspace/portal/internal/snajpruntime/hostcontroller"
 	"github.com/aither64/dev-workspace/portal/internal/snajpruntime/ownerlaunch"
+	"github.com/aither64/dev-workspace/portal/internal/snajpruntime/providerconfig"
 	"github.com/aither64/dev-workspace/portal/internal/snajpruntime/sessionlaunch"
 	"github.com/aither64/dev-workspace/portal/internal/snajpruntime/sessionlifecycle"
 	"github.com/aither64/dev-workspace/portal/internal/snajpruntime/sessionview"
+	"github.com/aither64/dev-workspace/portal/internal/snajpruntime/stop"
 	"github.com/aither64/dev-workspace/portal/internal/teamruntime"
 )
 
@@ -74,6 +78,147 @@ func TestSnajpagentUpdateSelectionKeepsOriginalWriterRoles(t *testing.T) {
 	installed.CheckUpdate = nil
 	if installed.ordinaryUpdateSelection(source, target) {
 		t.Fatal("ordinary Update selected a pair without installed authority")
+	}
+}
+
+func TestSnajpagentUpdateChecksRetainedLead(t *testing.T) {
+	for _, tc := range []struct {
+		name     string
+		seats    int
+		revision uint64
+		irc      uint8
+	}{
+		{name: "Solo", seats: 1, revision: 3, irc: 1},
+		{name: "Full", seats: 8, revision: 17, irc: 2},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			ctx := t.Context()
+			var f *protectedDirectHTTPFixture
+			if tc.seats == 1 {
+				peer := newSnajpagentCompositionPeer()
+				peer.configureRetained = func(receipt *snajpagentCreationReceipt, spec *sessionlaunch.Spec) {
+					receipt.Request.Profile, receipt.Request.HostProvider = providerconfig.Subscription, "openai"
+					receipt.Snajpagent.NativeDirect, receipt.Snajpagent.IRCControlVersion = true, 1
+					spec.Worker = newSnajpagentLaunchSpec(*receipt, snajpagentNewRuntime{installedWeb: true}).Worker
+				}
+				f = newProtectedDirectHTTPFixtureWithPeer(t, true, peer)
+				f.reopenPaired(t, GatewayTurnsWrite)
+				f.withStore(t, func(store *inputdelivery.ManagedStore) error { return store.InitializeIntake(ctx) })
+			} else {
+				f, _, _, _, _ = fullNewLeadRetirementFixtureWithTeam(t, 5)
+			}
+			s := f.server
+			a, err := openSnajpagentTransferAdmission(ctx, f.audience.receipt, "", context.Context.Err)
+			if err != nil {
+				t.Fatal("retained Update admission:", err)
+			}
+			lead, err := a.openLead(ctx, a.original.Binding, false)
+			if err != nil {
+				t.Fatal("open current Update lead:", err)
+			}
+			version := s.config.SnajpagentNew.deliveryStoreVersion()
+			if lead.Binding.Revision != tc.revision || len(lead.Binding.Conversations) != tc.seats ||
+				a.receipt.Snajpagent.IRCControlVersion != tc.irc || version != 2 {
+				t.Fatal("fixture did not retain the selected Update shape")
+			}
+			t.Run("intake", func(t *testing.T) {
+				if err := s.checkSnajpagentUpdateIntake(ctx, a, lead); err != nil {
+					t.Fatal("settled intake:", err)
+				}
+			})
+			t.Run("cutoff blockers", func(t *testing.T) {
+				if err := s.checkSnajpagentInterruptBlockers(ctx, a, lead, version); err != nil {
+					t.Fatal("cutoff blockers:", err)
+				}
+			})
+			t.Run("settled Stop", func(t *testing.T) {
+				if got, err := snajpagentUpdateSettledStop(a, lead); err != nil || got != (stop.Settled{}) {
+					t.Fatalf("no prior Stop: %v, %+v", err, got)
+				}
+				fixture := archiveFixture{
+					protectedHistoryFixture: f.protectedHistoryFixture, lead: lead,
+					bound: history.Watermark{Sequence: 16, End: 4096, SHA256: planDigest("idle cut")},
+					state: sessionview.State{ActiveGoals: sessionview.ActiveGoals{
+						Owner:           sessionview.Identity{SessionID: lead.Owner.SessionID, InstanceID: lead.Owner.InstanceID},
+						GoalSetRevision: 2,
+					}},
+				}
+				fixture.writeStop(t, stop.TurnInterrupted, nil)
+				got, err := snajpagentUpdateSettledStop(a, lead)
+				if err != nil || got.OperationID != strings.Repeat("b", 32) || got.FinalIdle != stop.Bound(fixture.bound) ||
+					!s.snajpagentUpdateGoalStopUnchanged(a, lead, got) {
+					t.Fatalf("original revision-3 Stop: %v, %+v", err, got)
+				}
+				crossed := lead
+				crossed.Owner.InstanceID = strings.Repeat("f", 32)
+				if s.snajpagentUpdateGoalStopUnchanged(a, crossed, got) {
+					t.Fatal("matched a Stop issued to a different owner generation")
+				}
+			})
+			seats, err := readSnajpagentRestartSeats(ctx, a, lead, version)
+			if err != nil || len(seats) != tc.seats || seats[0].Owner != lead.Owner {
+				t.Fatalf("restart seat census: %d seats, %v", len(seats), err)
+			}
+			for i, seat := range seats[1:] {
+				row := lead.Binding.Conversations[i+1]
+				ready := a.roster.Members[i].Ready
+				if seat.SessionID != row.NativeID || seat.InstanceID != ready.InstanceID || seat.startup != *ready.Startup {
+					t.Fatalf("restart seat %d did not match its saved owner and Startup", i+1)
+				}
+			}
+			for _, tt := range []struct {
+				name   string
+				change func(*sessionlaunch.LeadCustody)
+			}{
+				{"crossed owner", func(c *sessionlaunch.LeadCustody) { c.Owner.SessionID = strings.Repeat("f", 32) }},
+				{"crossed lead incarnation", func(c *sessionlaunch.LeadCustody) { c.Spec.LeadIncarnation = planDigest("other lead") }},
+				{"crossed receipt", func(c *sessionlaunch.LeadCustody) { c.Binding.CreationReceiptID = planDigest("other receipt") }},
+				{"crossed binding", func(c *sessionlaunch.LeadCustody) { c.Binding.Conversations[0].NativeID = strings.Repeat("e", 32) }},
+			} {
+				t.Run(tt.name, func(t *testing.T) {
+					crossed := lead
+					crossed.Binding.Conversations = slices.Clone(lead.Binding.Conversations)
+					tt.change(&crossed)
+					if err := s.checkSnajpagentUpdateIntake(ctx, a, crossed); !errors.Is(err, errSnajpagentRestartIntakeUnproved) {
+						t.Fatalf("crossed intake scope: %v", err)
+					}
+					if err := s.checkSnajpagentInterruptBlockers(ctx, a, crossed, version); !errors.Is(err, sessionlaunch.ErrHeld) {
+						t.Fatalf("crossed cutoff scope: %v", err)
+					}
+					if _, err := snajpagentUpdateSettledStop(a, crossed); !errors.Is(err, sessionlaunch.ErrHeld) {
+						t.Fatalf("crossed Stop scope: %v", err)
+					}
+				})
+			}
+			handle := f.audience.handle
+			ref := handle.Conversation
+			key := inputdelivery.ManagedIntakeKey{Session: ref.Session, Member: ref.Member, Conversation: ref.Incarnation, ID: directHTTPBrowserID}
+			dest := inputdelivery.ManagedIntakeDestination{
+				Handle: handle, ReceiptID: a.receipt.ReceiptID, ReceiptSHA256: a.proof.ExpectedReceiptSHA256,
+				BindingRevision: 3, DeletionEpoch: a.receipt.DeletionHistorySHA256, OwnerInstance: lead.Owner.InstanceID,
+				SettingsSHA256: planDigest("settings"), PolicySHA256: planDigest("policy"),
+			}
+			request := inputdelivery.ManagedIntakeRequest{
+				Mode: inputdelivery.ManagedIntakeSend, Message: directHTTPText, SelectionSHA256: planDigest("selection"),
+			}
+			var pending inputdelivery.ManagedIntake
+			f.withStore(t, func(store *inputdelivery.ManagedStore) error {
+				pending, err = store.AdmitIntake(ctx, key, dest, request, context.Context.Err)
+				return err
+			})
+			if err := s.checkSnajpagentUpdateIntake(ctx, a, lead); !errors.Is(err, errSnajpagentRestartIntakeBusy) {
+				t.Fatalf("pending intake: %v", err)
+			}
+			if err := s.checkSnajpagentInterruptBlockers(ctx, a, lead, version); !errors.Is(err, errSnajpagentRestartIntakeBusy) {
+				t.Fatalf("pending cutoff: %v", err)
+			}
+			f.withStore(t, func(store *inputdelivery.ManagedStore) error {
+				if got, err := store.LoadIntake(ctx, key); err != nil || !reflect.DeepEqual(got, pending) {
+					t.Fatalf("Update checks changed the pending row: %v", err)
+				}
+				return nil
+			})
+		})
 	}
 }
 

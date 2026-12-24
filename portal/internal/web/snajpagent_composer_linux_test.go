@@ -800,14 +800,14 @@ func retainedFullComposerFixtureWithConfig(t *testing.T, extraModels ...string) 
 
 func retainedFullComposerFixtureWithGoals(t *testing.T, goals bool, extraModels ...string) (*protectedDirectHTTPFixture, []byte) {
 	t.Helper()
-	return retainedFullComposerFixtureForApp(t, t.TempDir(), goals, extraModels...)
+	return retainedFullComposerFixtureForApp(t, t.TempDir(), 1, goals, extraModels...)
 }
 
-func retainedFullComposerFixtureForApp(t *testing.T, app string, goals bool, extraModels ...string) (*protectedDirectHTTPFixture, []byte) {
+func retainedFullComposerFixtureForApp(t *testing.T, app string, implementers int, goals bool, extraModels ...string) (*protectedDirectHTTPFixture, []byte) {
 	t.Helper()
 	peer := newSnajpagentCompositionPeer()
 	peer.launchAppStorePath = app
-	team, err := freezeSnajpagentNewTeam(managedFullTeamFixture(1), nil)
+	team, err := freezeSnajpagentNewTeam(managedFullTeamFixture(implementers), nil)
 	if err != nil {
 		t.Fatal(err)
 	}
