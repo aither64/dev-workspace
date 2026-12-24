@@ -76,16 +76,21 @@ func handleSnajpagentManagedResume(args []string, preflight bool) error {
 }
 
 func (s *snajpagentArchiveCommandScope) extendReviveDeadline(binding session.BackendBinding, preflight bool) {
-	if s.ctx.Err() != nil || !snajpagentFullLifecycleBudgetBinding(binding) {
+	if s.ctx.Err() != nil {
 		return
 	}
-	// Opening admission must finish in its original budget. Verifying the
-	// stopped cohort needs a larger window. Continuation also starts the
-	// original cohort and proves the replacement room.
-	budget := 180 * time.Second
-	if preflight {
-		budget = 60 * time.Second
+	budget := 60 * time.Second
+	if snajpagentFullLifecycleBudgetBinding(binding) {
+		if !preflight {
+			budget = 180 * time.Second
+		}
+	} else if preflight || binding.Backend != "snajpagent" || binding.State != "ready" ||
+		binding.Revision != 3 || len(binding.Conversations) != 1 ||
+		binding.Conversations[0].Address != "lead" || binding.Conversations[0].State != "ready" {
+		return
 	}
+	// Solo continuation needs time to verify the live lead after recovery.
+	// All extensions still expire relative to the original command entry.
 	s.cancel()
 	s.ctx, s.cancel = context.WithDeadline(context.Background(), s.started.Add(budget))
 }
