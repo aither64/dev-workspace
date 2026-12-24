@@ -14,6 +14,38 @@ import (
 	"github.com/aither64/codex-web/codex"
 )
 
+// ErrMessageDiscoveryIncomplete applies only to this live POST before
+// the writer. It says nothing about an earlier or delayed submission.
+var ErrMessageDiscoveryIncomplete = errors.New("message history discovery incomplete before submission")
+
+type messageDiscoveryKey struct{}
+
+// WithMessageDiscovery opts an owner-checked ordinary Send into bounded
+// history reads. The browser can continue those reads outside mutation locks.
+func WithMessageDiscovery(ctx context.Context) context.Context {
+	return context.WithValue(ctx, messageDiscoveryKey{}, true)
+}
+
+func discoveringMessage(ctx context.Context) bool {
+	return ctx.Value(messageDiscoveryKey{}) == true
+}
+
+// Leave time to return the correlated result inside the operation window.
+// Only use this for an identity scan, never around admission or a writer.
+func messageIndexContext(ctx context.Context) (context.Context, context.CancelFunc) {
+	if discoveringMessage(ctx) {
+		return context.WithTimeout(ctx, 25*time.Second)
+	}
+	return ctx, func() {}
+}
+
+func messageIndexError(ctx context.Context, err error) error {
+	if discoveringMessage(ctx) && errors.Is(err, context.DeadlineExceeded) {
+		return &codex.UnknownSendOutcomeError{Err: errors.Join(ErrMessageDiscoveryIncomplete, err)}
+	}
+	return err
+}
+
 type messageIdentityAdvancer interface {
 	AdvanceMessageIdentityIndex(context.Context, string) (bool, error)
 }

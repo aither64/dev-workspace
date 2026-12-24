@@ -5081,6 +5081,21 @@ func (s *Server) guardedSendWire(ctx context.Context, slug, thread, id, text str
 	return wire, found, err
 }
 
+// This wrapper is installed only on a live, owner-conditioned ordinary
+// Send. Never use a generic 409/503 or a transport failure as progress.
+type discoveredCodexSendClient struct {
+	conversation.Client
+	reply http.Header
+}
+
+func (c discoveredCodexSendClient) Send(ctx context.Context, thread, text, id, action string) (codex.SendReceipt, error) {
+	receipt, err := c.Client.Send(workspacecodex.WithMessageDiscovery(ctx), thread, text, id, action)
+	if errors.Is(err, workspacecodex.ErrMessageDiscoveryIncomplete) {
+		c.reply.Set(codexMessageDiscoveryCursor, "continue/"+id)
+	}
+	return receipt, err
+}
+
 type guardedCodexSendClient struct {
 	conversation.Client
 	bind func(context.Context) context.Context
@@ -5439,6 +5454,13 @@ func (s *Server) resolveConversationOnce(
 		releases = append(releases, unlock)
 	}
 	held := s.recoveryHeld(slug, threadID)
+	if send, ok := ctx.Value(workerSendCondition{}).(guardedMessageRequest); ok {
+		observation, err := monitorViewIdentity(summary)
+		if err != nil || !interactive || held || coldAdmission || threadID == "" || send.condition != observation+"/"+threadID {
+			return conversation.Target{}, errors.New("the selected live worker changed or is not ready")
+		}
+		conversationClient = discoveredCodexSendClient{Client: conversationClient, reply: send.reply}
+	}
 	if conditionalMessage {
 		observation, err := monitorViewIdentity(summary)
 		if err != nil || !interactive || held || threadID == "" || message.condition != observation+"/"+threadID {

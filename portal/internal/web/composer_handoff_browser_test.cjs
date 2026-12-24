@@ -17,7 +17,7 @@ const digest = text => createHash("sha256").update(text).digest("hex");
       const discoveryCursors = [], fixtureCursor = "a".repeat(48), reconnectedCursor = "b".repeat(48);
       const threadId = member ? "member-thread" : "thread-1", label = member ? "mobile" : "desktop";
       let entries = [], holdReads = false, holdAck = true, ackCount = 0, interruptCount = 0, queueCount = 0;
-      let lost = false, validationRefusal = null, phase = "startup", transientRefusals = 0;
+      let discoveryReply, lost = false, validationRefusal = null, phase = "startup", transientRefusals = 0;
       let threadReads = 0, threadResponses = 0, streamHints = 0, lastTranscript = null;
       const acknowledged = new Map(), failedAcknowledgements = new Map();
       let lateLookupReply = false;
@@ -119,9 +119,16 @@ const digest = text => createHash("sha256").update(text).digest("hex");
           return json({acknowledgedClientUserMessageIds: attempts.map(row => row.clientUserMessageId)});
         }
         if (operation === "message") {
-          const body = route.request().postDataJSON(); sends.push({body, url: route.request().url(), condition: route.request().headers()["x-workspace-worker-condition"]});
+          const body = route.request().postDataJSON(); sends.push({body, url: route.request().url(), condition: route.request().headers()["x-workspace-worker-condition"],
+            discovery: route.request().headers()["x-workspace-message-discovery"]});
           if (validationRefusal) {const error = validationRefusal; validationRefusal = null; return json(error, 400);}
           await new Promise(resolve => held.push(resolve));
+          if (discoveryReply) {
+            const progress = discoveryReply;
+            discoveryReply = null;
+            return route.fulfill({status: 409, json: {code: "message_delivery_unknown", notSent: false},
+              headers: {"X-Workspace-Message-Discovery": progress}});
+          }
           if (body.message === "Transient ordered retry" && transientRefusals > 0) {
             transientRefusals--;
             return json({code: "message_not_sent", notSent: true, retryable: true, error: "Connection was unavailable"}, 503);
@@ -253,7 +260,8 @@ const digest = text => createHash("sha256").update(text).digest("hex");
           assert.equal(sends[0].body.message, original.message);
           assert.equal(sends[0].body.clientUserMessageId, original.id);
           assert.equal(sends[0].body.retry, false);
-          assert.equal(sends[0].condition, undefined);
+          assert.equal(sends[0].condition, original.codexObservation + "/" + threadId);
+          assert.equal(sends[0].discovery, "send");
           assert.equal((await order())[0].state, "unknown");
           release();
           await read();
@@ -350,8 +358,60 @@ const digest = text => createHash("sha256").update(text).digest("hex");
           assert.ok(sends[3].condition, "only the guarded check can follow the lost POST");
           assert.equal(sends[3].body.clientUserMessageId, sends[2].body.clientUserMessageId);
           assert.equal(sends[3].body.retry, true);
+          assert.equal(sends[3].discovery, undefined);
           assert.equal(discovery.length, 0);
           release();
+          await expect.poll(async () => (await order()).length).toBe(0);
+
+          phase = "deadline before native submission";
+          const attached = await attach("first.txt");
+          attached.push((await attach("second.txt")).at(-1));
+          await captureInput("Resume unfinished discovery");
+          await captureInput("After the timeout");
+          await prompt.fill("Independent draft");
+          await read();
+          await expect.poll(() => sends.length).toBe(5);
+          const first = sends[4];
+          assert.deepEqual(first.body.attachmentIds, attached);
+          discoveryReply = "continue/" + first.body.clientUserMessageId;
+          release();
+          await expect.poll(() => discovery.length).toBe(1);
+          await waiting(first.body.message);
+          assert.equal((await order())[0].id, first.body.clientUserMessageId);
+          assert.equal(discoveryCursors.at(-1), undefined);
+          await read();
+          await expect.poll(() => sends.length).toBe(6);
+          assert.deepEqual(sends[5], first, "only the same scoped input can continue");
+          release();
+          await read();
+          await expect.poll(() => sends.length).toBe(7);
+          assert.equal(sends[6].body.message, "After the timeout");
+          release();
+          await expect.poll(async () => (await order()).length).toBe(0);
+          await expect(prompt).toHaveValue("Independent draft");
+
+          phase = "unrelated deadline and saved drop";
+          await captureInput("Ambiguous input");
+          await captureInput("Send after drop");
+          await read();
+          await expect.poll(() => sends.length).toBe(8);
+          discoveryReply = "continue/" + first.body.clientUserMessageId;
+          release();
+          await refresh();
+          await expect.poll(() => sends.length).toBe(9);
+          assert.equal(sends[8].body.retry, true);
+          assert.equal(sends[8].discovery, undefined);
+          assert.equal(sends[8].body.clientUserMessageId, sends[7].body.clientUserMessageId);
+          assert.equal(discovery.length, 0);
+          discoveryReply = "continue/" + sends[7].body.clientUserMessageId;
+          release();
+          await expect(row("Ambiguous input")).toContainText("Later messages will wait");
+          await drop("Ambiguous input");
+          await read();
+          await expect.poll(() => sends.length).toBe(10);
+          assert.equal(sends[9].body.message, "Send after drop");
+          release();
+          await expect.poll(async () => (await order()).length).toBe(0);
           assert.deepEqual(errors, []);
           console.log(`P34 ${label}: read loss resumes, exact FIFO/files/draft, Drop/denial/malformed/turn/receipt conflicts, offline pause, explicit Queue, guarded lost POST`);
           continue;

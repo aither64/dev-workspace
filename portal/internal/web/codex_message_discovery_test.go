@@ -20,7 +20,7 @@ import (
 
 func TestCodexMessageDiscoveryHTTP(t *testing.T) {
 	const route = "/codex/conversations/example/message/discovery"
-	for _, mode := range []string{"cold Send", "fast", "slow", "one slow page", "short parent expiry",
+	for _, mode := range []string{"cold Send", "scoped Send", "fast", "slow", "one slow page", "short parent expiry",
 		"late slow page", "late authority loss", "canceled", "late cancellation",
 		"reconnect", "reconnect with replaced rollout", "same generation replaced rollout", "reconnect local denial",
 		"reconnect member held", "disconnect during authority loss"} {
@@ -145,7 +145,7 @@ func TestCodexMessageDiscoveryHTTP(t *testing.T) {
 				seen = append(seen, cursor)
 				call := len(seen)
 				pageMu.Unlock()
-				if call == 1 && mode != "cold Send" {
+				if call == 1 && mode != "cold Send" && mode != "scoped Send" {
 					// Withdrawal can take the runtime while the read is on the wire.
 					exclusive, lockErr := session.LockRuntimeExclusive(f.s.config.AuthorityDir, "example")
 					if lockErr != nil {
@@ -196,7 +196,7 @@ func TestCodexMessageDiscoveryHTTP(t *testing.T) {
 				}
 				if mode == "slow" || (call == 1 && (reconnect || replaced)) {
 					time.Sleep(650 * time.Millisecond)
-				} else if mode == "fast" || mode == "cold Send" {
+				} else if mode == "fast" || mode == "cold Send" || mode == "scoped Send" {
 					time.Sleep(350 * time.Millisecond)
 				}
 				for i, prior := range []string{"", "old-1", "old-2", "old-3"} {
@@ -239,6 +239,52 @@ func TestCodexMessageDiscoveryHTTP(t *testing.T) {
 				if len(cursors()) != 0 {
 					t.Fatal("invalid request reached the native item reader")
 				}
+			}
+			if mode == "scoped Send" {
+				const body = `{"message":"manual message","clientUserMessageId":"` + planDeliveryID + `","retry":false}`
+				post := func(ctx context.Context, worker string) *httptest.ResponseRecorder {
+					return request(ctx, http.MethodPost, strings.TrimSuffix(route, "/discovery"),
+						body, f.s.config.BaseURL, "send", worker)
+				}
+				for _, rejected := range []*httptest.ResponseRecorder{
+					request(ctx, http.MethodPost, strings.TrimSuffix(route, "/discovery"), body, f.s.config.BaseURL, "send"),
+					request(ctx, http.MethodPost, strings.TrimSuffix(route, "/discovery"),
+						strings.Replace(body, "false", "true", 1), f.s.config.BaseURL, "send", condition),
+				} {
+					if rejected.Code != http.StatusPreconditionFailed || len(cursors()) != 0 {
+						t.Fatalf("mixed lookup/Send headers: %d", rejected.Code)
+					}
+				}
+				if got := post(ctx, owner+"/changed"); got.Code == http.StatusAccepted || len(cursors()) != 0 ||
+					got.Header().Get(codexMessageDiscoveryCursor) != "" {
+					t.Fatalf("changed worker reached discovery or Send: %d", got.Code)
+				}
+				short, cancel := context.WithTimeout(ctx, time.Second)
+				defer cancel()
+				first := post(short, condition)
+				if first.Code != http.StatusConflict || first.Header().Get(codexMessageDiscoveryCursor) != "continue/"+planDeliveryID ||
+					!strings.Contains(first.Body.String(), "message_delivery_unknown") || len(cursors()) == 0 {
+					t.Fatalf("preflight deadline lost its identity: %d %v %s", first.Code, first.Header(), first.Body)
+				}
+				f.wire.mu.Lock()
+				early := f.wire.starts + f.wire.resumes + f.wire.queues
+				f.wire.mu.Unlock()
+				if early != 0 {
+					t.Fatal("read-only deadline reached a writer")
+				}
+				if warmed := read(ctx, ""); warmed.Code != http.StatusOK || warmed.Body.String() != "{\"complete\":true}\n" {
+					t.Fatalf("could not resume discovery: %d %s", warmed.Code, warmed.Body)
+				}
+				sent := post(ctx, condition)
+				late := post(ctx, condition)
+				f.wire.mu.Lock()
+				defer f.wire.mu.Unlock()
+				if sent.Code != http.StatusAccepted || late.Code != http.StatusAccepted ||
+					sent.Body.String() != late.Body.String() || f.wire.starts != 1 || f.wire.messageID != planDeliveryID ||
+					sent.Header().Get(codexMessageDiscoveryCursor) != "" || late.Header().Get(codexMessageDiscoveryCursor) != "" {
+					t.Fatalf("resumed and delayed POST: %d %s / %d %s inputs=%d", sent.Code, sent.Body, late.Code, late.Body, f.wire.starts)
+				}
+				return
 			}
 			if mode == "cold Send" {
 				w := send(planDeliveryID, "manual message")

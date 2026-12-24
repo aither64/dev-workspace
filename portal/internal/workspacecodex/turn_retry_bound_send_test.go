@@ -440,6 +440,71 @@ func TestBoundDiscoveryContinuesAcrossSlowTargets(t *testing.T) {
 	}
 }
 
+func TestBoundSendDeadlineBeforeAdmission(t *testing.T) {
+	// The warmed index may no longer be present when the actual POST runs.
+	r := &boundSendWire{history: make(map[string][]any)}
+	for i := 0; i < 10; i++ {
+		r.history[boundCurrent] = append(r.history[boundCurrent], map[string]any{
+			"turnId": "manual", "item": map[string]any{"id": fmt.Sprint("page-", i), "type": "agentMessage", "text": "old"},
+		})
+	}
+	blocked, release := make(chan struct{}), make(chan struct{})
+	var once sync.Once
+	r.onDiscoveryPage = func(cursor string) {
+		if cursor == "page-3" {
+			once.Do(func() { close(blocked); <-release })
+		}
+	}
+	w := newRetrySettingsWireWithServer(t, false, "default", r.serve)
+	bindSendFixture(t, w)
+	ctx, cancel := context.WithTimeout(t.Context(), time.Second)
+	defer cancel()
+	receipt, err := w.client.Send(WithMessageDiscovery(ctx), boundCurrent, boundSendText, boundSendID, "")
+	close(release)
+	select {
+	case <-blocked:
+	default:
+		t.Fatal("deadline did not interrupt the paged walk", err)
+	}
+	state, loadErr := w.client.RetryStore().Load(w.scope)
+	w.mu.Lock()
+	inputs, pages := r.inputs, r.pages
+	w.mu.Unlock()
+	if !errors.Is(loadErr, os.ErrNotExist) || len(state.Snapshots) != 0 || inputs != 0 || pages != 5 || receipt.TurnID != "" || !errors.Is(err, context.DeadlineExceeded) {
+		t.Fatalf("unexpected first admission: err=%v read=%v snapshots=%d inputs=%d pages=%d", err, loadErr, len(state.Snapshots), inputs, pages)
+	}
+	var unknown *codex.UnknownSendOutcomeError
+	if !errors.As(err, &unknown) || !errors.Is(err, ErrMessageDiscoveryIncomplete) {
+		t.Fatalf("bare deadline would strand the browser after %d pages with zero native submissions: %T %v", pages, err, err)
+	}
+	receipt, err = w.client.Send(WithMessageDiscovery(t.Context()), boundCurrent, boundSendText, boundSendID, "")
+	if err != nil || receipt.ClientUserMessageID != boundSendID || receipt.TurnID == "" {
+		t.Fatal("did not resume the same identity", receipt, err)
+	}
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	if r.inputs != 1 || r.pages != 16 {
+		t.Fatalf("expected one native input and reuse of completed pages, got inputs=%d pages=%d", r.inputs, r.pages)
+	}
+}
+
+func TestScopedSendCannotAdoptPreparation(t *testing.T) {
+	r := &boundSendWire{}
+	w := newRetrySettingsWireWithServer(t, false, "default", r.serve)
+	bindSendFixture(t, w)
+	if err := w.client.PrepareSend(boundCurrent, boundSendText, boundSendID, "", true); err != nil {
+		t.Fatal(err)
+	}
+	ctx := WithMessageDiscovery(t.Context())
+	receipt, err := w.client.Send(ctx, boundCurrent, boundSendText, boundSendID, "")
+	var unknown *codex.UnknownSendOutcomeError
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	if !errors.As(err, &unknown) || errors.Is(err, ErrMessageDiscoveryIncomplete) || receipt.TurnID != "" || r.inputs != 0 {
+		t.Fatalf("preparation became a fresh send: receipt=%v err=%v inputs=%d", receipt, err, r.inputs)
+	}
+}
+
 func TestOrdinaryBoundSendReconcilesCurrentLineage(t *testing.T) {
 	for _, scenario := range []struct {
 		name, errorText string

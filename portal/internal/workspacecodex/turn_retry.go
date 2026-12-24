@@ -364,6 +364,9 @@ func (c *Client) reconcileRetrySend(ctx context.Context, state *turnretry.State,
 	if err != nil || found {
 		return receipt, found, err
 	}
+	if discoveringMessage(ctx) {
+		return codex.SendReceipt{}, false, &codex.UnknownSendOutcomeError{Err: errors.New("earlier submission has no confirmed receipt")}
+	}
 	if state != nil {
 		p, err := state.Snapshot(id)
 		if err != nil {
@@ -506,9 +509,11 @@ func (c *Client) reconcileBindingSend(ctx context.Context, lineage *bindingRecei
 		}
 		return codex.SendReceipt{}, false, &codex.UnknownSendOutcomeError{Err: errors.New("original ancestor reservation cannot dispatch")}
 	}
-	present, err := c.bindingNativeSendPresent(ctx, lineage, text, id)
+	read, cancel := messageIndexContext(ctx)
+	defer cancel()
+	present, err := c.bindingNativeSendPresent(read, lineage, text, id)
 	if err != nil {
-		return codex.SendReceipt{}, false, err
+		return codex.SendReceipt{}, false, messageIndexError(read, err)
 	}
 	if present {
 		return codex.SendReceipt{}, false, &codex.UnknownSendOutcomeError{Err: errors.New("native message has no original options owner")}
@@ -570,7 +575,10 @@ func (c *Client) sendAttemptedWithOptions(ctx context.Context, thread, text, id,
 	}
 	// Retain the SDK's exact current-source/append-catching negative proof.
 	if indexAbsence {
-		return c.Client.SendAttemptedWithOptionsIndexed(ctx, thread, text, id, action, options)
+		read, cancel := messageIndexContext(ctx)
+		defer cancel()
+		found, err := c.Client.SendAttemptedWithOptionsIndexed(read, thread, text, id, action, options)
+		return found, messageIndexError(read, err)
 	}
 	return c.Client.SendAttemptedWithOptionsResumable(ctx, thread, text, id, action, options)
 }
@@ -631,7 +639,10 @@ func (c *Client) sendWithOptions(ctx context.Context, thread, text, id, action s
 		return codex.SendReceipt{}, err
 	}
 	if lineage != nil {
-		if receipt, found, err := c.reconcileBindingSend(ctx, lineage, thread, text, id, action, options); err != nil || found {
+		started := time.Now()
+		receipt, found, err := c.reconcileBindingSend(ctx, lineage, thread, text, id, action, options)
+		c.observeManagedDelivery(thread, id, "binding-reconciliation", started, err)
+		if err != nil || found {
 			return receipt, err
 		}
 		if !guarded && !c.RetryAvailable() {
@@ -659,6 +670,9 @@ func (c *Client) sendWithOptions(ctx context.Context, thread, text, id, action s
 		return codex.SendReceipt{}, c.retryAdmissionError(ctx, thread, text, id, action, options, err)
 	}
 	if tx == nil {
+		if discoveringMessage(ctx) {
+			return codex.SendReceipt{}, &codex.UnknownSendOutcomeError{Err: errors.New("managed submission admission is unavailable")}
+		}
 		started = time.Now()
 		receipt, err := send(ctx, thread, text, id, action, options)
 		c.observeManagedDelivery(thread, id, "send", started, err)
@@ -732,7 +746,7 @@ func (c *Client) sendWithOptions(ctx context.Context, thread, text, id, action s
 				return receipt, err
 			}
 			prepared, err := c.Client.IsPreparedSendWithOptions(owner, text, id, action, options)
-			if err != nil || owner != thread || !prepared {
+			if err != nil || owner != thread || !prepared || discoveringMessage(ctx) {
 				return codex.SendReceipt{}, &codex.UnknownSendOutcomeError{Err: errors.New("original submission changed before dispatch")}
 			}
 		}

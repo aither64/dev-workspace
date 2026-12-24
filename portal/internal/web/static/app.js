@@ -807,7 +807,7 @@
           const canceled = lookup && new Promise((_, reject) => {
             lookup.signal.addEventListener("abort", () => reject(lookup.signal.reason), {once: true});
           });
-          const response = send(original, condition, lookup?.signal);
+          const response = send(original, condition, lookup?.signal, Boolean(advance));
           const receipt = await (canceled ? Promise.race([response, canceled]) : response);
           if (recovering) {
             if (entries[0]?.id !== original.id || recoveryCondition(original) !== condition) return;
@@ -828,6 +828,18 @@
         persist(entries.filter(entry => entry.id !== original.id));
         paused = false;
       } catch (error) {
+        // The paired server stopped this exact first POST during its history
+        // read. Receipt storage uses the same encoding before and during that
+        // POST. Restore only the matching FIFO head, never a recovered send.
+        if (advance && attempted && error.discoveryIncomplete && !confirmed.has(original.id) &&
+            entries[0]?.id === original.id && entries[0].state === "unknown" && matchesSavedOrder() && advance.matches()) {
+          try {
+            persist([original, ...entries.slice(1)]);
+            if (firstDispatch) fresh.add(original.id);
+            paused = false;
+            return;
+          } catch (saveError) { storageError = saveError; }
+        }
         if (backend === "pi" && !confirmed.has(original.id) && attempted && isPendingPiSend(error, original)) {
           try {
             pending(original, error);
@@ -14190,7 +14202,9 @@
           ["accepted", "observed"].includes(entry.state) ? entry.confirmedMode : undefined));
         item.append(mode);
       }
-      const description = cleanup ? "" : messageReceiptDescription(entry);
+      const description = checkingCodex && !cleanup && entry.state === "unknown" && heldUnknown ?
+        "Later messages will wait until delivery is confirmed or you choose Drop message. Codex may still receive the original." :
+        cleanup ? "" : messageReceiptDescription(entry);
       if (description) {
         const detail = document.createElement("p");
         detail.className = "muted"; detail.textContent = description;
@@ -16310,7 +16324,7 @@
         ![...pendingMessages.values()].some(entry => entry.piNativePending && entry.state === "unknown") &&
         ![...pendingMessages.values()].some(entry => entry.replacementId && !messageDispatcher.entries.some(candidate => candidate.id === entry.replacementId) &&
           !pendingMessages.get(entry.replacementId)?.dropped && !["accepted", "observed", "failed"].includes(pendingMessages.get(entry.replacementId)?.state)),
-      send: (attempt, condition, lookupSignal) => {
+      send: (attempt, condition, lookupSignal, scopedSend) => {
         if (!condition && !dispatchOperations.has(attempt.id)) dispatchOperations.set(attempt.id, beginSubmission(submissionIdentity(dispatchThreadID, attempt.id, attempt.action)));
         if (!condition && attempt.action === "send" &&
             !storeSendAttempt(sendAttemptStorage, slug, dispatchThreadID, {...attempt, state: "unknown", retryable: false, codexLookupOnly: undefined})) {
@@ -16319,16 +16333,29 @@
         consumePiIdle();
         inFlightMessageIDs.add(attempt.id);
         dispatchInFlightID = attempt.id;
-        if (condition) {
+        if (condition || scopedSend) {
+          let progress;
           const guarded = conversationAssets.createConversationClient({id: conversationID, basePath: "/codex",
-            signal: AbortSignal.any([lookupSignal, AbortSignal.timeout(35_000)]),
+            signal: lookupSignal && AbortSignal.any([lookupSignal, AbortSignal.timeout(35_000)]),
             fetch: async (path, options) => {
               const response = await globalThis.fetch(path, {...options, redirect: "error",
-                headers: {...options.headers, "X-Workspace-Worker-Condition": condition}});
+                headers: {...options.headers, "X-Workspace-Worker-Condition": condition || codexOwner + "/" + dispatchThreadID,
+                  ...(scopedSend ? {"X-Workspace-Message-Discovery": "send"} : {})}});
               if (response.ok && response.status !== 202) throw new Error("Message delivery could not be confirmed.");
+              if (scopedSend && response.status === 409) progress = response.headers.get("X-Workspace-Message-Discovery");
+              if (!response.ok && scopedSend) await createRequest(() => Promise.resolve(response))(path, options);
               return response;
             }});
-          return guarded.message(attempt.message, attempt.id, true, attempt.attachmentIds);
+          return guarded.message(attempt.message, attempt.id, !scopedSend, attempt.attachmentIds).then(receipt => {
+            if (receipt?.clientUserMessageId !== attempt.id || !receipt.turnId && !receipt.queuedSubmissionId) {
+              throw new Error("Message delivery could not be confirmed.");
+            }
+            return receipt;
+          }, error => {
+            if (scopedSend && error.status === 409 && error.code === "message_delivery_unknown" &&
+                progress === "continue/" + attempt.id) error.discoveryIncomplete = true;
+            throw error;
+          });
         }
         return attempt.action === "queue" ?
           dispatchClient.queueMessage(attempt.message, attempt.id, attempt.attachmentIds) :

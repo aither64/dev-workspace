@@ -1254,12 +1254,17 @@ type workerMessageCondition struct{}
 
 type guardedMessageRequest struct {
 	condition       string
+	reply           http.Header
 	Message         string   `json:"message"`
 	ClientMessageID string   `json:"clientUserMessageId"`
 	AttachmentIDs   []string `json:"attachmentIds"`
 	Retry           bool     `json:"retry"`
 	Delivery        string   `json:"delivery"`
 }
+
+// Only an explicit ordinary Send may dispatch. A retry remains a pure
+// lookup, including on an older portal that rejects conditioned non-retries.
+type workerSendCondition struct{}
 
 func conditionalCodexMessage(w http.ResponseWriter, r *http.Request, condition string) (guardedMessageRequest, bool) {
 	payload, err := io.ReadAll(http.MaxBytesReader(w, r.Body, session.MaxJSONRequestBodyBytes))
@@ -1268,8 +1273,8 @@ func conditionalCodexMessage(w http.ResponseWriter, r *http.Request, condition s
 	}
 	decoder := json.NewDecoder(bytes.NewReader(payload))
 	decoder.DisallowUnknownFields()
-	input := guardedMessageRequest{condition: condition}
-	if decoder.Decode(&input) != nil || decoder.Decode(new(any)) != io.EOF || !input.Retry || input.Delivery != "" {
+	input := guardedMessageRequest{condition: condition, reply: w.Header()}
+	if decoder.Decode(&input) != nil || decoder.Decode(new(any)) != io.EOF || input.Delivery != "" {
 		return guardedMessageRequest{}, false
 	}
 	r.Body = io.NopCloser(bytes.NewReader(payload))
@@ -1343,6 +1348,10 @@ func (s *Server) piConversationHandler(legacy http.Handler) (http.Handler, error
 			s.codexMessageDiscovery(w, r, slug, member)
 			return
 		}
+		if operation == "message" && len(conditions) == 0 && len(r.Header.Values(codexMessageDiscoveryCursor)) != 0 {
+			s.writeError(w, r, http.StatusPreconditionFailed, "The selected worker changed. Reload the session.")
+			return
+		}
 		if len(conditions) != 0 {
 			if len(conditions) != 1 || conditions[0] == "" || len(conditions[0]) > 512 || kind != agentbackend.Codex {
 				s.writeError(w, r, http.StatusPreconditionFailed, "The selected worker changed. Reload the session.")
@@ -1357,7 +1366,15 @@ func (s *Server) piConversationHandler(legacy http.Handler) (http.Handler, error
 					s.writeError(w, r, http.StatusPreconditionFailed, "The selected worker changed. Reload the session.")
 					return
 				}
-				handler.ServeHTTP(w, r.WithContext(context.WithValue(r.Context(), workerMessageCondition{}, input)))
+				mode := r.Header.Values(codexMessageDiscoveryCursor)
+				switch {
+				case input.Retry && len(mode) == 0:
+					handler.ServeHTTP(w, r.WithContext(context.WithValue(r.Context(), workerMessageCondition{}, input)))
+				case !input.Retry && len(mode) == 1 && mode[0] == "send" && s.codexMessageDiscoveryClient() != nil:
+					legacy.ServeHTTP(w, r.WithContext(context.WithValue(r.Context(), workerSendCondition{}, input)))
+				default:
+					s.writeError(w, r, http.StatusPreconditionFailed, "The selected worker changed. Reload the session.")
+				}
 				return
 			default:
 				s.writeError(w, r, http.StatusPreconditionFailed, "The selected worker changed. Reload the session.")
