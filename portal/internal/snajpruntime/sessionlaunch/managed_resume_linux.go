@@ -562,7 +562,8 @@ func (c *Controller) continueManagedResumeHost(ctx context.Context, record *cont
 ) (hostcontroller.HostObservation, supervisor.Observation, error) {
 	r := record.Resume
 	spec := r.Request.Spec
-	freshInstalledUpdate := source.update != nil && c.RequireInstalledStartAdmission && r.Phase == Accepted
+	firstInstalledObservation := c.RequireInstalledStartAdmission && r.Phase == Accepted &&
+		(r.Request.Archive != nil || source.update != nil)
 	var boot, earlierInvocation string
 	if source.cold != nil {
 		boot, earlierInvocation = source.cold.CurrentBootID, source.cold.Predecessor.InvocationID
@@ -692,7 +693,7 @@ func (c *Controller) continueManagedResumeHost(ctx context.Context, record *cont
 		return running, supervisor.Observation{}, ErrConflict
 	}
 	observe := c.Host.ObserveReady
-	if freshInstalledUpdate && r.Phase == HostRunning {
+	if firstInstalledObservation && r.Phase == HostRunning {
 		first, ok := c.Host.(newSupervisorObserver)
 		if !ok {
 			return running, supervisor.Observation{}, ErrHeld

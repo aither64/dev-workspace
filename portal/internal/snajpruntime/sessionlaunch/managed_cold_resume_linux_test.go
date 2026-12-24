@@ -119,9 +119,10 @@ func TestManagedColdResumeReconcilesAndLinksAcrossBoots(t *testing.T) {
 }
 
 type managedResumeChain struct {
-	fork, update bool
-	repair       string
-	publication  string
+	fork, update       bool
+	repair             string
+	publication        string
+	archivePublication string
 }
 
 func testManagedResumeChain(t *testing.T, scenario managedResumeChain) {
@@ -394,6 +395,10 @@ func testManagedResumeChain(t *testing.T, scenario managedResumeChain) {
 		}
 		if scenario.publication != "" {
 			testFreshInstalledUpdateSupervisor(t, c, peer, prior, request, scenario.publication)
+			return
+		}
+		if scenario.archivePublication != "" && transfer == archiveTransfer {
+			testFreshInstalledArchiveSupervisor(t, c, peer, prior, request, scenario.archivePublication)
 			return
 		}
 		releases := 0
