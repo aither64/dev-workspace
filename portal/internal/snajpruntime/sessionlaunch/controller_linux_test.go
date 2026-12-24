@@ -1183,7 +1183,7 @@ func (p *resumeTeamPeer) ExchangeMember(ctx context.Context, fresh hostcontrolle
 	return reply, nil
 }
 
-func testManagedResume(t *testing.T, cohort, fork, coldDeadline bool) {
+func testManagedResume(t *testing.T, cohort, fork, coldDeadline bool, archivePublication ...string) {
 	t.Helper()
 	c, spec, p := fixture(t)
 	spec.Worker.ManagedNewV1 = strings.Repeat("7", 64)
@@ -1611,6 +1611,10 @@ func testManagedResume(t *testing.T, cohort, fork, coldDeadline bool) {
 	p.worker, err = supervisor.LeadStageRef(p.supervisor, replacement.Worker)
 	if err != nil {
 		t.Fatal(err)
+	}
+	if len(archivePublication) > 0 {
+		testFreshInstalledArchiveSupervisor(t, c, p, current, againRequest, archivePublication[0])
+		return
 	}
 	p.workerResumeErr = errLost
 	second := func() (LeadCustody, error) {
