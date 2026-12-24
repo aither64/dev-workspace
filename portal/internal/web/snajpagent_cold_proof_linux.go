@@ -26,6 +26,8 @@ import (
 	"github.com/google/uuid"
 )
 
+var errSnajpagentColdReadDeadline = errors.Join(sessionlaunch.ErrHeld, context.DeadlineExceeded)
+
 type snajpagentColdWriter struct {
 	launch     supervisor.WorkerLaunchProjection
 	seal       sessionlaunch.SealedResumeWriter
@@ -37,17 +39,25 @@ type snajpagentColdWriter struct {
 func discoverSnajpagentColdWriter(ctx context.Context, launch supervisor.WorkerLaunchProjection,
 	ref agentbackend.ConversationRef, writers sessionlaunch.WriterContinuity, readySHA string,
 	sequence uint64, operation string, startup sessionview.StartupAnchor, fork *history.ForkPageOrigin, check func(context.Context) error,
+	retryEOFDeadline bool,
 	memberInputs ...func(context.Context, uint64) (*history.MemberDirectInputs, error),
 ) (snajpagentColdWriter, string, error) {
 	var zero snajpagentColdWriter
 	var revision string
+	var eofDeadline bool
 	pin, journal, err := ownerlaunch.DiscoverStoppedJournal(ctx, launch.Owner, launch.Native.Dotdir, launch.Native.Executable, check,
 		func(ctx context.Context, snapshot ownerlaunch.StoppedJournalSnapshot) (sessionview.DirectWatermark, error) {
 			bound, auth, err := stop.ReadSettledEOF(ctx, snapshot)
 			revision = auth
+			// Journal custody intentionally masks read failures. Retain the
+			// actual child deadline for the initial Cold lead proof only.
+			eofDeadline = retryEOFDeadline && errors.Is(err, context.DeadlineExceeded)
 			return bound, err
 		})
 	if err != nil {
+		if eofDeadline && ctx.Err() == nil {
+			return zero, "", errSnajpagentColdReadDeadline
+		}
 		return zero, "", err
 	}
 	w := launch.Request
@@ -119,6 +129,7 @@ func (s *Server) proveSnajpagentColdPlan(ctx context.Context, a *snajpagentColdA
 		return nil, err
 	}
 	app := prior.Spec.Descriptor.AppStorePath
+	retryPassiveDeadline := app == a.original.Spec.Descriptor.AppStorePath
 	executable := filepath.Join(app, "bin", "snajpagent")
 	conversation := (&SnajpagentTeamScope{Custody: prior}).leadCaller().Session
 	ref := agentbackend.ConversationRef{Session: conversation, Backend: snajpagentNewBackend,
@@ -135,8 +146,11 @@ func (s *Server) proveSnajpagentColdPlan(ctx context.Context, a *snajpagentColdA
 		return nil, sessionlaunch.ErrHeld
 	}
 	trace.stage = "lead_launch_admission"
-	if s.checkSnajpagentRetainedLaunch(ctx, a.scope, SnajpagentArchiveSample{ReceiptID: a.receipt.ReceiptID,
-		ReceiptSHA256: a.proof.ExpectedReceiptSHA256, InitialRequestID: op, InitialSequence: seq}, launch, len(p.files.proofs) != 0, true, trace) != nil {
+	if err := s.checkSnajpagentRetainedLaunch(ctx, a.scope, SnajpagentArchiveSample{ReceiptID: a.receipt.ReceiptID,
+		ReceiptSHA256: a.proof.ExpectedReceiptSHA256, InitialRequestID: op, InitialSequence: seq}, launch, len(p.files.proofs) != 0, true, trace); err != nil {
+		if retryPassiveDeadline && errors.Is(err, errSnajpagentColdReadDeadline) && ctx.Err() == nil {
+			return nil, err
+		}
 		return nil, sessionlaunch.ErrHeld
 	}
 	trace.stage = "lead_continuity"
@@ -151,7 +165,7 @@ func (s *Server) proveSnajpagentColdPlan(ctx context.Context, a *snajpagentColdA
 	trace.stage = "lead_cut"
 	var leadRevision string
 	p.lead, leadRevision, err = discoverSnajpagentColdWriter(ctx, launch, ref, writers, inputdelivery.Digest(prior), seq, op,
-		sessionview.StartupAnchor{}, fork, check)
+		sessionview.StartupAnchor{}, fork, check, retryPassiveDeadline)
 	if err != nil {
 		return nil, err
 	}
@@ -235,7 +249,7 @@ func (s *Server) proveSnajpagentColdMembers(ctx context.Context, a *snajpagentCo
 		ref := agentbackend.ConversationRef{Session: roster.Scope(), Backend: snajpagentNewBackend, Member: member.Selection.Address,
 			Incarnation: member.Incarnation, NativeID: ready.Worker.Owner.SessionID}
 		trace.stage = "peer_cut"
-		writer, revision, err := discoverSnajpagentColdWriter(ctx, launch, ref, writers, inputdelivery.Digest(ready), 0, "", *ready.Startup, fork, check,
+		writer, revision, err := discoverSnajpagentColdWriter(ctx, launch, ref, writers, inputdelivery.Digest(ready), 0, "", *ready.Startup, fork, check, false,
 			func(ctx context.Context, through uint64) (*history.MemberDirectInputs, error) {
 				return readSnajpagentMemberDirectInputs(ctx, store, ref, writers, through, a.proof)
 			})

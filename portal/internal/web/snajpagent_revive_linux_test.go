@@ -15,12 +15,14 @@ import (
 	"time"
 
 	"github.com/aither64/dev-workspace/portal/internal/agentteams"
+	"github.com/aither64/dev-workspace/portal/internal/snajpruntime/hostcontroller"
 	"github.com/aither64/dev-workspace/portal/internal/snajpruntime/ownerlaunch"
 	"github.com/aither64/dev-workspace/portal/internal/snajpruntime/providerconfig"
 	"github.com/aither64/dev-workspace/portal/internal/snajpruntime/sessionlaunch"
 	"github.com/aither64/dev-workspace/portal/internal/snajpruntime/sessionview"
 	"github.com/aither64/dev-workspace/portal/internal/snajpruntime/supervisor"
 	"github.com/aither64/dev-workspace/portal/internal/teamruntime"
+	"github.com/aither64/dev-workspace/portal/internal/userstate"
 )
 
 func TestSnajpagentMemberStagesAndRevivesOriginalIRCConfig(t *testing.T) {
@@ -362,7 +364,7 @@ func TestSnajpagentResumeBindsQualifiedLeadIRCToFrozenProviderMenu(t *testing.T)
 }
 
 func TestSnajpagentColdFixedGatewayEnrollment(t *testing.T) {
-	f := retainedFullComposerFixture(t)
+	f, ini := retainedFullComposerFixtureWithConfig(t)
 	s, scope := f.server, f.audience.receipt
 	receipt, raw, err := readSnajpagentLifecycleReceipt(scope)
 	if err != nil {
@@ -370,10 +372,6 @@ func TestSnajpagentColdFixedGatewayEnrollment(t *testing.T) {
 	}
 	installed := s.config.SnajpagentNew
 	config, err := s.installedSnajpagentSelection(receipt.Request)
-	if err != nil {
-		t.Fatal(err)
-	}
-	ini, err := snajpagentAcceptedProvider(config, receipt, installed.providerMenu(receipt.Snajpagent))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -426,6 +424,71 @@ func TestSnajpagentColdFixedGatewayEnrollment(t *testing.T) {
 		logs.String() != "snajpagent_cold_source stage=lead_enrollment_observation class=held elapsed_ms=1000\n" {
 		t.Fatal("opaque native observation failure changed admission or its diagnostic")
 	}
+	t.Run("prepublication read deadline alone is retryable", func(t *testing.T) {
+		ctx := t.Context()
+		lead, err := s.openProtectedHistoryLead(ctx, scope)
+		if err != nil {
+			t.Fatal(err)
+		}
+		prior := lead.custody
+		lead.release()
+		writeProtectedHistoryWorkerLaunch(t, prior, installed.AuthDirectory, ini)
+		a := &snajpagentColdAdmission{
+			scope: scope, original: prior, receipt: receipt,
+			proof: SnajpagentReceiptAdmission{ExpectedReceiptSHA256: sample.ReceiptSHA256},
+		}
+		host := hostcontroller.ColdObservation{Predecessor: prior.Running.InvocationRef, CurrentBootID: "dfc8da99-6c8c-47b6-9ed8-7a8a10b1a670"}
+		check := func(ctx context.Context) error { return ctx.Err() }
+		recovery := filepath.Join(userstate.WorkspaceDirectory(scope.UserStateRoot, "snajpagent", scope.Workspace), "recovery")
+
+		for _, tc := range []struct {
+			name  string
+			cause error
+			state EnrollmentState
+		}{
+			{"child deadline", errors.Join(errors.New("private-canary"), context.DeadlineExceeded), EnrollmentUnknown},
+			{"opaque refusal on fresh pass", errors.New("private-canary"), EnrollmentUnknown},
+			{"canceled observation", context.Canceled, EnrollmentUnknown},
+			{"absent enrollment", nil, EnrollmentAbsent},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				samples := 0
+				installed.CheckSubscriptionEnrollment = func(context.Context) (EnrollmentState, error) {
+					samples++
+					return tc.state, tc.cause
+				}
+				trace := snajpagentColdSourceTrace{}
+				plan, err := s.proveSnajpagentColdPlan(ctx, a, prior, host, check, &trace)
+				if plan != nil || !errors.Is(err, sessionlaunch.ErrHeld) || samples != 1 || ctx.Err() != nil {
+					t.Fatalf("Cold proof escaped the passive enrollment gate: %v, samples=%d, stage=%s", err, samples, trace.stage)
+				}
+				wantDeadline := errors.Is(tc.cause, context.DeadlineExceeded)
+				if errors.Is(err, context.DeadlineExceeded) != wantDeadline || strings.Contains(err.Error(), "private-canary") {
+					t.Fatalf("Cold deadline classification: %v", err)
+				}
+				if _, err := os.Lstat(recovery); !errors.Is(err, os.ErrNotExist) {
+					t.Fatal("Cold failure published a recovery source")
+				}
+				if err := s.checkSnajpagentResumeLaunch(ctx, scope, sample, launch); !errors.Is(err, sessionlaunch.ErrHeld) ||
+					errors.Is(err, context.DeadlineExceeded) {
+					t.Fatalf("Revive adopted Cold retry eligibility: %v", err)
+				}
+			})
+		}
+		t.Run("crossed receipt never samples enrollment", func(t *testing.T) {
+			crossed := *a
+			crossed.proof.ExpectedReceiptSHA256 = strings.Repeat("0", 64)
+			installed.CheckSubscriptionEnrollment = func(context.Context) (EnrollmentState, error) {
+				t.Fatal("crossed receipt reached native enrollment")
+				return EnrollmentUnknown, context.DeadlineExceeded
+			}
+			trace := snajpagentColdSourceTrace{}
+			if plan, err := s.proveSnajpagentColdPlan(ctx, &crossed, prior, host, check, &trace); plan != nil ||
+				!errors.Is(err, sessionlaunch.ErrHeld) || errors.Is(err, context.DeadlineExceeded) {
+				t.Fatalf("crossed receipt acquired retry eligibility: %v", err)
+			}
+		})
+	})
 	installed.CheckSubscriptionEnrollment = func(ctx context.Context) (EnrollmentState, error) {
 		return EnrollmentExpired, ctx.Err()
 	}

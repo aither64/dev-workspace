@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"strings"
 	"testing"
@@ -201,10 +202,16 @@ func TestReopenSnajpagentColdMemberDirect(t *testing.T) {
 
 func TestDiscoverSnajpagentColdWriterProvesStoppedHistory(t *testing.T) {
 	for _, tc := range []struct {
-		name, member      string
-		fork, interrupted bool
+		name, member            string
+		fork, interrupted       bool
+		eofCommand              string
+		eofDeadline, crossedEOF bool
 	}{
 		{name: "New", member: "lead"},
+		{name: "lead EOF child deadline", member: "lead", eofDeadline: true},
+		{name: "lead EOF opaque refusal", member: "lead", eofCommand: "exit 1"},
+		{name: "lead EOF malformed reply", member: "lead", eofCommand: "echo malformed"},
+		{name: "lead EOF crossed instance", member: "lead", crossedEOF: true},
 		{name: "ordinary Startup peer", member: "implementer0"},
 		{name: "Fork lead", member: "lead", fork: true},
 		{name: "Fork empty peer", member: "implementer0", fork: true},
@@ -317,10 +324,11 @@ func TestDiscoverSnajpagentColdWriterProvesStoppedHistory(t *testing.T) {
 			}
 			newest := frame(page)
 			executable, marker := filepath.Join(root, "native"), filepath.Join(root, "history-read")
+			eofMarker := filepath.Join(root, "eof-read")
 			script := fmt.Sprintf(`#!/bin/sh
 set -eu
 case "$1" in
---internal-stop-evidence-v1) printf '%%s\n' '%s' ;;
+--internal-stop-evidence-v1) printf . >> '%s'; %s ;;
 --internal-history-v1)
   test "$4" = protected
   printf '{"type":"protected_ready","session":"%%s"}\n' "$3"
@@ -335,8 +343,23 @@ case "$1" in
   done ;;
 *) exit 1 ;;
 esac
-`, eof, marker, older, newest[1:])
-			if err := os.WriteFile(executable, []byte(script), 0700); err != nil {
+`, eofMarker, "EOF_COMMAND", marker, older, newest[1:])
+			validEOF := fmt.Sprintf("printf '%%s\\n' '%s'", eof)
+			eofCommand := validEOF
+			if tc.eofCommand != "" {
+				eofCommand = tc.eofCommand
+			}
+			if tc.eofDeadline {
+				sleep, err := exec.LookPath("sleep")
+				if err != nil {
+					t.Fatal(err)
+				}
+				eofCommand = fmt.Sprintf("exec %q 30", sleep)
+			}
+			if tc.crossedEOF {
+				eofCommand = strings.Replace(validEOF, owner.InstanceID, strings.Repeat("3", 32), 1)
+			}
+			if err := os.WriteFile(executable, []byte(strings.Replace(script, "EOF_COMMAND", eofCommand, 1)), 0700); err != nil {
 				t.Fatal(err)
 			}
 			launch := supervisor.WorkerLaunchProjection{Owner: owner,
@@ -353,7 +376,34 @@ esac
 				Incarnation: strings.Repeat("8", 64)}, Backend: snajpagentNewBackend, Member: member,
 				Incarnation: strings.Repeat("9", 64), NativeID: owner.SessionID}
 			check := func(ctx context.Context) error { return ctx.Err() }
-			got, _, err := discoverSnajpagentColdWriter(ctx, launch, ref, writers, strings.Repeat("1", 64), sequence, operation, startup, origin, check)
+			discover := func() (snajpagentColdWriter, string, error) {
+				return discoverSnajpagentColdWriter(ctx, launch, ref, writers, strings.Repeat("1", 64), sequence, operation, startup, origin, check, member == "lead")
+			}
+			got, _, err := discover()
+			if tc.eofDeadline || tc.eofCommand != "" || tc.crossedEOF {
+				if err == nil || got.pin != nil || ctx.Err() != nil {
+					t.Fatalf("EOF failure exposed a cut or canceled the parent: %v", err)
+				}
+				if errors.Is(err, context.DeadlineExceeded) != tc.eofDeadline || tc.eofDeadline && !errors.Is(err, sessionlaunch.ErrHeld) {
+					t.Fatalf("EOF deadline eligibility = %t, want %t; error=%v", errors.Is(err, context.DeadlineExceeded), tc.eofDeadline, err)
+				}
+				if reads, readErr := os.ReadFile(eofMarker); readErr != nil || string(reads) != "." {
+					t.Fatal("a failed admission did not execute exactly one EOF read")
+				}
+				if _, statErr := os.Lstat(marker); !errors.Is(statErr, os.ErrNotExist) {
+					t.Fatal("a failed EOF read reached the protected page")
+				}
+				if !tc.eofDeadline {
+					return
+				}
+				if err := os.WriteFile(executable, []byte(strings.Replace(script, "EOF_COMMAND", validEOF, 1)), 0700); err != nil {
+					t.Fatal(err)
+				}
+				got, _, err = discover()
+				if reads, readErr := os.ReadFile(eofMarker); readErr != nil || string(reads) != ".." {
+					t.Fatal("a fresh proof did not reopen the exact EOF source after unwind")
+				}
+			}
 			if tc.interrupted {
 				if !errors.Is(err, sessionlaunch.ErrHeld) || got.pin != nil {
 					t.Fatalf("missing terminal seed proof escaped discovery: %v", err)
