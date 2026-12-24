@@ -13,7 +13,7 @@ import (
 	"github.com/aither64/dev-workspace/portal/internal/session"
 )
 
-func TestSnajpagentManagedResumeFullDeadline(t *testing.T) {
+func TestSnajpagentManagedResumeDeadline(t *testing.T) {
 	type testCase struct {
 		name      string
 		preflight bool
@@ -25,7 +25,28 @@ func TestSnajpagentManagedResumeFullDeadline(t *testing.T) {
 	ready := snajpagentReadyLifecycleBinding(10)
 	notReady := ready
 	notReady.State = "creating"
+	solo := snajpagentReadyLifecycleBinding(1)
+	wrongBackend := solo
+	wrongBackend.Backend = "pi"
+	wrongRevision := solo
+	wrongRevision.Revision--
+	wrongLead := snajpagentReadyLifecycleBinding(1)
+	wrongLead.Conversations[0].Address = "implementer0"
+	waitingLead := snajpagentReadyLifecycleBinding(1)
+	waitingLead.Conversations[0].State = "creating"
+	creatingSolo := solo
+	creatingSolo.State = "creating"
 	cases := []testCase{
+		{name: "Solo continuation", binding: solo, elapsed: 29 * time.Second, want: 60 * time.Second},
+		{name: "Solo preflight", preflight: true, binding: solo, elapsed: 28 * time.Second, want: 30 * time.Second},
+		{name: "expired Solo opening", binding: solo, elapsed: 31 * time.Second, want: 30 * time.Second},
+		{name: "canceled Solo opening", binding: solo, elapsed: time.Second, cancel: true, want: 30 * time.Second},
+		{name: "Solo wrong backend", binding: wrongBackend, elapsed: 28 * time.Second, want: 30 * time.Second},
+		{name: "Solo wrong revision", binding: wrongRevision, elapsed: 28 * time.Second, want: 30 * time.Second},
+		{name: "Solo wrong lead", binding: wrongLead, elapsed: 28 * time.Second, want: 30 * time.Second},
+		{name: "Solo unready lead", binding: waitingLead, elapsed: 28 * time.Second, want: 30 * time.Second},
+		{name: "creating Solo binding", binding: creatingSolo, elapsed: 28 * time.Second, want: 30 * time.Second},
+		{name: "two writers", binding: snajpagentReadyLifecycleBinding(2), elapsed: 28 * time.Second, want: 30 * time.Second},
 		{name: "five writers", binding: snajpagentReadyLifecycleBinding(5), elapsed: 28 * time.Second, want: 30 * time.Second},
 		{name: "eleven writers", binding: snajpagentReadyLifecycleBinding(11), elapsed: 28 * time.Second, want: 30 * time.Second},
 		{name: "incomplete binding", binding: notReady, elapsed: 28 * time.Second, want: 30 * time.Second},
@@ -74,7 +95,7 @@ func TestSnajpagentManagedResumeFullDeadline(t *testing.T) {
 				if tc.want > opening {
 					time.Sleep(time.Until(started.Add(37 * time.Second)))
 					if scope.ctx.Err() != nil {
-						t.Fatalf("managed Full proof lost its allowance after the opening deadline: %v", scope.ctx.Err())
+						t.Fatalf("managed Revive proof lost its allowance after the opening deadline: %v", scope.ctx.Err())
 					}
 				}
 				time.Sleep(time.Until(ends))
