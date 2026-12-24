@@ -57,7 +57,8 @@ func admitSnajpagentTransferWorker(ctx context.Context, config SnajpagentTeamCon
 	}()
 	// Inspect reconciles a previous issue and does not have authority to
 	// perform it. The direct provider menu remains required for Resume.
-	directEffect := request.NativeDirect && (wire == nil || wire.Operation == supervisor.WorkerWireResume)
+	effect := wire == nil || wire.Operation == supervisor.WorkerWireResume
+	directEffect := request.NativeDirect && effect
 	check := func(ctx context.Context) error {
 		if ctx.Err() != nil || !sameSnajpagentHistoryLock(transition, filepath.Join(scope.UserStateRoot, "transition.lock")) ||
 			!sameSnajpagentHistoryLock(runtime, base+".lock") || !sameSnajpagentHistoryLock(creation, base+".creation.lock") ||
@@ -95,13 +96,14 @@ func admitSnajpagentTransferWorker(ctx context.Context, config SnajpagentTeamCon
 	var cuts sessionlaunch.ManagedResumeCutProof
 	var rosterDigest string
 	var inspectSaved func(context.Context) (sessionlaunch.ManagedResumeProgress, bool, error)
+	var expectedUpdate *lifecycleOperation
 	if updateID == "" {
 		link, _, found, err := a.controller.CurrentColdLink(ctx, a.original)
 		if err != nil || !found {
 			return proof, sessionlaunch.ErrHeld
 		}
 		saved, predecessor, err := a.openSource(ctx, link)
-		if err != nil || saved.Source.Host.CurrentBootID != host.BootID || a.roster != nil &&
+		if err != nil || !config.admitsAdoptedUpdate(predecessor) || saved.Source.Host.CurrentBootID != host.BootID || a.roster != nil &&
 			!reflect.DeepEqual(a.roster.RoomIRC, saved.Room) || (saved.Released != nil) != config.ReleasedColdSupervisor {
 			return proof, sessionlaunch.ErrHeld
 		}
@@ -116,13 +118,18 @@ func admitSnajpagentTransferWorker(ctx context.Context, config SnajpagentTeamCon
 			return proof, sessionlaunch.ErrHeld
 		}
 		saved, predecessor, err := a.openUpdateSource(ctx, link)
-		if err != nil || saved.Update == nil || saved.Update.TargetApp != host.Descriptor.AppStorePath {
+		if err != nil || saved.Update == nil || saved.Update.TargetApp != host.Descriptor.AppStorePath ||
+			config.OrdinaryUpdateSource != "" && saved.Update.SourceApp != config.OrdinaryUpdateSource {
 			return proof, sessionlaunch.ErrHeld
 		}
 		operation, exists, err := readSnajpagentUpdateReceipt(scope)
 		if err != nil || !exists || !restartUpdateUnresolved(operation) || operation.Phase != "stopping" ||
-			operation.Options.JournalID != link.OperationID || operation.Options.TargetID != saved.UpdateTargetID {
+			operation.Options.JournalID != link.OperationID || operation.Options.TargetID != saved.UpdateTargetID ||
+			config.OrdinaryUpdateSource != "" && effect && operation.State != "running" {
 			return proof, sessionlaunch.ErrHeld
+		}
+		if config.OrdinaryUpdateSource != "" && wire != nil && effect {
+			expectedUpdate = &operation
 		}
 		if a.roster != nil {
 			if saved.Room == nil {
@@ -131,7 +138,17 @@ func admitSnajpagentTransferWorker(ctx context.Context, config SnajpagentTeamCon
 			closing := *saved.Room
 			closing.State = "closing"
 			if !reflect.DeepEqual(a.roster.RoomIRC, saved.Room) && !reflect.DeepEqual(a.roster.RoomIRC, &closing) {
-				return proof, sessionlaunch.ErrHeld
+				if config.OrdinaryUpdateSource == "" || wire == nil || wire.Operation != supervisor.WorkerWireInspect {
+					return proof, sessionlaunch.ErrHeld
+				}
+				successor, err := a.openLead(ctx, a.original.Binding, false)
+				if err != nil || successor.Supervisor != host || !config.admitsAdoptedUpdate(successor) {
+					return proof, sessionlaunch.ErrHeld
+				}
+				room, _, err := proveSnajpagentTransferRoom(ctx, a, saved, link.SourceSHA256, successor, nil, a.check)
+				if err != nil || !reflect.DeepEqual(a.roster.RoomIRC, &room) {
+					return proof, sessionlaunch.ErrHeld
+				}
 			}
 		}
 		prior = predecessor
@@ -184,7 +201,15 @@ func admitSnajpagentTransferWorker(ctx context.Context, config SnajpagentTeamCon
 		if err != nil || !reflect.DeepEqual(again, current) {
 			return sessionlaunch.ErrHeld
 		}
-		return checkSource(ctx)
+		if err := checkSource(ctx); err != nil || expectedUpdate == nil {
+			return err
+		}
+		// A retained peer Resume can reach launch after the viewer has paused the receipt.
+		fresh, found, err := readSnajpagentUpdateReceipt(scope)
+		if err != nil || !found || !sameRunningSnajpagentRestart(fresh, *expectedUpdate) {
+			return sessionlaunch.ErrHeld
+		}
+		return ctx.Err()
 	}
 	if request.Member == "lead" {
 		ref, err := supervisor.LeadStageRef(host, request)

@@ -264,7 +264,8 @@ func SnajpagentSupervisorTeam(config SnajpagentTeamConfig, helper string) *super
 		},
 		IRC: func(ctx context.Context, host supervisor.Observation, request supervisor.WorkerRequest) error {
 			if host.Descriptor.Workspace != config.Scope.Workspace || host.Descriptor.AppStorePath != config.PackageRoot ||
-				request.ManagedNewV1 == "" || !request.Fork.IsZero() {
+				request.ManagedNewV1 == "" || !request.Fork.IsZero() ||
+				config.OrdinaryUpdateSource != "" && (request.Action != supervisor.WorkerResume || request.ManagedResume.RecoveryOperation != "") {
 				return teamruntime.ErrSnajpagentTeamPolicy
 			}
 			path := filepath.Join(config.Scope.UserStateRoot, "transition.lock")
@@ -349,6 +350,10 @@ func SnajpagentSupervisorTeam(config SnajpagentTeamConfig, helper string) *super
 			return issue(grant.Endpoint)
 		},
 		Member: func(ctx context.Context, host supervisor.Observation, wire supervisor.WorkerWireRequest, stage supervisor.WorkerRequest) (proof supervisor.MemberLaunchAdmission, resultErr error) {
+			if config.OrdinaryUpdateSource != "" &&
+				(stage.Action != supervisor.WorkerResume || stage.ManagedResume.RecoveryOperation != "") {
+				return proof, teamruntime.ErrSnajpagentTeamHeld
+			}
 			if stage.ManagedResume.RecoveryOperation != "" {
 				scoped := config
 				scoped.Scope.Slug = host.Descriptor.Slug

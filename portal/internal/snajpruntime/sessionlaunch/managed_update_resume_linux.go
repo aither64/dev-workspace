@@ -72,6 +72,43 @@ func (c *Controller) CurrentUpdateLink(ctx context.Context, original LeadCustody
 	return *record.Resume.Request.Update, record.Resume.Phase, true, nil
 }
 
+// UpdateSupervisorLink binds an installed launch credential to the staged
+// host before the supervisor can publish Ready. The caller still admits
+// the exact worker or Room operation under its own lifecycle exclusions.
+func (c *Controller) UpdateSupervisorLink(ctx context.Context, original LeadCustody, current supervisor.Descriptor,
+	digest string,
+) (ManagedUpdateResumeLink, bool, error) {
+	var zero ManagedUpdateResumeLink
+	record, binding, err := c.loadColdOriginal(ctx, original)
+	if err != nil {
+		return zero, false, err
+	}
+	arm := record.Resume
+	if record.Phase != InputProved || arm == nil || arm.Host == nil ||
+		arm.Request.Spec.Descriptor != current || arm.Host.Digest != digest || arm.Request.Recovery != nil ||
+		arm.Request.Update == nil && arm.Request.Cold == nil && arm.Request.Archive == nil {
+		return zero, false, ErrHeld
+	}
+	request := arm.Request
+	source, err := c.loadResumeSource(ctx, request.Archive, request.Cold, request.Update, nil)
+	if err != nil {
+		return zero, false, err
+	}
+	prior, _, _, err := c.resolveResumeChain(ctx, *record, binding, source.completed())
+	if err != nil || !source.matchesPredecessor(prior) || !source.matchesSuccessor(arm.Running) ||
+		checkResumeRequest(request, record.Spec, prior, source) != nil {
+		return zero, false, ErrHeld
+	}
+	if request.Update != nil {
+		return *request.Update, true, ctx.Err()
+	}
+	adopted, ok := prior.AdoptedUpdate()
+	if !ok || adopted.TargetApp != current.AppStorePath {
+		return zero, false, ErrHeld
+	}
+	return adopted.Link, false, ctx.Err()
+}
+
 // UpdateLead verifies the drained predecessor even if its successor has
 // crossed an issue checkpoint. It does not contact the previous host.
 func (c *Controller) UpdateLead(ctx context.Context, original LeadCustody, link ManagedUpdateResumeLink) (LeadCustody, error) {

@@ -12,27 +12,35 @@ import (
 
 func (s *portalServingSelection) checkUpdateTarget() error {
 	// The target may share only the exact R writer, with a different app root.
-	writer, err := snajpagentReadNative(s.updatePackage)
-	if err != nil || writer != s.savedRWriter || snajpagentDirectWriterDigest(writer) != rebasedWriterSHA256 {
+	writer, marker, err := readSnajpagentUpdateTarget(s.updatePackage)
+	if err != nil || writer != s.savedRWriter || !s.matchesUpdateMarker(marker) {
 		return errPortalServingSelection
-	}
-	if _, err := os.Lstat(filepath.Join(s.updatePackage, "share/dev-workspace/portal-serving.json")); !os.IsNotExist(err) {
-		return errPortalServingSelection
-	}
-	for _, command := range []string{"workspace-portal", "dev-session"} {
-		if checkPortalServingReader(filepath.Join(s.updatePackage, "bin", command), writer) != nil {
-			return errPortalServingSelection
-		}
-	}
-	marker, err := supervisor.ReadGracefulUpdateMarker(s.updatePackage)
-	if err != nil || !s.matchesUpdateMarker(marker) || checkPortalServingReader(marker.Reader, writer) != nil {
-		return errPortalServingSelection
-	}
-	if err := checkSnajpagentUpdateCapabilities(s.savedN, s.updatePackage); err != nil {
-		return err
 	}
 	s.updateWriter, s.updateReader = writer, marker.Reader
 	return nil
+}
+
+func readSnajpagentUpdateTarget(app string) (string, supervisor.GracefulUpdateMarker, error) {
+	marker, err := supervisor.ReadGracefulUpdateMarker(app)
+	if err != nil {
+		return "", marker, err
+	}
+	writer, err := snajpagentReadNative(app)
+	if err != nil || snajpagentDirectWriterDigest(writer) != rebasedWriterSHA256 {
+		return "", marker, errPortalServingSelection
+	}
+	if _, err := os.Lstat(filepath.Join(app, "share/dev-workspace/portal-serving.json")); !os.IsNotExist(err) {
+		return "", marker, errPortalServingSelection
+	}
+	for _, command := range []string{"workspace-portal", "dev-session"} {
+		if checkPortalServingReader(filepath.Join(app, "bin", command), writer) != nil {
+			return "", marker, errPortalServingSelection
+		}
+	}
+	if checkPortalServingReader(marker.Reader, writer) != nil || checkSnajpagentUpdateCapabilities(marker.Sources[0], app) != nil {
+		return "", marker, errPortalServingSelection
+	}
+	return writer, marker, nil
 }
 
 func (s *portalServingSelection) matchesUpdateMarker(marker supervisor.GracefulUpdateMarker) bool {

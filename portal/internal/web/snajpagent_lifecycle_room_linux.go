@@ -289,7 +289,8 @@ func proveSnajpagentLifecycleIRCRoomRevive(ctx context.Context, config Snajpagen
 		}
 		defer unlock()
 		controller := snajpagentCommandContinuity(scope, record.Sample.ReceiptSHA256, check, config.CheckReleasedRecovery)
-		if lead.Supervisor != host || !matchesSnajpagentRoomReviveLink(ctx, &controller, lead, record, progress.JournalID, digest) {
+		if lead.Supervisor != host || !config.admitsAdoptedUpdate(lead) ||
+			!matchesSnajpagentRoomReviveLink(ctx, &controller, lead, record, progress.JournalID, digest) {
 			return sessionlaunch.ErrHeld
 		}
 		grant, err := snajpagentLifecycleRoomOwners(ctx, scope, lead, roster, check, nil)

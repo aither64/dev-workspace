@@ -109,6 +109,17 @@ type SnajpagentTeamConfig struct {
 	// ReleasedColdSupervisor is selected structurally by the installed command.
 	// The private launch proof still needs current locks and the exact issue.
 	ReleasedColdSupervisor bool
+	// OrdinaryUpdateSource is the measured N app for a detached successor.
+	// Its existing worker and Room admissions must prove this exact lineage.
+	OrdinaryUpdateSource string
+}
+
+func (c SnajpagentTeamConfig) admitsAdoptedUpdate(lead sessionlaunch.LeadCustody) bool {
+	if c.OrdinaryUpdateSource == "" {
+		return true
+	}
+	update, ok := lead.AdoptedUpdate()
+	return ok && update.SourceApp == c.OrdinaryUpdateSource && update.TargetApp == c.PackageRoot
 }
 
 func (c SnajpagentTeamConfig) checkWriterPackage(ctx context.Context, app string) error {
@@ -360,6 +371,9 @@ func (s *SnajpagentTeamScope) Check(ctx context.Context) error {
 }
 
 func (s *SnajpagentTeamScope) checkCustodyPackage(ctx context.Context) (SnajpagentRecoveryPackages, error) {
+	if !s.config.admitsAdoptedUpdate(s.Custody) {
+		return SnajpagentRecoveryPackages{}, teamruntime.ErrSnajpagentTeamHeld
+	}
 	return checkSnajpagentRetainedPackage(ctx, s.config.Scope, s.Custody, s.admitReceipt, s.config.CheckReleasedRecovery,
 		s.config.checkWriterPackage, s.config.CheckRecoveryCommandPackage)
 }

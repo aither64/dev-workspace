@@ -271,6 +271,10 @@ func testManagedResumeChain(t *testing.T, scenario managedResumeChain) {
 				if err != nil || !found || got != link || phase != HostIssued {
 					t.Fatalf("update Start lacked exact durable issue: %v %v %v", got, phase, err)
 				}
+				staged, direct, err := c.UpdateSupervisorLink(ctx, original, *d, peer.host.Digest)
+				if err != nil || staged != link || !direct {
+					t.Fatalf("supervisor bootstrap before host Ready: %v %t %v", staged, direct, err)
+				}
 				continuity, err := c.ReadUpdateWriterContinuity(ctx, original, link)
 				interval, ok := continuity.Issuer(prior.Owner)
 				if err != nil || !ok || interval.Outgoing == nil || *interval.Outgoing != sealed {
@@ -543,6 +547,15 @@ func testManagedResumeChain(t *testing.T, scenario managedResumeChain) {
 		if ok != update || update && (adopted.Link != adoptedLink || adopted.SourceApp != originalSpec.Descriptor.AppStorePath ||
 			adopted.TargetApp != current.Spec.Descriptor.AppStorePath || !updating && current.Spec.Worker.ManagedResume.UpdateOperationID != "") {
 			t.Fatalf("transfer %d has the wrong adopted Update projection: %+v", transfer, adopted)
+		}
+		if update {
+			staged, direct, err := c.UpdateSupervisorLink(ctx, original, *d, peer.host.Digest)
+			if err != nil || staged != adoptedLink || direct != updating {
+				t.Fatalf("transfer %d lost the target supervisor's Update linkage: %v %t %v", transfer, staged, direct, err)
+			}
+			if _, _, err := c.UpdateSupervisorLink(ctx, original, *d, original.Host.Digest); !errors.Is(err, ErrHeld) {
+				t.Fatalf("transfer %d admitted the original launch digest: %v", transfer, err)
+			}
 		}
 		prior = current
 	}

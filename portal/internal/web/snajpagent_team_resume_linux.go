@@ -103,7 +103,7 @@ func checkSnajpagentLeadResumeIRC(ctx context.Context, config SnajpagentTeamConf
 	if err == nil {
 		predecessor, err = openSnajpagentArchivedPredecessor(ctx, scope, predecessor, archive)
 	}
-	if err != nil || !predecessor.Spec.Worker.IRCControl || predecessor.Owner != sample.Owner ||
+	if err != nil || !config.admitsAdoptedUpdate(predecessor) || !predecessor.Spec.Worker.IRCControl || predecessor.Owner != sample.Owner ||
 		predecessor.Worker != sample.Worker.Worker || predecessor.Input.RequestID != sample.InitialRequestID ||
 		predecessor.Input.Sequence != sample.InitialSequence {
 		return teamruntime.ErrSnajpagentTeamHeld
@@ -217,7 +217,7 @@ func admitSnajpagentCohortResume(ctx context.Context, config SnajpagentTeamConfi
 	if err == nil {
 		predecessor, err = openSnajpagentArchivedPredecessor(ctx, scope, predecessor, record)
 	}
-	if err != nil || inputdelivery.Digest(predecessor) != sample.ReadySHA256 || predecessor.Owner != sample.Owner ||
+	if err != nil || !config.admitsAdoptedUpdate(predecessor) || inputdelivery.Digest(predecessor) != sample.ReadySHA256 || predecessor.Owner != sample.Owner ||
 		predecessor.Supervisor != sample.Worker.Host || predecessor.Worker != sample.Worker.Worker ||
 		!record.matchesProvider(predecessor.Spec.Worker) || !record.matchesProvider(request) {
 		return proof, teamruntime.ErrSnajpagentTeamHeld

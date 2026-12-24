@@ -60,6 +60,6 @@ func handleSnajpagentRuntime(args []string) error {
 	if err != nil {
 		return err
 	}
-	launch.Team = installedSnajpagentSupervisorTeam(ctx, args[10], auth, descriptor)
+	launch.Team = installedSnajpagentSupervisorTeam(ctx, args[10], auth, launch.Digest, descriptor)
 	return supervisor.Run(ctx, launch)
 }

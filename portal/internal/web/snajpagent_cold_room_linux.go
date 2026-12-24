@@ -281,9 +281,9 @@ func trySnajpagentColdRoom(ctx context.Context, config SnajpagentTeamConfig, hos
 			return sessionlaunch.ErrHeld
 		}
 		a.boundaries = snajpagentCommandBoundaries(config.RecoveryWriterBoundaries, scope, a.proof.ExpectedReceiptSHA256, a.check)
-		source, _, err := a.openSource(ctx, link)
-		if err != nil {
-			return err
+		source, prior, err := a.openSource(ctx, link)
+		if err != nil || !config.admitsAdoptedUpdate(prior) {
+			return errors.Join(sessionlaunch.ErrHeld, err)
 		}
 		successor, completed, err := openSnajpagentLeadCustodyWithResume(ctx, scope, a.original.Binding, a.admit, false,
 			a.verifyTeam, snajpagentColdReceiptSupported, snajpagentForkPeerStartup{}, a.recovery)
@@ -354,11 +354,12 @@ func admitSnajpagentUpdateRoom(ctx context.Context, config SnajpagentTeamConfig,
 			return sessionlaunch.ErrHeld
 		}
 		source, _, err := a.openUpdateSource(ctx, link)
-		if err != nil || source.UpdateTargetID != target || source.Update.TargetApp != host.Descriptor.AppStorePath {
+		if err != nil || source.UpdateTargetID != target || source.Update.TargetApp != host.Descriptor.AppStorePath ||
+			config.OrdinaryUpdateSource != "" && source.Update.SourceApp != config.OrdinaryUpdateSource {
 			return sessionlaunch.ErrHeld
 		}
 		successor, err := a.openLead(ctx, a.original.Binding, false)
-		if err != nil || successor.Supervisor != host {
+		if err != nil || successor.Supervisor != host || !config.admitsAdoptedUpdate(successor) {
 			return sessionlaunch.ErrHeld
 		}
 		room, grant, err := proveSnajpagentTransferRoom(ctx, a, source, link.SourceSHA256, successor, nil, a.check)

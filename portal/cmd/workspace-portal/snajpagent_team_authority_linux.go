@@ -21,7 +21,7 @@ type snajpagentTeamPaths struct {
 	AuthorityDir  string `json:"authority_dir"`
 }
 
-func installedSnajpagentSupervisorTeam(ctx context.Context, instance, auth string, descriptor supervisor.Descriptor) *supervisor.TeamAuthority {
+func installedSnajpagentSupervisorTeam(ctx context.Context, instance, auth, digest string, descriptor supervisor.Descriptor) *supervisor.TeamAuthority {
 	authority, err := loadInstalledSnajpagentNewAuthority()
 	if err != nil || authority.Schema != snajpagentGatewayTurnsSchema || authority.OwnerUID != os.Geteuid() ||
 		auth != snajpagentNewAuthDirectory(authority) || filepath.Dir(instance) != filepath.Join(authority.StateRoot, "instances") {
@@ -49,8 +49,17 @@ func installedSnajpagentSupervisorTeam(ctx context.Context, instance, auth strin
 		hostProfile: paths.HostProfile, authorityDir: paths.AuthorityDir, pairedCommand: true,
 		transitionLock: filepath.Join(paths.UserStateRoot, "transition.lock"),
 	}
-	var checkCurrent func(context.Context) error
-	selected, openRecovery, finish, recovered, err := installedSnajpagentRecoverySupervisor(ctx, authority, paths, options, descriptor, app)
+	updateSource, checkCurrent, err := installedSnajpagentUpdateSupervisor(ctx, authority, paths, options, descriptor, app, digest)
+	if err != nil {
+		return nil
+	}
+	var selected *portalServingSelection
+	var openRecovery func(context.Context, supervisor.Observation) (portalweb.SnajpagentRecoverySupervisorProof, bool, error)
+	var finish portalweb.SnajpagentReleasedRecoveryCheck
+	var recovered bool
+	if updateSource == "" {
+		selected, openRecovery, finish, recovered, err = installedSnajpagentRecoverySupervisor(ctx, authority, paths, options, descriptor, app)
+	}
 	if recovered {
 		if err != nil || selected == nil || selected.recoveryPackage != app {
 			return nil
@@ -61,7 +70,7 @@ func installedSnajpagentSupervisorTeam(ctx context.Context, instance, auth strin
 			}
 			return ctx.Err()
 		}
-	} else if app != original {
+	} else if app != original && updateSource == "" {
 		selection, err := openFreshPortalServingSelection(options)
 		if err != nil {
 			return nil
@@ -100,7 +109,7 @@ func installedSnajpagentSupervisorTeam(ctx context.Context, instance, auth strin
 		return checkCurrent(ctx)
 	}
 	config := portalweb.SnajpagentTeamConfig{PackageRoot: app, HostStateRoot: authority.StateRoot, AuthorityDir: paths.AuthorityDir,
-		Catalog: catalog, CheckDirectProviderMenu: checkDirectMenu,
+		Catalog: catalog, CheckDirectProviderMenu: checkDirectMenu, OrdinaryUpdateSource: updateSource,
 		IRCWatchPaths: []portalweb.IRCAuthorityPath{
 			{Path: snajpagentNewAuthorityPath, Component: supervisor.IRCRoomComponentAuthority},
 			{Path: paths.Registry, Component: supervisor.IRCRoomComponentRegistry},
@@ -135,6 +144,9 @@ func installedSnajpagentSupervisorTeam(ctx context.Context, instance, auth strin
 	}
 	config.RoomRecoveryAuthDirectory = auth
 	config.CheckRoomRecoveryPackage = func(ctx context.Context, candidate string) (bool, error) {
+		if updateSource != "" {
+			return false, nil
+		}
 		if candidate != app {
 			return false, errSnajpagentNewAuthority
 		}
