@@ -591,7 +591,9 @@ func TestSnajpagentArchivePendingPrivacyRequiresExactDrainedPair(t *testing.T) {
 
 func TestSnajpagentArchiveContinuationDeadline(t *testing.T) {
 	const activeRoomWork = 112750*time.Millisecond + 6*8*time.Second + 2599*time.Millisecond
-	const drainedRoomWork = 6*8*time.Second + 2*2599*time.Millisecond
+	const twoInspections = 2 * 2599 * time.Millisecond
+	const drainedRoomWork = 6*8*time.Second + twoInspections
+	const completedRoomWork = 8*8*time.Second + twoInspections
 	type testCase struct {
 		name, kind, from, phase string
 		continuation, worktree  bool
@@ -599,6 +601,9 @@ func TestSnajpagentArchiveContinuationDeadline(t *testing.T) {
 		members                 int
 		want                    time.Duration
 		work                    time.Duration
+		completedSidecar        bool
+		openingElapsed          time.Duration
+		cancelOpening           bool
 	}
 	cases := []testCase{
 		{name: "active Archive", kind: "archive", continuation: true, phase: "sampled", want: 90 * time.Second},
@@ -618,7 +623,15 @@ func TestSnajpagentArchiveContinuationDeadline(t *testing.T) {
 		{name: "prepared recovery", kind: "archive", continuation: true, phase: "prepared", want: 90 * time.Second},
 		{name: "initial sample", kind: "archive", phase: "sampled", want: 30 * time.Second},
 		{name: "drained", kind: "archive", continuation: true, phase: "drained", want: 30 * time.Second},
-		{name: "archive completion sidecar only", kind: "archive", continuation: true, want: 30 * time.Second},
+		{name: "missing archive evidence", kind: "archive", continuation: true, want: 30 * time.Second},
+		{name: "completed Solo sidecar", kind: "archive", continuation: true, phase: "drained", completedSidecar: true,
+			openingElapsed: 28 * time.Second, want: 30 * time.Second},
+		{name: "completed eight-writer sidecar", kind: "archive", continuation: true, phase: "drained", room: true, members: 7,
+			completedSidecar: true, openingElapsed: 28 * time.Second, want: 80 * time.Second, work: completedRoomWork},
+		{name: "completed sidecar after expired opening", kind: "archive", continuation: true, phase: "drained", room: true, members: 7,
+			completedSidecar: true, openingElapsed: 31 * time.Second, want: 30 * time.Second},
+		{name: "completed sidecar after canceled opening", kind: "archive", continuation: true, phase: "drained", room: true, members: 7,
+			completedSidecar: true, openingElapsed: 28 * time.Second, cancelOpening: true, want: 30 * time.Second},
 		{name: "archived Delete", kind: "delete", from: "archive", continuation: true, phase: "drained", want: 30 * time.Second},
 		{name: "rejected", kind: "archive", continuation: true, phase: "rejected", want: 30 * time.Second},
 		{name: "Revive", kind: "revive", from: "archive", phase: "drained", want: 30 * time.Second},
@@ -627,17 +640,19 @@ func TestSnajpagentArchiveContinuationDeadline(t *testing.T) {
 	for writers := 7; writers <= 10; writers++ {
 		cases = append(cases,
 			testCase{name: fmt.Sprintf("%d writers draining", writers), kind: "archive", continuation: true,
-				phase: "draining", room: true, members: writers - 1, want: 180 * time.Second, work: activeRoomWork},
+				phase: "draining", room: true, members: writers - 1, want: time.Duration(30*writers) * time.Second,
+				work: time.Duration(151+8*writers)*time.Second + 2599*time.Millisecond},
 			testCase{name: fmt.Sprintf("%d writers drained", writers), kind: "archive", continuation: true,
-				phase: "drained", room: true, members: writers - 1, want: 60 * time.Second, work: drainedRoomWork},
+				phase: "drained", room: true, members: writers - 1, want: time.Duration(10*writers) * time.Second,
+				work: time.Duration(8*writers)*time.Second + twoInspections},
 		)
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
 			options := snajpagentArchiveOptions{kind: tc.kind, archivedFrom: tc.from, continuation: tc.continuation, worktree: tc.worktree}
-			var pair *snajpagentArchivePair
+			var record *snajpagentArchiveRecord
 			if tc.phase != "" {
-				record := snajpagentArchiveRecord{Phase: tc.phase}
+				record = &snajpagentArchiveRecord{Phase: tc.phase}
 				if tc.members != 0 {
 					record.Cohort = &portalweb.SnajpagentArchiveCohort{Members: make([]portalweb.SnajpagentArchiveMemberSeal, tc.members)}
 					if tc.room {
@@ -646,21 +661,41 @@ func TestSnajpagentArchiveContinuationDeadline(t *testing.T) {
 						}
 					}
 				}
-				pair = &snajpagentArchivePair{sidecar: snajpagentArchiveDocument{record: record}}
 			}
-			budget := snajpagentArchiveBudget(options, pair)
 			synctest.Test(t, func(t *testing.T) {
 				started := time.Now()
-				// The initial pair and scope work has consumed five seconds
-				// when the command installs its original absolute deadline.
-				time.Sleep(5 * time.Second)
+				budget := snajpagentArchiveBudget(options, record)
+				if tc.completedSidecar {
+					budget = snajpagentArchiveBudget(options, nil)
+				}
 				ctx, cancel := context.WithDeadline(t.Context(), started.Add(budget))
-				defer cancel()
+				scope := snajpagentArchiveCommandScope{started: started, ctx: ctx, cancel: cancel}
+				defer func() { scope.cancel() }()
+				if tc.completedSidecar {
+					time.Sleep(tc.openingElapsed)
+					if tc.cancelOpening {
+						cancel()
+					}
+					if budget := snajpagentArchiveBudget(options, record); budget > 30*time.Second {
+						scope.extendDeadline(budget)
+					}
+				}
+				ctx = scope.ctx
+				deadline, ok := ctx.Deadline()
+				if !ok || !deadline.Equal(started.Add(tc.want)) {
+					t.Fatalf("deadline = %v from command start, want %v", deadline.Sub(started), tc.want)
+				}
+				if tc.cancelOpening {
+					if !errors.Is(ctx.Err(), context.Canceled) {
+						t.Fatalf("opening cancellation lost: %v", ctx.Err())
+					}
+					return
+				}
 				subtotal := tc.work
 				if subtotal == 0 {
 					subtotal = 3*23964*time.Millisecond + 7*1662*time.Millisecond + 6*2*time.Second
 				}
-				time.Sleep(subtotal - 5*time.Second)
+				time.Sleep(time.Until(started.Add(subtotal)))
 				wantExpired := tc.want <= subtotal
 				if expired := errors.Is(ctx.Err(), context.DeadlineExceeded); expired != wantExpired {
 					t.Fatalf("modeled continuation expired=%t, want %t", expired, wantExpired)
@@ -671,16 +706,13 @@ func TestSnajpagentArchiveContinuationDeadline(t *testing.T) {
 					if !errors.Is(child.Err(), context.Canceled) || ctx.Err() != nil {
 						t.Fatal("cancellation did not hold under the longer deadline")
 					}
-					time.Sleep(time.Until(started.Add(budget)))
+					time.Sleep(time.Until(deadline))
 					<-ctx.Done()
 					if !errors.Is(ctx.Err(), context.DeadlineExceeded) {
 						t.Fatal("active deadline did not expire from command entry")
 					}
 				}
 			})
-			if budget != tc.want {
-				t.Fatalf("budget = %v, want %v", budget, tc.want)
-			}
 		})
 	}
 }

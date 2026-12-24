@@ -3,12 +3,12 @@
 package main
 
 import (
-	"context"
 	"encoding/json"
 	"os"
 	"time"
 
 	"github.com/aither64/dev-workspace/portal/internal/session"
+	"github.com/aither64/dev-workspace/portal/internal/snajpruntime/supervisor"
 	portalweb "github.com/aither64/dev-workspace/portal/internal/web"
 )
 
@@ -76,21 +76,17 @@ func handleSnajpagentManagedResume(args []string, preflight bool) error {
 }
 
 func (s *snajpagentArchiveCommandScope) extendReviveDeadline(binding session.BackendBinding, preflight bool) {
-	if s.ctx.Err() != nil {
-		return
-	}
 	budget := 60 * time.Second
 	if snajpagentFullLifecycleBudgetBinding(binding) {
+		writers := time.Duration(len(binding.Conversations))
+		budget = writers * snajpagentFullStoppedProofPerWriter
 		if !preflight {
-			budget = 180 * time.Second
+			budget = 180*time.Second + writers*supervisor.WorkerWireLaunchWait
 		}
 	} else if preflight || binding.Backend != "snajpagent" || binding.State != "ready" ||
 		binding.Revision != 3 || len(binding.Conversations) != 1 ||
 		binding.Conversations[0].Address != "lead" || binding.Conversations[0].State != "ready" {
 		return
 	}
-	// Solo continuation needs time to verify the live lead after recovery.
-	// All extensions still expire relative to the original command entry.
-	s.cancel()
-	s.ctx, s.cancel = context.WithDeadline(context.Background(), s.started.Add(budget))
+	s.extendDeadline(budget)
 }
