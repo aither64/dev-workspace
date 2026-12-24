@@ -215,6 +215,10 @@ func (s *Server) checkSnajpagentRetainedLaunch(ctx context.Context, scope Snajpa
 		state, err := installed.CheckSubscriptionEnrollment(ctx)
 		if err != nil {
 			trace.set("lead_enrollment_observation", err)
+			if cold && snajpagentFixedGatewayFallback(worker, receipt) &&
+				errors.Is(err, context.DeadlineExceeded) && ctx.Err() == nil {
+				return errSnajpagentColdReadDeadline
+			}
 			return sessionlaunch.ErrHeld
 		}
 		if !snajpagentEnrollmentAdmitsGateway(state, cold && snajpagentFixedGatewayFallback(worker, receipt)) {

@@ -26,6 +26,8 @@ import (
 	"github.com/google/uuid"
 )
 
+var errSnajpagentColdReadDeadline = errors.Join(sessionlaunch.ErrHeld, context.DeadlineExceeded)
+
 type snajpagentColdWriter struct {
 	launch     supervisor.WorkerLaunchProjection
 	seal       sessionlaunch.SealedResumeWriter
@@ -40,16 +42,19 @@ func discoverSnajpagentColdWriter(ctx context.Context, launch supervisor.WorkerL
 	released *snajpagentColdReleasedEvidence,
 	memberInputs ...func(context.Context, uint64) (*history.MemberDirectInputs, error),
 ) (snajpagentColdWriter, string, error) {
-	return discoverSnajpagentTransferWriter(ctx, launch, ref, writers, readySHA, sequence, operation, startup, fork, check, "", released, memberInputs...)
+	return discoverSnajpagentTransferWriter(ctx, launch, ref, writers, readySHA, sequence, operation, startup, fork, check, "", released,
+		ref.Member == "lead" && released == nil, memberInputs...)
 }
 
 func discoverSnajpagentTransferWriter(ctx context.Context, launch supervisor.WorkerLaunchProjection,
 	ref agentbackend.ConversationRef, writers sessionlaunch.WriterContinuity, readySHA string,
 	sequence uint64, operation string, startup sessionview.StartupAnchor, fork *history.ForkPageOrigin, check func(context.Context) error,
-	updateVerifier string, released *snajpagentColdReleasedEvidence, memberInputs ...func(context.Context, uint64) (*history.MemberDirectInputs, error),
+	updateVerifier string, released *snajpagentColdReleasedEvidence, retryEOFDeadline bool,
+	memberInputs ...func(context.Context, uint64) (*history.MemberDirectInputs, error),
 ) (snajpagentColdWriter, string, error) {
 	var zero snajpagentColdWriter
 	var revision string
+	var eofDeadline bool
 	discover := ownerlaunch.DiscoverStoppedJournal
 	if released != nil {
 		discover = ownerlaunch.DiscoverReleasedStoppedJournal
@@ -58,9 +63,15 @@ func discoverSnajpagentTransferWriter(ctx context.Context, launch supervisor.Wor
 		func(ctx context.Context, snapshot ownerlaunch.StoppedJournalSnapshot) (sessionview.DirectWatermark, error) {
 			bound, auth, err := readSnajpagentTransferEOF(ctx, snapshot, updateVerifier)
 			revision = auth
+			// Journal custody intentionally masks read failures. Retain the
+			// actual child deadline for the initial Cold lead proof only.
+			eofDeadline = retryEOFDeadline && errors.Is(err, context.DeadlineExceeded)
 			return bound, err
 		})
 	if err != nil {
+		if eofDeadline && ctx.Err() == nil {
+			return zero, "", errSnajpagentColdReadDeadline
+		}
 		return zero, "", err
 	}
 	w := launch.Request
@@ -176,6 +187,9 @@ func (s *Server) proveSnajpagentStoppedPlan(ctx context.Context, a *snajpagentCo
 		return nil, err
 	}
 	app := prior.Spec.Descriptor.AppStorePath
+	_, adopted := prior.AdoptedUpdate()
+	released := app != a.original.Spec.Descriptor.AppStorePath && !adopted
+	retryPassiveDeadline := source.Update == nil && !released
 	executable := filepath.Join(app, "bin", "snajpagent")
 	conversation := (&SnajpagentTeamScope{Custody: prior}).leadCaller().Session
 	ref := agentbackend.ConversationRef{Session: conversation, Backend: snajpagentNewBackend,
@@ -192,8 +206,11 @@ func (s *Server) proveSnajpagentStoppedPlan(ctx context.Context, a *snajpagentCo
 		return nil, sessionlaunch.ErrHeld
 	}
 	trace.stage = "lead_launch_admission"
-	if s.checkSnajpagentRetainedLaunch(ctx, a.scope, SnajpagentArchiveSample{ReceiptID: a.receipt.ReceiptID,
-		ReceiptSHA256: a.proof.ExpectedReceiptSHA256, InitialRequestID: op, InitialSequence: seq}, launch, prior.OriginalApp(), len(p.files.proofs) != 0, true, trace) != nil {
+	if err := s.checkSnajpagentRetainedLaunch(ctx, a.scope, SnajpagentArchiveSample{ReceiptID: a.receipt.ReceiptID,
+		ReceiptSHA256: a.proof.ExpectedReceiptSHA256, InitialRequestID: op, InitialSequence: seq}, launch, prior.OriginalApp(), len(p.files.proofs) != 0, true, trace); err != nil {
+		if retryPassiveDeadline && errors.Is(err, errSnajpagentColdReadDeadline) && ctx.Err() == nil {
+			return nil, err
+		}
 		return nil, sessionlaunch.ErrHeld
 	}
 	trace.stage = "lead_continuity"
@@ -202,7 +219,7 @@ func (s *Server) proveSnajpagentStoppedPlan(ctx context.Context, a *snajpagentCo
 		return nil, err
 	}
 	var writers sessionlaunch.WriterContinuity
-	if _, adopted := prior.AdoptedUpdate(); app != a.original.Spec.Descriptor.AppStorePath && !adopted {
+	if released {
 		p.released, err = s.openSnajpagentColdReleasedEvidence(ctx, a, prior, check)
 		if err != nil {
 			return nil, err
@@ -221,7 +238,7 @@ func (s *Server) proveSnajpagentStoppedPlan(ctx context.Context, a *snajpagentCo
 	trace.stage = "lead_cut"
 	var leadRevision string
 	p.lead, leadRevision, err = discoverSnajpagentTransferWriter(ctx, launch, ref, writers, inputdelivery.Digest(prior), seq, op,
-		sessionview.StartupAnchor{}, fork, check, source.updateVerifier(), p.released)
+		sessionview.StartupAnchor{}, fork, check, source.updateVerifier(), p.released, retryPassiveDeadline)
 	if err != nil {
 		return nil, err
 	}
@@ -319,7 +336,7 @@ func (s *Server) proveSnajpagentColdMembers(ctx context.Context, a *snajpagentCo
 			Incarnation: member.Incarnation, NativeID: ready.Worker.Owner.SessionID}
 		trace.stage = "peer_cut"
 		writer, revision, err := discoverSnajpagentTransferWriter(ctx, launch, ref, writers, inputdelivery.Digest(ready), 0, "", *ready.Startup, fork, check,
-			p.source.updateVerifier(), p.released,
+			p.source.updateVerifier(), p.released, false,
 			func(ctx context.Context, through uint64) (*history.MemberDirectInputs, error) {
 				return readSnajpagentMemberDirectInputs(ctx, store, ref, writers, through, a.proof)
 			})
