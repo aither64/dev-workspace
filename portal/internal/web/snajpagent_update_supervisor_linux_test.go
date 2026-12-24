@@ -96,15 +96,18 @@ func TestSnajpagentDetachedUpdateSupervisorAdmitsExactIssue(t *testing.T) {
 				Update: &sessionlaunch.ManagedUpdateResumeSource{SourceApp: sourceApp, TargetApp: targetApp,
 					Predecessor: lead.Running.InvocationRef, Cut: sessionlaunch.ManagedResumeCutProof(stopped.resumeArchive())},
 			}
-			leadCut, err := encodeSnajpagentResumeCut(stopped.Sample.Journal, lead.Input.Sequence, lead.Input.RequestID,
+			var link sessionlaunch.ManagedColdResumeLink
+			if full {
+				source.Room, source.RosterSHA256, source.TeamAttemptsSHA256 = a.roster.RoomIRC, inputdelivery.Digest(a.roster), stopped.Cohort.AttemptsSHA256
+				link = publishFullUpdateRoomCutFixture(t, f, &source, &op)
+			}
+			leadCut, err := encodeSnajpagentResumeCut(source.Update.Cut.Lead.Journal, lead.Input.Sequence, lead.Input.RequestID,
 				sessionview.StartupAnchor{}, strings.Repeat("a", 32)+".1.2.3.4")
 			if err != nil {
 				t.Fatal("lead cut:", err)
 			}
 			plan := snajpagentColdPlan{source: source, lead: snajpagentColdWriter{seal: source.Update.Cut.Lead, cut: leadCut}}
 			if full {
-				source.Room, source.RosterSHA256, source.TeamAttemptsSHA256 = a.roster.RoomIRC, inputdelivery.Digest(a.roster), stopped.Cohort.AttemptsSHA256
-				plan.source = source
 				plan.cohort = &sessionlaunch.ManagedResumeCohort{BindingSHA256: source.Update.Cut.BindingSHA256, RosterSHA256: source.RosterSHA256}
 				addresses := []string{"lead"}
 				for _, member := range a.roster.Members {
@@ -130,9 +133,11 @@ func TestSnajpagentDetachedUpdateSupervisorAdmitsExactIssue(t *testing.T) {
 					plan.cohort.Members = append(plan.cohort.Members, sessionlaunch.ManagedResumeMemberSpec{Request: req, Startup: &startup})
 				}
 			}
-			link, err := publishSnajpagentColdSource(ctx, scope, source)
-			if err != nil {
-				t.Fatal("published source:", err)
+			if !full {
+				link, err = publishSnajpagentColdSource(ctx, scope, source)
+				if err != nil {
+					t.Fatal("published source:", err)
+				}
 			}
 			request := plan.request(lead, link)
 			d := request.Spec.Descriptor

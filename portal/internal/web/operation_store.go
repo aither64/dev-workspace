@@ -28,6 +28,7 @@ type lifecycleOperationStore struct {
 	directory      string
 	path           string
 	restartUpdates bool
+	syncDirectory  func(*os.File) error
 }
 
 type lifecycleOperationStorePayload struct {
@@ -174,6 +175,7 @@ func (store *lifecycleOperationStore) restartUpdateStore() *lifecycleOperationSt
 	return &lifecycleOperationStore{
 		workspace: store.workspace, directory: store.directory,
 		path: filepath.Join(store.directory, "restart-update-operations.json"), restartUpdates: true,
+		syncDirectory: store.syncDirectory,
 	}
 }
 
@@ -376,7 +378,11 @@ func (store *lifecycleOperationStore) save(operations map[string]lifecycleOperat
 		return fmt.Errorf("open lifecycle operation state directory: %w", err)
 	}
 	defer directory.Close()
-	if err := directory.Sync(); err != nil {
+	syncDirectory := (*os.File).Sync
+	if store.syncDirectory != nil {
+		syncDirectory = store.syncDirectory
+	}
+	if err := syncDirectory(directory); err != nil {
 		return fmt.Errorf("sync lifecycle operation state directory: %w", err)
 	}
 	return nil

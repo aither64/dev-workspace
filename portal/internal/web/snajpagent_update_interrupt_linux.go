@@ -116,7 +116,7 @@ func (s *Server) interruptSnajpagentRestart(ctx context.Context, op lifecycleOpe
 		executable := filepath.Join(source, "bin", "snajpagent")
 		possible, err = interruptSnajpagentRestartSeats(ctx, len(seats), func(i int) (snajpagentRestartInterruptTarget, error) {
 			return observeSnajpagentRestartInterrupt(ctx, executable, lead.Supervisor.ControlGroup, seats[i], i == 0 && goalEligible, func(client *sessionview.Client, state sessionview.State) error {
-				return checkState(ctx, i, client, state)
+				return checkState(ctx, i, client, state, nil)
 			})
 		}, func(expectGoal bool) error {
 			if err := s.checkSnajpagentUpdateIntake(ctx, a, lead); err != nil {

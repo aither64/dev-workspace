@@ -19,6 +19,7 @@ import (
 	"github.com/aither64/dev-workspace/portal/internal/snajpruntime/sessionlaunch"
 	"github.com/aither64/dev-workspace/portal/internal/snajpruntime/sessionlifecycle"
 	"github.com/aither64/dev-workspace/portal/internal/snajpruntime/sessionview"
+	"github.com/aither64/dev-workspace/portal/internal/snajpruntime/stop"
 	"github.com/aither64/dev-workspace/portal/internal/snajpruntime/supervisor"
 	"github.com/aither64/dev-workspace/portal/internal/teamruntime"
 )
@@ -122,6 +123,12 @@ func (s *Server) snajpagentUpdateOffer(ctx context.Context, slug string) (snajpa
 		if s.checkSnajpagentGracefulRestart(ctx, app, target) != nil {
 			offer.Code = "unsupported"
 			return sessionlaunch.ErrHeld
+		}
+		if a.roster != nil {
+			if _, err := s.openSnajpagentUpdateRoomVerifier(ctx, app, target); err != nil {
+				offer.Code = "unsupported"
+				return err
+			}
 		}
 		if err := s.checkSnajpagentUpdateIntake(ctx, a, lead); err != nil {
 			offer.Code = "held"
@@ -422,9 +429,32 @@ func (s *Server) continueSnajpagentUpdate(ctx, teardown context.Context, a *snaj
 		}
 		cut := snajpagentUpdateAdmissionSHA256(targetID, options.OperationID, prior.Running.InvocationRef, admitted)
 		cutSHA256 = cut
+		var record snajpagentUpdateAdmissionRecord
+		if roster != nil {
+			record = snajpagentUpdateAdmissionRecord{Cuts: admitted, Routes: make([]stop.RoomCloseRoute, len(admitted))}
+		}
 		admitStop = func(ctx context.Context) error {
-			if err := recheckSnajpagentUpdateAdmission(ctx, admitted, prior.Supervisor.ControlGroup, checkCurrent, checkState); err != nil {
+			if err := recheckSnajpagentUpdateAdmission(ctx, admitted, prior.Supervisor.ControlGroup, checkCurrent, checkState, record.Routes); err != nil {
 				return checkGrace(err)
+			}
+			if record.Routes != nil {
+				if _, err := s.openSnajpagentUpdateRoomVerifier(ctx, sourceApp, target); err != nil {
+					return err
+				}
+				if !record.valid(cutSHA256, targetID, options.OperationID, prior.Running.InvocationRef, roster.RoomIRC.Endpoint) {
+					return sessionlaunch.ErrHeld
+				}
+				raw, err := record.encode()
+				if err != nil {
+					return err
+				}
+				if _, err := publishSnajpagentRecoveryRecord(ctx, a.scope, cutSHA256+".admitted", raw); err != nil {
+					return err
+				}
+				saved, err := readSnajpagentUpdateAdmission(ctx, a.scope, cutSHA256)
+				if err != nil || !slices.Equal(saved.Cuts, record.Cuts) || !slices.Equal(saved.Routes, record.Routes) {
+					return errors.Join(err, sessionlaunch.ErrHeld)
+				}
 			}
 			if err := cohort.checkDrain(ctx); err != nil {
 				return err
@@ -490,14 +520,12 @@ func (s *Server) continueSnajpagentUpdate(ctx, teardown context.Context, a *snaj
 		return err
 	}
 	defer plan.close()
-	if snajpagentUpdateSourceAdmissionSHA256(plan.source) != cutSHA256 {
-		return sessionlaunch.ErrHeld
-	}
-	if err := authority(ctx); err != nil {
+	published, err := s.publishSnajpagentUpdateStoppedPlan(ctx, a.scope, plan, expected, cutSHA256, stopping, checkStopped)
+	if err != nil {
 		return err
 	}
-	published, err := publishSnajpagentColdSource(ctx, a.scope, plan.source)
-	if err != nil {
+	cutSHA256 = snajpagentUpdateSourceAdmissionSHA256(plan.source)
+	if err := checkStopped(ctx); err != nil {
 		return err
 	}
 	request := plan.request(prior, published)
@@ -675,7 +703,7 @@ func snajpagentRestartPreflightRace(err error) bool {
 }
 
 func recheckSnajpagentUpdateAdmission(ctx context.Context, cuts []ownerlaunch.StoppedJournalSnapshot, group string,
-	check func(context.Context) error, checkState snajpagentRestartStateCheck,
+	check func(context.Context) error, checkState snajpagentRestartStateCheck, routes []stop.RoomCloseRoute,
 ) error {
 	if len(cuts) == 0 || check(ctx) != nil {
 		return sessionlaunch.ErrHeld
@@ -696,7 +724,11 @@ func recheckSnajpagentUpdateAdmission(ctx context.Context, cuts []ownerlaunch.St
 			return sessionlaunch.ErrHeld
 		}
 		if err := verifySnajpagentRestartOwnerCut(ctx, cut.JournalSnapshot, group, check, func(client *sessionview.Client, state sessionview.State) error {
-			return checkState(ctx, i, client, state)
+			var route *stop.RoomCloseRoute
+			if routes != nil {
+				route = &routes[i]
+			}
+			return checkState(ctx, i, client, state, route)
 		}); err != nil {
 			return err
 		}

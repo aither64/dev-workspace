@@ -14,6 +14,7 @@ import (
 	"github.com/aither64/dev-workspace/portal/internal/snajpruntime/ownerlaunch"
 	"github.com/aither64/dev-workspace/portal/internal/snajpruntime/sessionlaunch"
 	"github.com/aither64/dev-workspace/portal/internal/snajpruntime/sessionview"
+	"github.com/aither64/dev-workspace/portal/internal/snajpruntime/stop"
 	"github.com/aither64/dev-workspace/portal/internal/snajpruntime/supervisor"
 	"github.com/aither64/dev-workspace/portal/internal/teamruntime"
 	"golang.org/x/sys/unix"
@@ -114,7 +115,7 @@ type snajpagentRestartSeat struct {
 	startup sessionview.StartupAnchor
 }
 
-type snajpagentRestartStateCheck func(context.Context, int, *sessionview.Client, sessionview.State) error
+type snajpagentRestartStateCheck func(context.Context, int, *sessionview.Client, sessionview.State, *stop.RoomCloseRoute) error
 
 func (s *Server) openSnajpagentRestartStateCheck(ctx context.Context, a *snajpagentColdAdmission,
 	lead sessionlaunch.LeadCustody, seats []snajpagentRestartSeat,
@@ -133,12 +134,12 @@ func (s *Server) openSnajpagentRestartStateCheck(ctx context.Context, a *snajpag
 	} else if s.installedSnajpagentNeedsEnrollment(a.receipt) {
 		return nil, nil, sessionlaunch.ErrHeld
 	}
-	check := func(ctx context.Context, i int, client *sessionview.Client, state sessionview.State) error {
+	check := func(ctx context.Context, i int, client *sessionview.Client, state sessionview.State, admitted *stop.RoomCloseRoute) error {
 		if pin != nil && (!pin.matches(state) || pin.check(ctx) != nil) {
 			return sessionlaunch.ErrHeld
 		}
 		if a.roster != nil {
-			if err := proveSnajpagentRestartRoomJoin(ctx, client, state, a.roster.RoomIRC.Endpoint); err != nil {
+			if err := proveSnajpagentRestartRoomJoin(ctx, client, state, a.roster.RoomIRC.Endpoint, admitted); err != nil {
 				return err
 			}
 		}
@@ -155,7 +156,7 @@ func (s *Server) openSnajpagentRestartStateCheck(ctx context.Context, a *snajpag
 
 // Before Stop, read original owner joins. The pending Update reserves
 // supervisor Room Status for the linked successor.
-func proveSnajpagentRestartRoomJoin(ctx context.Context, client *sessionview.Client, state sessionview.State, endpoint string) error {
+func proveSnajpagentRestartRoomJoin(ctx context.Context, client *sessionview.Client, state sessionview.State, endpoint string, admitted *stop.RoomCloseRoute) error {
 	resume := state.UpdateResume
 	var routes []sessionview.IRCObservation
 	var err error
@@ -165,8 +166,19 @@ func proveSnajpagentRestartRoomJoin(ctx context.Context, client *sessionview.Cli
 	case "":
 		routes, err = client.IRCRoutes(ctx, endpoint)
 	}
-	if err != nil || !supervisor.JoinedIRCRoom(routes, resume.Status == sessionview.UpdateResumeReleased) {
+	if err != nil || !supervisor.JoinedIRCRoom(routes, admitted != nil || resume.Status == sessionview.UpdateResumeReleased) {
 		return errors.Join(sessionlaunch.ErrHeld, err)
+	}
+	if admitted != nil {
+		for _, route := range routes {
+			if route.Connected && route.Joined && route.Route.Room == "#team" && route.Route.Identity == "agent" {
+				*admitted = stop.RoomCloseRoute{Endpoint: endpoint, Connection: route.Route.Connection, Generation: route.Route.Generation}
+				if !admitted.Valid() {
+					return sessionlaunch.ErrHeld
+				}
+				break
+			}
+		}
 	}
 	return nil
 }
@@ -299,7 +311,7 @@ func observeSnajpagentRestartSeats(ctx context.Context, lead sessionlaunch.LeadC
 				if checkState == nil {
 					return nil
 				}
-				return checkState(ctx, i, client, state)
+				return checkState(ctx, i, client, state, nil)
 			})}
 		}()
 	}

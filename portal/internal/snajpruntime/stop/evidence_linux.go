@@ -560,6 +560,10 @@ func evidenceString(raw json.RawMessage) bool {
 // Decode case-sensitive keys and reject duplicates, including inside the
 // admission identities and terminal. Each caller requires the exact shape.
 func evidenceObject(raw []byte) map[string]json.RawMessage {
+	return evidenceObjectLimit(raw, 8)
+}
+
+func evidenceObjectLimit(raw []byte, limit int) map[string]json.RawMessage {
 	dec := json.NewDecoder(bytes.NewReader(raw))
 	if token, err := dec.Token(); err != nil || token != json.Delim('{') {
 		return nil
@@ -569,7 +573,7 @@ func evidenceObject(raw []byte) map[string]json.RawMessage {
 		token, err := dec.Token()
 		key, ok := token.(string)
 		var value json.RawMessage
-		if err != nil || !ok || fields[key] != nil || len(fields) == 8 || dec.Decode(&value) != nil {
+		if err != nil || !ok || fields[key] != nil || len(fields) == limit || dec.Decode(&value) != nil {
 			return nil
 		}
 		fields[key] = value

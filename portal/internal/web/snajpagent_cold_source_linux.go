@@ -191,6 +191,10 @@ func publishSnajpagentColdSource(ctx context.Context, scope SnajpagentReceiptSco
 }
 
 func publishSnajpagentLinkedSource(ctx context.Context, scope SnajpagentReceiptScope, operation string, raw []byte) (string, error) {
+	return publishSnajpagentRecoveryRecord(ctx, scope, operation+".json", raw)
+}
+
+func publishSnajpagentRecoveryRecord(ctx context.Context, scope SnajpagentReceiptScope, name string, raw []byte) (string, error) {
 	key := filepath.Base(userstate.WorkspaceDirectory(scope.UserStateRoot, "snajpagent", scope.Workspace))
 	parent, err := openRetainedSnajpagentDirectory(scope.UserStateRoot, "snajpagent", key)
 	if err != nil {
@@ -208,7 +212,6 @@ func publishSnajpagentLinkedSource(ctx context.Context, scope SnajpagentReceiptS
 		return "", err
 	}
 	defer directory.Close()
-	name := operation + ".json"
 	digest := planDigest(string(raw))
 	path := filepath.Join(directory.Name(), name)
 	if err := publishSnajpagentPrivateFile(path, raw); err != nil {

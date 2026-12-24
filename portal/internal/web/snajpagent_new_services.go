@@ -126,6 +126,8 @@ type SnajpagentNewServices struct {
 	// exchange. Explicit preflight uses CheckUpdateHelper before permitting Stop.
 	UpdateWriter *SnajpagentPairedWriter
 	CheckUpdate  func(context.Context, string, string) error
+	// OpenUpdateRoomVerifier qualifies the passive correction for an exact Update pair.
+	OpenUpdateRoomVerifier func(context.Context, string, string) (string, error)
 	// UpdateHostHelper is optional and is never used for ordinary host operations.
 	UpdateHostHelper string
 	// A display successor can supply an attach client for its admitted B pair.

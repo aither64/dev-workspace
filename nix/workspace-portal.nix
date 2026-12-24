@@ -63,6 +63,7 @@ let
   aServiceWriter = if portalServing == null then null else portalServing.aServiceWriter or null;
   previousPrimary = if portalServing == null then null else portalServing.previousPrimaryPackage or null;
   updatePackage = if portalServing == null then null else portalServing.updatePackage or null;
+  updateRoomVerifier = if portalServing == null then null else portalServing.updateRoomVerifier or null;
   recoveryPackage = if portalServing == null then null else portalServing.recoveryPackage or null;
   recoverySelection = if recoveryPackage == null then null else recoveryPackage.roomRecovery or null;
   servingReader = if portalServing == null then null else portalServing.historyReader or null;
@@ -181,7 +182,7 @@ let
     in
     assert lib.assertMsg (
       builtins.isAttrs portalServing
-      && builtins.all (name: builtins.elem name [ "workspaceName" "workspaceRoot" "runtimePackage" "historyReader" "primaryHistoryReader" "savedNHistoryReader" "savedRHistoryReader" "freshManagedNew" "pairedPackage" "useOwnWriter" "primaryPackage" "previousPrimaryPackage" "ordinaryPredecessors" "recoveryPackage" "updatePackage" "updateHost" "aServiceWriter" ]) (builtins.attrNames portalServing)
+      && builtins.all (name: builtins.elem name [ "workspaceName" "workspaceRoot" "runtimePackage" "historyReader" "primaryHistoryReader" "savedNHistoryReader" "savedRHistoryReader" "freshManagedNew" "pairedPackage" "useOwnWriter" "primaryPackage" "previousPrimaryPackage" "ordinaryPredecessors" "recoveryPackage" "updatePackage" "updateHost" "updateRoomVerifier" "aServiceWriter" ]) (builtins.attrNames portalServing)
       && builtins.isBool (portalServing.freshManagedNew or false)
       && builtins.match "[a-z0-9][a-z0-9-]{0,62}" (portalServing.workspaceName or "") != null
       && builtins.match "/[^\n\r]+" (portalServing.workspaceRoot or "") != null
@@ -219,6 +220,13 @@ let
       ))
       && (!(portalServing ? updateHost) || (
         (recoveryPackage != null || updatePackage != null) && lib.isDerivation portalServing.updateHost
+      ))
+      && (!(portalServing ? updateRoomVerifier) || (
+        updatePackage != null && builtins.isAttrs updateRoomVerifier
+        && builtins.attrNames updateRoomVerifier == [ "package" "sha256" ]
+        && lib.isDerivation updateRoomVerifier.package
+        && builtins.isString updateRoomVerifier.sha256
+        && builtins.match "[0-9a-f]{64}" updateRoomVerifier.sha256 != null
       ))
       && (previousPrimary == null || (
         ownWriter
@@ -1105,6 +1113,10 @@ buildGoModule ({
   ] ++ lib.optional (ordinaryPredecessorPins != null)
     "-X main.portalServingOrdinaryPredecessorFile=${ordinaryPredecessorPins}"
   ++ lib.optional (updatePackage != null) "-X main.portalServingUpdatePackage=${updatePackage}"
+  ++ lib.optionals (updateRoomVerifier != null) [
+    "-X main.portalServingUpdateRoomVerifier=${updateRoomVerifier.package}/bin/snajpagent"
+    "-X main.portalServingUpdateRoomVerifierSHA256=${updateRoomVerifier.sha256}"
+  ]
   ++ lib.optionals (recoverySelection != null) [
     "-X main.portalServingRecoveryPackage=${recoveryPackage}"
     "-X main.portalServingRecoveryWriterSHA256=${recoverySelection.writerSHA256}"

@@ -507,3 +507,18 @@ Individual component files rely on fake classes loaded by those suite entries.
 For tmux fixtures, use `nix develop --command env TMPDIR=/tmp ruby ...`: the
 extra Nix shell temporary-directory prefix can exceed the Unix socket path
 limit. Each fixture still creates and removes its own disposable directory.
+
+### Selected Full Update cutoff
+
+A selected Full Snajpagent Update preserves the admitted ordered journal
+cut and the final stopped source. The viewer records the admitted prefixes
+and their joined Room routes before Stop. A change at physical EOF requires
+a separately paired passive verifier to prove the exact outgoing Room
+shutdown on each changed seat. The target's settled EOF proof and protected
+History still cover the complete journals.
+
+The viewer publishes the final immutable source before conditionally advancing
+the same stopping receipt to its digest. An existing final receipt can reuse
+the identical source. The detached target reads the existing receipt and source
+formats. A missing proof, changed authority, or uncertain write holds
+the attempt. Status can observe completion and cannot advance the cutoff.

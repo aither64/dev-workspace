@@ -5,6 +5,7 @@ import (
 	"os"
 	"path/filepath"
 	"slices"
+	"strings"
 
 	"github.com/aither64/dev-workspace/portal/internal/snajpruntime/supervisor"
 	portalweb "github.com/aither64/dev-workspace/portal/internal/web"
@@ -116,5 +117,22 @@ func bindSnajpagentPairedUpdate(ctx context.Context, options serveOptions, selec
 		}
 		return ctx.Err()
 	}
+	program, digest := portalServingUpdateRoomVerifier, portalServingUpdateRoomVerifierSHA256
+	if program != "" || digest != "" {
+		services.OpenUpdateRoomVerifier = func(ctx context.Context, sourceApp, targetApp string) (string, error) {
+			if err := services.CheckUpdate(ctx, sourceApp, targetApp); err != nil {
+				return "", err
+			}
+			if !snajpagentStoreProgram(program, "snajpagent") || !validSnajpagentUpdateVerifierDigest(digest) ||
+				checkPortalServingReader(program, selection.updateWriter) != nil || snajpagentDirectWriterDigest(program) != digest {
+				return "", errPortalServingSelection
+			}
+			return program, ctx.Err()
+		}
+	}
 	return nil
+}
+
+func validSnajpagentUpdateVerifierDigest(digest string) bool {
+	return len(digest) == 64 && strings.Trim(digest, "0123456789abcdef") == ""
 }

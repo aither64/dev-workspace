@@ -28,6 +28,8 @@ var portalServingSavedNReader string
 var portalServingSavedNReadStepsReader string
 var portalServingSavedNSessionTimingReader string
 var portalServingUpdatePackage string
+var portalServingUpdateRoomVerifier string
+var portalServingUpdateRoomVerifierSHA256 string
 var portalServingRecoveryPackage string
 var portalServingRecoveryWriterSHA256 string
 var portalServingRecoveryIntervalReader string

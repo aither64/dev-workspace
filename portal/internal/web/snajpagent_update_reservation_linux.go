@@ -46,6 +46,11 @@ func (s *Server) captureSnajpagentRestartCohort(ctx context.Context, op lifecycl
 				lead.Running.BootID != boot || s.checkSnajpagentGracefulRestart(ctx, source, target) != nil {
 				return sessionlaunch.ErrConflict
 			}
+			if a.roster != nil {
+				if _, err := s.openSnajpagentUpdateRoomVerifier(ctx, source, target); err != nil {
+					return err
+				}
+			}
 			if err := s.checkSnajpagentUpdateIntake(ctx, a, lead); err != nil {
 				return err
 			}
@@ -112,7 +117,7 @@ func reserveSnajpagentRestartCohort(ctx context.Context, seats []snajpagentResta
 			if checkState == nil {
 				return nil
 			}
-			return checkState(ctx, i, client, state)
+			return checkState(ctx, i, client, state, nil)
 		})
 	}); err != nil {
 		return nil, err
