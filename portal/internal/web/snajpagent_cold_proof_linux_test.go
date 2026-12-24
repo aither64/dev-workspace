@@ -202,10 +202,11 @@ func TestReopenSnajpagentColdMemberDirect(t *testing.T) {
 
 func TestDiscoverSnajpagentColdWriterProvesStoppedHistory(t *testing.T) {
 	for _, tc := range []struct {
-		name, member            string
-		fork, interrupted       bool
-		eofCommand              string
-		eofDeadline, crossedEOF bool
+		name, member                            string
+		fork, interrupted                       bool
+		eofCommand                              string
+		eofDeadline, crossedEOF                 bool
+		peerContinuity, pageDeadline, pageLimit bool
 	}{
 		{name: "New", member: "lead"},
 		{name: "lead EOF child deadline", member: "lead", eofDeadline: true},
@@ -213,6 +214,14 @@ func TestDiscoverSnajpagentColdWriterProvesStoppedHistory(t *testing.T) {
 		{name: "lead EOF malformed reply", member: "lead", eofCommand: "echo malformed"},
 		{name: "lead EOF crossed instance", member: "lead", crossedEOF: true},
 		{name: "ordinary Startup peer", member: "implementer0"},
+		{name: "retained Startup peer", member: "implementer0", peerContinuity: true},
+		{name: "retained Startup peer EOF child deadline", member: "implementer0", peerContinuity: true, eofDeadline: true},
+		{name: "retained Startup peer EOF limit refusal", member: "implementer0", peerContinuity: true,
+			eofCommand: `printf '%s
+' '{"type":"error","code":"limit"}'; exit 2`},
+		{name: "retained Startup peer EOF crossed instance", member: "implementer0", peerContinuity: true, crossedEOF: true},
+		{name: "retained Startup peer protected page child deadline", member: "implementer0", peerContinuity: true, pageDeadline: true},
+		{name: "retained Startup peer protected page limit refusal", member: "implementer0", peerContinuity: true, pageLimit: true},
 		{name: "Fork lead", member: "lead", fork: true},
 		{name: "Fork empty peer", member: "implementer0", fork: true},
 		{name: "Fork last page missing", member: "lead", fork: true, interrupted: true},
@@ -238,13 +247,17 @@ func TestDiscoverSnajpagentColdWriterProvesStoppedHistory(t *testing.T) {
 			bound := func(seq, end int) map[string]any {
 				return map[string]any{"seq": seq, "end": end, "sha256": strings.Repeat("c", 64)}
 			}
-			fileID := func(path string) map[string]uint64 {
+			fileID := func(path string) ownerlaunch.JournalFileID {
 				t.Helper()
 				var stat unix.Stat_t
 				if err := unix.Stat(path, &stat); err != nil {
 					t.Fatal(err)
 				}
-				return map[string]uint64{"device": uint64(stat.Dev), "inode": stat.Ino}
+				return ownerlaunch.JournalFileID{Device: uint64(stat.Dev), Inode: stat.Ino}
+			}
+			wireID := func(path string) map[string]uint64 {
+				id := fileID(path)
+				return map[string]uint64{"device": id.Device, "inode": id.Inode}
 			}
 			frame := func(value any) string {
 				t.Helper()
@@ -258,8 +271,13 @@ func TestDiscoverSnajpagentColdWriterProvesStoppedHistory(t *testing.T) {
 			if tc.fork {
 				cutSequence = 3
 			}
-			eof := frame(map[string]any{"type": "settled_eof", "session_id": owner.SessionID, "instance_id": owner.InstanceID,
-				"directory": fileID(dir), "lock": fileID(lock), "journal": fileID(journal), "through": bound(cutSequence, end)})
+			eofFields := map[string]any{"type": "settled_eof", "session_id": owner.SessionID, "instance_id": owner.InstanceID,
+				"directory": wireID(dir), "lock": wireID(lock), "journal": wireID(journal), "through": bound(cutSequence, end)}
+			authRevision := strings.Repeat("d", 32) + ".1.2.3.4"
+			if tc.peerContinuity {
+				eofFields["auth_revision"] = authRevision
+			}
+			eof := frame(eofFields)
 			var sequence uint64
 			var operation string
 			var startup sessionview.StartupAnchor
@@ -334,6 +352,7 @@ case "$1" in
   printf '{"type":"protected_ready","session":"%%s"}\n' "$3"
   while IFS= read -r request; do
     printf . >> '%s'
+    HISTORY_COMMAND
     case "$request" in
       *'"seed_before"'*) page='%s' ;;
       *) page='%s' ;;
@@ -356,10 +375,25 @@ esac
 				}
 				eofCommand = fmt.Sprintf("exec %q 30", sleep)
 			}
+			pageCommand := ":"
+			if tc.pageDeadline {
+				sleep, err := exec.LookPath("sleep")
+				if err != nil {
+					t.Fatal(err)
+				}
+				pageCommand = fmt.Sprintf("exec %q 30", sleep)
+			} else if tc.pageLimit {
+				pageCommand = `printf '%s
+' '{"type":"error","code":"limit"}'; exit 0`
+			}
 			if tc.crossedEOF {
 				eofCommand = strings.Replace(validEOF, owner.InstanceID, strings.Repeat("3", 32), 1)
 			}
-			if err := os.WriteFile(executable, []byte(strings.Replace(script, "EOF_COMMAND", eofCommand, 1)), 0700); err != nil {
+			writeHelper := func(eofCommand, pageCommand string) error {
+				body := strings.NewReplacer("EOF_COMMAND", eofCommand, "HISTORY_COMMAND", pageCommand).Replace(script)
+				return os.WriteFile(executable, []byte(body), 0700)
+			}
+			if err := writeHelper(eofCommand, pageCommand); err != nil {
 				t.Fatal(err)
 			}
 			launch := supervisor.WorkerLaunchProjection{Owner: owner,
@@ -376,10 +410,73 @@ esac
 				Incarnation: strings.Repeat("8", 64)}, Backend: snajpagentNewBackend, Member: member,
 				Incarnation: strings.Repeat("9", 64), NativeID: owner.SessionID}
 			check := func(ctx context.Context) error { return ctx.Err() }
-			discover := func() (snajpagentColdWriter, string, error) {
-				return discoverSnajpagentColdWriter(ctx, launch, ref, writers, strings.Repeat("1", 64), sequence, operation, startup, origin, check, member == "lead")
+			memberReads := 0
+			var memberInputs []func(context.Context, uint64) (*history.MemberDirectInputs, error)
+			if tc.peerContinuity {
+				launch.Request.NativeTeamFallback = true
+				seal := func(instance string, sequence, end uint64) *ownerlaunch.StoppedJournalSnapshot {
+					prior := owner
+					prior.InstanceID = strings.Repeat(instance, 32)
+					return &ownerlaunch.StoppedJournalSnapshot{JournalSnapshot: ownerlaunch.JournalSnapshot{
+						Owner: prior, Dotdir: dotdir, Executable: executable, Directory: fileID(dir),
+						Journal: fileID(journal), Sequence: sequence, End: end, SHA256: strings.Repeat("c", 64),
+					}, Lock: fileID(lock)}
+				}
+				first, previous := seal("e", 4, 750), seal("f", 8, 900)
+				writers.FirstOwner, writers.Incoming = first.Owner, previous
+				writers.Intervals = []sessionlaunch.WriterInterval{
+					{Owner: first.Owner, Outgoing: first},
+					{Owner: previous.Owner, Incoming: first, Outgoing: previous},
+					{Owner: owner, Incoming: previous},
+				}
+				stateRoot := t.TempDir()
+				if err := os.MkdirAll(filepath.Dir(inputdelivery.ManagedProvisionPath(stateRoot, root)), 0700); err != nil {
+					t.Fatal(err)
+				}
+				store, err := inputdelivery.ProvisionManaged(ctx, stateRoot, inputdelivery.ManagedProvisionScope{
+					WorkspaceName: "cold-member", Workspace: root, StoreVersion: 2,
+				}, func(_ context.Context, run func() error) error { return run() },
+					func(ctx context.Context, _ inputdelivery.ManagedProvisionScope) error { return ctx.Err() })
+				if err != nil {
+					t.Fatal(err)
+				}
+				t.Cleanup(func() {
+					if err := store.Close(context.Background()); err != nil {
+						t.Error(err)
+					}
+				})
+				memberInputs = append(memberInputs, func(ctx context.Context, through uint64) (*history.MemberDirectInputs, error) {
+					memberReads++
+					if through != uint64(cutSequence) {
+						t.Fatal("member Direct opened outside exact stopped EOF")
+					}
+					return readSnajpagentMemberDirectInputs(ctx, store, ref, writers, through, SnajpagentReceiptAdmission{
+						ExpectedReceiptID: strings.Repeat("1", 64), ExpectedReceiptSHA256: strings.Repeat("2", 64),
+					})
+				})
 			}
-			got, _, err := discover()
+			discover := func() (snajpagentColdWriter, string, error) {
+				return discoverSnajpagentColdWriter(ctx, launch, ref, writers, strings.Repeat("1", 64), sequence, operation, startup, origin, check, member == "lead" || tc.peerContinuity, memberInputs...)
+			}
+			got, revision, err := discover()
+			if tc.pageDeadline || tc.pageLimit {
+				if !errors.Is(err, sessionlaunch.ErrHeld) || got.pin != nil || ctx.Err() != nil ||
+					memberReads != 1 || errors.Is(err, context.DeadlineExceeded) != tc.pageDeadline {
+					t.Fatalf("protected page deadline eligibility: held=%t, lease=%t, parent=%v, memberReads=%d, err=%v",
+						errors.Is(err, sessionlaunch.ErrHeld), got.pin != nil, ctx.Err(), memberReads, err)
+				}
+				if !tc.pageDeadline {
+					return
+				}
+				if err := writeHelper(validEOF, ":"); err != nil {
+					t.Fatal(err)
+				}
+				got, revision, err = discover()
+				if reads, readErr := os.ReadFile(eofMarker); readErr != nil || string(reads) != ".." {
+					t.Fatal("fresh proof did not reopen the exact EOF source after the page deadline")
+				}
+				expectedReads = ".."
+			}
 			if tc.eofDeadline || tc.eofCommand != "" || tc.crossedEOF {
 				if err == nil || got.pin != nil || ctx.Err() != nil {
 					t.Fatalf("EOF failure exposed a cut or canceled the parent: %v", err)
@@ -390,16 +487,16 @@ esac
 				if reads, readErr := os.ReadFile(eofMarker); readErr != nil || string(reads) != "." {
 					t.Fatal("a failed admission did not execute exactly one EOF read")
 				}
-				if _, statErr := os.Lstat(marker); !errors.Is(statErr, os.ErrNotExist) {
+				if _, statErr := os.Lstat(marker); !errors.Is(statErr, os.ErrNotExist) || memberReads != 0 {
 					t.Fatal("a failed EOF read reached the protected page")
 				}
 				if !tc.eofDeadline {
 					return
 				}
-				if err := os.WriteFile(executable, []byte(strings.Replace(script, "EOF_COMMAND", validEOF, 1)), 0700); err != nil {
+				if err := writeHelper(validEOF, ":"); err != nil {
 					t.Fatal(err)
 				}
-				got, _, err = discover()
+				got, revision, err = discover()
 				if reads, readErr := os.ReadFile(eofMarker); readErr != nil || string(reads) != ".." {
 					t.Fatal("a fresh proof did not reopen the exact EOF source after unwind")
 				}
@@ -421,9 +518,16 @@ esac
 			if got.seal.Journal.End != end || got.seal.Journal.Sequence != uint64(cutSequence) || got.pin.Recheck(ctx) != nil {
 				t.Fatal("discovery did not retain the exact stopped cut")
 			}
-			interval := got.continuity.Intervals[0]
+			expectedMemberReads := 1
+			if tc.pageDeadline {
+				expectedMemberReads++
+			}
+			if tc.peerContinuity && (revision != authRevision || memberReads != expectedMemberReads) {
+				t.Fatal("retained Startup proof omitted the exact auth revision or member Direct inspection")
+			}
+			interval := got.continuity.Intervals[len(writers.Intervals)-1]
 			if interval.Outgoing == nil || *interval.Outgoing != got.seal.Journal ||
-				writers.Intervals[0].Outgoing != nil || interval.Contains(uint64(cutSequence+1), uint64(cutSequence+1)) {
+				writers.Intervals[len(writers.Intervals)-1].Outgoing != nil || interval.Contains(uint64(cutSequence+1), uint64(cutSequence+1)) {
 				t.Fatal("delivery proof did not keep the same exact stopped cut")
 			}
 			if reads, err := os.ReadFile(marker); err != nil || string(reads) != expectedReads {

@@ -39,7 +39,7 @@ type snajpagentColdWriter struct {
 func discoverSnajpagentColdWriter(ctx context.Context, launch supervisor.WorkerLaunchProjection,
 	ref agentbackend.ConversationRef, writers sessionlaunch.WriterContinuity, readySHA string,
 	sequence uint64, operation string, startup sessionview.StartupAnchor, fork *history.ForkPageOrigin, check func(context.Context) error,
-	retryEOFDeadline bool,
+	retryPassiveDeadline bool,
 	memberInputs ...func(context.Context, uint64) (*history.MemberDirectInputs, error),
 ) (snajpagentColdWriter, string, error) {
 	var zero snajpagentColdWriter
@@ -50,8 +50,8 @@ func discoverSnajpagentColdWriter(ctx context.Context, launch supervisor.WorkerL
 			bound, auth, err := stop.ReadSettledEOF(ctx, snapshot)
 			revision = auth
 			// Journal custody intentionally masks read failures. Retain the
-			// actual child deadline for the initial Cold lead proof only.
-			eofDeadline = retryEOFDeadline && errors.Is(err, context.DeadlineExceeded)
+			// actual child deadline only during the initial ordinary Cold proof.
+			eofDeadline = retryPassiveDeadline && errors.Is(err, context.DeadlineExceeded)
 			return bound, err
 		})
 	if err != nil {
@@ -68,8 +68,16 @@ func discoverSnajpagentColdWriter(ctx context.Context, launch supervisor.WorkerL
 	if err == nil && len(memberInputs) == 1 {
 		inputs, err = memberInputs[0](ctx, journal.Sequence)
 	}
-	if err != nil || sealErr != nil || authRequired != (revision != "") ||
-		proveSnajpagentStoppedProtectedPage(ctx, ref, journal, sealed, sequence, operation, fork, check, inputs) != nil || pin.Recheck(ctx) != nil {
+	if err != nil || sealErr != nil || authRequired != (revision != "") {
+		pin.Close()
+		return zero, "", sessionlaunch.ErrHeld
+	}
+	err = proveSnajpagentStoppedProtectedPage(ctx, ref, journal, sealed, sequence, operation, fork, check, inputs)
+	if retryPassiveDeadline && ref.Member != "lead" && errors.Is(err, context.DeadlineExceeded) && ctx.Err() == nil {
+		pin.Close()
+		return zero, "", errSnajpagentColdReadDeadline
+	}
+	if err != nil || pin.Recheck(ctx) != nil {
 		pin.Close()
 		return zero, "", sessionlaunch.ErrHeld
 	}
@@ -194,7 +202,7 @@ func (s *Server) proveSnajpagentColdPlan(ctx context.Context, a *snajpagentColdA
 		return nil, err
 	}
 	if a.roster != nil {
-		if err := s.proveSnajpagentColdMembers(ctx, a, store, prior, p.lead.continuity, leadRevision, p, check, trace); err != nil {
+		if err := s.proveSnajpagentColdMembers(ctx, a, store, prior, p.lead.continuity, leadRevision, p, check, trace, retryPassiveDeadline); err != nil {
 			return nil, err
 		}
 	}
@@ -204,7 +212,7 @@ func (s *Server) proveSnajpagentColdPlan(ctx context.Context, a *snajpagentColdA
 
 func (s *Server) proveSnajpagentColdMembers(ctx context.Context, a *snajpagentColdAdmission, store *inputdelivery.ManagedStore,
 	prior sessionlaunch.LeadCustody, leadWriters sessionlaunch.WriterContinuity, leadRevision string,
-	p *snajpagentColdPlan, check func(context.Context) error, trace *snajpagentColdSourceTrace,
+	p *snajpagentColdPlan, check func(context.Context) error, trace *snajpagentColdSourceTrace, retryPassiveDeadline bool,
 ) error {
 	trace.stage = "peer_roster"
 	roster := *a.roster
@@ -249,7 +257,7 @@ func (s *Server) proveSnajpagentColdMembers(ctx context.Context, a *snajpagentCo
 		ref := agentbackend.ConversationRef{Session: roster.Scope(), Backend: snajpagentNewBackend, Member: member.Selection.Address,
 			Incarnation: member.Incarnation, NativeID: ready.Worker.Owner.SessionID}
 		trace.stage = "peer_cut"
-		writer, revision, err := discoverSnajpagentColdWriter(ctx, launch, ref, writers, inputdelivery.Digest(ready), 0, "", *ready.Startup, fork, check, false,
+		writer, revision, err := discoverSnajpagentColdWriter(ctx, launch, ref, writers, inputdelivery.Digest(ready), 0, "", *ready.Startup, fork, check, retryPassiveDeadline,
 			func(ctx context.Context, through uint64) (*history.MemberDirectInputs, error) {
 				return readSnajpagentMemberDirectInputs(ctx, store, ref, writers, through, a.proof)
 			})
