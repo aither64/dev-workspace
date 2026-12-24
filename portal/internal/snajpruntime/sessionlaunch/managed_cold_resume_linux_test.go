@@ -121,6 +121,7 @@ func TestManagedColdResumeReconcilesAndLinksAcrossBoots(t *testing.T) {
 type managedResumeChain struct {
 	fork, update bool
 	repair       string
+	publication  string
 }
 
 func testManagedResumeChain(t *testing.T, scenario managedResumeChain) {
@@ -390,6 +391,10 @@ func testManagedResumeChain(t *testing.T, scenario managedResumeChain) {
 		peer.worker, err = supervisor.LeadStageRef(peer.supervisor, peer.spec.Worker)
 		if err != nil {
 			t.Fatal(err)
+		}
+		if scenario.publication != "" {
+			testFreshInstalledUpdateSupervisor(t, c, peer, prior, request, scenario.publication)
+			return
 		}
 		releases := 0
 		release := func() error {
