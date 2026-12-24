@@ -49,7 +49,7 @@ func discoverSnajpagentColdWriter(ctx context.Context, launch supervisor.WorkerL
 func discoverSnajpagentTransferWriter(ctx context.Context, launch supervisor.WorkerLaunchProjection,
 	ref agentbackend.ConversationRef, writers sessionlaunch.WriterContinuity, readySHA string,
 	sequence uint64, operation string, startup sessionview.StartupAnchor, fork *history.ForkPageOrigin, check func(context.Context) error,
-	updateVerifier string, released *snajpagentColdReleasedEvidence, retryEOFDeadline bool,
+	updateVerifier string, released *snajpagentColdReleasedEvidence, retryPassiveDeadline bool,
 	memberInputs ...func(context.Context, uint64) (*history.MemberDirectInputs, error),
 ) (snajpagentColdWriter, string, error) {
 	var zero snajpagentColdWriter
@@ -64,8 +64,8 @@ func discoverSnajpagentTransferWriter(ctx context.Context, launch supervisor.Wor
 			bound, auth, err := readSnajpagentTransferEOF(ctx, snapshot, updateVerifier)
 			revision = auth
 			// Journal custody intentionally masks read failures. Retain the
-			// actual child deadline for the initial Cold lead proof only.
-			eofDeadline = retryEOFDeadline && errors.Is(err, context.DeadlineExceeded)
+			// actual child deadline only during the initial ordinary Cold proof.
+			eofDeadline = retryPassiveDeadline && errors.Is(err, context.DeadlineExceeded)
 			return bound, err
 		})
 	if err != nil {
@@ -93,6 +93,10 @@ func discoverSnajpagentTransferWriter(ctx context.Context, launch supervisor.Wor
 			inputs, released.reader, check)
 	} else {
 		err = proveSnajpagentStoppedProtectedPage(ctx, ref, journal, sealed, sequence, operation, fork, check, inputs)
+		if retryPassiveDeadline && ref.Member != "lead" && errors.Is(err, context.DeadlineExceeded) && ctx.Err() == nil {
+			pin.Close()
+			return zero, "", errSnajpagentColdReadDeadline
+		}
 	}
 	if err != nil || pin.Recheck(ctx) != nil {
 		pin.Close()
@@ -267,7 +271,7 @@ func (s *Server) proveSnajpagentStoppedPlan(ctx context.Context, a *snajpagentCo
 		return nil, err
 	}
 	if roster != nil {
-		if err := s.proveSnajpagentColdMembers(ctx, a, store, prior, p.lead.continuity, leadRevision, p, check, trace, *roster); err != nil {
+		if err := s.proveSnajpagentColdMembers(ctx, a, store, prior, p.lead.continuity, leadRevision, p, check, trace, *roster, retryPassiveDeadline); err != nil {
 			return nil, err
 		}
 	}
@@ -278,7 +282,7 @@ func (s *Server) proveSnajpagentStoppedPlan(ctx context.Context, a *snajpagentCo
 func (s *Server) proveSnajpagentColdMembers(ctx context.Context, a *snajpagentColdAdmission, store *inputdelivery.ManagedStore,
 	prior sessionlaunch.LeadCustody, leadWriters sessionlaunch.WriterContinuity, leadRevision string,
 	p *snajpagentColdPlan, check func(context.Context) error, trace *snajpagentColdSourceTrace,
-	roster teamruntime.SnajpagentRoster,
+	roster teamruntime.SnajpagentRoster, retryPassiveDeadline bool,
 ) error {
 	trace.stage = "peer_roster"
 	if roster.RoomIRC == nil || p.released == nil && roster.RoomIRC.State != "enabled" ||
@@ -336,7 +340,7 @@ func (s *Server) proveSnajpagentColdMembers(ctx context.Context, a *snajpagentCo
 			Incarnation: member.Incarnation, NativeID: ready.Worker.Owner.SessionID}
 		trace.stage = "peer_cut"
 		writer, revision, err := discoverSnajpagentTransferWriter(ctx, launch, ref, writers, inputdelivery.Digest(ready), 0, "", *ready.Startup, fork, check,
-			p.source.updateVerifier(), p.released, false,
+			p.source.updateVerifier(), p.released, retryPassiveDeadline,
 			func(ctx context.Context, through uint64) (*history.MemberDirectInputs, error) {
 				return readSnajpagentMemberDirectInputs(ctx, store, ref, writers, through, a.proof)
 			})
