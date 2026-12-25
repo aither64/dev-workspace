@@ -4,27 +4,34 @@
 
 {{define "tasks-panel"}}
 <section id="tasks" class="tab-panel" role="tabpanel" aria-labelledby="session-tab-tasks">
-  <div class="section-heading">
-    <h2>Tasks</h2>
-    <div class="header-actions">
-      <button type="button" class="quiet" id="tasks-refresh">Refresh</button>
+  <div id="task-board">
+    <div class="section-heading">
+      <h2>Tasks</h2>
+      <span id="tasks-summary" class="muted"></span>
       <button type="button" id="tasks-new" hidden>New item</button>
     </div>
+    <div class="settings-tabs cluster-service-tabs" role="tablist" aria-label="Task views">
+      <button type="button" class="quiet active" id="tasks-tree" data-view="tree" role="tab" aria-controls="tasks-content" aria-selected="true">Tree</button>
+      <button type="button" class="quiet" id="tasks-priority-order" data-view="priority" role="tab" aria-controls="tasks-content" aria-selected="false" tabindex="-1">Priority order</button>
+      <button type="button" class="quiet" id="tasks-milestones" data-view="milestones" role="tab" aria-controls="tasks-content" aria-selected="false" tabindex="-1">Milestones</button>
+    </div>
+    <div id="tasks-content" role="tabpanel" aria-labelledby="tasks-tree">
+      <p class="operation-progress" id="tasks-result" role="status" hidden></p>
+      <div class="task-fields" id="tasks-filters">
+        <label>Milestone<select id="tasks-milestone"></select></label>
+        <label>Owner<select id="tasks-owner"></select></label>
+        <label>Status<select id="tasks-status"></select></label>
+        <label>Priority<select id="tasks-priority"></select></label>
+        <label>Label<select id="tasks-label"></select></label>
+        <label>Search<input type="search" id="tasks-search" placeholder="ID or text"></label>
+      </div>
+      <div id="tasks-list"></div>
+    </div>
   </div>
-  <p class="muted" id="tasks-summary"></p>
-  <p class="operation-progress" id="tasks-result" role="status" hidden></p>
-  <div class="task-fields" id="tasks-filters">
-    <label>View<select id="tasks-view"><option value="priority">Priority order</option><option value="group">By parent</option></select></label>
-    <label>Milestone<select id="tasks-milestone"></select></label>
-    <label>Owner<select id="tasks-owner"></select></label>
-    <label>Status<select id="tasks-status"></select></label>
-    <label>Priority<select id="tasks-priority"></select></label>
-    <label>Label<select id="tasks-label"></select></label>
-    <label>Search<input type="search" id="tasks-search" placeholder="ID or text"></label>
-  </div>
-  <div id="tasks-list"></div>
-  <dialog id="task-detail" aria-labelledby="task-heading">
-    <div class="section-heading"><h2 id="task-heading"></h2><button class="quiet" id="task-close" type="button">Close</button></div>
+  <section id="task-detail" aria-labelledby="task-heading" hidden>
+    <a id="task-back" href="?tab=tasks">← Back to tasks</a>
+    <h2 id="task-heading" tabindex="-1"></h2>
+    <p class="operation-progress" id="task-error" role="alert" hidden></p>
     <form id="task-form">
       <fieldset>
         <div class="task-fields">
@@ -45,13 +52,12 @@
         <label>Progress note<textarea name="note" rows="2" maxlength="16000"></textarea></label>
       </fieldset>
       <p class="muted" id="task-delivery"></p>
-      <p class="operation-progress" id="task-error" role="alert" hidden></p>
       <div class="operation-item-actions">
         <button type="submit" value="save">Save</button>
         <button type="submit" class="quiet" value="send" hidden>Save and send</button>
       </div>
     </form>
-    <ol id="task-history"></ol>
-  </dialog>
+    <section id="task-activity"><h3>History</h3><ol id="task-history"></ol></section>
+  </section>
 </section>
 {{end}}

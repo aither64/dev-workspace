@@ -1,22 +1,22 @@
 "use strict";
 
-window.mountSessionTasks = sendRequest => {
+window.mountSessionTasks = (sendRequest, updateRailCount, policy) => {
   const byID = id => document.getElementById(id);
   const panel = byID("tasks");
   if (!panel) return;
   const url = "/api/sessions/" + encodeURIComponent(document.body.dataset.session) + "/tasks";
-  const list = byID("tasks-list"), dialog = byID("task-detail"), form = byID("task-form");
+  const list = byID("tasks-list"), detail = byID("task-detail"), form = byID("task-form");
   const owner = byID("tasks-owner"), status = byID("tasks-status"), milestone = byID("tasks-milestone");
   const priority = byID("tasks-priority"), priorities = {high: "High", normal: "Normal", low: "Low"};
   const label = byID("tasks-label");
   const ref = id => "DEV-" + id;
   const title = t => ref(t.id) + " · " + t.title;
-  const search = byID("tasks-search"), add = byID("tasks-new"), refresh = byID("tasks-refresh");
+  const search = byID("tasks-search"), add = byID("tasks-new");
   const result = byID("tasks-result"), error = byID("task-error"), fields = form.elements;
   const save = form.querySelector('[value="save"]'), send = form.querySelector('[value="send"]');
   const kinds = {task: "Task", bug: "Bug", feature: "Feature", milestone: "Milestone"};
   const states = {todo: "To do", doing: "In progress", blocked: "Blocked", review: "In review", done: "Done", dropped: "Dropped"};
-  let board, current, busy = false, generation = 0;
+  let board, current, saving = false, generation = 0;
 
   const node = (tag, text, cls = "") => {
     const el = document.createElement(tag);
@@ -34,98 +34,177 @@ window.mountSessionTasks = sendRequest => {
     el.classList.toggle("error", failed);
     el.hidden = !message;
   };
-  async function request(path = "", body) {
+  async function request(path = "", body, signal) {
     const headers = board ? {"X-Task-Scope": board.scope} : {};
     return sendRequest(url + path, body ?
       {method: "POST", headers, body: JSON.stringify(body)} :
-      {headers, cache: "no-store"});
-  }
-  async function run(action) {
-    if (busy) return;
-    const started = generation;
-    busy = refresh.disabled = add.disabled = save.disabled = send.disabled = byID("task-close").disabled = true;
-    try {
-      await action();
-    } catch (e) {
-      if (started === generation && e.name !== "AbortError") {
-        const message = e instanceof TypeError ? "Connection lost. Refresh the list before trying again." : e.message;
-        notice(dialog.open ? error : result, message, true);
-      }
-    } finally {
-      if (started === generation) setIdle();
-    }
-  }
-  function setIdle() {
-    busy = refresh.disabled = add.disabled = save.disabled = send.disabled = byID("task-close").disabled = false;
+      {headers, signal, cache: "no-store"});
   }
   const milestones = () => board.items.filter(t => t.kind === "milestone");
   const progress = items => {
     const total = items.filter(t => t.status !== "dropped").length;
-    return items.filter(t => t.status === "done").length + " of " + total + " done";
+    const done = items.filter(t => t.status === "done").length;
+    return {total, done, text: done + " of " + total + " done"};
   };
+  const views = [...panel.querySelectorAll("[data-view]")], filters = byID("tasks-filters");
+  const collapsed = new Set();
+  let view = "tree";
+
+  function taskURL(id, mode = view) {
+    const u = new URL(location.href);
+    // Keep the validated landing URL (including the selected team member).
+    u.hash = "tasks/" + mode + (id ? "/" + id : "");
+    return u.href;
+  }
+  function selectView(mode) {
+    view = mode;
+    for (const tab of views) {
+      const active = tab.dataset.view === mode;
+      tab.classList.toggle("active", active);
+      tab.setAttribute("aria-selected", String(active));
+      tab.tabIndex = active ? 0 : -1;
+      if (active) byID("tasks-content").setAttribute("aria-labelledby", tab.id);
+    }
+    filters.hidden = mode === "milestones";
+    add.textContent = filters.hidden ? "New milestone" : "New item";
+    render();
+  }
+  views.forEach((tab, i) => {
+    tab.onclick = () => {
+      history.replaceState(history.state, "", taskURL(null, tab.dataset.view));
+      selectView(tab.dataset.view);
+    };
+    tab.onkeydown = event => {
+      const next = {ArrowRight: (i+1) % views.length, ArrowLeft: (i+views.length-1) % views.length,
+        Home: 0, End: views.length-1}[event.key];
+      if (next === undefined) return;
+      event.preventDefault();
+      views[next].click();
+      views[next].focus();
+    };
+  });
+
   function render() {
     if (!board) return;
-    list.replaceChildren();
+    const focus = document.activeElement?.dataset.taskFocus;
     const matches = t => (!owner.value || owner.value === (t.owner || "-")) &&
       (!status.value || status.value === t.status) &&
       (!priority.value || priority.value === t.priority) &&
       (!milestone.value || milestone.value === String(t.kind === "milestone" ? t.id : t.milestone || 0)) &&
       (!label.value || t.labels?.includes(label.value)) &&
       (title(t) + " " + (t.description || "")).toLowerCase().includes(search.value.trim().toLowerCase());
-    const items = new Map(board.items.map(t => [t.id, t]));
-    const group = byID("tasks-view").value === "group";
-    const children = new Map();
+    const all = new Map(board.items.map(t => [t.id, t]));
+    const groups = new Map(), children = new Map();
+    const group = (map, id, t) => {
+      if (!map.has(id)) map.set(id, []);
+      map.get(id).push(t);
+    };
     for (const t of board.items) {
-      if (!group || !t.parent) continue;
-      if (!children.has(t.parent)) children.set(t.parent, []);
-      children.get(t.parent).push(t);
+      if (t.milestone) group(groups, t.milestone, t);
     }
-    function append(t, nested) {
-      if (!matches(t)) return;
-      const row = node("button", "", nested ? "operation-item subtask" : "operation-item");
-      row.type = "button";
-      const head = node("span", "", "operation-item-summary");
-      const state = t.status === "done" ? "complete" : t.waiting || t.status === "blocked" ? "pending" : "";
-      head.append(node("strong", title(t)), node("span", states[t.status], "operation-state " + state));
-      const meta = [kinds[t.kind], priorities[t.priority] + " priority", t.owner || "Unassigned"];
-      if (t.kind === "milestone") meta.push(progress(board.items.filter(x => x.milestone === t.id)));
-      if (t.subtasks) meta.push(t.subtasks.done + " of " + t.subtasks.total + (t.subtasks.total === 1 ? " subtask done" : " subtasks done"));
-      if (t.parent) meta.push("Under " + (nested ? ref(t.parent) : title(items.get(t.parent))));
-      if (t.milestone && !nested && !milestone.value) meta.push(title(items.get(t.milestone)));
+    const overview = view === "milestones";
+    const visible = overview ? milestones() : board.items.filter(matches);
+    const ids = new Set(visible.map(t => t.id));
+    for (const t of visible) {
+      const parent = ids.has(t.parent) ? t.parent : ids.has(t.milestone) ? t.milestone : 0;
+      group(children, view === "tree" ? parent : 0, t);
+    }
+    function link(t, nested) {
+      const row = node("a", "", "task-row");
+      row.href = taskURL(t.id);
+      row.dataset.taskFocus = "row-" + t.id;
+      const main = node("span", "", "task-main");
+      main.append(node("span", ref(t.id), "task-id"), node("strong", t.title));
+      const meta = [];
+      if (t.kind !== "task") meta.push(kinds[t.kind]);
+      if (t.kind === "milestone" && !overview) meta.push(progress(groups.get(t.id) || []).text);
+      if (t.subtasks) meta.push(t.subtasks.done + "/" + t.subtasks.total + " subtasks");
+      if (t.parent && nested !== t.parent) meta.push("Under " + ref(t.parent));
+      if (t.milestone && !nested && !milestone.value) meta.push(all.get(t.milestone).title);
       if (t.waiting) meta.push("Waiting for " + t.waiting.map(ref).join(", "));
       if (t.delivery) meta.push(t.delivery === "sent" ? "Sent" : "Delivery unconfirmed");
-      row.append(head, node("span", meta.join(" · "), "muted"));
-      if (t.labels?.length) {
-        const labels = node("span", "", "task-labels");
-        labels.append(...t.labels.map(value => node("span", value, "operation-state")));
-        row.append(labels);
+      if (t.labels?.length) meta.push(t.labels.join(", "));
+      if (meta.length) main.append(node("span", meta.join(" · "), "task-meta"));
+      if (t.latest && !overview) {
+        const note = node("span", t.latest.note, "task-note");
+        note.title = t.latest.actor + " · " + new Date(t.latest.at).toLocaleString() + " · " + t.latest.note;
+        main.append(note);
       }
-      if (t.latest) row.append(node("span", t.latest.actor + " · " + new Date(t.latest.at).toLocaleString() + " · " + t.latest.note, "task-note"));
-      row.onclick = () => run(async () => {
-        const started = generation;
-        const data = await request("?id=" + t.id);
-        if (started === generation) edit(data);
-      });
-      list.append(row);
+      const state = t.status === "done" ? "complete" : t.waiting || t.status === "blocked" ? "pending" : "";
+      row.append(main, node("span", priorities[t.priority] + " priority", "task-priority " + t.priority),
+        node("span", t.owner || "Unassigned", "task-owner"), node("span", states[t.status], "operation-state " + state));
+      return row;
     }
-    for (const goal of milestones()) append(goal, false);
-    for (const t of board.items) {
-      if (t.kind === "milestone" || group && t.parent) continue;
-      append(t, false);
-      for (const child of children.get(t.id) || []) append(child, matches(t));
+    function branch(parent) {
+      const ul = node("ul", "");
+      for (const t of children.get(parent) || []) {
+        const li = node("li", ""), line = node("div", "", "task-line " + t.kind);
+        li.append(line);
+        if (children.has(t.id)) {
+          const toggle = node("button", "", "quiet");
+          const nested = branch(t.id);
+          toggle.type = "button";
+          toggle.dataset.taskFocus = "toggle-" + t.id;
+          const expand = open => {
+            nested.hidden = !open;
+            toggle.textContent = open ? "▾" : "▸";
+            toggle.setAttribute("aria-expanded", String(open));
+            toggle.setAttribute("aria-label", (open ? "Collapse " : "Expand ") + t.title);
+          };
+          expand(!collapsed.has(t.id));
+          toggle.onclick = () => {
+            if (nested.hidden) collapsed.delete(t.id);
+            else collapsed.add(t.id);
+            expand(nested.hidden);
+          };
+          line.append(toggle);
+          li.append(nested);
+        }
+        line.append(link(t, parent));
+        ul.append(li);
+      }
+      return ul;
     }
-    if (!list.children.length) list.append(node("p", board.items.length ? "No items match these filters." : "No tasks or milestones yet.", "empty"));
+    function summary(t) {
+      const card = node("article", "", "operation-item task-overview");
+      card.append(link(t, 0));
+      if (t.description) card.append(node("p", t.description, "muted"));
+      const work = groups.get(t.id) || [], stats = progress(work);
+      const blocked = work.filter(item => item.status === "blocked").length;
+      const footer = node("footer", "");
+      if (stats.total) {
+        const meter = node("progress", stats.text);
+        meter.max = stats.total;
+        meter.value = stats.done;
+        meter.setAttribute("aria-label", t.title);
+        footer.append(meter);
+      }
+      footer.append(node("span", stats.text + (blocked ? " · " + blocked + " blocked" : "")));
+      const show = node("button", "View tasks", "quiet");
+      show.type = "button";
+      show.dataset.taskFocus = "show-" + t.id;
+      show.onclick = () => {
+        for (const field of filters.querySelectorAll("input, select")) field.value = "";
+        milestone.value = String(t.id);
+        collapsed.delete(t.id);
+        byID("tasks-tree").click();
+        byID("tasks-tree").focus();
+      };
+      footer.append(show);
+      card.append(footer);
+      return card;
+    }
+    if (!visible.length) list.replaceChildren(node("p", overview ? "No milestones yet." :
+      board.items.length ? "No items match these filters." : "No tasks or milestones yet.", "empty"));
+    else if (overview) list.replaceChildren(...visible.map(summary));
+    else list.replaceChildren(branch(0));
+    if (focus) list.querySelector('[data-task-focus="' + focus + '"]')?.focus({preventScroll: true});
   }
-  async function load(message = "") {
-    notice(result, "Loading tasks…");
-    const started = generation;
-    const data = await request();
-    if (started !== generation) return;
-    board = data;
+  function populate() {
     add.hidden = board.readOnly;
     const items = board.items.filter(t => t.kind !== "milestone");
     const count = milestones().length;
-    byID("tasks-summary").textContent = progress(items) + " · " + count + (count === 1 ? " milestone" : " milestones") + (board.readOnly ? " · Read only" : "");
+    byID("tasks-summary").textContent = progress(items).text + " · " + count + (count === 1 ? " milestone" : " milestones") + (board.readOnly ? " · Read only" : "");
     const owners = new Set([...board.owners, ...items.map(t => t.owner).filter(Boolean)]);
     options(owner, [["", "All owners"], ["-", "Unassigned"], ...[...owners].map(o => [o, o])]);
     options(priority, [["", "All priorities"], ...Object.entries(priorities)]);
@@ -135,7 +214,6 @@ window.mountSessionTasks = sendRequest => {
     options(label, [["", "All labels"], ...labels.map(value => [value, value])]);
     byID("task-labels").replaceChildren(...labels.map(value => new Option(value, value)));
     render();
-    notice(result, message, message.includes("unconfirmed"));
   }
   function delivery() {
     const target = fields.owner.value;
@@ -156,12 +234,12 @@ window.mountSessionTasks = sendRequest => {
     current = data?.items[0];
     if (current?.parent && !board.items.some(t => t.id === current.parent && !t.parent && t.milestone === current.milestone) ||
         current?.milestone && !milestones().some(m => m.id === current.milestone)) {
-      throw new Error("The parent or milestone changed. Refresh the list before editing.");
+      throw new Error("The parent or milestone changed. Go back to the list and reopen the task.");
     }
     if (data) Object.assign(board, {readOnly: data.readOnly, owners: data.owners, notifyVia: data.notifyVia});
-    byID("task-heading").textContent = current ? ref(current.id) : "New item";
+    byID("task-heading").textContent = current ? title(current) : add.textContent;
     form.reset();
-    options(fields.kind, Object.entries(kinds), current?.kind || "task");
+    options(fields.kind, Object.entries(kinds), current?.kind || (view === "milestones" ? "milestone" : "task"));
     fields.kind.disabled = Boolean(current);
     options(fields.priority, Object.entries(priorities), current?.priority || "normal");
     options(fields.status, Object.entries(states), current?.status || "todo");
@@ -181,13 +259,14 @@ window.mountSessionTasks = sendRequest => {
       [new Date(e.at).toLocaleString(), e.actor, e.action, priorities[e.priority], states[e.status], e.owner || "Unassigned"].join(" · ") +
         (e.note ? "\n" + e.note : ""))));
     delivery();
-    dialog.showModal();
+    form.hidden = false;
+    byID("task-activity").hidden = !data?.history?.length;
   }
   form.onchange = delivery;
-  form.onsubmit = event => {
+  form.onsubmit = async event => {
     event.preventDefault();
     const notify = event.submitter === send;
-    if (board.readOnly || busy || (notify && send.hidden)) return;
+    if (form.hidden || board.readOnly || saving || (notify && send.hidden)) return;
     if (notify && current?.delivery && !confirm("This assignment may already have arrived. Send another message?")) return;
     const body = {action: notify ? "send" : current ? "update" : "create", id: current?.id, version: current?.version,
       kind: fields.kind.value, priority: fields.priority.value, status: fields.status.value, title: fields.title.value, description: fields.description.value,
@@ -195,34 +274,162 @@ window.mountSessionTasks = sendRequest => {
       parent: fields.parent.disabled ? 0 : Number(fields.parent.value),
       labels: fields.labels.value.split(",").map(value => value.trim()).filter(Boolean),
       depends: fields.depends.value.split(/[, ]+/).filter(Boolean).map(value => Number(value.replace(/^DEV-/i, ""))), note: fields.note.value};
-    run(async () => {
-      notice(error, notify ? "Saving and sending…" : "Saving…");
-      const started = generation;
+    const started = generation, page = editing;
+    saving = save.disabled = send.disabled = true;
+    stop();
+    notice(error, notify ? "Saving and sending…" : "Saving…");
+    try {
       const saved = (await request("", body)).items[0];
       if (started !== generation) return;
-      dialog.close();
-      await load(!notify ? "Saved." : saved.delivery === "sent" ? "Assignment sent." :
-        "Saved. Delivery unconfirmed. Check the conversation before sending again.");
-    });
+      displayed = "";
+      feedback = !notify ? "Saved." : saved.delivery === "sent" ? "Assignment sent." :
+        "Saved. Delivery unconfirmed. Check the conversation before sending again.";
+      if (page === editing && panel.classList.contains("active")) back();
+    } catch (e) {
+      if (started === generation) notice(editing ? error : result, e instanceof TypeError ?
+        "Connection lost. Check the task and conversation before trying again." : e.message, true);
+    } finally {
+      if (started === generation) {
+        saving = save.disabled = send.disabled = false;
+        sync();
+      }
+    }
   };
-  dialog.oncancel = event => { if (busy) event.preventDefault(); };
-  byID("task-close").onclick = () => dialog.close();
-  add.onclick = () => edit();
-  refresh.onclick = () => run(load);
-  byID("tasks-filters").oninput = render;
-  document.addEventListener("session-section-change", event => {
-    if (event.detail === "tasks" && !dialog.open) run(load);
-  });
-  if (panel.classList.contains("active")) run(load);
+  // Only the visible list needs a full snapshot. Other sections use a
+  // count-only read. An editor holds its original version until saved.
+  let timer, reader, count, displayed, inPage = true, mode = "", editing = "";
+  let returnTop = 0, returnFocus = "", feedback = "";
+  function report(snapshot) {
+    count = updateRailCount(document, "tasks", "Tasks", snapshot, count);
+  }
+  function stop() {
+    clearTimeout(timer);
+    reader?.abort();
+    reader = null;
+    mode = "";
+  }
+  async function refresh() {
+    if (!mode || reader) return;
+    const active = reader = new AbortController();
+    const signal = AbortSignal.any([active.signal, AbortSignal.timeout(policy.detailsDeadlineMs)]);
+    try {
+      if (mode === "count") {
+        const data = await request("?count=1", null, signal);
+        if (!signal.aborted) report(data);
+        return;
+      }
+      if (!displayed || !editing) {
+        const data = await request("", null, signal);
+        signal.throwIfAborted();
+        const snapshot = JSON.stringify(data);
+        if (snapshot !== displayed) {
+          board = data;
+          populate();
+          displayed = snapshot;
+        }
+        report({known: true, value: data.items.filter(t => t.kind !== "milestone" && !["done","dropped"].includes(t.status)).length});
+      }
+      if (editing) {
+        const data = editing === "new" ? null : await request("?id=" + editing, null, signal);
+        signal.throwIfAborted();
+        if (!data && board.readOnly) throw new Error("This list is read only.");
+        edit(data);
+      } else {
+        notice(result, feedback, feedback.includes("unconfirmed"));
+        if (!feedback.includes("unconfirmed")) feedback = "";
+      }
+    } catch (e) {
+      if (reader !== active) return;
+      report(null);
+      const message = e.name === "TimeoutError" || e instanceof TypeError ? "Could not load tasks." : e.message;
+      if (editing) notice(error, message, true);
+      else if (mode === "list") notice(result, message + " Retrying automatically.", true);
+    } finally {
+      if (reader === active) {
+        reader = null;
+        if (mode !== "detail") timer = setTimeout(refresh, policy.detailsMs);
+      }
+    }
+  }
+  function sync() {
+    const visible = inPage && !document.hidden;
+    const selected = panel.classList.contains("active");
+    const route = /^#tasks\/(tree|priority|milestones)(?:\/(new|[1-9][0-9]*))?$/.exec(location.hash);
+    const target = route?.[2] || "", selectedView = route?.[1] || "tree";
+    if (selected && (view !== selectedView || editing !== target)) {
+      stop();
+      if (view !== selectedView) selectView(selectedView);
+      if (editing !== target) {
+        current = null;
+        form.reset();
+        form.hidden = byID("task-activity").hidden = true;
+        notice(error, "");
+        if (target) {
+          returnTop = panel.scrollTop;
+          returnFocus = document.activeElement?.dataset.taskFocus || "";
+          byID("task-back").href = taskURL();
+          byID("task-heading").textContent = target === "new" ? "New item" : ref(target);
+          feedback = "";
+        }
+        editing = target;
+        detail.hidden = !target;
+        byID("task-board").hidden = Boolean(target);
+        panel.scrollTop = target ? 0 : returnTop;
+        if (target) byID("task-heading").focus({preventScroll: true});
+        else (list.querySelector('[data-task-focus="' + returnFocus + '"]') || add).focus({preventScroll: true});
+      }
+    }
+    const next = !visible || saving ? "" : !selected ? "count" :
+      !editing ? "list" : form.hidden && error.hidden ? "detail" : "";
+    if (mode === next) return;
+    stop();
+    mode = next;
+    if (mode) void refresh();
+  }
+  function open(href) {
+    history.pushState({fromTaskList: true}, "", href);
+    sync();
+  }
+  function back() {
+    if (history.state?.fromTaskList) history.back();
+    else {
+      history.replaceState(history.state, "", taskURL());
+      sync();
+    }
+  }
+  list.onclick = event => {
+    const row = event.target.closest("a.task-row");
+    if (!row || event.button || event.metaKey || event.ctrlKey || event.shiftKey || event.altKey) return;
+    event.preventDefault();
+    open(row.href);
+  };
+  byID("task-back").onclick = event => {
+    if (event.button || event.metaKey || event.ctrlKey || event.shiftKey || event.altKey) return;
+    event.preventDefault();
+    back();
+  };
+  add.onclick = () => open(taskURL("new"));
+  filters.oninput = render;
+  document.addEventListener("session-section-change", sync);
+  document.addEventListener("visibilitychange", sync);
+  window.addEventListener("pagehide", () => { inPage = false; stop(); });
+  window.addEventListener("pageshow", () => { inPage = true; sync(); });
+  queueMicrotask(sync);
   return {
     clear() {
       ++generation;
-      setIdle();
+      stop();
+      saving = save.disabled = send.disabled = false;
+      editing = feedback = returnFocus = displayed = "";
+      collapsed.clear();
+      count = null;
+      report(null);
       board = current = null;
-      dialog.close();
+      detail.hidden = form.hidden = byID("task-activity").hidden = true;
+      byID("task-board").hidden = false;
       form.reset();
       add.hidden = true;
-      for (const select of panel.querySelectorAll("select:not(#tasks-view)")) select.replaceChildren();
+      for (const select of panel.querySelectorAll("select")) select.replaceChildren();
       for (const id of ["task-labels", "task-history", "task-heading", "task-delivery", "tasks-summary", "tasks-list"]) byID(id).replaceChildren();
       search.value = "";
       notice(result, "");

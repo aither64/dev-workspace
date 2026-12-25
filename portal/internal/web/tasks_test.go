@@ -20,6 +20,9 @@ func TestSessionTasksProtectedHTTP(t *testing.T) {
 	f.openMounted(t, current, current)
 	token := f.mountedLanding(t)
 	api := "/api/sessions/" + f.audience.receipt.Slug + "/tasks"
+	if denied := f.mountedRequest(t, api+"?count=1", strings.Repeat("b", 64), nil); denied.Code != 404 {
+		t.Fatal(denied.Code)
+	}
 	read := f.mountedRequest(t, api, token, nil)
 	var data tasks.Result
 	if read.Code != 200 || json.Unmarshal(read.Body.Bytes(), &data) != nil || data.Scope == "" {
@@ -40,6 +43,9 @@ func TestSessionTasksProtectedHTTP(t *testing.T) {
 	}
 	if got := create(token); got != 200 {
 		t.Fatal(got)
+	}
+	if count := f.mountedRequest(t, api+"?count=1", token, nil); count.Code != 200 || !strings.Contains(count.Body.String(), `"value":1`) {
+		t.Fatal(count.Code, count.Body.String())
 	}
 	read = f.mountedRequest(t, api, token, nil)
 	if read.Code != 200 || json.Unmarshal(read.Body.Bytes(), &data) != nil || len(data.Items) != 1 {
@@ -75,6 +81,22 @@ func TestSessionTasksHTTP(t *testing.T) {
 		}
 		return result
 	}
+	count := func(scope string, want int) {
+		t.Helper()
+		req := httptest.NewRequest("GET", "/api/sessions/example/tasks?count=1", nil)
+		req.Header.Set("X-Task-Scope", scope)
+		w := httptest.NewRecorder()
+		handler.ServeHTTP(w, req)
+		var got countSnapshot
+		if w.Code != 200 || json.Unmarshal(w.Body.Bytes(), &got) != nil || !got.Known || got.Value != want ||
+			strings.Contains(w.Body.String(), "items") {
+			t.Fatal(w.Code, w.Body.String())
+		}
+	}
+	count("", 0)
+	if _, err := os.Stat(filepath.Join(s.config.UserStateRoot, "tasks")); !os.IsNotExist(err) {
+		t.Fatal("reading the rail created a task store", err)
+	}
 	list := request("GET", "", "", "", "", 200)
 	if list.ReadOnly || len(list.Items) != 0 || list.Scope == "" {
 		t.Fatal(list)
@@ -93,6 +115,18 @@ func TestSessionTasksHTTP(t *testing.T) {
 	if len(detail.History) != 2 || detail.Items[0].Status != "doing" {
 		t.Fatal(detail)
 	}
+	request("GET", "?count=1", "", "previous", "", 409)
+	for _, body := range []string{
+		`{"action":"create","kind":"milestone","title":"Ship"}`,
+		`{"action":"create","kind":"bug","title":"Blocked","status":"blocked","parent":1,"note":"Need details"}`,
+		`{"action":"create","title":"Done","status":"done"}`,
+		`{"action":"create","title":"Dropped","status":"dropped"}`,
+	} {
+		request("POST", "", origin, list.Scope, body, 200)
+	}
+	count(list.Scope, 2)
+	request("POST", "", origin, list.Scope, `{"action":"update","id":1,"version":2,"status":"done"}`, 200)
+	count(list.Scope, 1)
 }
 
 func TestSessionTasksBrowser(t *testing.T) {

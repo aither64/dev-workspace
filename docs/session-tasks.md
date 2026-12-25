@@ -4,8 +4,11 @@ Open **Tasks** in a Codex or Snajpagent session. Select **New item** to record
 a bug, feature, task or milestone. Describe the goal in the milestone and
 link its tasks to it. The counts show how many tasks are done, excluding
 dropped work. A milestone stays open until the lead or operator closes it.
-Select an item to read progress notes or edit it. Use **Refresh** to pick up
-changes from other people or agents.
+The number beside **Tasks** counts unfinished tasks, subtasks, bugs and
+features across the session. It includes blocked work and excludes milestones.
+The list updates automatically while visible. Select an item to open its own
+page, read its history or add a progress note. The page keeps your edits
+while you work. Select **Back to tasks** to return to the filtered list.
 
 Give urgent work **High** priority. **Normal** is the default. **Low** is for
 work that can wait. Ready tasks come first, highest priority first, then
@@ -18,8 +21,11 @@ Changing priority leaves current work alone.
 Select **Parent task** to put a subtask under a task, bug or feature. Each
 subtask shares its parent's milestone and can have its own owner, priority
 and dependencies. Moving the parent moves its subtasks to the new milestone.
-The default **Priority order** view keeps ready work first. Select
-**By parent** to see subtasks directly under each parent.
+The **Tree** tab groups tasks under milestones and subtasks under parents.
+Use the arrows to collapse or expand a branch. **Priority order** shows
+the ready queue across milestones. Open **Milestones** for a summary of
+goals, completion and blockers. Choose **View tasks** to see a milestone's
+branch in the tree.
 A parent shows completed subtasks out of all subtasks except dropped ones.
 The lead closes the parent separately. To make one task wait for another,
 set **Depends on**. The parent relationship alone leaves both available.
@@ -54,8 +60,8 @@ their own open tasks through review. They still report results to the lead.
 Reading a list or saving an owner never starts a worker.
 
 Add a **Progress note** when work advances. If work stops, choose **Blocked**
-and explain what you need in the same update. The list shows the latest
-note with its author and time. Open the item for the full history.
+and explain what you need in the same update. The list previews the latest
+note. Open the item to see all notes, authors and timestamps.
 
 ## Agent tools and CLI
 

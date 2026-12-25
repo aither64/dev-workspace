@@ -1208,6 +1208,7 @@
     } catch (_error) {
       return fallback;
     }
+    if (target.startsWith("tasks/")) target = "tasks";
     if (target === "artifacts" && panelIDs.includes("files")) target = "files";
     if (["clusters", "reservations", "services"].includes(target) && panelIDs.includes("resources")) target = "resources";
     return panelIDs.includes(target) ? target : fallback;
@@ -4934,7 +4935,7 @@
         throw error;
       }
     };
-    const tasks = browser.mountSessionTasks?.(scopedRequest);
+    const tasks = browser.mountSessionTasks?.(scopedRequest, updateRailCount, assets.refreshPolicy);
     const files = mountSessionFiles({slug, client: createSessionClient(slug, scopedRequest), current, verifySelection: true});
     const reads = createReadScope(), countReads = createReadScope();
     const {detailsMs, detailsDeadlineMs} = assets.refreshPolicy;
@@ -10392,7 +10393,7 @@
     piBackend && piPageScope.current() && composerReady && interactive && !executionHeld;
   let applyRecoveryStatus = () => {};
   const request = createRequest(fetch.bind(globalThis));
-  window.mountSessionTasks?.(request);
+  window.mountSessionTasks?.(request, updateRailCount, refreshPolicy);
   if (body.hasAttribute("data-automatic-archival")) {
     const status = document.getElementById("workspace-auto-archive-status");
     const list = document.getElementById("workspace-auto-archive-rows");

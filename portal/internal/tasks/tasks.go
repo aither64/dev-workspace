@@ -102,6 +102,36 @@ type Space struct {
 var ErrConflict = errors.New("The task changed. Refresh and check the latest version before saving.")
 var ErrDenied = errors.New("You cannot make this change in this session.")
 
+// Unfinished reads only the current session's menu count. Opening another
+// portal section must not create or upgrade a task database.
+func Unfinished(ctx context.Context, root string, m *session.Summary, expected string) (int, error) {
+	scope, err := Scope(m)
+	if err != nil || scope == "" || expected != "" && scope != expected ||
+		!filepath.IsAbs(root) || !filepath.IsAbs(m.Workspace) {
+		return 0, ErrDenied
+	}
+	dir := userstate.WorkspaceDirectory(root, "tasks", m.Workspace)
+	uri := url.URL{Scheme: "file", Path: filepath.Join(dir, "tasks.sqlite")}
+	if _, err := os.Stat(uri.Path); errors.Is(err, os.ErrNotExist) {
+		return 0, nil
+	} else if err != nil {
+		return 0, err
+	}
+	db, err := sql.Open("sqlite", uri.String()+"?mode=ro&_pragma=busy_timeout(5000)")
+	if err != nil {
+		return 0, err
+	}
+	defer db.Close()
+	var version, count int
+	if err := db.QueryRowContext(ctx, "PRAGMA user_version").Scan(&version); err != nil || version != 2 {
+		return 0, ErrDenied
+	}
+	err = db.QueryRowContext(ctx, `SELECT count(*) FROM items WHERE slug=? AND scope=?
+		AND json_extract(body, '$.kind') != 'milestone'
+		AND json_extract(body, '$.status') NOT IN ('done','dropped')`, m.Slug, scope).Scan(&count)
+	return count, err
+}
+
 func open(ctx context.Context, root, workspace string) (*sql.DB, error) {
 	if !filepath.IsAbs(root) || !filepath.IsAbs(workspace) {
 		return nil, ErrDenied
