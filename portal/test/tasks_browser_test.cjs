@@ -173,6 +173,17 @@ const read = file => fs.readFileSync(path.join(web, file), "utf8");
     assert.match(await page.locator("#tasks-result").textContent(), /Reload the session/);
     assert.deepEqual(await page.evaluate(() => window.reads), ["/api/sessions/sample/tasks"]);
     if (process.argv[2]) {
+      const tracking = await browser.newPage({ignoreHTTPSErrors: true});
+      const errors = [];
+      tracking.on("pageerror", error => errors.push(error.message));
+      await tracking.goto(process.argv[2] + "/tracking-only/?tab=tasks");
+      await tracking.locator("#tasks-new").waitFor();
+      assert.equal(await tracking.locator("#transcript").count(), 0);
+      await tracking.reload();
+      await tracking.locator("#tasks-new").waitFor();
+      assert.deepEqual(errors, []);
+      await tracking.close();
+
       const managed = await browser.newPage({ignoreHTTPSErrors: true});
       managed.setDefaultTimeout(7500);
       managed.on("pageerror", error => { throw error; });

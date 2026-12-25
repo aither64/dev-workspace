@@ -13599,6 +13599,7 @@
   }
   let pageLeaving = false, pauseTiming = () => {}, resumeTiming = () => {}, resumeHistory = () => {};
   let pauseConversationReads = () => {}, resumeConversationReads = () => {};
+  let clearCodexChatModes = () => {};
   let repositoryReview = null;
   let repositoryReviewLoading = null;
   const loadRepositoryReview = async () => {
@@ -14751,7 +14752,7 @@
     mounted.mode = updateMessageModeFooter(document, mounted.footer, mounted.mode,
       row && row.entry === entry ? row.labels || [] : []);
   };
-  const clearCodexChatModes = () => {
+  clearCodexChatModes = () => {
     if (codexChatRows.size) {
       codexChatRows.clear();
       for (const node of transcriptEntriesRoot.children) renderCodexChatMode(node, transcriptNodeEntries.get(node));
