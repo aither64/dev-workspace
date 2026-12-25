@@ -378,11 +378,18 @@ func (t *Transaction) BindUnboundSnapshots(b Binding) error {
 		return err
 	}
 	cursor := ""
+	first := true
 	for {
-		state, err := t.store.loadEvidence(t.scope, true)
+		// The initial physical batch is validated once. Later pages read
+		// metadata at our current revision and validate their ordered rows.
+		state, err := t.store.loadEvidence(t.scope, first)
 		if err != nil {
 			return err
 		}
+		if state.evidence.revision != t.State.evidence.revision {
+			return errors.New("retry evidence revision changed")
+		}
+		first = false
 		// Start with an empty cache so pagination also visits the initial batch.
 		state.Snapshots = []Snapshot{}
 		state.evidence.original = map[string]string{}

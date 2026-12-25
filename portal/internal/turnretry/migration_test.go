@@ -135,36 +135,118 @@ func TestEvidenceEmptyCutoverRecoveryAndMissingBackup(t *testing.T) {
 }
 
 func TestEvidenceBindsQueuedInputsAcrossReadBatches(t *testing.T) {
-	store, scope := Store{Root: t.TempDir(), Workspace: "/workspace"}, fixtureScope()
-	tx, err := store.Lock(context.Background(), scope)
-	if err != nil {
-		t.Fatal(err)
+	for _, count := range []int{1, 150} {
+		t.Run(fmt.Sprint(count), func(t *testing.T) {
+			store, scope := Store{Root: t.TempDir(), Workspace: "/workspace"}, fixtureScope()
+			tx, err := store.Lock(context.Background(), scope)
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer tx.Close()
+			s := managedState()
+			s.Epoch = 2
+			s.Binding.Epoch = s.Epoch
+			s.Binding.CommonInstructions = "shared instructions"
+			s.Binding.Digest, _ = s.Binding.Hash()
+			tx.State.Epoch = s.Epoch
+			expected := make(map[string]string)
+			for i := 0; i < count; i++ {
+				p := managedAdmission(s, fmt.Sprintf("queue-%03d", i))
+				p.BindingDigest, p.Origin, p.Options.AdditionalContext = "", "queue", nil
+				want := s.Binding.Digest
+				if count > 1 {
+					switch i {
+					case 1:
+						p.Epoch = 1
+						want = ""
+					case 2:
+						// An unrelated already-bound snapshot remains immutable.
+						p.BindingDigest = hash("prior binding")
+						want = p.BindingDigest
+					case 70:
+						p.Provider = "other provider"
+						want = ""
+					}
+				}
+				p.Digest, _ = p.Hash()
+				tx.State.Snapshots = append(tx.State.Snapshots, p)
+				expected[p.ID] = want
+			}
+			tx.State.Binding = s.Binding
+			if err := tx.BindUnboundSnapshots(*s.Binding); err != nil {
+				t.Fatal(err)
+			}
+			if got, _ := tx.State.SnapshotCount(); got != count || len(tx.State.Snapshots) > snapshotReadBatch {
+				t.Fatal("binding lost or materialized queue", got)
+			}
+			for id, want := range expected {
+				state, err := store.Load(scope)
+				if err != nil {
+					t.Fatal(err)
+				}
+				p, err := state.Snapshot(id)
+				if err != nil || p == nil || p.BindingDigest != want {
+					t.Fatal("queued binding changed incorrectly", id, err)
+				}
+			}
+		})
 	}
-	defer tx.Close()
-	s := managedState()
-	s.Binding.CommonInstructions = "shared instructions"
-	s.Binding.Digest, _ = s.Binding.Hash()
-	for i := 0; i < 150; i++ {
-		p := managedAdmission(s, fmt.Sprintf("queue-%03d", i))
-		p.BindingDigest, p.Origin, p.Options.AdditionalContext = "", "queue", nil
-		p.Digest, _ = p.Hash()
-		tx.State.Snapshots = append(tx.State.Snapshots, p)
-	}
-	tx.State.Binding = s.Binding
-	if err := tx.BindUnboundSnapshots(*s.Binding); err != nil {
-		t.Fatal(err)
-	}
-	if count, _ := tx.State.SnapshotCount(); count != 150 || len(tx.State.Snapshots) > snapshotReadBatch {
-		t.Fatal("binding lost or materialized queue", count)
-	}
-	for i := 0; i < 150; i++ {
-		state, err := store.Load(scope)
-		if err != nil {
-			t.Fatal(err)
-		}
-		p, err := state.Snapshot(fmt.Sprintf("queue-%03d", i))
-		if err != nil || p == nil || p.BindingDigest != s.Binding.Digest {
-			t.Fatal("queued binding missing", i, err)
-		}
+}
+
+func TestEvidenceBindingRejectsLateEvidenceDrift(t *testing.T) {
+	for _, kind := range []string{"revision", "digest", "initial-digest"} {
+		t.Run(kind, func(t *testing.T) {
+			store, scope := Store{Root: t.TempDir(), Workspace: "/workspace"}, fixtureScope()
+			tx, err := store.Lock(context.Background(), scope)
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer tx.Close()
+			s := managedState()
+			s.Binding.CommonInstructions = "shared instructions"
+			s.Binding.Digest, _ = s.Binding.Hash()
+			for i := 0; i < 150; i++ {
+				p := managedAdmission(s, fmt.Sprintf("queue-%03d", i))
+				p.BindingDigest, p.Origin, p.Options.AdditionalContext = "", "queue", nil
+				p.Digest, _ = p.Hash()
+				tx.State.Snapshots = append(tx.State.Snapshots, p)
+			}
+			tx.State.Binding = s.Binding
+			if err := tx.Save(); err != nil {
+				t.Fatal(err)
+			}
+			db, err := openEvidence(store.databasePath(scope), true)
+			if err != nil {
+				t.Fatal(err)
+			}
+			var want string
+			switch kind {
+			case "revision":
+				// The initial Save and first changed page each advance the
+				// revision once. Change it again at the second write, before
+				// the next page can adopt a crossed evidence revision.
+				_, err = db.Exec(fmt.Sprintf(`CREATE TRIGGER crossed_revision AFTER UPDATE ON retry_state
+					WHEN NEW.revision = %d BEGIN
+					UPDATE retry_state SET revision = NEW.revision + 1 WHERE id = NEW.id;
+					END`, tx.State.evidence.revision+2))
+				want = "retry evidence revision changed"
+			case "digest", "initial-digest":
+				id := "queue-149"
+				if kind == "initial-digest" {
+					id = "queue-000"
+				}
+				_, err = db.Exec("UPDATE retry_snapshots SET body=json_set(CAST(body AS TEXT), '$.digest', 'invalid') WHERE id=?", id)
+				want = "retry evidence snapshot is invalid"
+			}
+			if closeErr := db.Close(); err == nil {
+				err = closeErr
+			}
+			if err != nil {
+				t.Fatal(err)
+			}
+			if err := tx.BindUnboundSnapshots(*s.Binding); err == nil || err.Error() != want {
+				t.Fatalf("changed evidence must hold: got %v, want %q", err, want)
+			}
+		})
 	}
 }
