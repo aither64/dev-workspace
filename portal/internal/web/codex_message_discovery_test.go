@@ -561,6 +561,59 @@ func TestCodexMessageDiscoveryHTTP(t *testing.T) {
 	}
 }
 
+type boundSendClient struct {
+	*boundRecoveryTestCodex
+	sends []string
+}
+
+func (c *boundSendClient) Send(_ context.Context, thread, text, id, action string) (codex.SendReceipt, error) {
+	c.sends = append(c.sends, thread)
+	return codex.SendReceipt{TurnID: "turn-1", ClientUserMessageID: id}, nil
+}
+
+func (c *boundSendClient) SendWithOptions(ctx context.Context, thread, text, id, action string, _ codex.TurnOptions) (codex.SendReceipt, error) {
+	return c.Send(ctx, thread, text, id, action)
+}
+
+func TestCodexFreshSendAfterProviderSwitch(t *testing.T) {
+	s, _, summary, _ := lifecycleBoundCaptureFixture(t)
+	client := &boundSendClient{boundRecoveryTestCodex: s.config.Codex.(*boundRecoveryTestCodex)}
+	s.config.Codex = client
+	owner, err := monitorViewIdentity(summary)
+	if err != nil {
+		t.Fatal(err)
+	}
+	handler := s.Handler()
+	send := func(conversation, thread string, want int) {
+		t.Helper()
+		body := `{"message":"fresh input","clientUserMessageId":"00000000-0000-4000-8000-000000000003","retry":false}`
+		r := httptest.NewRequest(http.MethodPost, "/codex/conversations/"+conversation+"/message", strings.NewReader(body))
+		r.Header.Set("Origin", s.config.BaseURL)
+		r.Header.Set("X-Workspace-Worker-Condition", owner+"/"+thread)
+		r.Header.Set(codexMessageDiscoveryCursor, "send")
+		w := httptest.NewRecorder()
+		handler.ServeHTTP(w, r)
+		if w.Code != want {
+			t.Fatalf("send to %s: got %d, want %d: %s", thread, w.Code, want, w.Body)
+		}
+	}
+	send("example", "thread-1", http.StatusNotFound)
+	send("example", "root-child", http.StatusAccepted)
+	send("example~implementer0", "member-child", http.StatusNotFound)
+	if err := s.recoveryStore().Update(t.Context(), summary.Slug, func(r *session.Recovery) error {
+		r.ActiveThreads = []string{"member-child"}
+		return nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+	send("example", "root-child", http.StatusNotFound)
+	send("example~implementer0", "member-origin", http.StatusNotFound)
+	send("example~implementer0", "member-child", http.StatusAccepted)
+	if !slices.Equal(client.sends, []string{"root-child", "member-child"}) || len(client.native.calls) != 0 {
+		t.Fatalf("sends=%v recovery=%v", client.sends, client.native.calls)
+	}
+}
+
 func TestCodexFreshSendHTTP(t *testing.T) {
 	const route = "/codex/conversations/example/message"
 	f := newPlanDeliveryFixture(t)

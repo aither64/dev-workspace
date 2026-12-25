@@ -18,6 +18,31 @@ import (
 	"github.com/coder/websocket"
 )
 
+func TestScopedSendWithoutReservationRequiresLiveGrant(t *testing.T) {
+	for _, mode := range []string{"held", "missing"} {
+		t.Run(mode, func(t *testing.T) {
+			w := newRetrySettingsWire(t, false, "default")
+			ctx := WithMessageDiscovery(t.Context())
+			store := session.RecoveryStore{Root: w.client.RecoveryRoot, Workspace: w.scope.Workspace}
+			if mode == "missing" {
+				w.client.RecoveryRoot = t.TempDir()
+			} else if err := store.Set(ctx, w.scope.Slug, w.scope.Root, w.scope.Socket, false, false); err != nil {
+				t.Fatal(err)
+			}
+			w.mu.Lock()
+			starts, resumes, queued := w.starts, w.resumes, len(w.queue)
+			w.mu.Unlock()
+			_, err := w.client.sendWithRecovery(ctx, w.thread, "fresh input", "scoped-id", "", codex.TurnOptions{})
+			var unknown *codex.UnknownSendOutcomeError
+			w.mu.Lock()
+			defer w.mu.Unlock()
+			if !errors.As(err, &unknown) || starts != w.starts || resumes != w.resumes || queued != len(w.queue) {
+				t.Fatalf("unexpected recovery: %v, starts=%d resumes=%d queued=%d", err, w.starts, w.resumes, len(w.queue))
+			}
+		})
+	}
+}
+
 func TestColdAssignmentRetryPreservesPersistedHotSendOutcome(t *testing.T) {
 	for _, unknown := range []bool{false, true} {
 		t.Run(fmt.Sprint(unknown), func(t *testing.T) {

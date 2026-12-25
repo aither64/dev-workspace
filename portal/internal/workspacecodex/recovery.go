@@ -80,7 +80,13 @@ func (c *Client) sendWithRecovery(ctx context.Context, thread, text, id, action 
 	}
 	store := session.RecoveryStore{Root: c.RecoveryRoot, Workspace: c.workspace}
 	record, err := store.Load(slug)
+	// Scoped browser sends hold only shared runtime ownership, including
+	// when no reserved ID was available. Never enter cold recovery here.
+	liveOnly := first != nil || discoveringMessage(ctx)
 	if errors.Is(err, os.ErrNotExist) {
+		if liveOnly {
+			return codex.SendReceipt{}, &codex.UnknownSendOutcomeError{Err: errors.New("message recovery record is unavailable")}
+		}
 		return c.Client.SendWithOptions(ctx, thread, text, id, action, options)
 	}
 	if err != nil {
@@ -97,8 +103,8 @@ func (c *Client) sendWithRecovery(ctx context.Context, thread, text, id, action 
 	if record.Active(thread, epoch) {
 		return c.Client.SendWithOptions(ctx, thread, text, id, action, options)
 	}
-	if first != nil {
-		return codex.SendReceipt{}, &codex.UnknownSendOutcomeError{Err: errors.New("message first use conversation is no longer ready")}
+	if liveOnly {
+		return codex.SendReceipt{}, &codex.UnknownSendOutcomeError{Err: errors.New("message conversation is no longer ready")}
 	}
 	if receipt, found, err := c.Client.ReconcileSendWithOptions(ctx, thread, text, id, action, options); err != nil || found {
 		return receipt, err

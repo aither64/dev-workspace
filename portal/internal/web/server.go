@@ -5225,6 +5225,7 @@ func (s *Server) resolveConversationOnce(
 		return conversation.Target{}, err
 	}
 	message, conditionalMessage := ctx.Value(workerMessageCondition{}).(guardedMessageRequest)
+	send, scopedSend := ctx.Value(workerSendCondition{}).(guardedMessageRequest)
 	var bindGuardedSend func(context.Context) context.Context
 	if conditionalMessage {
 		owner, claimedThread, split := strings.Cut(message.condition, "/")
@@ -5270,10 +5271,11 @@ func (s *Server) resolveConversationOnce(
 		}
 		s.normalizeInteractivity(ctx, summary)
 	}
+	// A scoped Send cannot activate a held conversation. After a provider
+	// switch the original thread is held even when its successor is live.
+	// Check the resolved recipient under the locks below.
 	coldAdmission := false
-	if request.Mutation {
-		var runtimeLock *session.RuntimeLock
-		var err error
+	if request.Mutation && !scopedSend {
 		coldAdmission = s.recoveryHeld(slug, summary.Codex.ThreadID)
 		if address != "" {
 			roster, err := s.loadTeamRoster(summary)
@@ -5291,6 +5293,10 @@ func (s *Server) resolveConversationOnce(
 			}
 		}
 		coldAdmission = !conditionalMessage && coldAdmission && (request.Operation == "message" || request.Operation == "settings" || request.Operation == "queue/start")
+	}
+	if request.Mutation {
+		var runtimeLock *session.RuntimeLock
+		var err error
 		if coldAdmission {
 			runtimeLock, err = session.LockRuntimeExclusiveContext(ctx, s.config.AuthorityDir, summary.Slug)
 		} else if request.Operation == "automatic-retry" {
@@ -5329,7 +5335,7 @@ func (s *Server) resolveConversationOnce(
 			if _, _, _, err := s.retryPolicyAuthority(ctx, slug); err != nil {
 				return conversation.Target{}, err
 			}
-		} else if !conditionalMessage && request.Operation == "message" && s.recoveryHeld(slug, summary.Codex.ThreadID) {
+		} else if !conditionalMessage && !scopedSend && request.Operation == "message" && s.recoveryHeld(slug, summary.Codex.ThreadID) {
 			if err := s.requireRetainedInputIdentity(ctx, summary); err != nil {
 				return conversation.Target{}, err
 			}
@@ -5461,9 +5467,9 @@ func (s *Server) resolveConversationOnce(
 		releases = append(releases, unlock)
 	}
 	held := s.recoveryHeld(slug, threadID)
-	if send, ok := ctx.Value(workerSendCondition{}).(guardedMessageRequest); ok {
+	if scopedSend {
 		observation, err := monitorViewIdentity(summary)
-		if err != nil || !interactive || held || coldAdmission || threadID == "" || send.condition != observation+"/"+threadID {
+		if err != nil || !interactive || held || threadID == "" || send.condition != observation+"/"+threadID {
 			return conversation.Target{}, errors.New("the selected live worker changed or is not ready")
 		}
 		discovered := discoveredCodexSendClient{Client: conversationClient, reply: send.reply}
