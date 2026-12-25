@@ -576,6 +576,16 @@ func (s *ManagedStore) ResolvePlainIntake(ctx context.Context, k ManagedIntakeKe
 	return s.admitIntake(ctx, k, d, r, onMiss, admit)
 }
 
+// ResolveComposerIntake never enqueues. If the original POST is still in
+// flight, serialize with it and make the winning outcome final for this ID.
+func (s *ManagedStore) ResolveComposerIntake(ctx context.Context, k ManagedIntakeKey, d ManagedIntakeDestination,
+	r ManagedIntakeRequest, admit func(context.Context) error) (ManagedIntake, error) {
+	if k.Member != "lead" || r.Mode != ManagedIntakeSteer && r.Mode != ManagedIntakeQueue {
+		return ManagedIntake{}, ErrInvalid
+	}
+	return s.admitIntake(ctx, k, d, r, ManagedIntakeNotSent, admit)
+}
+
 func (s *ManagedStore) admitIntake(ctx context.Context, k ManagedIntakeKey, d ManagedIntakeDestination,
 	r ManagedIntakeRequest, onMiss ManagedIntakeState, admit func(context.Context) error) (ManagedIntake, error) {
 	if admit == nil || !k.valid(s.workspace, true) || !d.valid(k) || !r.valid(k) {
@@ -605,9 +615,9 @@ func (s *ManagedStore) admitIntake(ctx context.Context, k ManagedIntakeKey, d Ma
 		case current.Request != nil:
 			// A stale-selector refusal records the custody verified at
 			// refusal time, even if the original selection later returns.
-			unissuedPlainRefusal := current.State == ManagedIntakeNotSent && current.Attempt == 0 && r.plainLead(k)
+			unissuedRefusal := current.State == ManagedIntakeNotSent && current.Attempt == 0 && k.Member == "lead" && len(r.AttachmentIDs) == 0
 			if !reflect.DeepEqual(*current.Request, r) ||
-				onMiss == ManagedIntakeQueued && current.Destination != d && !unissuedPlainRefusal {
+				onMiss == ManagedIntakeQueued && current.Destination != d && !unissuedRefusal {
 				return ErrConflict
 			}
 		}

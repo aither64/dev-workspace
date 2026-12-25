@@ -144,6 +144,24 @@ func TestSnajpagentDurableComposerRouting(t *testing.T) {
 				}
 				return nil
 			})
+			// A missing lookup is provisional. Resolution durably closes the
+			// original ID even if the late POST carries a still-valid offer.
+			missing := input
+			missing.ClientUserMessageID = "aeaeaeae-0000-4000-8000-000000000001"
+			missing.Selection = offer
+			var resolved backend.DeliveryStatusV2
+			for _, suffix := range []string{"?resolve=missing", ""} {
+				response := call(http.MethodPost, suffix, &missing, false)
+				if response.Code != http.StatusAccepted || json.Unmarshal(response.Body.Bytes(), &resolved) != nil ||
+					resolved.ClientUserMessageID != missing.ClientUserMessageID || resolved.State != backend.DeliveryNotSent {
+					t.Fatalf("unissued %s: %d %s", suffix, response.Code, response.Body)
+				}
+			}
+			mismatched := missing
+			mismatched.Message += " changed"
+			if response := call(http.MethodPost, "?resolve=missing", &mismatched, false); response.Code != http.StatusConflict {
+				t.Fatalf("changed resolution payload: %d", response.Code)
+			}
 			input.Selection = offer
 			installDurableFullComposerPeer(t, f, active, true, features, (*initialInputWirePeer).closed)
 			lost := call(http.MethodPost, "", &input, true)
@@ -167,7 +185,7 @@ func TestSnajpagentDurableComposerRouting(t *testing.T) {
 				t.Fatal("permission removal changed the delivery scope")
 			}
 			beforeReplay := f.connects.Load()
-			replay := call(http.MethodPost, "", &input, false)
+			replay := call(http.MethodPost, "?resolve=missing", &input, false)
 			var pending backend.DeliveryStatusV2
 			if replay.Code != http.StatusAccepted || json.Unmarshal(replay.Body.Bytes(), &pending) != nil ||
 				pending.Scope != originalScope || pending.ClientUserMessageID != id ||
@@ -338,12 +356,12 @@ func TestSnajpagentDurableComposerRouting(t *testing.T) {
 				return collection
 			}
 			current := list("queue-sequence")
-			if !reflect.DeepEqual(current.Entries, []backend.DeliveryStatusV2{got}) {
+			if !reflect.DeepEqual(current.Entries, []backend.DeliveryStatusV2{resolved, got}) {
 				t.Fatal("compatible collection lost the retained exact terminal outcome")
 			}
 			oldEntries := current.Entries
 			if got.Receipt != nil && got.Mode == backend.DeliveryQueue {
-				oldEntries = nil
+				oldEntries = []backend.DeliveryStatusV2{resolved}
 			}
 			for _, headers := range [][]string{nil, {"other"}, {"queue-sequence", "queue-sequence"}, {"queue-sequence, other"}} {
 				old := list(headers...)
@@ -368,10 +386,10 @@ func TestSnajpagentDurableComposerRouting(t *testing.T) {
 			if response.Code != http.StatusAccepted || json.Unmarshal(response.Body.Bytes(), &outstanding) != nil || outstanding.State != backend.DeliveryQueued {
 				t.Fatalf("plain follower was not accepted: HTTP %d %s", response.Code, response.Body)
 			}
-			if legacy := list(); !reflect.DeepEqual(legacy.Entries, []backend.DeliveryStatusV2{outstanding}) {
+			if legacy := list(); !reflect.DeepEqual(legacy.Entries, []backend.DeliveryStatusV2{resolved, outstanding}) {
 				t.Fatal("legacy collection lost an outstanding row")
 			}
-			if compatible := list("queue-sequence"); !reflect.DeepEqual(compatible.Entries, []backend.DeliveryStatusV2{got, outstanding}) {
+			if compatible := list("queue-sequence"); !reflect.DeepEqual(compatible.Entries, []backend.DeliveryStatusV2{resolved, got, outstanding}) {
 				t.Fatal("compatible collection lost the original FIFO order")
 			}
 

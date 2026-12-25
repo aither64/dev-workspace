@@ -3259,7 +3259,16 @@
         try {
           if (!receipt && (!first || entry.dropRequested || savedPending(id))) {
             try { receipt = await wait(requestReceipt(() => api.lookup(binding, id), true)); }
-            catch (error) { if (!api.missing(error)) throw error; }
+            catch (error) {
+              if (!api.missing(error)) throw error;
+              // A missing lookup cannot exclude a late POST. Resolve the original
+              // ID without replaying the action or withdrawing a racing admission.
+              if (mode !== "send" && !first && !entry.deferred && !entry.dropRequested && live() &&
+                  !savedPending(id) && !statuses.has(id) && !conflictingReceipts.has(id) &&
+                  head(access())?.id === id && !head(access()).dropRequested && canWithdraw(access())) {
+                receipt = await wait(requestReceipt(() => api.admit(binding, entry, true)));
+              }
+            }
             receipt ||= statuses.get(id);
             if (!live()) return;
             if (receipt) {
@@ -3416,7 +3425,7 @@
       rememberDraft,
       capture(binding, entry) {
         const waiting = {...entry, action: entry.mode === "queue" ? "queue" : "send",
-          ...(entry.mode !== undefined || earlierLegacy() ? {deferred: true} : {}), [protectedWaitingOwner]: binding.owner};
+          ...(entry.mode !== undefined || earlierLegacy() || head(binding) ? {deferred: true} : {}), [protectedWaitingOwner]: binding.owner};
         if (!canMutate() || usingLegacy || denied || !sameScope(binding) || !sameSelection(binding, entry) ||
             unresolvedIDs().size >= limit || !dispatch.capture(waiting)) return false;
         echoes.set(entry.id, echo(waiting, binding));
@@ -3511,7 +3520,7 @@
           if (!currentEntry(binding, entry) || statuses.has(entry.id) || retainedRows.has(entry.id)) continue;
           const state = entry.dropRequested ? "withdrawal_unconfirmed" :
             submitting?.id === entry.id ? "submitting" :
-            entry.deferred ? "waiting" : fresh.has(entry.id) ? "submitting" : "unconfirmed";
+            entry.deferred || fresh.has(entry.id) ? "waiting" : "unconfirmed";
           displayed.push({id: entry.id, state, mode: deliveryMode(entry), requestedMode: deliveryMode(entry), droppable: true, dropping: withdrawals.has(entry.id),
             message: freshOnly || entry.mode !== undefined || echoes.get(entry.id)?.owner === binding.owner ? entry.message : ""});
         }
@@ -9020,7 +9029,7 @@
         (page.querySelector(bindingMeta)?.dataset.recoveredDeliveryKey || "") === recoveredDeliveryKey ?
         {owner: identity, scope, selection: deliveryAdmission.selection, admission: deliveryAdmission} : null;
       const deliveryAccess = () => leadConversation() && requestedMember() === "lead" ? deliveryDraftAccess() : null;
-      const deliveryClient = (binding, queueSequence = false) => assets.createConversationClient({id: slug, basePath: "/codex",
+      const deliveryClient = (binding, queueSequence = false, resolveOnly = false) => assets.createConversationClient({id: slug, basePath: "/codex",
           fetch(path, options) {
             const current = deliveryAccess();
             if (current?.scope !== binding.scope || current.owner !== binding.owner ||
@@ -9028,6 +9037,7 @@
             const headers = new Headers(options.headers);
             headers.set("X-Workspace-Conversation-Scope", binding.scope);
             if (queueSequence) headers.set("X-Workspace-Delivery-Receipts", "queue-sequence");
+            if (resolveOnly) path += "?resolve=missing";
             return fetchResponse(path, {...options, headers, mode: "same-origin", credentials: "same-origin",
               redirect: "error", cache: "no-store"});
           },
@@ -9072,8 +9082,8 @@
           const value = verifyInbox(binding, await deliveryClient(binding).deliveryV2(id, deliveryOptions(binding, signal)));
           return deliveryRecord(value);
         },
-        async admit(binding, entry) {
-          const value = verifyInbox(binding, await deliveryClient(binding).admitDeliveryV2({
+        async admit(binding, entry, resolveOnly = false) {
+          const value = verifyInbox(binding, await deliveryClient(binding, false, resolveOnly).admitDeliveryV2({
             version: 2, clientUserMessageId: entry.id, message: entry.message, selection: deliverySelection(entry),
             mode: deliveryMode(entry), ...(entry.turn ? {turnId: entry.turn} : {}),
           }, deliveryOptions(binding)));

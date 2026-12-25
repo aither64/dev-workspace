@@ -2535,7 +2535,7 @@ function protectedInboxFixture() {
         const current = list ? await list() : rows;
         return {rows:current, selection, scope:inboxScope, modes:["send","queue","steer"]};
       },
-      admit(_binding, entry) { calls.push(["post", entry.id]); return admit(entry); },
+      admit(_binding, entry, resolve) { calls.push([resolve ? "resolve" : "post", entry.id]); return admit(entry, resolve); },
       lookup(_binding, id) { calls.push(["get", id]); return lookup(id); },
       drop(_binding, id) { calls.push(["drop", id]); return drop(id); },
     },
@@ -2563,6 +2563,51 @@ function protectedInboxFixture() {
     },
   };
 }
+
+test("a missing issued Steer is fenced before a waiting Send proceeds", async () => {
+  const f = protectedInboxFixture();
+  const inbox = f.doc();
+  await f.refresh(inbox);
+  f.onAdmit(async () => { throw {status:409, code:"delivery_selection_changed"}; });
+  assert.ok(f.capture(inbox, 1));
+  await inbox.drain();
+  await f.refresh(inbox);
+  assert.ok(f.capture(inbox, 2, "send"));
+  assert.equal(inbox.rows(() => false).at(-1).state, "waiting");
+  const restored = f.doc();
+  await f.refresh(restored);
+  assert.equal(restored.rows(() => false).at(-1).state, "waiting");
+  f.onLookup(async () => { throw {status:404, code:"delivery_not_found"}; });
+  f.onAdmit(async (entry, resolve) => {
+    if (entry.id === f.id(1)) {
+      assert.equal(resolve, true);
+      return f.receipt(1, "steer", "not_sent");
+    }
+    return f.receipt(2, "send");
+  });
+  await inbox.drain();
+  assert.deepEqual(f.calls, [["post",f.id(1)], ["get",f.id(1)], ["resolve",f.id(1)], ["post",f.id(2)]]);
+  assert.equal(f.state("inbox").entries.length, 0);
+  assert.equal(f.state("inbox.refused").entries[0].message, "Input 1");
+});
+
+test("reload recovers a racing Queue receipt after the resolution reply is lost", async () => {
+  const f = protectedInboxFixture();
+  const first = f.doc();
+  await f.refresh(first);
+  f.onAdmit(async () => { throw new Error("lost"); });
+  assert.ok(f.capture(first, 1, "queue"));
+  await first.drain();
+  const inbox = f.doc();
+  await f.refresh(inbox);
+  f.onLookup(async () => { throw {status:404, code:"delivery_not_found"}; });
+  await inbox.drain();
+  assert.equal(f.state("inbox").entries[0].message, "Input 1");
+  f.onLookup(async () => f.receipt(1, "queue"));
+  await inbox.drain();
+  assert.deepEqual(f.calls, [["post",f.id(1)], ["get",f.id(1)], ["resolve",f.id(1)], ["get",f.id(1)]]);
+  assert.equal(f.state("inbox").entries.length, 0);
+});
 
 test("targeted inbox counts distinct unresolved IDs and holds an interrupted custody save", async () => {
   const f = protectedInboxFixture();

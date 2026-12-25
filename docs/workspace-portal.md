@@ -832,6 +832,10 @@ through **Send**. If the previous lead still has an unresolved delivery,
 **Waiting for delivery** means the portal saved your message. **Accepted**
 means the lead recorded it. If the reply to **Send** gets lost, the portal
 checks the original receipt by ID while you still have access.
+If a **Steer now** or **Queue next** request has no receipt, the tab asks
+the portal to settle that ID. The portal returns an existing receipt or
+records **Not sent**, which prevents a late request from delivering the
+message. The text stays visible and the next message can proceed.
 
 For actions without automatic delivery and for earlier clients, the tab keeps
 a preview until the message appears in the conversation or the queue. When

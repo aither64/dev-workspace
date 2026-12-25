@@ -24,6 +24,7 @@ import (
 
 type snajpagentDurableSendKey struct{}
 type snajpagentDurableComposerPostKey struct{}
+type snajpagentResolveComposerKey struct{}
 type snajpagentDeliveryQueueSequenceKey struct{}
 
 const snajpagentDeliveryReceiptsHeader = "X-Workspace-Delivery-Receipts"
@@ -44,7 +45,10 @@ func (s *Server) stageSnajpagentDurableSend(w http.ResponseWriter, req *http.Req
 		refuseSnajpagentHTTP(w, req, func(w http.ResponseWriter, _ *http.Request) { http.Error(w, http.StatusText(status), status) })
 		return false
 	}
-	if req.URL.RawQuery != "" || !snajpagentPrivateHTTP1(req) || len(req.TransferEncoding) != 0 {
+	// Older servers reject all query strings on this route. Never turn
+	// resolution into an ordinary admission during a rolling update.
+	resolve := req.Method == http.MethodPost && req.URL.RawQuery == "resolve=missing"
+	if req.URL.RawQuery != "" && !resolve || !snajpagentPrivateHTTP1(req) || len(req.TransferEncoding) != 0 {
 		return refuse(http.StatusNotFound)
 	}
 	if req.Method == http.MethodGet {
@@ -68,6 +72,10 @@ func (s *Server) stageSnajpagentDurableSend(w http.ResponseWriter, req *http.Req
 			body, status := stageSnajpagentHTTPBody(req.Context(), req, transport)
 			if status != 0 {
 				return refuse(status)
+			}
+			if resolve {
+				req.URL.RawQuery = ""
+				*req = *req.WithContext(context.WithValue(req.Context(), snajpagentResolveComposerKey{}, true))
 			}
 			if s.config.SnajpagentNew.DurableSendComposer {
 				// Select the lock order only. The SDK validates the complete body.
@@ -102,6 +110,7 @@ type snajpagentDurableSendRequest struct {
 	store           *inputdelivery.ManagedStore
 	publicationHeld bool
 	composerPost    bool
+	resolveComposer bool
 	recoveredSend   *snajpagentRecoveredSend
 	queueSequence   bool
 
@@ -131,9 +140,13 @@ func (s *Server) resolveSnajpagentDurableSend(ctx context.Context, slug string, 
 	// The live browser grant is independently checked by Verify and through publication.
 	scope := inputdelivery.Digest([]any{"snajpagent-durable-send-v2", ref.Session, ref.Member, ref.Incarnation})
 	composerPost, _ := ctx.Value(snajpagentDurableComposerPostKey{}).(bool)
+	resolve, _ := ctx.Value(snajpagentResolveComposerKey{}).(bool)
+	if resolve && (!composerPost || grant.audience.recovered) {
+		return zero, sessionlaunch.ErrHeld
+	}
 	queueSequence, _ := ctx.Value(snajpagentDeliveryQueueSequenceKey{}).(bool)
 	op := &snajpagentDurableSendRequest{server: s, runtime: runtime, grant: grant, transport: transport, ctx: ctx,
-		composerPost: composerPost && !grant.audience.recovered, queueSequence: queueSequence,
+		resolveComposer: resolve, composerPost: composerPost && !grant.audience.recovered, queueSequence: queueSequence,
 		identity: backend.Identity{
 			BackendID: string(ref.Backend), ScopeKey: scope, ConversationID: ref.NativeID,
 			Directory: filepath.Join(ref.Session.Workspace, "work", slug), Generation: grant.audience.handle.Generation,
@@ -445,6 +458,16 @@ func (op *snajpagentDurableSendRequest) admitComposer(ctx context.Context, key i
 	if err != nil {
 		return zero, err
 	}
+	if op.resolveComposer {
+		if err := op.lockClaims(ctx); err != nil {
+			return zero, err
+		}
+		dest, err = op.destination(ctx)
+		if err != nil {
+			return zero, err
+		}
+		return op.store.ResolveComposerIntake(ctx, key, dest, request, op.admitLocked)
+	}
 	if saved, err := op.savedComposerIntake(ctx, key, request); !errors.Is(err, inputdelivery.ErrNotFound) {
 		return saved, err
 	}
@@ -524,7 +547,7 @@ func (op *snajpagentDurableSendRequest) AdmitDeliveryV2(ctx context.Context, _ b
 			return op.admitComposer(ctx, key, input)
 		}, op.key(input.ClientUserMessageID), false)
 	}
-	if input.Mode != backend.DeliverySend || len(input.AttachmentIDs) != 0 || !validSnajpagentOrdinaryText(input.Message) ||
+	if op.resolveComposer || input.Mode != backend.DeliverySend || len(input.AttachmentIDs) != 0 || !validSnajpagentOrdinaryText(input.Message) ||
 		op.recoveredSend != nil && input.TurnID != "" {
 		return backend.DeliveryStatusV2{}, &backend.DeliveryError{Code: "delivery_invalid"}
 	}
