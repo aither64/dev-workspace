@@ -35,7 +35,7 @@ func TestManagedNewLaunchAndDetach(t *testing.T) {
 	if err != nil || group == "/" || filepath.Clean(group) != group {
 		t.Skipf("requires an existing non-root cgroup v2: %q, %v", group, err)
 	}
-	for _, mode := range []string{"exact", "tasks", "lost-report", "wrong-session", "wrong-config", "no-policy", "wrong-cgroup",
+	for _, mode := range []string{"exact", "tasks", "tools", "lost-report", "wrong-session", "wrong-config", "no-policy", "wrong-cgroup",
 		"select-exact", "select-no-policy", "select-wrong-policy", "select-both-policy", "select-malformed-policy",
 		"select-no-capability", "select-missing-revision", "select-flip-policy", "select-lost-attachment",
 		"direct-exact", "direct-wrong-provider", "direct-wrong-directory"} {
@@ -64,14 +64,30 @@ func TestManagedNewLaunchAndDetach(t *testing.T) {
 			if req.AllowPrimarySelection {
 				want = append(want, "--allow-primary-selection")
 			}
-			if mode == "tasks" {
-				var err error
-				req.TaskTool, err = os.Open(req.ConfigPath)
-				if err != nil {
-					t.Fatal(err)
+			if mode == "tasks" || mode == "tools" {
+				flag := "--host-tasks-v1"
+				files := []string{req.ConfigPath}
+				if mode == "tools" {
+					flag = "--host-tool-v2"
+					extra := filepath.Join(t.TempDir(), "second")
+					if err := os.WriteFile(extra, []byte("second"), 0600); err != nil {
+						t.Fatal(err)
+					}
+					files = append(files, extra)
 				}
-				req.TaskDigest = req.ConfigDigest
-				want = append(want, "--host-tasks-v1", req.TaskDigest)
+				for _, path := range files {
+					file, err := os.Open(path)
+					if err != nil {
+						t.Fatal(err)
+					}
+					data, err := os.ReadFile(path)
+					if err != nil {
+						t.Fatal(err)
+					}
+					digest := fmt.Sprintf("%x", sha256.Sum256(data))
+					req.HostTools = append(req.HostTools, HostTool{File: file, Digest: digest, LegacyTasks: mode == "tasks"})
+					want = append(want, flag, digest)
+				}
 			}
 			if cmd := req.command(); !slices.Equal(cmd.Args, want) || cmd.Dir != req.WorkingDirectory {
 				t.Fatal("managed bootstrap changed its pinned argv or work root")
@@ -83,7 +99,7 @@ func TestManagedNewLaunchAndDetach(t *testing.T) {
 				t.Cleanup(func() { cleanupNativeOwner(t, owner) })
 			}
 			switch mode {
-			case "exact", "tasks", "select-exact", "direct-exact":
+			case "exact", "tasks", "tools", "select-exact", "direct-exact":
 				if err != nil || owner.SessionID != observeSession || owner.InstanceID != observeInstance ||
 					owner.PID <= 0 || owner.StartTicks == 0 || owner.BootID == "" {
 					t.Fatalf("managed launch = %+v, %v", owner, err)
@@ -290,15 +306,21 @@ func TestManagedGoalForkUsesDistinctSealedCommitment(t *testing.T) {
 }
 
 func managedFrontendFixture(mode string) int {
-	if mode == "tasks" {
-		if len(os.Args) != 16 || os.Args[14] != "--host-tasks-v1" {
+	if mode == "tasks" || mode == "tools" {
+		count, flag := 1, "--host-tasks-v1"
+		if mode == "tools" {
+			count, flag = 2, "--host-tool-v2"
+		}
+		if len(os.Args) != 14+2*count {
 			return 90
 		}
-		task := os.NewFile(7, "task fixture")
-		data, err := io.ReadAll(task)
-		task.Close()
-		if err != nil || fmt.Sprintf("%x", sha256.Sum256(data)) != os.Args[15] {
-			return 90
+		for i := range count {
+			tool := os.NewFile(uintptr(7+i), "tool fixture")
+			data, err := io.ReadAll(tool)
+			tool.Close()
+			if err != nil || os.Args[14+2*i] != flag || fmt.Sprintf("%x", sha256.Sum256(data)) != os.Args[15+2*i] {
+				return 90
+			}
 		}
 		os.Args = os.Args[:14]
 	}

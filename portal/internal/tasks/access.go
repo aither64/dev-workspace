@@ -208,13 +208,26 @@ func (c Caller) Execute(ctx context.Context, r Request, expected string) (Result
 }
 
 func (c Caller) Tool(ctx context.Context, r Request) (string, bool) {
-	result, err := c.Execute(ctx, r, "")
-	if errors.Is(err, ErrDenied) || errors.Is(err, ErrConflict) {
-		return err.Error(), true
-	}
+	data, err := c.ToolResult(ctx, r)
 	if err != nil {
 		return PublicError(err), true
 	}
+	return string(data), false
+}
+
+// ToolResult runs a request once and returns a bounded JSON object. Delivery
+// confirmation can fail after commit, even if a notification was received.
+func (c Caller) ToolResult(ctx context.Context, r Request) (json.RawMessage, error) {
+	result, err := c.Execute(ctx, r, "")
+	if err != nil {
+		return nil, err
+	}
+	return formatToolResult(r, result)
+}
+
+func Uncertain(err error) bool { return errors.Is(err, errUncertain) }
+
+func formatToolResult(r Request, result Result) (json.RawMessage, error) {
 	// Keep native replies inside the managed writer's 128 KiB result
 	// packet, including the second JSON encoding of the text field.
 	for i := range result.Items {
@@ -235,11 +248,11 @@ func (c Caller) Tool(ctx context.Context, r Request) (string, bool) {
 	for {
 		data, err := json.Marshal(result)
 		if err != nil {
-			return "Read the current task before retrying.", true
+			return nil, errors.Join(errUncertain, err)
 		}
 		encoded, err := json.Marshal(string(data))
 		if err == nil && len(encoded) < 127<<10 {
-			return string(data), false
+			return data, nil
 		}
 		switch {
 		case r.Action == "list" && len(result.Items) > 1:
@@ -257,7 +270,13 @@ func (c Caller) Tool(ctx context.Context, r Request) (string, bool) {
 			result.Owners = nil
 			result.Compact = true
 		default:
-			return "The task is too large for this tool. Check it in the portal before retrying.", true
+			if len(result.Items) == 1 && (r.Action == "create" || r.Action == "update" || r.Action == "send") {
+				item := result.Items[0]
+				return json.Marshal(map[string]any{"compact": true, "items": []map[string]any{{
+					"id": item.ID, "version": item.Version, "delivery": item.Delivery,
+				}}})
+			}
+			return nil, problem("The task is too large for this tool. Check it in the portal before retrying.")
 		}
 	}
 }

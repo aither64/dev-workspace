@@ -570,3 +570,37 @@ func TestSessionTasksLargeNativeItem(t *testing.T) {
 		t.Fatal("stored data changed", err)
 	}
 }
+
+func TestSessionTasksCompactSave(t *testing.T) {
+	item := Item{ID: 5, Version: 7, Title: strings.Repeat("x", 130<<10), Delivery: "unknown"}
+	data, err := formatToolResult(Request{Action: "send"}, Result{Items: []Item{item}})
+	var got Result
+	if err != nil || json.Unmarshal(data, &got) != nil || !got.Compact || len(got.Items) != 1 ||
+		got.Items[0].ID != 5 || got.Items[0].Version != 7 || got.Items[0].Delivery != "unknown" {
+		t.Fatalf("missing saved revision: %s %v", data, err)
+	}
+}
+
+func TestSessionTasksUncertainConfirmation(t *testing.T) {
+	s := testSpace(t)
+	run(t, s, `{"action":"create","title":"Review","owner":"builder"}`)
+	ctx, cancel := context.WithCancel(t.Context())
+	defer cancel()
+	calls := 0
+	s.Send = func(context.Context, string, string, string, string) error {
+		calls++
+		cancel()
+		return nil
+	}
+	_, err := s.Run(ctx, Request{Action: "send", ID: 1, Version: 1})
+	if !Uncertain(err) || calls != 1 {
+		t.Fatalf("after delivery: %v, %d sends", err, calls)
+	}
+	saved := run(t, s, `{"action":"get","id":1}`).Items[0]
+	if saved.Delivery != "unknown" || saved.Version != 2 {
+		t.Fatal(saved)
+	}
+	if _, err := s.Run(t.Context(), Request{Action: "send", ID: 1, Version: 1}); !errors.Is(err, ErrConflict) || Uncertain(err) || calls != 1 {
+		t.Fatalf("duplicate send: %v, %d sends", err, calls)
+	}
+}

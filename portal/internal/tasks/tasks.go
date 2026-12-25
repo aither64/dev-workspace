@@ -114,6 +114,7 @@ type Space struct {
 }
 
 var ErrScopeChanged = errors.New("Session identity changed. Reload the session.")
+var errUncertain = errors.New("task outcome unknown")
 var ErrConflict = errors.New("The task changed. Refresh and check the latest version before saving.")
 var ErrDenied = errors.New("You cannot make this change in this session.")
 
@@ -512,7 +513,7 @@ func (s Space) Run(ctx context.Context, r Request) (Result, error) {
 		return out, err
 	}
 	if err := tx.Commit(); err != nil {
-		return out, err
+		return out, errors.Join(errUncertain, err)
 	}
 	// A transport failure can mean the recipient already received the input.
 	// Reserve the version first and never retry or hold SQLite across a send.
@@ -520,7 +521,7 @@ func (s Space) Run(ctx context.Context, r Request) (Result, error) {
 		message := fmt.Sprintf("Internal task %s (%s, %s priority): %s\n%s\nRead the latest details in the session task list and report progress. Keep task references out of project history.", reference(t.ID), t.Kind, t.Priority, t.Title, t.Description)
 		if s.Send(ctx, s.Slug, t.Owner, t.MessageID, message) == nil {
 			if err := s.confirm(ctx, db, &t); err != nil {
-				return out, err
+				return out, errors.Join(errUncertain, err)
 			}
 		}
 	}

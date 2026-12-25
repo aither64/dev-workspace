@@ -39,7 +39,7 @@ type workerServer struct {
 type workerOutcomeWitness struct {
 	ref      WorkerRequestRef
 	receipt  WorkerReceipt
-	channels startedWriterChannels
+	channels writerProof
 }
 
 func (s *workerServer) handle(ctx context.Context, wire WorkerWireRequest) WorkerWireReply {

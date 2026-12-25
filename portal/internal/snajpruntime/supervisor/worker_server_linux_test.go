@@ -26,7 +26,13 @@ import (
 	"golang.org/x/sys/unix"
 )
 
-func TestSessionTasksWriterChannel(t *testing.T) {
+func TestHostWriterChannel(t *testing.T) {
+	for _, tool := range []HostTool{{Name: "build_status"}, {Name: "session_tasks", LegacyTasks: true}} {
+		t.Run(tool.Name, func(t *testing.T) { testHostWriterChannel(t, tool) })
+	}
+}
+
+func testHostWriterChannel(t *testing.T, tool HostTool) {
 	ctx, cancel := context.WithTimeout(t.Context(), 3*time.Second)
 	defer cancel()
 	parent, child, err := newWriterChannel()
@@ -38,17 +44,17 @@ func TestSessionTasksWriterChannel(t *testing.T) {
 		SessionID: "test", InstanceID: "instance", PID: int32(os.Getpid())}}}
 	call := strings.Repeat("a", 32)
 	turn := strings.Repeat("b", 32)
-	packet := []byte(fmt.Sprintf(`{"v":1,"type":"call","session":"test","instance":"instance","name":"session_tasks","turn":%q,"call_id":%q,"arguments":{"action":"list"}}`, turn, call))
+	packet := []byte(fmt.Sprintf(`{"v":%d,"type":"call","session":"test","instance":"instance","name":%q,"turn":%q,"call_id":%q,"arguments":{"action":"list"}}`, tool.version(), tool.Name, turn, call))
 	done := make(chan struct{})
 	var calls int
 	go func() {
 		defer close(done)
-		serveTaskCalls(ctx, parent, witness, func(_ context.Context, id string, args json.RawMessage) (string, bool) {
+		serveHostCalls(ctx, hostChannel{tool, parent}, witness, func(_ context.Context, id string, args json.RawMessage) HostResult {
 			calls++
 			if id != turn || string(args) != `{"action":"list"}` {
-				return "wrong call", true
+				return HostResult{Status: "rejected", Text: "wrong call"}
 			}
-			return "test item", false
+			return HostResult{Status: "committed", Text: "test item"}
 		})
 	}()
 	if _, err := child.Write(packet); err != nil {
@@ -56,7 +62,11 @@ func TestSessionTasksWriterChannel(t *testing.T) {
 	}
 	var buf [1024]byte
 	n, err := child.Read(buf[:])
-	if err != nil || !bytes.Contains(buf[:n], []byte(`"text":"test item"`)) {
+	key := "output"
+	if tool.LegacyTasks {
+		key = "text"
+	}
+	if err != nil || !bytes.Contains(buf[:n], []byte(fmt.Sprintf(`%q:"test item"`, key))) {
 		t.Fatal(n, err, string(buf[:n]))
 	}
 	if _, err := child.Write(packet); err != nil {

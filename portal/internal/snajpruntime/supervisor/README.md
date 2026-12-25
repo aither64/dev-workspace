@@ -262,3 +262,21 @@ persistent delivery queue or replay. Stored Communication grants and historical
 message receipts keep their existing formats. Fresh portal delivery involving
 Snajpagent is disabled, including after a mixed-version restart of the portal
 onto a build that supports the native contact policy.
+
+## Host tools
+
+The application supplies `TeamAuthority.HostTools` for an admitted worker.
+Register a `HostTool` with a unique name, a description, an object schema
+and a callback. The supervisor queues each definition on its own socket
+before launch. See `design/session-view.md` in Snajpagent for the v2 packets
+and [owner launch](../ownerlaunch/README.md) for descriptor order.
+
+One reader blocks on each socket until a call or shutdown. The supervisor
+checks the sender, ready receipt, session, instance, turn and registered
+name. The handler checks current authority for the operation and validates
+its arguments. A confirmed call returns `committed` with text or a JSON
+object. Return `rejected` only when the operation had no effect. If a
+write may have reached the service, return `unknown` with instructions
+for checking it. Each service owns its version and delivery checks.
+The supervisor never resends calls. Losing a tool channel leaves the
+report and IRC custody checks in place.

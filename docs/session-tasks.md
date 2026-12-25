@@ -162,12 +162,25 @@ for their tasks or start a new session for the updated native tool.
 
 The Codex reporting server advertises the tool with the optional
 `sessionTasks` version 1 contract. Use the normal package switch and let the
-App Server restart with the new tool list. Managed Snajpagent needs a new
-writer launched with both the updated supervisor and a matching native build
-that installs `share/snajpagent/host-tasks` version 1. Existing writer
-qualification requirements still apply, including revision-specific checks
-for Full teams and Direct subscriptions.
-An older writer keeps its existing tools. Older packages leave the database
+App Server restart with the new tool list. For managed Snajpagent, the supervisor registers
+`host_session_tasks` on each new owner that supports it. A running owner
+keeps the tools it received at launch. Reloading the portal leaves those
+tools in place.
+
+The supervisor checks the qualified native package. A `host-tools` marker
+with version 2 under `share/snajpagent` selects the generic interface. A
+`host-tasks` marker with version 1 selects the earlier Tasks interface.
+An older package without either marker leaves Tasks available through
+the portal. Conflicting or malformed markers stop the launch. Keep the
+original supervisor and writer together for retained owners. The existing
+Full team and Direct subscription checks still apply.
+
+For a rejected call, read the explanation before correcting the request.
+For an unknown outcome, check the task version and delivery record before
+you retry. A lost reply can close the task channel for that owner. Use
+the portal to check the original operation.
+
+Older packages leave the database
 alone. If an older package attached the first Codex conversation to a
 tracking-only session, run `dev-session start SLUG --as-is` with the updated
 package before adding new items. The validated creation record reconnects

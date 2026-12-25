@@ -5,6 +5,7 @@ package main
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"os"
 	"path/filepath"
 
@@ -170,22 +171,23 @@ func installedSnajpagentSupervisorTeam(ctx context.Context, instance, auth, dige
 		})
 	}
 	team := portalweb.SnajpagentSupervisorTeam(config, authority.HostHelper)
-	// The marker belongs to the exact native derivation selected by this app.
-	marker, err := os.ReadFile(filepath.Join(filepath.Dir(filepath.Dir(native)), "share/snajpagent/host-tasks"))
-	if err == nil && string(marker) == "1\n" {
-		definition, _ := json.Marshal(map[string]any{"v": 1, "type": "host_tool", "instructions": tasks.Description,
-			"tool": map[string]any{"name": tasks.ToolName, "description": tasks.Description, "parameters": tasks.Schema()}})
-		team.Tasks = &supervisor.TaskTool{Definition: definition, Call: func(ctx context.Context, host supervisor.Observation, ref supervisor.WorkerRequestRef, owner ownerlaunch.Owner, raw json.RawMessage) (string, bool) {
+	team.HostTools = func(_ supervisor.WorkerRequest) ([]supervisor.HostTool, error) {
+		version, err := snajpagentHostToolsVersion(native)
+		if err != nil || version == 0 {
+			return nil, err
+		}
+		tool := supervisor.HostTool{Name: tasks.ToolName, Description: tasks.Description, Parameters: tasks.Schema(), LegacyTasks: version == 1}
+		tool.Call = func(ctx context.Context, host supervisor.Observation, ref supervisor.WorkerRequestRef, owner ownerlaunch.Owner, raw json.RawMessage) supervisor.HostResult {
 			scoped := config
 			scoped.Scope.Slug = host.Descriptor.Slug
 			request, err := tasks.Decode(raw)
 			if err != nil {
-				return err.Error(), true
+				return supervisor.HostResult{Status: "rejected", Text: err.Error()}
 			}
 			write := request.Action != "get" && request.Action != "list"
 			op, err := portalweb.OpenSnajpagentTeamScope(ctx, scoped, write, false, "", nil)
 			if err != nil {
-				return "The current task session is unavailable.", true
+				return supervisor.HostResult{Status: "rejected", Text: "The current task session is unavailable."}
 			}
 			defer op.Close(ctx)
 			valid := op.Custody.Supervisor == host && host.Descriptor.Workspace == authority.WorkspaceRoot && host.Descriptor.AppStorePath == app
@@ -196,13 +198,45 @@ func installedSnajpagentSupervisorTeam(ctx context.Context, instance, auth, dige
 				valid = valid && err == nil && proof.WorkerRef == ref && proof.Worker.Owner == owner
 			}
 			if !valid || op.Check(ctx) != nil {
-				return "The current task caller is unavailable.", true
+				return supervisor.HostResult{Status: "rejected", Text: "The current task caller is unavailable."}
 			}
 			caller := tasks.Caller{HostProfile: paths.HostProfile, AuthorityDir: paths.AuthorityDir, Root: paths.UserStateRoot, Workspace: authority.WorkspaceRoot, Slug: host.Descriptor.Slug, Identity: host.Descriptor.Incarnation, Actor: ref.Member, DevSession: filepath.Join(paths.HostProfile, "bin", "dev-session")}
-			return caller.Tool(ctx, request)
-		}}
+			data, err := caller.ToolResult(ctx, request)
+			if err != nil {
+				status := "rejected"
+				if tasks.Uncertain(err) {
+					status = "unknown"
+				}
+				return supervisor.HostResult{Status: status, Text: tasks.PublicError(err)}
+			}
+			return supervisor.HostResult{Status: "committed", Object: data}
+		}
+		return []supervisor.HostTool{tool}, nil
 	}
 	return team
+}
+
+// Read capabilities only from the package of the qualified executable.
+// A malformed or conflicting declaration must stop this launch.
+func snajpagentHostToolsVersion(native string) (int, error) {
+	dir := filepath.Join(filepath.Dir(filepath.Dir(native)), "share/snajpagent")
+	version := 0
+	for _, marker := range []struct {
+		name, content string
+		version       int
+	}{
+		{"host-tools", "2\n", 2}, {"host-tasks", "1\n", 1},
+	} {
+		data, err := os.ReadFile(filepath.Join(dir, marker.name))
+		if errors.Is(err, os.ErrNotExist) {
+			continue
+		}
+		if err != nil || string(data) != marker.content || version != 0 {
+			return 0, errors.New("invalid Snajpagent host tool declaration")
+		}
+		version = marker.version
+	}
+	return version, nil
 }
 
 func readSnajpagentTeamPaths(hostHelper string) (snajpagentTeamPaths, error) {

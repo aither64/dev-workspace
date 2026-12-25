@@ -35,6 +35,13 @@ the owner parentage check. The launcher also verifies effective
 See `design/session-view.md` in the selected snajpagent source for the native
 session view contract.
 
+The ordered `HostTools` list supplies one socket and one SHA-256 digest
+per registration. Pass the digest with a trailing `--host-tool-v2` pair
+and the child end on FD 7, 8 and so on. Reserve FDs 3 through 6 for the
+startup report, legacy member report or fixed context, IRC and fork input.
+The launcher consumes the child ends even if admission fails. Only the
+older Tasks package uses `--host-tasks-v1` on FD 7 by itself.
+
 `ObserveState` takes the admitted dotdir, selected executable, and exact
 retained owner. It checks the kernel peer from the SV/1 connection that
 supplies the state and checks the process start, executable and native writer

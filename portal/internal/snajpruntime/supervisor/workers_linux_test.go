@@ -222,7 +222,7 @@ func TestSoloDirectV3ForkWorkerAdmission(t *testing.T) {
 	}
 	defer control.Close()
 	defer peer.Close()
-	server.managedReady.Store(&workerOutcomeWitness{ref: worker, receipt: ready.receipt(), channels: startedWriterChannels{irc: control}})
+	server.managedReady.Store(&workerOutcomeWitness{ref: worker, receipt: ready.receipt(), channels: writerProof{irc: control}})
 	if receipt, outcome := server.inspect(t.Context(), wire, request); receipt == nil || *receipt != ready.receipt() || outcome != WorkerFound {
 		t.Fatal("the exact open IRC custody was not usable for passive reconciliation")
 	}
@@ -899,7 +899,7 @@ func TestManagedMemberResumePreservesTheExactNamedPredecessor(t *testing.T) {
 	defer irc.Close()
 	defer ircPeer.Close()
 	reader.memberOutcomes.Store(resume.Member, workerOutcomeWitness{ref: ref, receipt: receipt,
-		channels: startedWriterChannels{report: report, irc: irc}})
+		channels: writerProof{report: report, irc: irc}})
 	if got, outcome := reader.inspect(t.Context(), inspect, resume); got == nil || *got != receipt || outcome != WorkerFound {
 		t.Fatal("passive recovery lost the original invocation's retained channel witness")
 	}
