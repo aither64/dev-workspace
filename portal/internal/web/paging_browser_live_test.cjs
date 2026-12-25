@@ -1683,6 +1683,16 @@ async function checkProtectedDurableActiveComposer(page, baseURL, slug) {
     return route.fulfill({status: 202, headers: {"X-Workspace-Input-Event": "event/57/future_turn_queued"},
       json: {clientUserMessageId: body.clientUserMessageId, turnId: "", steered: false}});
   });
+  await page.route(url => url.pathname.endsWith("/deliveries") && url.search === "?resolve=missing", route => {
+    checkScope(route);
+    assert.equal(route.request().method(), "POST");
+    const original = posts[4];
+    assert.deepEqual(route.request().postDataJSON(), original);
+    const row = {version:2, scope:inboxScope, mode:original.mode, clientUserMessageId:original.clientUserMessageId,
+      state:"not_sent", sequence:6};
+    rows.set(row.clientUserMessageId, row);
+    return json(route, row);
+  });
   await page.route("**/deliveries{,/**}", async route => {
     checkScope(route);
     const req = route.request(), path = new URL(req.url()).pathname;
@@ -1926,6 +1936,11 @@ async function checkProtectedDurableActiveComposer(page, baseURL, slug) {
     await expect(card).toHaveCount(1);
     await expect(card).toHaveAttribute("data-receipt-state", "not_sent");
     await expect(draft).toHaveValue(newer);
+    const dismiss = card.getByRole("button", {name: "Dismiss message"});
+    await expect(dismiss).toHaveText("×");
+    await dismiss.click();
+    await expect(card).toHaveCount(0);
+    await expect(draft).toHaveValue(newer);
     assert.equal(posts.length, before + 1, "a definite refusal cannot replay");
     assert.equal(drops.length, beforeDrops);
     assert.ok(!lookups.includes(id));
@@ -2105,10 +2120,12 @@ async function checkProtectedDurableActiveComposer(page, baseURL, slug) {
     assert.equal(posts.length, 5, "a missing receipt and an ended offer do not replay");
     await draft.fill("Keep editing after the stale offer");
     const stale = pending.filter({hasText:"Offer already stale"});
-    await stale.getByRole("button", {name:"Drop message", exact:true}).click();
-    await expect(stale).toHaveAttribute("data-receipt-state","withdrawn");
+    await expect(stale).toHaveAttribute("data-receipt-state","not_sent");
+    await stale.getByRole("button", {name:"Dismiss message", exact:true}).click();
+    await refresh();
+    await expect(stale).toHaveCount(0);
     await expect(draft).toHaveValue("Keep editing after the stale offer");
-    assert.deepEqual(drops,[posts[3].clientUserMessageId, posts[4].clientUserMessageId]);
+    assert.deepEqual(drops,[posts[3].clientUserMessageId]);
     assert.deepEqual(legacy,[]);
 
     active = true;

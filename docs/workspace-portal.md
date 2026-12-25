@@ -836,6 +836,8 @@ If a **Steer now** or **Queue next** request has no receipt, the tab asks
 the portal to settle that ID. The portal returns an existing receipt or
 records **Not sent**, which prevents a late request from delivering the
 message. The text stays visible and the next message can proceed.
+Choose **×** next to **Not sent** or **Message dropped** to hide the
+notice in this tab. Your current draft stays in the composer.
 
 For actions without automatic delivery and for earlier clients, the tab keeps
 a preview until the message appears in the conversation or the queue. When

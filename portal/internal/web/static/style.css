@@ -387,8 +387,9 @@ a.icon-button { display: inline-flex; align-items: center; justify-content: cent
 .queue-panel li span { white-space: pre-wrap; overflow-wrap: anywhere; }
 .message-receipts { display: grid; gap: .4rem; margin-top: .7rem; }
 .message-receipt { position: relative; padding: .55rem 2.1rem .55rem .7rem; border: 1px solid var(--line); border-radius: 8px; background: var(--panel); color: var(--muted); font-size: .8rem; }
-.message-receipt .message-receipt-close { position: absolute; top: .25rem; right: .25rem; display: grid; place-items: center; width: 1.5rem; height: 1.5rem; padding: 0; border-radius: .2rem; background: transparent; color: var(--muted); font-size: 1.1rem; font-weight: 400; line-height: 1; }
-.message-receipt .message-receipt-close:hover, .message-receipt .message-receipt-close:focus-visible { background: var(--panel-2); color: var(--text); }
+.message-receipt .message-receipt-close { position: absolute; top: .25rem; right: .25rem; }
+.message-receipt-close { display: grid; place-items: center; width: 1.5rem; height: 1.5rem; padding: 0; border-radius: .2rem; background: transparent; color: var(--muted); font-size: 1.1rem; font-weight: 400; line-height: 1; }
+.message-receipt-close:hover, .message-receipt-close:focus-visible { background: var(--panel-2); color: var(--text); }
 .message-receipt[data-receipt-state="accepted"] strong { color: var(--accent); }
 .message-receipt strong { display: block; font-weight: 500; }
 .message-receipt span { display: block; margin-top: .2rem; white-space: pre-wrap; overflow-wrap: anywhere; }

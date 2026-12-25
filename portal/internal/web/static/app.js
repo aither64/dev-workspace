@@ -2956,6 +2956,11 @@
     const refusalFile = recordKey => readSaved(recordKey, {entries: []}, value =>
       validRows(value?.entries, row => api.validSelection(row.owner) && (row.scope === undefined || validTarget(row))) &&
       value.entries.some(row => row.owner === value.draft?.owner) && validDraft(value.draft.text));
+    // A collection can return the last 100 receipts even after the tab has
+    // dismissed them. Keep only IDs, separate from drafts and recovery data.
+    const dismissalLimit = 100 + 2 * limit;
+    const dismissed = readSaved(`${key}.dismissed`, [], ids =>
+      Array.isArray(ids) && ids.length <= dismissalLimit && ids.every(validID));
     const retained = refusalFile(refusalKey);
     const legacyRefusals = legacyKey ? refusalFile(`${legacyKey}.refused`) : {value: {entries: []}};
     const pending = readSaved(pendingKey, {entries: []}, value =>
@@ -3041,6 +3046,14 @@
       if (saved && (!inInbox(saved, binding) || row && !matchesReceipt(saved, row)) ||
           (row ? !row.droppable : !waiting)) return null;
       return {waiting, row, saved};
+    };
+    const canDismiss = (binding, id) => {
+      if (!binding || binding.owner !== owner || denied || !dismissed.value || foreign.has(id) ||
+          conflictingReceipts.has(id) || withdrawals.has(id) || waitingFor(binding, id) || savedPending(id)) return false;
+      const row = statuses.get(id);
+      if (row) return row.state === "not_sent" || row.state === "withdrawn";
+      const saved = savedRefusal(binding, id);
+      return Boolean(saved && (saved.scope === undefined || inInbox(saved, binding)));
     };
     const markPendingDrop = saved => saved.dropRequested || save(pending, {
       entries: pendingRows().map(row => row === saved ? {...row, dropRequested: true} : row),
@@ -3534,7 +3547,13 @@
           displayed.push({id: row.id, state: "not_sent", message: row.message,
             requestedMode: row.scope === undefined ? messageMode(row.requestedMode) : row.mode});
         }
-        return displayed;
+        return displayed.filter(row => !["not_sent", "withdrawn"].includes(row.state) ||
+          !dismissed.value?.includes(row.id) || !canDismiss(binding, row.id));
+      },
+      canDismiss: id => canDismiss(selected(), id),
+      dismiss(id) {
+        if (canDismiss(selected(), id) && !dismissed.value.includes(id) &&
+            save(dismissed, [...dismissed.value.slice(1 - dismissalLimit), id])) changed();
       },
       drop,
       canDrop: id => Boolean(dropTarget(selected(), id)),
@@ -4030,6 +4049,10 @@
         const actions = controls.map(control => {
           const action = {};
           action.button = queuedMessageControl(page, control.name, () => action.run());
+          if (control.dismiss) {
+            action.button.className = "message-receipt-close";
+            action.button.setAttribute("aria-label", control.title);
+          }
           return configure(action, control);
         });
         row.replaceChildren(content, ...queuedMessageActions(page, actions.map(({button}) => button)));
@@ -4111,6 +4134,8 @@
           const label = deliveryAPI.label(row);
           const controls = row.droppable ? [{name: "Drop message", disabled: row.dropping || !inbox.canDrop(row.id),
             run: () => { if (target === state) void inbox.drop(row.id); }}] : [];
+          if (inbox.canDismiss(row.id)) controls.push({name: "×", title: "Dismiss message", dismiss: true,
+            disabled: false, run: () => { if (target === state) inbox.dismiss(row.id); }});
           item(row, row.state, label, controls, true,
             row.state === "withdrawn" && !row.requestedMode ? [] :
               messageModeText(row.requestedMode, row.confirmedMode));

@@ -2589,6 +2589,20 @@ test("a missing issued Steer is fenced before a waiting Send proceeds", async ()
   assert.deepEqual(f.calls, [["post",f.id(1)], ["get",f.id(1)], ["resolve",f.id(1)], ["post",f.id(2)]]);
   assert.equal(f.state("inbox").entries.length, 0);
   assert.equal(f.state("inbox.refused").entries[0].message, "Input 1");
+  const calls = f.calls.slice();
+  inbox.rememberDraft("Later draft");
+  assert.ok(inbox.canDismiss(f.id(1)));
+  assert.ok(!inbox.canDismiss(f.id(2)));
+  inbox.dismiss(f.id(2));
+  inbox.dismiss(f.id(1));
+  assert.deepEqual(Array.from(inbox.rows(() => false), row => row.id), [f.id(2)]);
+  f.setRows([f.receipt(1, "steer", "not_sent"), f.receipt(2, "send")]);
+  for (const current of [inbox, f.doc()]) {
+    await f.refresh(current);
+    assert.deepEqual(Array.from(current.rows(() => false), row => row.id), [f.id(2)]);
+    assert.equal(current.restoredDraft(), "Later draft");
+  }
+  assert.deepEqual(f.calls, calls);
 });
 
 test("reload recovers a racing Queue receipt after the resolution reply is lost", async () => {
@@ -2658,6 +2672,7 @@ test("targeted inbox transfers a refusal once and recovers an aged acknowledgeme
   f.onLookup(async () => f.receipt(1, "queue", "not_sent"));
   await f.follow();
   assert.equal(f.state("inbox.pending").entries.length, 1);
+  assert.equal(inbox.canDismiss(f.id(1)), false, "refusal recovery still owns the pending text");
   assert.equal(f.state("inbox.refused").entries[0].message, "Input 1");
   inbox.pause();
   inbox = f.doc();
