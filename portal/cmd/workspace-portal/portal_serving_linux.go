@@ -996,16 +996,32 @@ const composerSWriterSHA256 = "a15896244fa4c84503c70c81712e5a0551a6e86509d408218
 
 const composerSuccessorWriterSHA256 = "4d93dcef9fab035bade8a962845b70d5ee52bc5892064b7ed13f019036ee2ede" // 4007e392
 
+const composerTaskWriterSHA256 = "40936c14d7beb782ffd533b9597dba33c60cec8ab2b8c7c0611982e7c4c481bf" // 5232b58b
+
 func (s *portalServingSelection) pairedWriterAllowsFreshDurableComposer(app, digest string) bool {
 	if app == "" {
 		return false
 	}
 	ordinaryPrimary := s.hasSeparatePrimary() && s.savedR != "" && app == s.primaryPackage()
-	if digest == composerSWriterSHA256 {
-		return ordinaryPrimary || s.ordinaryPredecessor(app) != nil
+	// Only qualified writers with their exact predecessor chain may use
+	// the durable composer. Retained owners keep the same check as New.
+	chain := s.ordinaryPredecessors
+	if !ordinaryPrimary {
+		index := slices.IndexFunc(chain, func(p portalServingOrdinaryPredecessor) bool { return p.App == app })
+		if index < 0 || chain[index].WriterSHA256 != digest || s.savedR == "" {
+			return false
+		}
+		chain = chain[index+1:]
 	}
-	return digest == composerSuccessorWriterSHA256 && ordinaryPrimary &&
-		len(s.ordinaryPredecessors) != 0 && s.ordinaryPredecessors[0].WriterSHA256 == composerSWriterSHA256
+	switch digest {
+	case composerSWriterSHA256:
+		return len(chain) == 0
+	case composerSuccessorWriterSHA256:
+		return len(chain) == 1 && chain[0].WriterSHA256 == composerSWriterSHA256
+	case composerTaskWriterSHA256:
+		return len(chain) == 2 && chain[0].WriterSHA256 == composerSuccessorWriterSHA256 && chain[1].WriterSHA256 == composerSWriterSHA256
+	}
+	return false
 }
 
 // The longer chain requires the rebased writer whose packaged transport and

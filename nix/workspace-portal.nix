@@ -573,6 +573,23 @@ let
         viewer = "/nix/store/05rw3a3xz0xmrhbd31bxrdwg062j05j3-snajpagent-0.99.9-ad9f7708";
       };
     };
+    "5232b58bcc991adad6773734c16d9277be458704" = {
+      sha256 = "40936c14d7beb782ffd533b9597dba33c60cec8ab2b8c7c0611982e7c4c481bf";
+      testStoreSHA256 = "8023bcc4215e7b878c06f1573cb278be936ebfb6a7c6c8ac4358569d3f8242fc";
+      teamFallback = true;
+      fixedPrimarySelection = true;
+      directSubscription = true;
+      fileContinuity = true;
+      wholeFork = true;
+      wholeForkDirectV1 = true;
+      roomRecovery = true;
+      boundFailedDirect = true;
+      # Task-capable writer qualified with both retained passive readers.
+      ordinaryReaders = {
+        own = "/nix/store/lqsmlqnz856ywr4ncknljgfnl5d5gwzv-snajpagent-0.99.9-a1794748";
+        viewer = "/nix/store/05rw3a3xz0xmrhbd31bxrdwg062j05j3-snajpagent-0.99.9-ad9f7708";
+      };
+    };
   };
   nativeProof =
     if managedSessionPackage == null then { }
