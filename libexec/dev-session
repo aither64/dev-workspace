@@ -283,10 +283,13 @@ module DevSession
 
   # The paired CLI's own installed helper can route either retained package.
   # The Go entry independently admits that executable and the selected profile.
-  def self.snajpagent_lifecycle_helper(profile_package)
+  def self.installed_portal_helper
     installed = File.realpath(File.join(__dir__, '../..'))
-    package = installed.match?(%r{\A/nix/store/[0-9a-z]{32}-[^/]+\z}) ? installed : profile_package
-    File.join(package, 'bin/workspace-portal')
+    File.join(installed, 'bin/workspace-portal') if installed.match?(%r{\A/nix/store/[0-9a-z]{32}-[^/]+\z})
+  end
+
+  def self.snajpagent_lifecycle_helper(profile_package)
+    installed_portal_helper || File.join(profile_package, 'bin/workspace-portal')
   end
 
   # A synchronous child borrows this exact File. Only its parent owns flock and
@@ -4042,6 +4045,13 @@ module DevSession
       @out.puts "validated #{count} portal manifest#{count == 1 ? '' : 's'}"
     end
 
+    # The retained profile may predate tasks. Use the same task implementation
+    # as this CLI for edits, deletion and first-conversation adoption.
+    def task_portal_command
+      helper = DevSession.installed_portal_helper
+      helper ? [helper] : @portal_command
+    end
+
     def tasks(input, as_is:, request:)
       slug = input ? resolve_slug(input, as_is:) : current_slug
       raise Error, 'workspace-portal is required for tasks' if !@portal_command || @portal_command.empty?
@@ -4053,7 +4063,7 @@ module DevSession
         raise Error, 'expected a task object' unless parsed.is_a?(Hash)
         request = JSON.generate(parsed.merge('session' => slug))
       end
-      output, = @command_runner.capture([*@portal_command, 'tasks', '--workspace', workspace,
+      output, = @command_runner.capture([*task_portal_command, 'tasks', '--workspace', workspace,
                                          '--user-state-root', @workspace_state_root, '--session-slug', origin,
                                          '--authority-dir', @authority_dir.to_s, '--host-profile', @host_profile.to_s,
                                          '--actor', actor], input: request)
@@ -6074,7 +6084,7 @@ module DevSession
 
       raise Error, 'workspace-portal is required for tasks' if !@portal_command || @portal_command.empty?
 
-      @command_runner.capture([*@portal_command, 'tasks', *operation, '--workspace', workspace,
+      @command_runner.capture([*task_portal_command, 'tasks', *operation, '--workspace', workspace,
                                '--user-state-root', @workspace_state_root, '--session-slug', slug])
     end
 

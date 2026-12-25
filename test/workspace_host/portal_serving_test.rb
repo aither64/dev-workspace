@@ -1062,6 +1062,7 @@ class WorkspaceHostTest < Minitest::Test
     before = paths.values_at(:profile, :link, :cli).map { |path| File.readlink(path) }
     token = host.send(:profile_link_token)
     [
+      %w[tasks session --as-is],
       %w[service list session --as-is --json],
       %w[service run session --as-is --name preview -- /bin/false],
       %w[service stop session --as-is --id 6d5bdc90-2385-4ba0-8d81-4c54b497847d],
