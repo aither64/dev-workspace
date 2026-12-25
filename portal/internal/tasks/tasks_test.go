@@ -219,7 +219,7 @@ func TestSessionTasksIsolation(t *testing.T) {
 		t.Fatal(now, err)
 	}
 	fixture("one", "replacement")
-	if _, err := c.Execute(t.Context(), create, original.Scope); !errors.Is(err, ErrConflict) {
+	if _, err := c.Execute(t.Context(), create, original.Scope); !errors.Is(err, ErrScopeChanged) {
 		t.Fatal(err)
 	}
 	if now, err := c.Execute(t.Context(), Request{Action: "list"}, ""); err != nil || len(now.Items) != 0 {

@@ -132,7 +132,7 @@ func (c Caller) Execute(ctx context.Context, r Request, expected string) (Result
 		return zero, err
 	}
 	if expected != "" && expected != scope {
-		return zero, ErrConflict
+		return zero, ErrScopeChanged
 	}
 	s := Space{Root: c.Root, Workspace: c.Workspace, Slug: slug, Scope: scope, Actor: c.Actor,
 		NotifyVia: "send", ReadOnly: peer || target.Archived || target.Terminal || target.Creation.State == "creating", Owners: []string{"lead"}}
