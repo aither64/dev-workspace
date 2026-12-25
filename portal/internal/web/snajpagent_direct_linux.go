@@ -111,6 +111,10 @@ type snajpagentDirectIssue struct {
 	allowRenewal    bool
 	recheckReserve  bool
 	renewalProved   bool
+
+	// A paired action is valid only immediately before a full admitted
+	// custody reopen. All other action checks use action.
+	actionBeforeReady func(context.Context, snajpagentDirectIntent) error
 }
 
 // deliverSnajpagentDirect operates on the existing managed store. Opening the
@@ -402,6 +406,7 @@ func (s *Server) deliverSnajpagentDirect(ctx context.Context, intent snajpagentD
 		issue.bindingRevision = destination.originalBinding.Revision
 		issue.store = store
 		if delivery.reserved != nil {
+			issue.actionBeforeReady = nil
 			action := issue.action
 			issue.action = func(ctx context.Context, fresh snajpagentDirectIntent) error {
 				if err := access.resumeCheck(ctx); err != nil {

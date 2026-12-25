@@ -510,6 +510,26 @@ func (s *Server) advanceSnajpagentDurableSend(ctx context.Context, lead *snajpag
 	if row.State != inputdelivery.ManagedIntakeQueued {
 		return nil
 	}
+	if recovered == nil && lead.teamHeld && row.Revision == 1 && row.Attempt == 0 &&
+		row.NextAttemptMS == 0 && row.Native == nil && row.Request.TurnID == "" {
+		// Only the original queued head under continuous exclusion may
+		// pair an action with the immediately following full Ready reopen.
+		job.admitBeforeReady = func(ctx context.Context) error {
+			if err := s.config.SnajpagentNew.CheckAuthority(ctx); err != nil {
+				return err
+			}
+			admission, err := checkSnajpagentReceiptAdmission(ctx, lead.audience.receipt, lead.admit)
+			if err != nil || admission.ExpectedReceiptID != row.Destination.ReceiptID ||
+				admission.ExpectedReceiptSHA256 != row.Destination.ReceiptSHA256 ||
+				admission.DeletionHistorySHA256 != row.Destination.DeletionEpoch {
+				return sessionlaunch.ErrHeld
+			}
+			if lead.team != nil {
+				return lead.team(ctx, lead.originalBinding, lead.binding)
+			}
+			return ctx.Err()
+		}
+	}
 	snajpagentDurableStage(ctx, "fingerprints")
 	if err := s.bindSnajpagentDurableSelection(ctx, lead, store, row, &job); err != nil {
 		if errors.Is(err, errSnajpagentDurableSendSuperseded) {

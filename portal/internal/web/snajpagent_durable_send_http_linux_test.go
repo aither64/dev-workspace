@@ -20,6 +20,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"os"
+	"path/filepath"
 	"reflect"
 	"slices"
 	"strconv"
@@ -292,7 +293,9 @@ func TestSnajpagentDurableSendHTTPAdmissionBeforeNative(t *testing.T) {
 
 func TestSnajpagentDurableSendHTTPFullRestart(t *testing.T) {
 	for _, outcome := range []string{"slow owner", "settings superseded", "Stop superseded",
-		"quiet pin hold", "pre-commit deadline", "post-commit deadline", "post-commit hold", "shutdown", "same lead Stop", "same lead Stop post-link", "same lead Stop settled", "same lead Stop after frame", "first frame veto", "canceled before adapter callback", "slow uncontended Stop authority"} {
+		"quiet pin hold", "pre-commit deadline", "post-commit deadline", "post-commit hold", "shutdown", "same lead Stop", "same lead Stop post-link", "same lead Stop settled", "same lead Stop after frame", "first frame veto", "canceled before adapter callback", "slow uncontended Stop authority",
+		"paired initial custody", "paired pre-commit custody", "paired post-commit custody",
+		"paired initial denial", "paired pre-commit denial", "paired post-commit denial"} {
 		t.Run(outcome, func(t *testing.T) {
 			ctx := t.Context()
 			const changedModel = "gpt-6-durable-fixture"
@@ -571,6 +574,54 @@ func TestSnajpagentDurableSendHTTPFullRestart(t *testing.T) {
 			var logged bytes.Buffer
 			s.config.Logger = log.New(&logged, "", 0)
 			inspectBefore := f.host.hostInspects.Load()
+			pairedHold := strings.HasPrefix(outcome, "paired ")
+			pairedRound, pairedStage := int32(0), "authority"
+			if strings.Contains(outcome, "pre-commit") {
+				pairedRound, pairedStage = 1, "pre_commit"
+			} else if strings.Contains(outcome, "post-commit") {
+				pairedRound, pairedStage = 2, "post_commit"
+			}
+			var actionHit, readAfterAction bool
+			var bindingMoved bool
+			bindingPath := filepath.Join(scope.UserStateRoot, "session-backends", planDigest(scope.Workspace), scope.Slug+".json")
+			if pairedHold {
+				services := s.snajpagentHistory.services.protected
+				admitSend := services.admitSend
+				checkAuthority := installed.CheckAuthority
+				installed.CheckAuthority = func(ctx context.Context) error {
+					if actionHit {
+						readAfterAction = true
+					}
+					return checkAuthority(ctx)
+				}
+				services.admitSend = func(ctx context.Context, requested SnajpagentReceiptScope, current sessionlaunch.LeadCustody, selection snajpagentFrontierSelection) error {
+					if err := admitSend(ctx, requested, current, selection); err != nil {
+						return err
+					}
+					hold, _ := ctx.Value(snajpagentDurableHoldKey{}).(*snajpagentDurableHold)
+					if !actionHit && hold != nil && hold.stage == pairedStage && f.host.hostInspects.Load()-inspectBefore == pairedRound {
+						actionHit = true
+						if strings.HasSuffix(outcome, "denial") {
+							return sessionlaunch.ErrHeld
+						}
+						// Simulate custody disappearing after the grant in this
+						// disposable fixture. The adjacent full reopen must hold
+						// before the next Inspect (including after Issue CAS).
+						if err := os.Rename(bindingPath, bindingPath+".held"); err != nil {
+							return err
+						}
+						bindingMoved = true
+					}
+					return ctx.Err()
+				}
+				defer func() {
+					if bindingMoved {
+						if err := os.Rename(bindingPath+".held", bindingPath); err != nil {
+							t.Error(err)
+						}
+					}
+				}()
+			}
 			var inspectWaits [3]time.Duration
 			entered := make(chan struct{})
 			allowInspectReturn := make(chan struct{})
@@ -649,13 +700,14 @@ func TestSnajpagentDurableSendHTTPFullRestart(t *testing.T) {
 				}
 				return snajpagentDirectPin{snapshot: pin.snapshot, initial: state, observe: observe, close: pin.close}, nil
 			}
-			postCommit := outcome == "post-commit hold" || outcome == "post-commit deadline" || stopPostLink || firstFrameVeto || cancelBeforeCallback
+			postCommit := outcome == "post-commit hold" || outcome == "post-commit deadline" || stopPostLink || firstFrameVeto || cancelBeforeCallback || pairedHold && pairedRound == 2
+			preCommitHold := outcome == "pre-commit deadline" || pairedHold && pairedRound == 1
 			var submitted atomic.Int32
 			var peerError atomic.Pointer[error]
 			recovering := false
 			f.native.connect = func(ctx context.Context, _, _ string, got ownerlaunch.Owner, _ string) (*sessionview.Client, func(context.Context) error, error) {
 				f.connects.Add(1)
-				if (outcome != "slow owner" && outcome != "pre-commit deadline" && !postCommit && !stopAfterFrame) || got != owner {
+				if (outcome != "slow owner" && !preCommitHold && !postCommit && !stopAfterFrame) || got != owner {
 					return nil, nil, errors.New("retired or mismatched Full admission reached native")
 				}
 				identity := sessionview.Identity{SessionID: owner.SessionID, InstanceID: owner.InstanceID}
@@ -681,7 +733,7 @@ func TestSnajpagentDurableSendHTTPFullRestart(t *testing.T) {
 					}}); err != nil {
 						return err
 					}
-					if !recovering && (outcome == "pre-commit deadline" || postCommit) {
+					if !recovering && (preCommitHold || postCommit) {
 						if err := thisWire.bindWire(w); err != nil {
 							return err
 						}
@@ -743,6 +795,42 @@ func TestSnajpagentDurableSendHTTPFullRestart(t *testing.T) {
 				return client, recheck, err
 			}
 
+			if pairedHold {
+				f.withStore(t, func(store *inputdelivery.ManagedStore) error {
+					row, err := store.LoadIntake(ctx, key)
+					if err != nil || row.Revision != 1 || row.Attempt != 0 || !row.Head {
+						return fmt.Errorf("paired first attempt fixture missing: %v", err)
+					}
+					s.processSnajpagentDurableSend(ctx, store, row)
+					if !actionHit || !readAfterAction || strings.HasSuffix(outcome, "custody") && !bindingMoved ||
+						f.host.hostInspects.Load()-inspectBefore != pairedRound || submitted.Load() != 0 {
+						return errors.New("paired action did not hold under fresh read and custody before Inspect")
+					}
+					saved, err := store.LoadIntake(ctx, key)
+					if err != nil || saved.State != inputdelivery.ManagedIntakeQueued {
+						return fmt.Errorf("paired failure lost waiting head: %v", err)
+					}
+					if pairedRound < 2 {
+						if saved.Attempt != 0 || saved.Native != nil {
+							return errors.New("paired failure issued before the CAS")
+						}
+					} else {
+						if saved.Attempt != 1 || saved.Native == nil {
+							return errors.New("post-CAS failure lost its exact linked attempt")
+						}
+						attempt, err := store.LoadIntakeAttempt(ctx, saved)
+						if err != nil || attempt.InputProof.State != inputdelivery.ManagedProofRefused || attempt.InputProof.Sequence != 0 {
+							return fmt.Errorf("post-CAS failure lost acknowledged nonissue proof: %v", err)
+						}
+					}
+					if err := peerError.Load(); err != nil {
+						return *err
+					}
+					return nil
+				})
+				requirePlainSendTiming(t, logged.String(), false)
+				return
+			}
 			if strings.HasPrefix(outcome, "same lead Stop") {
 				f.withStore(t, func(store *inputdelivery.ManagedStore) error {
 					head, err := store.LoadIntake(ctx, key)

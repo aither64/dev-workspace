@@ -32,6 +32,8 @@ type snajpagentDurableDirect struct {
 	recoveredSend *snajpagentRecoveredSend
 	commit        func(context.Context, *inputdelivery.ManagedAttempt, inputdelivery.ManagedAttempt) error
 	onUnwritten   func(inputdelivery.ManagedAttempt, func(context.Context) error) error
+
+	admitBeforeReady func(context.Context) error
 }
 
 // Without an exact intake commit callback this adapter only reconciles the
@@ -124,8 +126,8 @@ func (s *Server) executeSnajpagentDurableDirect(ctx context.Context, lead *snajp
 		}
 		selection := lead.selection
 		var permitGatewayExpiry bool
-		action := func(ctx context.Context) error {
-			if err := job.admit(ctx); err != nil {
+		checkAction := func(ctx context.Context, admit func(context.Context) error) error {
+			if err := admit(ctx); err != nil {
 				return err
 			}
 			if services.admitSend == nil || s.installedTeams == nil || s.installedTeams.Managed && !lead.teamHeld {
@@ -139,6 +141,7 @@ func (s *Server) executeSnajpagentDurableDirect(ctx context.Context, lead *snajp
 			}
 			return services.admitSend(ctx, scope, custody, selection)
 		}
+		action := func(ctx context.Context) error { return checkAction(ctx, job.admit) }
 		issue = &snajpagentDirectIssue{
 			RequestID: job.nativeID, host: services.host, native: *services.direct, commitIssue: job.commit,
 			onUnwritten: job.onUnwritten,
@@ -173,6 +176,11 @@ func (s *Server) executeSnajpagentDurableDirect(ctx context.Context, lead *snajp
 				permitGatewayExpiry = snajpagentGatewayDeliveryAllowsExpiry(custody.Spec.Worker, lead.receipt, selection)
 				return ctx.Err()
 			},
+		}
+		if job.admitBeforeReady != nil && job.recoveredSend == nil && lead.teamHeld && !job.lookupRenewal {
+			issue.actionBeforeReady = func(ctx context.Context, _ snajpagentDirectIntent) error {
+				return checkAction(ctx, job.admitBeforeReady)
+			}
 		}
 		if custody.Spec.Worker.NativeTeamFallback || custody.Spec.Worker.NativeDirect {
 			issue.enrollment = func(ctx context.Context, state sessionview.State) (string, error) {

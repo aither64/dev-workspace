@@ -120,6 +120,8 @@ type snajpagentDirectLive struct {
 	checkAction     func(context.Context) error
 	checkEnrollment func(context.Context) error
 	idle            func(sessionview.State, sessionview.DirectWatermark, sessionview.Identity) bool
+
+	checkActionBeforeReady func(context.Context) error
 }
 
 // Only a denial from the independent Send grant can leave a newly observed
@@ -132,8 +134,8 @@ func openSnajpagentDirectLive(ctx context.Context, intent *snajpagentDirectInten
 	read func(context.Context) error, openLead func(context.Context) (sessionlaunch.LeadCustody, error),
 ) (snajpagentDirectLive, error) {
 	var zero snajpagentDirectLive
-	check := func(ctx context.Context) error {
-		actionErr := issue.action(ctx, *intent)
+	checkWithAction := func(ctx context.Context, action func(context.Context, snajpagentDirectIntent) error) error {
+		actionErr := action(ctx, *intent)
 		// The action check may block. Its result is usable only under a
 		// current independent read admission, including on denial.
 		if err := read(ctx); err != nil {
@@ -144,8 +146,13 @@ func openSnajpagentDirectLive(ctx context.Context, intent *snajpagentDirectInten
 		}
 		return ctx.Err()
 	}
+	check := func(ctx context.Context) error { return checkWithAction(ctx, issue.action) }
+	beforeReady := issue.action
+	if issue.actionBeforeReady != nil {
+		beforeReady = issue.actionBeforeReady
+	}
 	snajpagentDurableStage(ctx, "authority")
-	if err := check(ctx); err != nil {
+	if err := checkWithAction(ctx, beforeReady); err != nil {
 		return zero, err
 	}
 	lead, err := openLead(ctx)
@@ -370,9 +377,15 @@ func openSnajpagentDirectLive(ctx context.Context, intent *snajpagentDirectInten
 		}
 		return nil
 	}
+	checkActionBeforeReady := func(ctx context.Context) error {
+		if err := peer(ctx); err != nil {
+			return err
+		}
+		return checkWithAction(ctx, beforeReady)
+	}
 	keep = true
 	return snajpagentDirectLive{client: client, controller: controller, pin: pin,
-		ready: ready, recheck: recheck, checkAction: checkAction, checkEnrollment: checkEnrollment}, nil
+		ready: ready, recheck: recheck, checkAction: checkAction, checkActionBeforeReady: checkActionBeforeReady, checkEnrollment: checkEnrollment}, nil
 }
 
 func (l snajpagentDirectLive) close() {
@@ -392,7 +405,11 @@ func (l snajpagentDirectLive) admit(ctx context.Context, request sessionview.Dir
 }
 
 func (l snajpagentDirectLive) admitInput(ctx context.Context, frontier sessionview.DirectWatermark, owner sessionview.Identity, revision string) error {
-	if err := l.checkAction(ctx); err != nil {
+	check := l.checkActionBeforeReady
+	if check == nil {
+		check = l.checkAction
+	}
+	if err := check(ctx); err != nil {
 		return err
 	}
 	if err := l.ready(ctx); err != nil {
