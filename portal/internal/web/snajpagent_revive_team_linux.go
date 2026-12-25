@@ -68,12 +68,10 @@ func (s *Server) readSnajpagentResumeTeam(ctx context.Context, scope SnajpagentR
 			return zero, sessionlaunch.ErrHeld
 		}
 		origin = receipt
-		team := receipt.Request.Team
-		current, err := teamruntime.FindCatalogPreset(*teams.Catalog, team.Preset.ID)
-		if err != nil || receipt.Snajpagent.NativeTeamFallback && installed.checkSelectionMenu(ctx, receipt.Snajpagent) != nil {
+		if receipt.Snajpagent.NativeTeamFallback && installed.checkSelectionMenu(ctx, receipt.Snajpagent) != nil {
 			return zero, sessionlaunch.ErrHeld
 		}
-		if !matchesSnajpagentRetainedFullPreset(installed.receiptMenu(receipt), current, receipt) {
+		if !installed.matchesRetainedPreset(teams.Catalog, receipt) {
 			return zero, sessionlaunch.ErrHeld
 		}
 	}
@@ -105,6 +103,17 @@ func (s *Server) readSnajpagentResumeTeam(ctx context.Context, scope SnajpagentR
 		plan.launches, plan.cuts = append(plan.launches, launch), append(plan.cuts, cut)
 	}
 	return plan, ctx.Err()
+}
+
+func (installed *SnajpagentNewServices) matchesRetainedPreset(catalog *agentteams.Catalog, receipt snajpagentCreationReceipt) bool {
+	menu := installed.receiptMenu(receipt)
+	id := receipt.Request.Team.Preset.ID
+	current, err := teamruntime.FindCatalogPreset(*catalog, id)
+	if err == nil && matchesSnajpagentRetainedFullPreset(menu, current, receipt) {
+		return true
+	}
+	source, err := teamruntime.SourceCatalogPreset(*catalog, id)
+	return err == nil && matchesSnajpagentRetainedFullPreset(menu, source, receipt)
 }
 
 func matchesSnajpagentRetainedFullPreset(menu *providerconfig.LaunchMenu, current teamruntime.Preset, receipt snajpagentCreationReceipt) bool {

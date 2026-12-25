@@ -291,8 +291,7 @@ func (s *Server) proveSnajpagentColdMembers(ctx context.Context, a *snajpagentCo
 		return sessionlaunch.ErrHeld
 	}
 	catalog, installed := s.installedTeams.Catalog, s.config.SnajpagentNew
-	preset, err := teamruntime.FindCatalogPreset(*catalog, a.receipt.Request.Team.Preset.ID)
-	if err != nil || !matchesSnajpagentRetainedFullPreset(installed.receiptMenu(a.receipt), preset, a.receipt) {
+	if !installed.matchesRetainedPreset(catalog, a.receipt) {
 		return sessionlaunch.ErrHeld
 	}
 	p.source.Room, p.source.RosterSHA256 = roster.RoomIRC, inputdelivery.Digest(roster)

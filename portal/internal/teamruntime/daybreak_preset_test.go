@@ -4,9 +4,11 @@ import (
 	"os"
 	"path/filepath"
 	"reflect"
+	"strings"
 	"testing"
 
 	"github.com/aither64/codex-web/codex"
+	"github.com/aither64/dev-workspace/portal/internal/agentteams"
 )
 
 func TestProjectDaybreakPresetPreservesSourceAndEffort(t *testing.T) {
@@ -183,5 +185,19 @@ func TestDaybreakPolicyPerBackend(t *testing.T) {
 		if _, err := ProjectDaybreakPreset(base, bad); err == nil {
 			t.Fatalf("accepted %q", bad)
 		}
+	}
+}
+
+func TestPairedStartingModelsKeepSource(t *testing.T) {
+	lead := agentteams.Role{Purpose: "lead", Model: "old", Effort: "high", Instructions: "test"}
+	team := agentteams.Team{TeamDigest: strings.Repeat("b", 64), Roles: map[string]agentteams.Role{"team_lead": lead}}
+	catalog := agentteams.Catalog{DefaultTeam: "delegated", CatalogDigest: strings.Repeat("c", 64), Teams: map[string]agentteams.Team{"delegated": team}}
+	before := pairedStartingModels
+	t.Cleanup(func() { pairedStartingModels = before })
+	pairedStartingModels = "roles1_old_new_astra_astra"
+	current, err := FindCatalogPreset(catalog, "delegated")
+	original, sourceErr := SourceCatalogPreset(catalog, "delegated")
+	if err != nil || sourceErr != nil || current.LeadModel != "new" || original.LeadModel != "old" || current.CatalogDigest != original.CatalogDigest || current.TeamDigest != original.TeamDigest {
+		t.Fatal("paired models changed the source policy", err, sourceErr)
 	}
 }

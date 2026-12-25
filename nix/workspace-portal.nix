@@ -187,7 +187,11 @@ let
     in
     assert lib.assertMsg (
       builtins.isAttrs portalServing
-      && builtins.all (name: builtins.elem name [ "workspaceName" "workspaceRoot" "runtimePackage" "historyReader" "primaryHistoryReader" "savedNHistoryReader" "savedRHistoryReader" "freshManagedNew" "pairedPackage" "useOwnWriter" "primaryPackage" "previousPrimaryPackage" "ordinaryPredecessors" "recoveryPackage" "updatePackage" "updateHost" "updateRoomVerifier" "aServiceWriter" ]) (builtins.attrNames portalServing)
+      && builtins.all (name: builtins.elem name [ "workspaceName" "workspaceRoot" "runtimePackage" "historyReader" "primaryHistoryReader" "savedNHistoryReader" "savedRHistoryReader" "freshManagedNew" "pairedPackage" "useOwnWriter" "primaryPackage" "previousPrimaryPackage" "ordinaryPredecessors" "recoveryPackage" "updatePackage" "updateHost" "updateRoomVerifier" "aServiceWriter" "startingModels" ]) (builtins.attrNames portalServing)
+      && (!(portalServing ? startingModels) || (
+        (ordinaryPrimaryOwnWriter || ordinaryPrimaryViewer)
+        && builtins.match "roles1_[A-Za-z0-9.-]+_[A-Za-z0-9.-]+_[A-Za-z0-9.-]+_[A-Za-z0-9.-]+" portalServing.startingModels != null
+      ))
       && builtins.isBool (portalServing.freshManagedNew or false)
       && builtins.match "[a-z0-9][a-z0-9-]{0,62}" (portalServing.workspaceName or "") != null
       && builtins.match "/[^\n\r]+" (portalServing.workspaceRoot or "") != null
@@ -1088,7 +1092,9 @@ buildGoModule ({
   '';
 
   subPackages = [ "cmd/workspace-portal" ];
-  ldflags = lib.optionals (servingReader != null && (servingReader.nativePlain or false)) (
+  ldflags = lib.optional (portalServing != null && portalServing ? startingModels)
+    "-X github.com/aither64/dev-workspace/portal/internal/teamruntime.pairedStartingModels=${portalServing.startingModels}"
+    ++ lib.optionals (servingReader != null && (servingReader.nativePlain or false)) (
     [ "-X main.portalServingNativePlainReader=${servingReader.package}/bin/snajpagent" ]
     ++ lib.optional (qualifiedRetainedReader || builtins.elem servingReader.revision [
       "77aeeb1c2f897df9fc4db22b975c969cb9f12ed8"

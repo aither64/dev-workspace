@@ -533,6 +533,14 @@ func catalogRole(catalog *agentteams.Catalog, teamID, role string, managed bool)
 // virtual-team dispatcher. Its designer role has the user-facing address
 // `architect0` in the direct roster.
 func PresetsFromCatalog(catalog agentteams.Catalog) ([]Preset, error) {
+	return presetsFromCatalog(catalog, pairedStartingModels)
+}
+
+// A paired portal can update starting models before the profile owning its
+// execution policy is replaced. An ordinary installation uses the catalog.
+var pairedStartingModels string
+
+func presetsFromCatalog(catalog agentteams.Catalog, models string) ([]Preset, error) {
 	if catalog.CatalogDigest == "" {
 		return nil, errors.New("installed team catalog has no digest")
 	}
@@ -617,13 +625,33 @@ func PresetsFromCatalog(catalog agentteams.Catalog) ([]Preset, error) {
 				preset.Roles = append(preset.Roles, address)
 			}
 		}
+		if models != "" {
+			if roleModels(models) == nil {
+				return nil, errors.New("invalid paired starting models")
+			}
+			mapped, err := ProjectDaybreakPreset(preset, models)
+			if err != nil {
+				return nil, err
+			}
+			preset = mapped
+		}
 		presets = append(presets, preset)
 	}
 	return presets, nil
 }
 
 func FindCatalogPreset(catalog agentteams.Catalog, id string) (Preset, error) {
-	presets, err := PresetsFromCatalog(catalog)
+	return findCatalogPreset(catalog, id, pairedStartingModels)
+}
+
+// SourceCatalogPreset is only for matching receipts issued by the profile
+// before a paired portal changed its starting models.
+func SourceCatalogPreset(catalog agentteams.Catalog, id string) (Preset, error) {
+	return findCatalogPreset(catalog, id, "")
+}
+
+func findCatalogPreset(catalog agentteams.Catalog, id, models string) (Preset, error) {
+	presets, err := presetsFromCatalog(catalog, models)
 	if err != nil {
 		return Preset{}, err
 	}
