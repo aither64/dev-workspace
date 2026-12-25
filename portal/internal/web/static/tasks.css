@@ -18,7 +18,7 @@
 .task-line.milestone:hover, .task-line.milestone:focus-within { background: #163229; }
 .task-line > button.quiet { width: 1.9rem; flex: none; border: 0; border-radius: 4px; padding: .4rem 0; color: var(--muted); }
 .task-line > button.quiet:hover { color: var(--accent); background: var(--line); }
-.task-row { flex: 1; min-width: 0; display: grid; grid-template-columns: minmax(0, 1fr) 6.5rem 7rem 6rem; align-items: center; gap: .6rem; color: var(--text); padding: .48rem .6rem .48rem 0; font-size: .88rem; }
+.task-row { flex: 1; min-width: 0; display: grid; grid-template-columns: minmax(0, 1fr) 4rem 7rem 6rem; align-items: center; gap: .6rem; color: var(--text); padding: .48rem .6rem .48rem 0; font-size: .88rem; }
 .task-line > .task-row:first-child { margin-left: 1.9rem; }
 .task-row:hover { text-decoration: none; }
 .task-row:is(:hover, :focus-visible) strong { color: var(--accent); text-decoration: underline; }
@@ -30,6 +30,7 @@
 .task-note { display: block; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; margin-top: .14rem; }
 .task-owner, .task-priority { overflow-wrap: anywhere; }
 .task-priority.high { color: var(--warning); }
+.task-priority.highest { color: var(--warning); font-weight: 700; }
 .task-row .operation-state { justify-self: end; padding: .16rem .45rem; }
 #tasks-list .operation-state.pending { max-height: none; flex: none; }
 .task-overview { margin-bottom: .6rem; gap: .4rem; }

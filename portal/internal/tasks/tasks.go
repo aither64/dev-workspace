@@ -43,8 +43,21 @@ type Request struct {
 }
 
 type Progress struct {
-	Done  int `json:"done"`
-	Total int `json:"total"`
+	Done    int `json:"done"`
+	Total   int `json:"total"`
+	Blocked int `json:"blocked,omitempty"`
+}
+
+func (p *Progress) add(t Item) {
+	if t.Status != "dropped" {
+		p.Total++
+	}
+	switch t.Status {
+	case "done":
+		p.Done++
+	case "blocked":
+		p.Blocked++
+	}
 }
 
 type Item struct {
@@ -52,6 +65,7 @@ type Item struct {
 	Labels      []string  `json:"labels,omitempty"`
 	Parent      int       `json:"parent,omitempty"`
 	Subtasks    *Progress `json:"subtasks,omitempty"`
+	Progress    *Progress `json:"progress,omitempty"`
 	Latest      *Event    `json:"latest,omitempty"`
 	ID          int       `json:"id"`
 	Version     int       `json:"version"`
@@ -126,7 +140,7 @@ func Unfinished(ctx context.Context, root string, m *session.Summary, expected s
 	}
 	defer db.Close()
 	var version, count int
-	if err := db.QueryRowContext(ctx, "PRAGMA user_version").Scan(&version); err != nil || version != 2 {
+	if err := db.QueryRowContext(ctx, "PRAGMA user_version").Scan(&version); err != nil || version != 2 && version != 3 {
 		return 0, ErrDenied
 	}
 	err = db.QueryRowContext(ctx, `SELECT count(*) FROM items WHERE slug=? AND scope=?
@@ -158,7 +172,7 @@ func open(ctx context.Context, root, workspace string) (*sql.DB, error) {
 			case 0:
 				_, err = tx.ExecContext(ctx, `CREATE TABLE items(slug TEXT, scope TEXT, id INTEGER, body TEXT NOT NULL, PRIMARY KEY(slug,scope,id));
     CREATE TABLE history(slug TEXT, scope TEXT, id INTEGER, version INTEGER, body TEXT NOT NULL, PRIMARY KEY(slug,scope,id,version));
-    PRAGMA user_version = 2`)
+    PRAGMA user_version = 3`)
 			case 1:
 				// The prototype rewrites the whole item on edits. Fence it
 				// before adding fields it would silently discard.
@@ -166,8 +180,12 @@ func open(ctx context.Context, root, workspace string) (*sql.DB, error) {
                     SELECT h.body FROM history AS h WHERE h.slug=item.slug AND h.scope=item.scope AND h.id=item.id
                     AND trim(json_extract(h.body, '$.note')) <> '' ORDER BY h.version DESC LIMIT 1
                 )));
-                PRAGMA user_version = 2`)
+                PRAGMA user_version = 3`)
 			case 2:
+				// Earlier clients rank unknown priorities first and can
+				// detach a child milestone on an unrelated edit.
+				_, err = tx.ExecContext(ctx, "PRAGMA user_version = 3")
+			case 3:
 			default:
 				err = errors.New("Unsupported task database version.")
 			}
@@ -288,28 +306,45 @@ func (s Space) Run(ctx context.Context, r Request) (Result, error) {
 			return out, err
 		}
 	}
+	// Compute membership once, before filtering or paging. Never persist
+	// inherited milestones or counts when editing an item.
+	milestoneID := func(t Item) int {
+		if t.Parent != 0 {
+			return items[t.Parent].Milestone
+		}
+		return t.Milestone
+	}
 	progress := make(map[int]*Progress)
-	for _, child := range items {
-		if child.Parent == 0 {
+	add := func(id int, t Item) {
+		if progress[id] == nil {
+			progress[id] = &Progress{}
+		}
+		progress[id].add(t)
+	}
+	for _, task := range items {
+		if task.Kind == "milestone" {
 			continue
 		}
-		count := progress[child.Parent]
-		if count == nil {
-			count = &Progress{}
-			progress[child.Parent] = count
+		if task.Parent != 0 {
+			add(task.Parent, task)
 		}
-		if child.Status != "dropped" {
-			count.Total++
-		}
-		if child.Status == "done" {
-			count.Done++
+		if id := milestoneID(task); id != 0 {
+			add(id, task)
+			if root := items[id].Milestone; root != 0 {
+				add(root, task)
+			}
 		}
 	}
 	present := func(t Item) Item {
 		t.Ref = reference(t.ID)
-		t.Subtasks = progress[t.ID]
-		if t.Parent != 0 {
-			t.Milestone = items[t.Parent].Milestone
+		if t.Kind == "milestone" {
+			t.Progress = progress[t.ID]
+			if t.Progress == nil {
+				t.Progress = &Progress{}
+			}
+		} else {
+			t.Subtasks = progress[t.ID]
+			t.Milestone = milestoneID(t)
 		}
 		t.Waiting = waiting(t, items)
 		return t
@@ -320,7 +355,10 @@ func (s Space) Run(ctx context.Context, r Request) (Result, error) {
 			if r.Parent != nil && t.Parent != *r.Parent || slices.ContainsFunc(labels, func(l string) bool { return !slices.Contains(t.Labels, l) }) {
 				continue
 			}
-			if r.Owner != nil && *r.Owner != t.Owner || r.Status != "" && r.Status != t.Status || r.Milestone != nil && *r.Milestone != t.Milestone || r.Kind != "" && r.Kind != t.Kind {
+			if r.Milestone != nil && *r.Milestone != t.Milestone && (*r.Milestone == 0 || items[t.Milestone].Milestone != *r.Milestone) {
+				continue
+			}
+			if r.Owner != nil && *r.Owner != t.Owner || r.Status != "" && r.Status != t.Status || r.Kind != "" && r.Kind != t.Kind {
 				continue
 			}
 			if r.Priority != "" && t.Priority != r.Priority || r.Ready && !t.ready() {
@@ -406,7 +444,7 @@ func (s Space) Run(ctx context.Context, r Request) (Result, error) {
 	}
 	if r.Priority != "" {
 		if !slices.Contains(priorities, r.Priority) {
-			return out, problem("Choose high, normal or low priority.")
+			return out, problem("Choose a priority of highest, high, normal, low or lowest.")
 		}
 		t.Priority = r.Priority
 	}
@@ -441,8 +479,18 @@ func (s Space) Run(ctx context.Context, r Request) (Result, error) {
 		strings.ContainsRune(t.Description+r.Note, 0) {
 		return out, problem("Check the kind, status and text. Use a single-line title up to 512 bytes and up to 16,000 bytes per description or note.")
 	}
-	if t.Milestone != 0 && (t.Kind == "milestone" || items[t.Milestone].Kind != "milestone") {
+	if t.Milestone != 0 && items[t.Milestone].Kind != "milestone" {
 		return out, problem("Choose an existing milestone.")
+	}
+	if t.Kind == "milestone" && t.Milestone != 0 {
+		if t.Milestone == t.ID || items[t.Milestone].Milestone != 0 {
+			return out, problem("Choose a different top-level milestone.")
+		}
+		for _, other := range items {
+			if other.Kind == "milestone" && other.Milestone == t.ID {
+				return out, problem("Move the child milestones first. Only one level of child milestones is allowed.")
+			}
+		}
 	}
 	items[t.ID] = t
 	if err := validateDependencies(t, items); err != nil {
@@ -547,7 +595,7 @@ func normalizeLabels(input []string) ([]string, error) {
 	return labels, nil
 }
 
-var priorities = []string{"high", "normal", "low"}
+var priorities = []string{"highest", "high", "normal", "low", "lowest"}
 
 func (t Item) ready() bool { return t.Kind != "milestone" && t.Status == "todo" && len(t.Waiting) == 0 }
 func closed(t Item) bool   { return t.Status == "done" || t.Status == "dropped" }

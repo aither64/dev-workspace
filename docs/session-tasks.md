@@ -10,13 +10,24 @@ The list updates automatically while visible. Select an item to open its own
 page, read its history or add a progress note. The page keeps your edits
 while you work. Select **Back to tasks** to return to the filtered list.
 
-Give urgent work **High** priority. **Normal** is the default. **Low** is for
-work that can wait. Ready tasks come first, highest priority first, then
+Choose **Highest**, **High**, **Normal**, **Low** or **Lowest**. New items
+default to **Normal**. Ready tasks come first, highest priority first, then
 oldest first. A task is ready when it is still to do and every dependency
 is done or dropped. A blocked task needs someone to change its status.
 Changing priority leaves current work alone.
 
 ## Organize a milestone
+
+For a larger project, create a milestone and choose **Parent milestone**
+to place it under a top-level milestone. You can have one level of child
+milestones. Choose **None** to make a child independent again. Moving a
+child moves its whole branch. To turn a top-level milestone into a child,
+first move or detach its child milestones.
+
+Parent totals include direct tasks and work under child milestones. Each
+task and subtask counts once. Milestones themselves and dropped tasks
+stay out of the totals. Each milestone closes separately. Filter by the
+parent to see the entire branch, or by a child to focus on its work.
 
 Select **Parent task** to put a subtask under a task, bug or feature. Each
 subtask shares its parent's milestone and can have its own owner, priority
@@ -74,7 +85,13 @@ For example, send these arguments to find the next available task.
 
 Omit `owner` to include assigned work. Filter by `kind`, `milestone`, `status`
 or `priority`. Set `labels` to an array of strings to match all of them.
-Use `parent` with a numeric ID to list direct subtasks, or zero to list
+Priority values are `highest`, `high`, `normal`, `low` and `lowest`.
+On a milestone, `milestone` holds the parent milestone ID. For example,
+`{"action":"create","kind":"milestone","title":"Portal","milestone":1}`
+adds a child to milestone 1. Listing with `milestone: 1` returns the child
+milestones and all tasks in the branch. Use `get` on the parent for its
+`progress` totals, including `blocked` when any tasks are blocked.
+Use `parent` with a numeric task ID to list direct subtasks, or zero to list
 top-level items. The parent returns `subtasks.done` and `subtasks.total`.
 Use `get` with numeric `id` or the item's `ref` to see its description and history.
 If the tool returns `nextOffset`, repeat the same query with that value in
@@ -128,13 +145,20 @@ preserves it. A fork gets its own list. Use the current package with task suppor
 when deleting a session so it also removes the items and history.
 Tasks leave native goals and public issue trackers alone.
 
-Before upgrading a workspace that used the version 1 tracking prototype,
-stop its task clients and let all pending task calls finish. An older
-write that already opened the database could otherwise discard new fields.
-On first use, the current package upgrades the prototype database from
-version 1 to 2. Existing IDs and history are preserved. The earlier tracking
-prototype refuses version 2. Use the current package to resume editing after
-a rollback.
+Before upgrading, stop older task clients and let pending calls finish.
+An earlier client can rank Lowest ahead of High or remove a child
+milestone's parent on save. Opening Tasks or using a task tool upgrades
+the workspace database from version 1 or 2 to version 3. IDs, assignments
+and history stay intact. The sidebar count alone does not upgrade it.
+
+Older task clients refuse version 3. After a rollback, leave the database
+in place. Restore a compatible package before editing tasks, deleting a
+session or attaching its first Codex conversation to a tracking-only list.
+These operations all use the task database.
+
+Reload open portal tabs and refresh the Codex tools. Retained Snajpagent
+sessions with older tools can continue running. Use the updated portal
+for their tasks or start a new session for the updated native tool.
 
 The Codex reporting server advertises the tool with the optional
 `sessionTasks` version 1 contract. Use the normal package switch and let the
