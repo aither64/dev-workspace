@@ -23,6 +23,11 @@ const (
 	codexMessageDiscoveryScopeTime = 3 * time.Second
 )
 
+type codexMessageFirstUseClient interface {
+	OfferMessageFirstUse(context.Context, workspacecodex.MessageDiscoveryScope) ([]string, error)
+	TakeMessageFirstUse(workspacecodex.MessageDiscoveryScope, string) (func(context.Context) context.Context, func())
+}
+
 type codexMessageDiscoveryClient interface {
 	SupportsMessageDiscovery() bool
 	ReadyReadContext() func(context.Context) context.Context
@@ -32,6 +37,14 @@ type codexMessageDiscoveryClient interface {
 func (s *Server) codexMessageDiscoveryClient() codexMessageDiscoveryClient {
 	client, ok := s.config.Codex.(codexMessageDiscoveryClient)
 	if !ok || !client.SupportsMessageDiscovery() {
+		return nil
+	}
+	return client
+}
+
+func (s *Server) codexMessageFirstUseClient() codexMessageFirstUseClient {
+	client, ok := s.config.Codex.(codexMessageFirstUseClient)
+	if !ok || s.codexMessageDiscoveryClient() == nil {
 		return nil
 	}
 	return client
@@ -86,6 +99,27 @@ func (s *Server) codexMessageDiscovery(w http.ResponseWriter, r *http.Request, s
 	}
 	deadline, _ := ctx.Deadline()
 	scope := workspacecodex.MessageDiscoveryScope{Slug: slug, Member: member, Owner: owner, Thread: claimed}
+	if len(cursors) == 1 && cursors[0] == "fresh" {
+		allocator := s.codexMessageFirstUseClient()
+		if allocator == nil {
+			http.NotFound(w, r)
+			return
+		}
+		ids, err := allocator.OfferMessageFirstUse(ctx, scope)
+		if err != nil {
+			if check() {
+				s.writeError(w, r, http.StatusServiceUnavailable, http.StatusText(http.StatusServiceUnavailable))
+			}
+			return
+		}
+		if !check() {
+			return
+		}
+		s.writeJSON(w, http.StatusOK, struct {
+			IDs []string `json:"clientUserMessageIds"`
+		}{ids})
+		return
+	}
 	next, err := client.AdvanceConversationMessageIndex(ctx, entry.Add(codexMessageDiscoveryStartTime), deadline.Add(-codexMessageDiscoveryScopeTime),
 		scope, r.Header.Get(codexMessageDiscoveryCursor), s.messageDiscoveryKey)
 	if err != nil {

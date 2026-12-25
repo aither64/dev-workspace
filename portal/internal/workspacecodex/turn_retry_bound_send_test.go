@@ -36,6 +36,8 @@ const (
 type boundSendWire struct {
 	pages, metadata, inputs int
 	inputAt                 time.Time
+	firstUseID              string
+	firstUseIdle            bool
 	history                 map[string][]any
 	discoveryRollouts       map[string]string
 	discoveryMetadata       map[string]int
@@ -132,12 +134,23 @@ func (r *boundSendWire) reply(w *retrySettingsWire, req map[string]any) (any, st
 		r.inputs++
 		r.inputAt = time.Now()
 		text, id := params["input"].([]any)[0].(map[string]any)["text"], params["clientUserMessageId"]
-		if thread != w.thread || params["expectedTurnId"] != w.turn || text != boundSendText || id != boundSendID {
+		expectedID := boundSendID
+		if r.firstUseID != "" {
+			expectedID = r.firstUseID
+		}
+		if thread != w.thread || params["expectedTurnId"] != w.turn || text != boundSendText || id != expectedID {
 			w.t.Errorf("native input left its fixture identity: thread=%v id=%v", thread, id)
 		}
 		return map[string]any{"turnId": w.turn}, "", nil
 	case "turn/start":
 		r.inputs++
+		r.inputAt = time.Now()
+		if r.firstUseIdle {
+			if params["clientUserMessageId"] != r.firstUseID {
+				w.t.Error("idle first use left its fixture identity")
+			}
+			return w.reply(req)
+		}
 		w.t.Error("ordinary fixture unexpectedly started an idle turn")
 	}
 	return w.reply(req)
@@ -779,4 +792,128 @@ func writeBoundSendJSON(t *testing.T, path string, value any) []byte {
 		t.Fatal(err)
 	}
 	return data
+}
+
+func TestOrdinaryFirstUseSkipsHistory(t *testing.T) {
+	for _, bound := range []bool{false, true} {
+		for _, idle := range []bool{false, true} {
+			for _, pages := range []int{2, 24} {
+				t.Run(fmt.Sprintf("bound=%t/idle=%t/pages=%d", bound, idle, pages), func(t *testing.T) {
+					r := &boundSendWire{history: make(map[string][]any), firstUseIdle: idle}
+					for _, thread := range []string{boundCurrent, boundAncestor} {
+						for i := range pages {
+							r.history[thread] = append(r.history[thread], map[string]any{
+								"turnId": "fixture-past", "item": map[string]any{"id": fmt.Sprint("page-", i), "type": "agentMessage", "text": "old"},
+							})
+						}
+					}
+					w := newRetrySettingsWireWithServer(t, false, "default", r.serve)
+					thread := boundAncestor
+					if bound {
+						bindSendFixture(t, w)
+						thread = boundCurrent
+					}
+					w.mu.Lock()
+					if idle {
+						w.status, w.loaded, w.bound = "completed", "idle", false
+						w.explicitInput = boundSendText
+					}
+					w.mu.Unlock()
+					ctx := t.Context()
+					scope := MessageDiscoveryScope{Slug: "example", Owner: "fixture-worker", Thread: thread}
+					ids, err := w.client.OfferMessageFirstUse(ctx, scope)
+					if err != nil || len(ids) != messageFirstUseBatchSize {
+						t.Fatalf("first use allocation: %d %v", len(ids), err)
+					}
+					for index, id := range ids[:2] {
+						w.mu.Lock()
+						r.firstUseID = id
+						if idle {
+							w.status, w.loaded, w.bound = "completed", "idle", false
+						}
+						w.mu.Unlock()
+						bind, release := w.client.TakeMessageFirstUse(scope, id)
+						if bind == nil {
+							t.Fatal("allocated ID was not available")
+						}
+						defer release()
+						if other, _ := w.client.TakeMessageFirstUse(scope, id); other != nil {
+							t.Fatal("another dispatch took first-use custody")
+						}
+						started := time.Now()
+						receipt, err := w.client.Send(bind(WithMessageDiscovery(ctx)), thread, boundSendText, id, "")
+						elapsed := time.Since(started)
+						if err != nil || receipt.ClientUserMessageID != id || receipt.TurnID == "" || receipt.Steered == idle {
+							t.Fatalf("unexpected first-use receipt: %v", err)
+						}
+						w.mu.Lock()
+						readPages, inputs, inputAt := r.pages, r.inputs, r.inputAt.Sub(started)
+						w.mu.Unlock()
+						if readPages != 0 || inputs != index+1 {
+							t.Fatalf("first-use effect: pages=%d inputs=%d", readPages, inputs)
+						}
+						t.Logf("first use %d, pages=%d, native handoff=%s, receipt=%s",
+							index+1, readPages, inputAt.Round(time.Microsecond), elapsed.Round(time.Microsecond))
+						release()
+					}
+				})
+			}
+		}
+	}
+}
+
+func TestOrdinaryFirstUseDoesNotAdoptOtherRoutes(t *testing.T) {
+	r := &boundSendWire{}
+	w := newRetrySettingsWireWithServer(t, false, "default", r.serve)
+	ctx := t.Context()
+	scope := MessageDiscoveryScope{Slug: "example", Owner: "fixture-worker", Thread: boundAncestor}
+	ids, err := w.client.OfferMessageFirstUse(ctx, scope)
+	if err != nil || len(ids) != messageFirstUseBatchSize {
+		t.Fatalf("first use allocation: %d %v", len(ids), err)
+	}
+	if err := w.client.PrepareSend(boundAncestor, boundSendText, ids[0], "plan:other", true); err != nil {
+		t.Fatal(err)
+	}
+	if bind, _ := w.client.TakeMessageFirstUse(scope, ids[0]); bind != nil {
+		t.Fatal("Plan preparation left first use available")
+	}
+	if _, err := w.client.Queue(ctx, boundAncestor, boundSendText, ids[1]); err != nil {
+		t.Fatal(err)
+	}
+	if bind, _ := w.client.TakeMessageFirstUse(scope, ids[1]); bind != nil {
+		t.Fatal("Queue left first use available")
+	}
+	changed := scope
+	changed.Owner = "replacement"
+	if bind, _ := w.client.TakeMessageFirstUse(changed, ids[2]); bind != nil {
+		t.Fatal("replacement worker took the old offer")
+	}
+	if bind, _ := w.client.TakeMessageFirstUse(scope, ids[2]); bind != nil {
+		t.Fatal("crossed offer remained available after rejection")
+	}
+
+	// A retained external preparation is still detected even if this client
+	// has not seen that other writer. Never adopt it as first use.
+	id := ids[3]
+	if err := w.client.Client.PrepareSend(boundAncestor, boundSendText, id, "", true); err != nil {
+		t.Fatal(err)
+	}
+	bind, release := w.client.TakeMessageFirstUse(scope, id)
+	if bind == nil {
+		t.Fatal("could not exercise the late preparation")
+	}
+	defer release()
+	if err := w.client.PrepareSend(boundAncestor, boundSendText, id, "", true); err == nil {
+		t.Fatal("competing preparation entered held first use")
+	}
+	if _, err := w.client.Queue(ctx, boundAncestor, boundSendText, id); err == nil {
+		t.Fatal("competing queue entered held first use")
+	}
+	_, err = w.client.Send(bind(WithMessageDiscovery(ctx)), boundAncestor, boundSendText, id, "")
+	var unknown *codex.UnknownSendOutcomeError
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	if !errors.As(err, &unknown) || r.inputs != 0 || len(w.queue) != 1 {
+		t.Fatalf("late preparation changed input custody: %v, starts=%d queued=%d", err, r.inputs, len(w.queue))
+	}
 }

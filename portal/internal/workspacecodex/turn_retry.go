@@ -334,7 +334,7 @@ func holdRetryEvidence(tx *turnretry.Transaction) error {
 // has been retired. Reconciliation precedes cancellation, capture and rebind;
 // accepted input must never acquire today's settings or epoch on replay.
 // Only ordinary dispatch may use a managed snapshot as admission evidence.
-func (c *Client) reconcileRetrySend(ctx context.Context, state *turnretry.State, thread, text, id, action string, options codex.TurnOptions, entryLineage *bindingReceiptLineage, indexAbsence bool) (codex.SendReceipt, bool, error) {
+func (c *Client) reconcileRetrySend(ctx context.Context, state *turnretry.State, thread, text, id, action string, options codex.TurnOptions, entryLineage *bindingReceiptLineage, indexAbsence, firstUse bool) (codex.SendReceipt, bool, error) {
 	var receipt codex.SendReceipt
 	var found, attempted bool
 	var err error
@@ -350,7 +350,9 @@ func (c *Client) reconcileRetrySend(ctx context.Context, state *turnretry.State,
 	// and acknowledged accepted IDs may now exist only in native history.
 	started := time.Now()
 	if entryLineage != nil {
-		receipt, found, attempted, err = c.reconcileBoundRetrySendAttempt(ctx, entryLineage, thread, text, id, action, options)
+		receipt, found, attempted, err = c.reconcileBoundRetrySendAttempt(ctx, entryLineage, thread, text, id, action, options, firstUse)
+	} else if firstUse {
+		attempted, err = c.Client.IsPreparedSendWithOptions(thread, text, id, action, options)
 	} else {
 		attempted, err = c.sendAttemptedWithOptions(ctx, thread, text, id, action, options, indexAbsence)
 	}
@@ -487,6 +489,10 @@ func (c *Client) bindingNativeSendPresent(ctx context.Context, lineage *bindingR
 }
 
 func (c *Client) reconcileBindingSend(ctx context.Context, lineage *bindingReceiptLineage, thread, text, id, action string, options codex.TurnOptions) (codex.SendReceipt, bool, error) {
+	return c.reconcileBindingSendWithFirstUse(ctx, lineage, thread, text, id, action, options, false)
+}
+
+func (c *Client) reconcileBindingSendWithFirstUse(ctx context.Context, lineage *bindingReceiptLineage, thread, text, id, action string, options codex.TurnOptions, firstUse bool) (codex.SendReceipt, bool, error) {
 	owner, _, err := c.bindingSendOwner(lineage, text, id, action)
 	compacted := err != nil && err.Error() == "original message options are unavailable"
 	if err != nil && !compacted {
@@ -508,6 +514,20 @@ func (c *Client) reconcileBindingSend(ctx context.Context, lineage *bindingRecei
 			return codex.SendReceipt{}, false, nil
 		}
 		return codex.SendReceipt{}, false, &codex.UnknownSendOutcomeError{Err: errors.New("original ancestor reservation cannot dispatch")}
+	}
+	if firstUse {
+		// The SDK's ledger can own a queued input without owning Send options.
+		// Keep that check on every target even when the new ID proves native absence.
+		for _, target := range lineage.Targets {
+			receipt, found, err := c.Client.ReconcileSendWithOptions(ctx, target.ThreadID, text, id, action, options)
+			if found && target.ThreadID != thread {
+				return codex.SendReceipt{}, false, &codex.UnknownSendOutcomeError{Err: errors.New("original ancestor reservation cannot dispatch")}
+			}
+			if err != nil || found {
+				return receipt, found, err
+			}
+		}
+		return codex.SendReceipt{}, false, nil
 	}
 	read, cancel := messageIndexContext(ctx)
 	defer cancel()
@@ -534,7 +554,7 @@ func (c *Client) ReconcileSendWithOptions(ctx context.Context, thread, text, id,
 
 // Reconcile once at managed admission using fresh lineage and native proof.
 // The entry lineage only identifies the scope that admission must still match.
-func (c *Client) reconcileBoundRetrySendAttempt(ctx context.Context, entryLineage *bindingReceiptLineage, thread, text, id, action string, options codex.TurnOptions) (codex.SendReceipt, bool, bool, error) {
+func (c *Client) reconcileBoundRetrySendAttempt(ctx context.Context, entryLineage *bindingReceiptLineage, thread, text, id, action string, options codex.TurnOptions, firstUse bool) (codex.SendReceipt, bool, bool, error) {
 	lineage, err := c.bindingReceiptTargets(thread)
 	if err != nil {
 		return codex.SendReceipt{}, false, false, err
@@ -542,7 +562,7 @@ func (c *Client) reconcileBoundRetrySendAttempt(ctx context.Context, entryLineag
 	if !reflect.DeepEqual(lineage, entryLineage) {
 		return codex.SendReceipt{}, false, false, errors.New("binding lineage changed before admission")
 	}
-	receipt, found, err := c.reconcileBindingSend(ctx, lineage, thread, text, id, action, options)
+	receipt, found, err := c.reconcileBindingSendWithFirstUse(ctx, lineage, thread, text, id, action, options, firstUse)
 	if err != nil || found {
 		return receipt, found, false, err
 	}
@@ -634,13 +654,20 @@ func (c *Client) sendWithOptions(ctx context.Context, thread, text, id, action s
 		return codex.SendReceipt{}, &codex.UnknownSendOutcomeError{Err: errors.New("guarded send identity is unavailable or changed")}
 	}
 	ordinary := action == "" && !recovered && ctx.Value(memberAssignmentAdmissionKey{}) == nil
+	first, _ := ctx.Value(messageFirstUseKey{}).(*messageFirstUse)
+	if !guarded {
+		if err := c.enterMessageID(id, first); err != nil {
+			return codex.SendReceipt{}, err
+		}
+	}
 	lineage, err := c.bindingReceiptTargets(thread)
 	if err != nil {
 		return codex.SendReceipt{}, err
 	}
+	firstUse := first != nil && ordinary && !guarded && discoveringMessage(ctx) && c.sameMessageFirstUse(first, thread, lineage)
 	if lineage != nil {
 		started := time.Now()
-		receipt, found, err := c.reconcileBindingSend(ctx, lineage, thread, text, id, action, options)
+		receipt, found, err := c.reconcileBindingSendWithFirstUse(ctx, lineage, thread, text, id, action, options, firstUse)
 		c.observeManagedDelivery(thread, id, "binding-reconciliation", started, err)
 		if err != nil || found {
 			return receipt, err
@@ -650,7 +677,7 @@ func (c *Client) sendWithOptions(ctx context.Context, thread, text, id, action s
 		}
 	} else if guarded {
 		// Acknowledged receipts can survive only in native history.
-		if receipt, found, err := c.reconcileRetrySend(ctx, nil, thread, text, id, action, options, nil, ordinary); err != nil || found {
+		if receipt, found, err := c.reconcileRetrySend(ctx, nil, thread, text, id, action, options, nil, ordinary, false); err != nil || found {
 			return receipt, err
 		}
 	}
@@ -685,7 +712,24 @@ func (c *Client) sendWithOptions(ctx context.Context, thread, text, id, action s
 	}
 	warmed, _ := ctx.Value(assignmentDiscoveryKey{}).(assignmentDiscovery)
 	indexAbsence := lineage == nil && (ordinary || warmed == (assignmentDiscovery{c, thread, text, id, action}))
-	receipt, found, err := c.reconcileRetrySend(ctx, &tx.State, thread, text, id, action, options, entryLineage, indexAbsence)
+	if firstUse {
+		snapshot, err := tx.State.Snapshot(id)
+		if err != nil {
+			return codex.SendReceipt{}, err
+		}
+		current := lineage
+		if lineage == nil {
+			current, err = c.bindingReceiptTargets(thread)
+			if err != nil {
+				return codex.SendReceipt{}, err
+			}
+			if current != nil {
+				return codex.SendReceipt{}, errors.New("binding lineage changed before admission")
+			}
+		}
+		firstUse = snapshot == nil && c.sameMessageFirstUse(first, thread, current)
+	}
+	receipt, found, err := c.reconcileRetrySend(ctx, &tx.State, thread, text, id, action, options, entryLineage, indexAbsence, firstUse)
 	if err != nil || found {
 		if err == nil {
 			retryReceiptDiagnostic(thread, recoverRetryReceipt(tx, id, text, receipt))
@@ -751,6 +795,20 @@ func (c *Client) sendWithOptions(ctx context.Context, thread, text, id, action s
 			}
 		}
 	}
+	if firstUse {
+		current := lineage
+		if lineage == nil {
+			current, err = c.bindingReceiptTargets(thread)
+			if err != nil {
+				return codex.SendReceipt{}, err
+			}
+		}
+		if !c.sameMessageFirstUse(first, thread, current) {
+			return codex.SendReceipt{}, &codex.UnknownSendOutcomeError{Err: errors.New("message first use scope changed before submission")}
+		}
+	} else if first != nil {
+		ctx = context.WithValue(ctx, messageFirstUseKey{}, (*messageFirstUse)(nil))
+	}
 	receipt, err = send(context.WithValue(ctx, retryTransactionKey{}, tx), thread, text, id, action, options)
 	if err == nil && receipt.TurnID != "" {
 		// The durable generic receipt already proves delivery. Optional retry
@@ -787,6 +845,9 @@ func (c *Client) Queue(ctx context.Context, thread, text, id string) (codex.Queu
 	return c.QueueWithPolicy(ctx, thread, text, id, codex.ThreadPolicy{})
 }
 func (c *Client) QueueWithPolicy(ctx context.Context, thread, text, id string, policy codex.ThreadPolicy) (codex.QueueEntry, error) {
+	if err := c.enterMessageID(id, nil); err != nil {
+		return codex.QueueEntry{}, err
+	}
 	tx, current, err := c.retryAdmission(ctx, thread)
 	if err != nil {
 		return codex.QueueEntry{}, c.retryAdmissionError(ctx, thread, text, id, "", codex.TurnOptions{ThreadPolicy: current}, err)

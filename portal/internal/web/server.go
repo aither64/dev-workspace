@@ -319,6 +319,7 @@ type pageData struct {
 	ProtectedRecoveredDeliveryKey string
 
 	CodexMessageDiscovery        bool
+	CodexFreshSend               bool
 	TeamView                     *teamManagementView
 	ForkAvailable                bool
 	ForkInheritsSettings         bool
@@ -1911,6 +1912,7 @@ func (s *Server) sessionPage(w http.ResponseWriter, r *http.Request, slug string
 		BaseURL: s.config.BaseURL, Session: summary,
 		CreationDate: time.Now().Format(time.DateOnly), MaxMessageBytes: session.MaxMessageBytes,
 		CodexMessageDiscovery: pageBackend == agentbackend.Codex && !summary.Archived && s.codexMessageDiscoveryClient() != nil,
+		CodexFreshSend:        pageBackend == agentbackend.Codex && !summary.Archived && s.codexMessageFirstUseClient() != nil,
 		LifecycleTargetID:     lifecycleTargetID, CodexAutomaticGoalsSupported: s.codexAutomaticGoalsSupported(),
 		AgentTeams:  s.agentTeamsPage(),
 		TeamPresets: s.directTeamPresets(),
@@ -5085,11 +5087,16 @@ func (s *Server) guardedSendWire(ctx context.Context, slug, thread, id, text str
 // Send. Never use a generic 409/503 or a transport failure as progress.
 type discoveredCodexSendClient struct {
 	conversation.Client
-	reply http.Header
+	reply    http.Header
+	firstUse func(context.Context) context.Context
 }
 
 func (c discoveredCodexSendClient) Send(ctx context.Context, thread, text, id, action string) (codex.SendReceipt, error) {
-	receipt, err := c.Client.Send(workspacecodex.WithMessageDiscovery(ctx), thread, text, id, action)
+	ctx = workspacecodex.WithMessageDiscovery(ctx)
+	if c.firstUse != nil {
+		ctx = c.firstUse(ctx)
+	}
+	receipt, err := c.Client.Send(ctx, thread, text, id, action)
 	if errors.Is(err, workspacecodex.ErrMessageDiscoveryIncomplete) {
 		c.reply.Set(codexMessageDiscoveryCursor, "continue/"+id)
 	}
@@ -5459,7 +5466,16 @@ func (s *Server) resolveConversationOnce(
 		if err != nil || !interactive || held || coldAdmission || threadID == "" || send.condition != observation+"/"+threadID {
 			return conversation.Target{}, errors.New("the selected live worker changed or is not ready")
 		}
-		conversationClient = discoveredCodexSendClient{Client: conversationClient, reply: send.reply}
+		discovered := discoveredCodexSendClient{Client: conversationClient, reply: send.reply}
+		if allocator := s.codexMessageFirstUseClient(); allocator != nil && validPreparationID(send.ClientMessageID) {
+			scope := workspacecodex.MessageDiscoveryScope{Slug: slug, Member: address, Owner: observation, Thread: threadID}
+			bind, release := allocator.TakeMessageFirstUse(scope, send.ClientMessageID)
+			if bind != nil {
+				discovered.firstUse = bind
+				releases = append(releases, release)
+			}
+		}
+		conversationClient = discovered
 	}
 	if conditionalMessage {
 		observation, err := monitorViewIdentity(summary)

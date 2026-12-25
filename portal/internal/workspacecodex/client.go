@@ -46,6 +46,7 @@ type Client struct {
 	retryProofMu            sync.Mutex
 	retryProofReaders       map[string]retryProofReader
 	retryProofPageBudget    int
+	messageFirstUse         messageFirstUseOffers
 }
 
 func NewWithOptions(socket, workspace string, options codex.ClientOptions) *Client {

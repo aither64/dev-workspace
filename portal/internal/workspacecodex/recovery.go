@@ -68,6 +68,12 @@ func (c *Client) sendWithRecovery(ctx context.Context, thread, text, id, action 
 	if err != nil {
 		return codex.SendReceipt{}, err
 	}
+	first, _ := ctx.Value(messageFirstUseKey{}).(*messageFirstUse)
+	if first != nil {
+		if generation, _ := c.ObserverGeneration(); generation != first.generation {
+			return codex.SendReceipt{}, &codex.UnknownSendOutcomeError{Err: errors.New("message first use connection changed before submission")}
+		}
+	}
 	slug := filepath.Base(metadata.Cwd)
 	if metadata.Cwd != filepath.Join(c.workspace, "work", slug) {
 		return codex.SendReceipt{}, errors.New("assignment thread has an unexpected working directory")
@@ -90,6 +96,9 @@ func (c *Client) sendWithRecovery(ctx context.Context, thread, text, id, action 
 	}
 	if record.Active(thread, epoch) {
 		return c.Client.SendWithOptions(ctx, thread, text, id, action, options)
+	}
+	if first != nil {
+		return codex.SendReceipt{}, &codex.UnknownSendOutcomeError{Err: errors.New("message first use conversation is no longer ready")}
 	}
 	if receipt, found, err := c.Client.ReconcileSendWithOptions(ctx, thread, text, id, action, options); err != nil || found {
 		return receipt, err

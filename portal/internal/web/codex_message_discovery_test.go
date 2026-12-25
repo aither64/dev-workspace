@@ -2,6 +2,9 @@ package web
 
 import (
 	"context"
+	"crypto/sha256"
+	"encoding/hex"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"net/http"
@@ -11,9 +14,11 @@ import (
 	"slices"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
+	"github.com/aither64/codex-web/codex"
 	"github.com/aither64/dev-workspace/portal/internal/session"
 	"github.com/aither64/dev-workspace/portal/internal/teamruntime"
 )
@@ -553,5 +558,118 @@ func TestCodexMessageDiscoveryHTTP(t *testing.T) {
 			}
 			t.Logf("%s: four backfill pages, one stability page, one Send head page, one native input", mode)
 		})
+	}
+}
+
+func TestCodexFreshSendHTTP(t *testing.T) {
+	const route = "/codex/conversations/example/message"
+	f := newPlanDeliveryFixture(t)
+	lock, err := session.LockRuntimeShared(f.s.config.AuthorityDir, "example")
+	if err != nil {
+		t.Fatal(err)
+	}
+	lock.Close()
+	summary, err := session.Find(f.s.config.Workspace, "example")
+	if err != nil {
+		t.Fatal(err)
+	}
+	owner, err := monitorViewIdentity(summary)
+	if err != nil {
+		t.Fatal(err)
+	}
+	f.s.config.VerifyThread = f.client.VerifyThread
+	if err := f.client.VerifyThread(t.Context(), "thread-1", f.wire.cwd); err != nil {
+		t.Fatal(err)
+	}
+	var pages atomic.Int32
+	f.wire.mu.Lock()
+	f.wire.mode, f.wire.latest = "default", "completed-fixture"
+	f.wire.expectedInput = "manual message"
+	f.wire.writeMode()
+	f.wire.discoveryPage = func(string) ([]any, any) {
+		pages.Add(1)
+		return []any{map[string]any{"turnId": "completed-fixture", "item": map[string]any{
+			"id": "unrelated-fixture-item", "type": "assistantMessage",
+		}}}, nil
+	}
+	f.wire.mu.Unlock()
+	handler := f.s.Handler()
+	request := func(method, path, mode, body string) *httptest.ResponseRecorder {
+		t.Helper()
+		r := httptest.NewRequest(method, path, strings.NewReader(body)).WithContext(t.Context())
+		r.Header.Set("Origin", f.s.config.BaseURL)
+		if mode != "legacy" {
+			r.Header.Set("X-Workspace-Worker-Condition", owner+"/thread-1")
+		}
+		if mode != "" && mode != "legacy" {
+			r.Header.Set(codexMessageDiscoveryCursor, mode)
+		}
+		out := httptest.NewRecorder()
+		handler.ServeHTTP(out, r)
+		return out
+	}
+	offeredAt := time.Now()
+	offered := request(http.MethodGet, route+"/discovery", "fresh", "")
+	offeredIn := time.Since(offeredAt)
+	var offer struct {
+		ClientUserMessageIDs []string `json:"clientUserMessageIds"`
+	}
+	if offered.Code != http.StatusOK || json.Unmarshal(offered.Body.Bytes(), &offer) != nil ||
+		(len(offer.ClientUserMessageIDs) != 20 || !validPreparationID(offer.ClientUserMessageIDs[0])) || pages.Load() != 0 {
+		t.Fatalf("first-use offer must return a canonical ID before any native item page: status=%d offered=%t pages=%d",
+			offered.Code, len(offer.ClientUserMessageIDs) > 0, pages.Load())
+	}
+	f.wire.mu.Lock()
+	if f.wire.starts != 0 || f.wire.resumes != 0 || f.wire.queues != 0 {
+		f.wire.mu.Unlock()
+		t.Fatal("ID allocation entered a writer")
+	}
+	f.wire.mu.Unlock()
+	body := func(id string, retry bool) string {
+		return fmt.Sprintf(`{"message":"manual message","clientUserMessageId":%q,"retry":%t}`, id, retry)
+	}
+	id := offer.ClientUserMessageIDs[0]
+	postedAt := time.Now()
+	sent := request(http.MethodPost, route, "send", body(id, false))
+	postedIn := time.Since(postedAt)
+	if sent.Code != http.StatusAccepted || pages.Load() != 0 {
+		t.Fatalf("fresh send: status=%d pages=%d", sent.Code, pages.Load())
+	}
+	recovered := request(http.MethodPost, route, "", body(id, true))
+	f.wire.mu.Lock()
+	inputs, nativeID := f.wire.starts, f.wire.messageID
+	f.wire.mu.Unlock()
+	if recovered.Code != http.StatusAccepted || sent.Body.String() != recovered.Body.String() ||
+		inputs != 1 || nativeID != id {
+		t.Fatalf("receipt recovery: status=%d writes=%d", recovered.Code, inputs)
+	}
+	t.Logf("offer=%s HTTP accepted=%s inputs=%d", offeredIn.Round(time.Microsecond), postedIn.Round(time.Microsecond), inputs)
+
+	// A browser can spend a sibling through a legacy entry. Even after ACK
+	// retires its local row, that UUID cannot gain fresh admission.
+	legacyID := offer.ClientUserMessageIDs[1]
+	if used := request(http.MethodPost, route, "legacy", body(legacyID, false)); used.Code != http.StatusAccepted {
+		t.Fatalf("legacy send: status=%d", used.Code)
+	}
+	f.wire.mu.Lock()
+	actual := slices.Clone(f.wire.items)
+	f.wire.discoveryPage = func(string) ([]any, any) {
+		pages.Add(1)
+		return actual, nil
+	}
+	f.wire.mu.Unlock()
+	digest := sha256.Sum256([]byte("manual message"))
+	confirmed, err := f.client.AcknowledgeSends(t.Context(), "thread-1", []codex.SendAcknowledgement{
+		{ClientUserMessageID: legacyID, Digest: hex.EncodeToString(digest[:])},
+	})
+	if err != nil || len(confirmed) != 1 || confirmed[0] != legacyID {
+		t.Fatalf("acknowledging the earlier input: %v", err)
+	}
+	previousReads := pages.Load()
+	request(http.MethodPost, route, "send", body(legacyID, false))
+	f.wire.mu.Lock()
+	defer f.wire.mu.Unlock()
+	if f.wire.starts != 2 || pages.Load() <= previousReads {
+		t.Fatalf("spent ID did not use guarded history: starts=%d pages=%d", f.wire.starts, pages.Load()-previousReads)
 	}
 }
