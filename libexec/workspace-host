@@ -2419,7 +2419,7 @@ module DevWorkspaceHost
       end
       # Use the viewer's selected portal for Update and its service registry
       # for registration and lifecycle cleanup. The portal still uses the primary.
-      viewer_command = primary && (managed_update || %w[service archive delete revive communication-report].include?(command))
+      viewer_command = primary && (managed_update || %w[tasks service archive delete revive communication-report].include?(command))
       if managed_lifecycle && (!declaration.key?('pairedPackage') || declaration['useOwnWriter'] ||
                                entry.fetch('name') != declaration.fetch('workspaceName'))
         raise Error, 'paired managed lifecycle is not selected for this workspace'
