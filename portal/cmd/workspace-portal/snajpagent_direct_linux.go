@@ -172,6 +172,10 @@ func configureSnajpagentDirect(services *portalweb.SnajpagentNewServices, app st
 	}
 	if services.CheckNativeDirect != nil {
 		services.DirectSelectionMenu = menus.Direct
+		services.ReadDirectProvider = func() (*providerconfig.LaunchMenu, error) {
+			current, err := loadSnajpagentCompanionMenus(authority)
+			return current.Direct, err
+		}
 		if roles, err := loadSnajpagentDirectRoleMenu(authority); err == nil {
 			services.DirectRoleMenu = roles
 			services.CheckDirectRoleMenu = checkSnajpagentRoleMenu(authority, roles)

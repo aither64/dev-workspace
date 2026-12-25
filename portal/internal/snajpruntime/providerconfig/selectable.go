@@ -233,6 +233,45 @@ func prepareSelectable(config Config, menu LaunchMenu, primaryDaybreak bool) (Pr
 	return Prepared{INI: []byte(ini.String()), Profiles: profiles}, nil
 }
 
+// DirectLaunchChoices recovers the choices from a verified worker snapshot.
+// The current declaration supplies the provider endpoints and credentials.
+// Callers must render the result and verify the original receipt before use.
+func DirectLaunchChoices(ini []byte, current LaunchMenu, initial Selection) (LaunchMenu, error) {
+	invalid := errors.New("invalid direct launch choices")
+	if len(ini) > maxINIBytes || current.Validate() != nil || current.Fallback != nil || initial.Profile != Subscription {
+		return LaunchMenu{}, invalid
+	}
+	header, body, _ := strings.Cut(string(ini), "\n")
+	encoded, ok := strings.CutPrefix(header, "# dev-workspace-selection-v1 ")
+	raw, err := hex.DecodeString(encoded)
+	var meta selectionPrologue
+	if !ok || err != nil || json.Unmarshal(raw, &meta) != nil || meta.Schema != 1 {
+		return LaunchMenu{}, invalid
+	}
+	menu := current.Clone()
+	menu.Initial, menu.AuthorityRevision = initial, meta.AuthorityRevision
+	for i := range menu.Profiles {
+		profile := &menu.Profiles[i]
+		profile.Models = nil
+		prefix := "[model-limit " + string(profile.Native) + "/"
+		for rest := body; ; {
+			_, row, found := strings.Cut(rest, prefix)
+			if !found {
+				break
+			}
+			id, values, ok := strings.Cut(row, "]\nreasoning_efforts = ")
+			line, tail, _ := strings.Cut(values, "\n")
+			model := LaunchModel{ID: id}
+			if !ok || json.Unmarshal([]byte(line), &model.Efforts) != nil {
+				return LaunchMenu{}, invalid
+			}
+			profile.Models = append(profile.Models, model)
+			rest = tail
+		}
+	}
+	return menu, menu.Validate()
+}
+
 func digestText(value string) string {
 	digest := sha256.Sum256([]byte(value))
 	return hex.EncodeToString(digest[:])

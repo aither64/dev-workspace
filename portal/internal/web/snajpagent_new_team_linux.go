@@ -174,10 +174,10 @@ func (s *Server) snajpagentNewTeamRouteAvailable(ctx context.Context, identity s
 func (s *Server) checkSnajpagentFixedProvider(ctx context.Context, lead *snajpagentHistoryLead) error {
 	if lead.custody.Spec.Worker.NativeDirect {
 		installed := s.config.SnajpagentNew
-		if !matchesSnajpagentLeadCommitment(lead.custody, lead.receipt) || installed.checkSelectionMenu(ctx, lead.receipt.Snajpagent) != nil {
-			return sessionlaunch.ErrHeld
+		if err := installed.checkRunningProvider(ctx, lead.receipt.Snajpagent); err != nil {
+			return err
 		}
-		_, err := s.installedSnajpagentProviderConfig(lead.receipt)
+		_, _, err := s.runningDirectLaunch(lead.custody, lead.receipt)
 		return err
 	}
 	if !lead.custody.Spec.Worker.NativeTeamFallback {

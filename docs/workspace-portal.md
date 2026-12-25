@@ -2128,6 +2128,13 @@ Daybreak models. Codex and Snajpagent can share the same model choices
 or use separate settings. Codex checks Daybreak Blue access for each
 role. Snajpagent checks the direct subscription menu and, for teams,
 the private IRC gateway menu.
+
+Running direct Snajpagent sessions keep the choices they started with.
+Changing the models offered for new sessions leaves Send, Steer and
+Queue available. A lead that supports model changes can still switch
+among its original choices. The provider and account must remain available.
+Starting or resuming a worker still requires the installed configuration.
+
 Each role keeps its starting reasoning effort. **Starting models** shows the
 team's settings before creation. A compatible model and effort chosen in
 **Options** apply to the lead only. If a saved draft asks you to review the

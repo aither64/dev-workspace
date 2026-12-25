@@ -190,6 +190,41 @@ func TestManagedNewDirectProviderCommitsRoleAndConsent(t *testing.T) {
 			if retained, err := s.installedSnajpagentProviderConfig(reopened); err != nil || !bytes.Equal(retained, ini) {
 				t.Fatalf("retained direct launch changed: %v", err)
 			}
+			saved, exact, err := retainedDirectLaunch(config, reopened, &expanded, ini)
+			if err != nil || !bytes.Equal(exact, ini) || saved.AuthorityRevision != menu.AuthorityRevision ||
+				snajpagentProfileAllowsModel(saved.Profiles[1], "gpt-6.1-sol", "high") {
+				t.Fatalf("changed offers affected an existing Direct owner: %v", err)
+			}
+			if _, _, err := retainedDirectLaunch(config, reopened, &expanded, append(bytes.Clone(ini), 'x')); err == nil {
+				t.Fatal("accepted a different worker configuration")
+			}
+			changed := expanded.Clone()
+			changed.Profiles[0].KeyFile = "/run/other/gateway"
+			if _, _, err := retainedDirectLaunch(config, reopened, &changed, ini); err == nil {
+				t.Fatal("accepted a different gateway credential source")
+			}
+			reads := 0
+			installed.ReadDirectProvider = func() (*providerconfig.LaunchMenu, error) {
+				reads++
+				return &expanded, nil
+			}
+			installed.CheckDirectProviderMenu = func(context.Context) error { return sessionlaunch.ErrHeld }
+			if installed.checkSelectionMenu(t.Context(), reopened.Snajpagent) == nil ||
+				s.checkSnajpagentFixedProvider(t.Context(), &snajpagentHistoryLead{custody: lead, receipt: reopened}) != nil {
+				t.Fatal("changed offers must hold fresh admission only")
+			}
+			if reads != 1 {
+				t.Fatalf("provider checks per Send = %d, want one", reads)
+			}
+			expanded.Profiles[0].KeyFile = changed.Profiles[0].KeyFile
+			if installed.checkRunningProvider(t.Context(), reopened.Snajpagent) == nil || reads != 2 {
+				t.Fatal("provider source change did not invalidate live admission")
+			}
+			installed.ReadDirectProvider = func() (*providerconfig.LaunchMenu, error) { return nil, sessionlaunch.ErrHeld }
+			if installed.checkRunningProvider(t.Context(), reopened.Snajpagent) == nil {
+				t.Fatal("withdrawn Direct access was ignored")
+			}
+			installed.ReadDirectProvider, installed.CheckDirectProviderMenu = nil, allow
 			// This fixture has no host App Server. Direct admission must use
 			// its frozen menu and the exact local pin, with the catalog left
 			// to the native runtime.

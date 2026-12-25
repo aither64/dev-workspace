@@ -167,6 +167,8 @@ type SnajpagentNewServices struct {
 	DirectSelectionMenu     *providerconfig.LaunchMenu
 	CheckDirectProviderMenu func(context.Context) error
 	CheckNativeDirect       func(context.Context) error
+	// ReadDirectProvider checks live provider access independently of new model offers.
+	ReadDirectProvider func() (*providerconfig.LaunchMenu, error)
 	// Only receipts with the roles1 marker use this separate launch authority.
 	DirectRoleMenu      *providerconfig.LaunchMenu
 	CheckDirectRoleMenu func(context.Context) error

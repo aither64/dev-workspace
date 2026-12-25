@@ -67,3 +67,27 @@ func TestPrepareSelectableProviderMenu(t *testing.T) {
 		t.Fatal("accepted selectable gateway token counting")
 	}
 }
+
+func TestDirectLaunchChoicesKeepWorkerMenu(t *testing.T) {
+	config, original := selectableFixture()
+	config.Primary = Selection{Profile: Subscription, Model: Model{ID: "subscription-model", Effort: "high"}}
+	ini, err := PrepareDirect(config, original, true)
+	if err != nil {
+		t.Fatal(err)
+	}
+	current := original.Clone()
+	current.AuthorityRevision = strings.Repeat("c", 64)
+	current.Profiles[1].Models = []LaunchModel{{ID: "new-only", Efforts: []string{"low"}}}
+	current.Initial = Selection{Profile: Subscription, Model: Model{ID: "new-only", Effort: "low"}}
+	saved, err := DirectLaunchChoices(ini.INI, current, config.Primary)
+	if err != nil {
+		t.Fatal(err)
+	}
+	again, err := PrepareDirect(config, saved, true)
+	if err != nil || string(again.INI) != string(ini.INI) || saved.permits(current.Initial) || !current.permits(current.Initial) {
+		t.Fatal("new offers changed the existing worker or leaked into its menu")
+	}
+	if _, err := DirectLaunchChoices(ini.INI[1:], current, config.Primary); err == nil {
+		t.Fatal("accepted missing launch metadata")
+	}
+}
