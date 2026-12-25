@@ -12162,9 +12162,10 @@
         }
         const team = form.elements.team?.selectedOptions?.[0];
         const defaultPair = !form.elements.model.value && !form.elements.effort.value;
+        const paired = !textOnlyCreation(form) && team && codexDaybreakCli && codexDaybreakCliWorkspace;
         const command = creationCLICommand({
-          viewerCLI: blue ? codexDaybreakCli : "",
-          workspace: blue ? codexDaybreakCliWorkspace : "",
+          viewerCLI: paired ? codexDaybreakCli : "",
+          workspace: paired ? codexDaybreakCliWorkspace : "",
           daybreak: creationDaybreakEnabled(form),
           sensitive: Boolean(form.elements.sensitive?.checked), name: form.elements.name.value.trim(), team: form.elements.team?.value || "",
           provider:creationProviderValue(form),

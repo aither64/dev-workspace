@@ -1919,7 +1919,7 @@ module DevWorkspaceHost
           argv.drop(2).any? { |arg| arg == '--grant-id' || arg.start_with?('--grant-id=') || arg == '--request-stdin' } ||
         argv.first(2) == %w[communication allow] && argv.include?('--request-stdin') && !@env['DEV_WORKSPACE_HOST_HOME'].to_s.empty?
       command = communication_report ? 'communication-report' : argv.first
-      paired_daybreak = !managed_start && name && codex_daybreak_team_start?(argv) && serving_declaration_present? &&
+      paired_daybreak = !managed_start && name && codex_team_start?(argv) && serving_declaration_present? &&
                         portal_serving_declaration(allow_paired_package: true, allow_own_writer: true, allow_primary_package: true).first.key?('primaryPackage')
       auto_archive_scan = argv.first(2) == %w[auto-archive scan]
       if (recovery = recovery_owner_dispatch(entry))
@@ -2382,13 +2382,13 @@ module DevWorkspaceHost
       end
     end
 
-    def codex_daybreak_team_start?(argv)
+    def codex_team_start?(argv)
       return false unless argv.first == 'start'
 
       options = {run_codex: true}
       parser = WorkspaceStartOptions.configure(WorkspaceStartOptions::IntentParser.new, options, Error)
       operands = parser.parse(argv.drop(1))
-      operands.length == 1 && options[:run_codex] && options[:daybreak] && options[:team] &&
+      operands.length == 1 && options[:run_codex] && options[:team] &&
         !options[:team_binding] && !options[:team_preset] && [nil, 'codex'].include?(options[:backend])
     rescue OptionParser::ParseError, Error
       false

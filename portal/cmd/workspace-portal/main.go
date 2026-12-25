@@ -884,9 +884,6 @@ func teamPresetCommand(args []string) error {
 		return errors.New("team-preset model validation requires --socket")
 	}
 	pairedDaybreak := paired.unixSocket != "" || paired.workspaceName != "" || paired.hostProfile != "" || paired.servingLinksHome != ""
-	if pairedDaybreak && !*daybreak {
-		return errPairedCodexDaybreak
-	}
 	installed, err := agentteams.LoadInstalled(*packageRoot)
 	if err != nil {
 		return err
@@ -898,21 +895,20 @@ func teamPresetCommand(args []string) error {
 	if err != nil {
 		return err
 	}
+	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+	defer cancel()
+	policyRoot := *packageRoot
+	var verify func(context.Context) error
+	if pairedDaybreak {
+		paired.workspace, paired.packageRoot = *workspace, *packageRoot
+		policyRoot, verify, err = bindPairedCodexDaybreak(ctx, paired)
+		if err != nil {
+			return err
+		}
+	}
 	if *model != "" || *daybreak {
 		client := newCodexClient(*socket, *workspace)
 		defer client.Close()
-		ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
-		defer cancel()
-		policyRoot := *packageRoot
-		var verify func(context.Context) error
-		if pairedDaybreak {
-			paired.workspace, paired.packageRoot = *workspace, *packageRoot
-			root, check, err := bindPairedCodexDaybreak(ctx, paired)
-			if err != nil {
-				return err
-			}
-			policyRoot, verify = root, check
-		}
 		effectiveProvider, models, err := client.ModelsForDirectoryWithProvider(ctx, "", *packageRoot, *provider)
 		if err != nil {
 			return fmt.Errorf("load live Codex models: %w", err)
@@ -948,7 +944,7 @@ func teamPresetCommand(args []string) error {
 				}
 			}
 		}
-		if pairedDaybreak && !blue {
+		if pairedDaybreak && *daybreak && !blue {
 			return errPairedCodexDaybreak
 		}
 		if *model != "" {
@@ -969,9 +965,9 @@ func teamPresetCommand(args []string) error {
 				return err
 			}
 		}
-		if verify != nil && verify(ctx) != nil {
-			return errPairedCodexDaybreak
-		}
+	}
+	if verify != nil && verify(ctx) != nil {
+		return errPairedCodexDaybreak
 	}
 	if err := preset.ValidateCreationSize(); err != nil {
 		return err

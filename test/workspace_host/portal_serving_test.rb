@@ -1136,6 +1136,9 @@ class WorkspaceHostTest < Minitest::Test
     assert_equal([socket, owner_home], args.slice(args.index('--paired-codex-daybreak') + 1, 2))
     refute(environment.key?('DEV_WORKSPACE_HOST_HOME'))
     [
+      %w[--workspace fixture start sample --team solo],
+      %w[--workspace fixture start sample --goal-file --daybreak --team solo],
+      %w[--workspace fixture start sample --goal-f --d --te solo],
       %w[--workspace fixture start fixture-blue --daybreak --team lead_reviewed --model fixture-override --effort medium],
       %w[--workspace=fixture start sample --backend codex --provider openai --daybreak --team=lead_reviewed],
       %w[--workspace=fixture start sample --d --te=solo --ba=codex --p=openai --goal-f goal.txt],
@@ -1152,14 +1155,13 @@ class WorkspaceHostTest < Minitest::Test
     end
 
     [
-      %w[start sample --team solo], %w[start sample --daybreak --model synthetic],
+      %w[start sample --daybreak --model synthetic],
       %w[start sample --daybreak --team solo --backend pi],
-      %w[start sample --goal-file --daybreak --team solo],
       %w[start sample --daybreak --goal-file --team],
       %w[start sample --daybreak -- --team solo],
       %w[start sample --daybreak --team-preset snapshot.json],
       %w[start sample --da --te-p snapshot.json], %w[start sample --d --te-b token],
-      %w[start sample --goal-f --d --te solo], %w[start sample --day --te solo --no-co],
+      %w[start sample --day --te solo --no-co],
       %w[start sample --d --te solo --ba=pi], %w[start sample --d --te solo --help],
       %w[start --team solo -- sample --da]
     ].each do |argv|

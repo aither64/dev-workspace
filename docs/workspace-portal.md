@@ -2231,7 +2231,10 @@ The new-session form labels presets by size and role counts, such as
 `Full team (5): 1 lead, 1 architect, 2 implementers, 1 reviewer`. It also shows
 a copyable `dev-session start` command that tracks the selected name, team,
 model, and reasoning effort. From an interactive terminal, that command asks
-for the initial request; portal uploads are not transferred to the CLI.
+for the initial request. Portal uploads stay in the browser. During a paired
+deployment, use the command shown in **New** for Codex teams. It selects the
+active portal's starting models. A command run through the retained profile
+continues to use that profile's defaults.
 
 Removing a member is permanent for that roster address: archive/revive and
 fork retain it as removed rather than making it active again. Session lifecycle

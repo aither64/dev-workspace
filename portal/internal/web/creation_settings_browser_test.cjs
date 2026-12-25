@@ -1202,8 +1202,10 @@ async function protectedScheduledWake(page) {
       await field("team").selectOption("lead_reviewed");
       await field("daybreak").selectOption("");
       await expect(preview).toContainText("Lead · gpt-6.2-sol / xhigh");
-      await field("daybreak").selectOption("true");
       await form.locator("summary").click();
+      await field("name").fill("fixture-standard");
+      await expect(command).toHaveValue(/^'\/nix\/store\/fixture-viewer\/bin\/dev-session' --workspace 'fixture' start 'fixture-standard' --team 'lead_reviewed'/);
+      await field("daybreak").selectOption("true");
       await field("model").selectOption("gpt-6-sol");
       await expect(conflict).toContainText("lead's model");
       await expect(submit).toBeDisabled();

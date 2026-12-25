@@ -7742,7 +7742,7 @@ module DevSession
 	  package = File.dirname(File.dirname(portal))
 	  command = [*@portal_command, 'team-preset', '--package-root', package, '--team', team]
       command << '--daybreak' if daybreak
-      command.concat(['--workspace', workspace]) if model || provider || daybreak
+      command.concat(['--workspace', workspace]) if model || provider || daybreak || paired_codex_daybreak
       command.concat(['--provider', provider]) if provider
 	  if model
 		command.concat(['--model', model, '--effort', effort])
@@ -14493,7 +14493,7 @@ module DevSession
 
       if @paired_codex_daybreak
         unless @transition_lock && @expected_host_generation && @expected_host_profile_token &&
-               opts[:run_codex] && opts[:daybreak] && opts[:team]
+               opts[:run_codex] && opts[:team]
           raise Error, 'Daybreak Blue requires the selected viewer for this workspace'
         end
         opts[:paired_codex_daybreak] = @paired_codex_daybreak
