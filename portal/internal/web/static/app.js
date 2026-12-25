@@ -653,7 +653,9 @@
     const pauseDiscovery = (stop = false) => {
       if (!discovery) return;
       if (stop) discoveryStopped = discovery.head.id;
+      if (discovery.abort.signal.aborted) return;
       discovery.abort.abort();
+      publish();
     };
     const confirmed = new Map();
     const fresh = new Set();
@@ -684,7 +686,7 @@
       entries = next;
     };
     const publish = () => {
-      if (storageError || discovery && entries[0] !== discovery.head) pauseDiscovery();
+      if (discovery && (storageError || entries[0] !== discovery.head)) discovery.abort.abort();
       changed?.(entries.map(entry => ({...entry, ...(active && !recovering && entry.id === activeID ? {state: "sending"} : {})})), active);
     };
     const checkCapacity = () => {
@@ -777,8 +779,12 @@
           return !signal.aborted && canDispatch(original, false);
         };
         discovery = read;
+        let ready = false;
         try {
-          if (!read.current() || !await advance.read(signal, read.current) || !read.current()) return;
+          if (!read.current()) return;
+          publish();
+          ready = await advance.read(signal, read.current) && read.current();
+          if (!ready) return;
         } catch (error) {
           if (read.current()) {
             discoveryStopped = original.id;
@@ -787,6 +793,7 @@
           return;
         } finally {
           discovery = null;
+          if (!ready) publish();
           if (read.rerun || entries[0] !== original) queueMicrotask(() => { void drain(); });
         }
       }
@@ -898,6 +905,10 @@
       get available() { return !storageError; },
       matchesSavedOrder,
       pauseDiscovery,
+      isDiscovering(id) {
+        return discovery?.head.id === id && entries[0] === discovery.head &&
+          discoveryStopped !== id && !discovery.abort.signal.aborted;
+      },
       isConfirmed(id) { return confirmed.has(id); },
       checkCapacity,
       reconcile: reconcileEntries,
@@ -14191,7 +14202,9 @@
       const heldUnknown = entry.state === "unknown" && messageDispatcher?.entries.some(candidate => candidate.id === entry.id);
       const checkingCodex = entry.state === "unknown" ? entry.id === codexRecoveryID || checkingLegacyCodexReceipt(entry.id) :
         entry.id === codexRecoveryID && isCodexLookupOnly(entry);
+      const checkingHistory = entry.state === "waiting" && messageDispatcher?.isDiscovering(entry.id);
       const label = cleanup ? "Sent; delivery status could not be saved." :
+        checkingHistory ? "Checking history before sending…" :
         checkingCodex && codexRecoveryStopped(entry.id) ? "Delivery couldn’t be verified." :
         messageReceiptLabel({...entry, ...(heldUnknown ? {dismissed: false} : {}), checkingDelivery: checkingCodex || receiptEnquiries.has(entry.id)}, sendAttemptStorage?.conversationScope ? "pi" : "codex");
       if (!label) continue;
@@ -14223,7 +14236,7 @@
       if (!(entry.context || "") && entry.state !== "sending" && !checkingLegacyCodexReceipt(entry.id)) {
         const actions = document.createElement("div");
         actions.className = "message-receipt-actions";
-        if (cleanup || !checkingCodex && ["unknown", "unsent", "waiting", "failed", "pending"].includes(entry.state) &&
+        if (cleanup || !checkingCodex && !checkingHistory && ["unknown", "unsent", "waiting", "failed", "pending"].includes(entry.state) &&
             !(entry.piNativePending && entry.state === "pending") && !(codexBackend && isTerminalCodexSend(entry))) {
           const retry = document.createElement("button");
           retry.type = "button";

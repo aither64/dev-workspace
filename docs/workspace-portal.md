@@ -787,11 +787,12 @@ delivery; accepted queued work appears under **Queued messages**. Native FIFO
 and **Start next** still apply to that queue. The local dispatch order does not
 promise a combined execution order across steers, queued turns and other clients.
 
-On portals that support this Codex history check, the first message stays
-**Waiting to send** while the portal reads the history it needs. You can still
-choose **Drop message**. The read pauses if you go offline or switch away from
-the tab. If the read fails because the connection drops, the portal can retry
-it while the message is waiting.
+When a Codex Send needs a history check, its receipt shows **Checking history
+before sending…** while the check runs. You can still choose **Drop message**.
+The check pauses if you go offline or switch away from the tab. After a
+connection drop, the portal can resume the check automatically once the same
+conversation is ready. A stopped check shows **Waiting to send** with
+**Resume sending** when the current conversation allows it.
 
 When the portal knows which action you chose, it shows that action separately
 from the delivery status. If the confirmed action differs, **Requested** shows
@@ -850,10 +851,9 @@ the [host guide](snajpagent-runtime-host.md#compatible-portal-serving).
 In Codex, reloading the same tab retains submission order. A saved message that has not
 been dispatched resumes automatically when the current conversation is ready.
 The portal keeps its original action, ID, text, attachments and delivery mode.
-If the portal needs more time to check history before sending, the message
-can return to **Waiting to send**. It resumes automatically if the worker,
-turn, saved message and sending order still match. Later messages keep
-their place.
+If the portal needs more time to check history before sending, it can resume the
+check automatically if the worker, turn, saved message and sending order
+still match. Later messages keep their place.
 
 If the portal loses the response to a Codex Send, the message shows
 **Checking delivery**. When the conversation is available, the portal checks
