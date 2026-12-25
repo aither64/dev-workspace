@@ -143,3 +143,28 @@ package before adding new items. The validated creation record reconnects
 the existing list. If both lists already have items, the operation stops
 without overwriting either list. An unknown database version also
 stops the operation. Restore a compatible package to resume access.
+
+### Codex with a retained runtime
+
+When the selected profile predates tasks and the paired viewer serves a
+separate primary, register the viewer as a task-only MCP server in the
+workspace's own Codex home. Use the same state root, workspace directory
+and host profile as the existing reporting command. For example, replace
+the paths and workspace name in this configuration with the installed values.
+
+```toml
+[mcp_servers.workspace_tasks]
+command = "/nix/store/VIEWER/bin/workspace-portal"
+args = ["team-mcp", "--paired-tasks", "WORKSPACE_NAME", "--user-state-root", "/STATE", "--workspace", "/WORKSPACE", "--host-profile", "/STATE/profile"]
+enabled_tools = ["session_tasks"]
+env_vars = ["XDG_RUNTIME_DIR"]
+tools.session_tasks.approval_mode = "approve"
+```
+
+Preserve the existing reporting configuration. Reload MCP servers through
+`config/mcpServer/reload` and check `mcpServerStatus/list` for the tool.
+A running turn may need to finish before the new schema appears. Each call
+checks the selected profile, the serving process on the workspace socket
+and the native caller. When the viewer changes, update the command and
+reload. Remove this entry and reload when the selected profile supplies
+the tool itself. Keep both packages rooted through the change.

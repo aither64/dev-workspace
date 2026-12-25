@@ -38,7 +38,7 @@ var teamMCPMessageIDPattern = regexp.MustCompile(`^(?:[0-9a-f]{32}|[0-9a-f]{8}-[
 // remain supported for retained queued policies; tool arguments never pick identity.
 type teamMCPBinding struct {
 	stateRoot, workspace, slug, rootThreadID, address, memberThreadID string
-	devSession, hostProfile, workDir                                  string
+	devSession, hostProfile, workDir, pairedTasks                     string
 	store                                                             *teamruntime.Store
 }
 
@@ -97,6 +97,7 @@ func parseTeamMCPBinding(args []string, diagnostics io.Writer) (teamMCPBinding, 
 	stateRoot := flags.String("user-state-root", "", "private user state root")
 	hostProfile := flags.String("host-profile", "", "selected workspace user profile")
 	workspace := flags.String("workspace", "", "canonical workspace root")
+	pairedTasks := flags.String("paired-tasks", "", "serve only tasks from the active paired viewer for this workspace name")
 	slug := flags.String("session-slug", "", "bound session slug")
 	rootThreadID := flags.String("root-thread-id", "", "bound lead thread ID")
 	address := flags.String("member-address", "", "bound member address")
@@ -109,6 +110,9 @@ func parseTeamMCPBinding(args []string, diagnostics io.Writer) (teamMCPBinding, 
 		return teamMCPBinding{}, errors.New("team-mcp requires a canonical state root, host profile, workspace, session, lead thread, member address, and member thread")
 	}
 	legacy := *slug != "" || *rootThreadID != "" || *memberThreadID != "" || *address != ""
+	if *pairedTasks != "" && (legacy || !workspaceNamePattern.MatchString(*pairedTasks)) {
+		return teamMCPBinding{}, errors.New("paired tasks require a workspace name and native caller metadata")
+	}
 	if legacy && (!session.ValidSlug(*slug) || !teamMCPThreadIDPattern.MatchString(*rootThreadID) ||
 		!teamMCPThreadIDPattern.MatchString(*memberThreadID) || !teamMCPAddressPattern.MatchString(*address)) {
 		return teamMCPBinding{}, errors.New("team-mcp legacy binding requires every exact session, lead and member identity")
@@ -133,7 +137,7 @@ func parseTeamMCPBinding(args []string, diagnostics io.Writer) (teamMCPBinding, 
 	}
 	binding := teamMCPBinding{stateRoot: *stateRoot, workspace: *workspace, slug: *slug,
 		rootThreadID: *rootThreadID, address: *address, memberThreadID: *memberThreadID,
-		devSession: devSession, hostProfile: *hostProfile, workDir: filepath.Join(*workspace, "work", *slug), store: store}
+		devSession: devSession, hostProfile: *hostProfile, pairedTasks: *pairedTasks, workDir: filepath.Join(*workspace, "work", *slug), store: store}
 	return binding, nil
 }
 
@@ -305,6 +309,11 @@ func (binding teamMCPBinding) serve(ctx context.Context, input io.Reader, output
 		case "ping":
 			response.Result = map[string]any{}
 		case "tools/list":
+			task := map[string]any{"name": tasks.ToolName, "description": tasks.Description, "inputSchema": tasks.Schema()}
+			if binding.pairedTasks != "" {
+				response.Result = map[string]any{"tools": []any{task}}
+				break
+			}
 			response.Result = map[string]any{"tools": []any{map[string]any{
 				"name":        "report_to_lead",
 				"description": "Report blockers, conflicts and decisions that need the lead immediately. Always send a concise final result with the revision or evidence and next action. Keep routine progress and fixes within your package. Reuse the same message_id when retrying an uncertain call.",
@@ -312,9 +321,9 @@ func (binding teamMCPBinding) serve(ctx context.Context, input io.Reader, output
 					"message":    map[string]any{"type": "string", "minLength": 1, "description": "Report text, at most 20,000 UTF-8 bytes."},
 					"message_id": map[string]any{"type": "string", "description": "Stable lowercase UUID or 32-character hex ID for this report."},
 				}, "required": []string{"message", "message_id"}, "additionalProperties": false},
-			}, communicationMCPTool(), monitorMCPTool(), goalMCPTool(), map[string]any{"name": tasks.ToolName, "description": tasks.Description, "inputSchema": tasks.Schema()}}}
+			}, communicationMCPTool(), monitorMCPTool(), goalMCPTool(), task}}
 		case "tools/call":
-			if deps.forwardCalls && binding.slug == "" {
+			if deps.forwardCalls && binding.slug == "" && binding.pairedTasks == "" {
 				response.Result = binding.forwardCall(ctx, request.Params, deps.run)
 			} else {
 				response.Result = binding.call(ctx, request.Params, diagnostics, deps.run)
@@ -342,6 +351,9 @@ func (binding teamMCPBinding) call(ctx context.Context, raw json.RawMessage, dia
 	if err := teamMCPDecode(raw, &params); err != nil {
 		return teamMCPToolResult("Invalid tool call.", true)
 	}
+	if binding.pairedTasks != "" && params.Name != tasks.ToolName {
+		return teamMCPToolResult("Only session tasks are available.", true)
+	}
 	if params.Name == tasks.ToolName {
 		thread, err := teamMCPNativeThread(params.Meta)
 		if binding.slug != "" || err != nil {
@@ -353,11 +365,11 @@ func (binding teamMCPBinding) call(ctx context.Context, raw json.RawMessage, dia
 		}
 		lockCtx, cancel := context.WithTimeout(ctx, 30*time.Second)
 		defer cancel()
-		transition, err := binding.lockSelectedPackage(lockCtx)
+		release, err := binding.lockTaskPackage(lockCtx)
 		if err != nil {
 			return teamMCPToolResult("The current workspace package is unavailable.", true)
 		}
-		defer transition.Close()
+		defer release()
 		caller := tasks.Caller{CodexThread: thread, HostProfile: binding.hostProfile, Root: binding.stateRoot, Workspace: binding.workspace, DevSession: binding.devSession}
 		if lead, err := communication.ResolveLead(binding.workspace, thread, binding.stateRoot); err == nil {
 			caller.Slug, caller.Actor, caller.Identity = lead.Slug, "lead", lead.Thread
@@ -551,4 +563,15 @@ func (w boundedMCPWriter) Write(p []byte) (int, error) {
 		return 0, errors.New("tool receipt exceeds its limit")
 	}
 	return w.buffer.Write(p)
+}
+
+func (b teamMCPBinding) lockTaskPackage(ctx context.Context) (func(), error) {
+	if b.pairedTasks != "" {
+		return b.lockPairedTasks(ctx)
+	}
+	f, err := b.lockSelectedPackage(ctx)
+	if err != nil {
+		return nil, err
+	}
+	return func() { f.Close() }, nil
 }
