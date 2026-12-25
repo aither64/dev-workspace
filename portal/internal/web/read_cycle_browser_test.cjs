@@ -2495,7 +2495,7 @@ test("a lost pre-journal revive retry never adopts unrelated or unchanged operat
 });
 
 function protectedInboxFixture() {
-  const values = new Map(), writes = [], timers = new Map(), calls = [];
+  const values = new Map(), writes = [], timers = new Map(), calls = [], sent = [];
   let failed = "", failures = 0, serial = 0, text = "";
   let binding = {owner: "a".repeat(64), scope: "b".repeat(64), admission: {}};
   const inboxScope = "c".repeat(64), selection = "d".repeat(64), turn = "e".repeat(32);
@@ -2515,7 +2515,7 @@ function protectedInboxFixture() {
     appSection("  const deliveryMode =", "  const mountProtectedDirectComposer =") +
     "\ncreateProtectedDeliveryInbox",
     {AbortController, AbortSignal,
-      setTimeout(run) { timers.set(++serial, run); return serial; },
+      setTimeout(run, delay) { timers.set(++serial, {run, delay}); return serial; },
       clearTimeout(id) { timers.delete(id); }},
   );
   const id = n => `12345678-4321-4123-8123-${String(n).padStart(12, "0")}`;
@@ -2543,9 +2543,9 @@ function protectedInboxFixture() {
     earlierLegacy:() => false, endedSteer:() => false, online:() => true, storage,
     owner:"a".repeat(64), key:"inbox", legacyKey:"legacy", validText:text => text?.trim(),
     validDraft:text => typeof text === "string", draftText:() => text, changed:() => {},
-    storageFailure:() => { failures++; }, onRefused:() => false, deliveryDelay:check => check.delay * 2,
+    storageFailure:() => { failures++; }, onRefused:() => false, onSent:event => sent.push(event), deliveryDelay:check => check.delay * 2,
   });
-  return {values, writes, calls, id, input, receipt, doc,
+  return {values, writes, calls, id, input, receipt, doc, sent, timers,
     state(key) { return JSON.parse(values.get(key) || "null"); },
     capture(inbox, n, mode) { return inbox.capture(access(), input(n, mode)); },
     replace() { binding = {...binding, scope:"f".repeat(64), admission:{}}; },
@@ -2559,10 +2559,34 @@ function protectedInboxFixture() {
       const job = timers.entries().next().value;
       assert.ok(job, "one passive lookup was scheduled");
       timers.delete(job[0]);
-      await job[1]();
+      await job[1].run();
     },
   };
 }
+
+test("fresh chat input advances the one outstanding receipt check for each delivery mode", async () => {
+  for (const mode of ["send", "steer", "queue"]) {
+    const f = protectedInboxFixture(), inbox = f.doc();
+    await f.refresh(inbox);
+    assert.ok(f.capture(inbox, 1, mode));
+    f.onAdmit(async () => f.receipt(1, mode));
+    await inbox.drain();
+    f.onLookup(async () => f.receipt(1, mode, "dispatching"));
+    await f.follow();
+    inbox.observeInput();
+    assert.equal(f.timers.size, 1);
+    assert.equal([...f.timers.values()][0].delay, 0);
+    const kind = {send:"input_received", steer:"steering_added", queue:"future_turn_queued"}[mode];
+    const event = {id:`event/9/${kind}`, kind, turn:f.input(1, mode).turn};
+    f.onLookup(async () => ({...f.receipt(1, mode, "sent"), event}));
+    await f.follow();
+    assert.deepEqual(f.sent, [event]);
+    assert.equal(inbox.rows(row => row.event?.id === event.id).length, 0);
+    inbox.observeInput();
+    assert.equal(f.timers.size, 0);
+    assert.deepEqual(f.calls, [["post", f.id(1)], ["get", f.id(1)], ["get", f.id(1)]]);
+  }
+});
 
 test("a missing issued Steer is fenced before a waiting Send proceeds", async () => {
   const f = protectedInboxFixture();

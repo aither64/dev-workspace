@@ -3005,10 +3005,10 @@
     const inInbox = (record, binding, scope = binding.admission.scope) => record.owner === binding.owner && record.scope === scope;
     const current = (binding, started) => started === epoch && sameScope(binding);
     const authorized = (binding, started) => current(binding, started) && online() && !denied;
-    const stopFollow = (keepTargetedRead = false) => {
+    const stopFollow = (keepOmittedRead = false) => {
       clearTimeout(followTimer);
       followTimer = null;
-      if (!keepTargetedRead || !followRead?.targeted) followRead?.controller.abort();
+      if (!keepOmittedRead || !followRead?.omitted) followRead?.controller.abort();
     };
     const fence = () => {
       epoch++;
@@ -3119,7 +3119,7 @@
       if (persisted && submitting?.id === id && !(waiting?.dropRequested && row.state === "queued")) submitting.prove();
       return {row, persisted};
     };
-    const following = row => row.mode === "send" && ["queued", "dispatching", "pending"].includes(row.state);
+    const following = row => ["queued", "dispatching", "pending"].includes(row.state);
     const nextFollow = binding => {
       let next;
       // The collection includes every live row. Look up an omitted saved
@@ -3131,7 +3131,7 @@
       }
       if (next) return next;
       for (const row of statuses.values()) {
-        if (following(row) && ownsEcho(binding, row.id) && !withdrawals.has(row.id) &&
+        if (following(row) && ownsEcho(binding, row.id) && !withdrawals.has(row.id) && !conflictingReceipts.has(row.id) &&
             (!next || row.sequence < next.sequence)) next = row;
       }
       return next;
@@ -3143,23 +3143,23 @@
       if (!sameBinding(binding, statusBinding) || !online() || denied || statusRead || followRead) return;
       const next = nextFollow(binding);
       if (!next) { followCheck = null; return; }
-      if (followCheck?.id !== next.id) followCheck = {id: next.id, delay: 1000, due: Date.now() + 1000};
+      if (followCheck?.id !== next.id) followCheck = {id: next.id, delay: 250, due: Date.now() + 250};
       const check = followCheck, started = epoch;
       followTimer = setTimeout(async () => {
         followTimer = null;
         if (!authorized(binding, started) || statusRead || followRead ||
             nextFollow(binding) !== next) { scheduleFollow(); return; }
         const read = new AbortController();
-        followRead = {controller: read, targeted: next.mode !== "send"};
+        followRead = {controller: read, omitted: omitted.has(next.id)};
         try {
           const receipt = await requestReceipt(() => api.lookup(binding, next.id, read.signal), true);
           if (!read.signal.aborted && authorized(binding, started) && !withdrawals.has(next.id)) {
-            if (next.mode !== "send") lookedUp.add(next.id);
+            if (followRead.omitted) lookedUp.add(next.id);
             accept(binding, receipt, next);
           }
         } catch (error) {
           if (!read.signal.aborted && authorized(binding, started)) {
-            if (next.mode !== "send") lookedUp.add(next.id);
+            if (followRead.omitted) lookedUp.add(next.id);
             if (accessDenied(error)) failAccess(binding, started, error);
           }
         } finally {
@@ -3177,7 +3177,7 @@
       for (const row of rows) {
         if (following(row) || !ownsEcho(binding, row.id)) continue;
         delete echoes.get(row.id).binding;
-        if (row.state === "sent" && row.mode === "send" && row.event) onSent(row.event);
+        if (row.state === "sent" && row.event) onSent(row.event);
       }
       scheduleFollow();
     };
@@ -3424,6 +3424,13 @@
         return Boolean(binding && (denied || dispatch.entries.some(entry => currentEntry(binding, entry) &&
           (!resumingLegacy || !entry.deferred)) ||
           [...statuses.values()].some(row => !terminal(row))));
+      },
+      observeInput() {
+        // History can advance just after the collection snapshot. Check the
+        // outstanding ID now, even if its ordinary retry has backed off.
+        if (!followCheck || followRead) return;
+        followCheck.due = Date.now();
+        scheduleFollow();
       },
       usesMode(mode) { return Boolean(selected() && modes.includes(mode)); },
       canCapture(binding, entry) {
@@ -3915,10 +3922,15 @@
     };
     const observeNewest = entries => {
       let cut = target.cut ?? 0n;
+      let newInput = false;
       for (const entry of entries) {
         const seq = /^event\/([1-9][0-9]{0,18})\/[a-z_]+$/.exec(entry.itemId)?.[1];
-        if (validEventSequence(seq) && BigInt(seq) > cut) cut = BigInt(seq);
+        if (validEventSequence(seq) && BigInt(seq) > cut) {
+          cut = BigInt(seq);
+          if (entry.kind === "userMessage") newInput = true;
+        }
       }
+      if (newInput && target.cut !== null && target.key === leadKey) inbox?.observeInput();
       target.cut = cut;
       target.previewReadable = true;
     };
@@ -4124,7 +4136,8 @@
           const anchor = inputAnchor(row.event.id, row.event.kind);
           if (!anchor) return false;
           const entry = previewEntry(state.known, state.knownOrigins, anchor);
-          return entry?.kind === "userMessage" && !entry[protectedProvisionalInput] &&
+          // A visible open input already displays this exact accepted event.
+          return entry?.kind === "userMessage" && (!entry[protectedProvisionalInput] || state.visible.get(anchor.id) === entry) &&
               (!row.event.turn || !entry.turnId || row.event.turn === entry.turnId) ||
             anchor.kind === "future_turn_queued" && state.queue.has(anchor.sequence);
         };

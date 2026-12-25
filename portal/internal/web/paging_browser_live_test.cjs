@@ -326,6 +326,11 @@ async function checkProtectedDurableComposer(browser, baseURL, slug, scenario) {
           "X-Workspace-History-Earlier-Bound": "7".repeat(64)}, json: {threadId, entries: rows, status: "unknown",
           hasOlder: !cursor, olderCursor: cursor ? null : "prefix-older", metadataPending: false}});
       }
+      if (passiveActivity && working) {
+        // A strict open turn already shows the exact input, before sealing.
+        return route.fulfill({headers: {"X-Workspace-History-Projection": "strict-v1"},
+          json: {threadId, entries: [entries.at(-1)], status: "active", hasOlder: false}});
+      }
       if (recoveredSend) {
         assert.equal(route.request().headers()["x-workspace-history-accept"], "interval-v1");
         assert.ok(route.request().headers()["x-workspace-read-step"]);
@@ -971,6 +976,7 @@ async function checkProtectedDurableComposer(browser, baseURL, slug, scenario) {
           (await response.json()).currentState === "working", {timeout: 8_000});
         markSent(id, "Receipt before Activity", 50);
         await expect(transcript.getByText("Receipt before Activity", {exact: true})).toHaveCount(1);
+        assert.equal(await local("Receipt before Activity").count(), 0, "the open input replaces its accepted preview");
         assert.equal(await (await activity).finished(), null);
         await expect(page.locator("#message-send")).toHaveText("Steer now");
         await expect(page.locator("#queue-list")).toContainText("Native queue fixture");
