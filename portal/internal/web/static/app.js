@@ -15865,7 +15865,8 @@
     pendingNotice.cancel(); queueNotice.cancel(); detailsNotice.cancel(); historyNotice.cancel();
   };
   resumeConversationReads = () => {
-    messageDispatcher?.refreshSendIDs?.();
+    const refreshIDs = messageDispatcher?.refreshSendIDs;
+    if (refreshIDs) queueMicrotask(refreshIDs);
     void refreshPending(true);
     void refreshQueue(true);
   };
@@ -16269,12 +16270,13 @@
     const freshSendSupported = pairedDiscovery && body.dataset.codexFreshSend === "true";
     const dispatchLimit = 20;
     const freshCaptured = new Set();
-    let freshSendIDs = [], needFreshSendIDs = true, freshSendPending = false, freshSendConnected = false;
+    let freshSendIDs = [], needFreshSendIDs = true, freshSendEpoch = 0, freshSendPending = null;
     const prefetchFreshSendIDs = async () => {
-      if (!freshSendSupported || !dispatchInitialized || !needFreshSendIDs || freshSendPending || freshCaptured.size ||
+      if (!freshSendSupported || !dispatchInitialized || !needFreshSendIDs || freshSendPending !== null || freshCaptured.size ||
           messageDispatcher.active || !codexOwner || !dispatchCurrent() || !interactive || executionHeld || document.hidden || navigator.onLine === false || pageReads.paused) return;
       needFreshSendIDs = false;
-      freshSendPending = true;
+      const epoch = freshSendEpoch;
+      freshSendPending = epoch;
       // A replacement may retire the server's old batch even if its reply is lost.
       freshSendIDs = [];
       const read = pageReads.begin(refreshPolicy.transcriptDeadlineMs);
@@ -16287,7 +16289,7 @@
         if (response.status !== 200 || response.headers.has("X-Workspace-Message-Discovery")) return;
         const reply = await response.json();
         const ids = reply?.clientUserMessageIds;
-        if (!read.isCurrent() || read.signal.aborted || !dispatchCurrent() ||
+        if (!read.isCurrent() || read.signal.aborted || !dispatchCurrent() || epoch !== freshSendEpoch ||
             !Array.isArray(ids) || ids.length !== dispatchLimit || Object.keys(reply).length !== 1 || new Set(ids).size !== ids.length ||
             !ids.every(id => typeof id === "string" && /^[0-9a-f]{8}-(?:[0-9a-f]{4}-){3}[0-9a-f]{12}$/.test(id))) return;
         freshSendIDs = ids;
@@ -16295,19 +16297,15 @@
       } catch (_) { /* A missing hint leaves ordinary discovery available. */ }
       finally {
         read.finish();
-        freshSendPending = false;
+        freshSendPending = null;
         // A return during a failed read can request one replacement once it ends.
         if (needFreshSendIDs) void prefetchFreshSendIDs();
       }
     };
     const refreshSendIDs = (fromStream = false) => {
       if (!freshSendSupported) return;
-      if (fromStream) {
-        const wasConnected = freshSendConnected;
-        freshSendConnected = true;
-        // A visible or online return can already have replaced this batch.
-        if (!wasConnected || freshSendIDs.length) return;
-      }
+      // A visible or online return may already be replacing this epoch's batch.
+      if (fromStream && (freshSendPending === freshSendEpoch || freshSendIDs.length)) return;
       needFreshSendIDs = true;
       void prefetchFreshSendIDs();
     };
@@ -16487,13 +16485,20 @@
     if (pairedDiscovery) {
       listen(window, "offline", () => messageDispatcher.pauseDiscovery());
       listen(window, "online", () => {
-        refreshSendIDs();
+        // Let the stream report the connection loss before requesting a fresh batch.
+        queueMicrotask(refreshSendIDs);
         void messageDispatcher.drain();
       });
     }
     messageDispatcher.threadID = dispatchThreadID;
     messageDispatcher.operations = dispatchOperations;
-    if (freshSendSupported) messageDispatcher.refreshSendIDs = refreshSendIDs;
+    if (freshSendSupported) {
+      messageDispatcher.refreshSendIDs = refreshSendIDs;
+      messageDispatcher.invalidateSendIDs = () => {
+        freshSendEpoch++;
+        freshSendIDs = [];
+      };
+    }
     const pendingCheckedAt = new Map();
     reconcilePiPendingMessages = async (id = null) => {
       if (!dispatchCurrent() || !piDeliveryReady() || !interactive || executionHeld || liveSettingsSaving ||
@@ -17858,6 +17863,7 @@
       if (state.error || state.httpStatus || state.status === "offline") { transcriptActivityRead = null; transcriptReadFailed = true; updateCodexWork(true); }
       if (state.error || state.httpStatus || state.status === "offline") dispatchReadReady = false;
       const streamRecovery = lastSyncStatus === "connected" && ["syncing", "reconnecting"].includes(state.status);
+      if (lastSyncStatus === "connected" && state.status !== "connected") messageDispatcher?.invalidateSendIDs?.();
       if (codexBackend && (streamRecovery || state.error || state.httpStatus || state.status === "offline")) pauseCodexGoal();
       if (codexBackend && (state.error || state.httpStatus || ["offline", "reconnecting"].includes(state.status))) {
         dispatchReadReady = false;

@@ -52,12 +52,14 @@ const digest = text => createHash("sha256").update(text).digest("hex");
       await page.addInitScript(freshSend => {
         if (freshSend) {
           window.fixtureAllocations = 0;
+          window.fixtureAllocationFailures = 0;
           window.fixtureAllocationAborts = 0;
           const fetch = window.fetch;
           window.fetch = async (path, options) => {
             const allocation = options?.headers?.["X-Workspace-Message-Discovery"] === "fresh";
             if (allocation) options.signal.addEventListener("abort", () => { window.fixtureAllocationAborts++; }, {once: true});
             const response = await fetch(path, options);
+            if (allocation && !response.ok) setTimeout(() => { window.fixtureAllocationFailures++; }, 0);
             if (allocation) {
               const read = response.json.bind(response);
               response.json = async () => {
@@ -110,8 +112,8 @@ const digest = text => createHash("sha256").update(text).digest("hex");
           const discoveryHeader = route.request().headers()["x-workspace-message-discovery"];
           if (discoveryHeader === "fresh") {
             allocationRequests++;
-            await new Promise(resolve => allocations.push(async ids => {
-              try { await json({clientUserMessageIds: ids}); }
+            await new Promise(resolve => allocations.push(async (ids, status = 200) => {
+              try { await json({clientUserMessageIds: ids}, status); }
               finally { resolve(); }
             }));
             return;
@@ -253,8 +255,14 @@ const digest = text => createHash("sha256").update(text).digest("hex");
           await expect.poll(() => allocations.length).toBe(1);
           await expect.poll(() => readHolds.length).toBeGreaterThan(0);
           assert.equal(threadResponses, 0, "allocation does not await History");
+          await allocations.shift()([], 503);
+          await expect.poll(() => page.evaluate(() => window.fixtureAllocationFailures)).toBe(1);
+          assert.equal(allocationRequests, 1, "a failed initial offer does not retry by itself");
+          phase = "first connected retries the failed initial offer";
           holdReads = false;
           for (const resume of readHolds.splice(0)) resume();
+          await expect.poll(() => allocations.length).toBe(1);
+          assert.equal(allocationRequests, 2);
           await expect(send).toBeEnabled();
         } else await load();
         if (discoveryOnly || freshSendOnly) {
@@ -312,10 +320,10 @@ const digest = text => createHash("sha256").update(text).digest("hex");
             await setHidden(true);
             await expect.poll(() => page.evaluate(() => window.fixtureAllocationAborts)).toBe(1);
             await allocations.shift()(ids(101)).catch(() => {});
-            assert.equal(allocationRequests, 1, "an abort does not retry in the hidden tab");
+            assert.equal(allocationRequests, 2, "an abort does not retry in the hidden tab");
             await setHidden(false);
             await expect.poll(() => allocations.length).toBe(1);
-            assert.equal(allocationRequests, 2);
+            assert.equal(allocationRequests, 3);
             await allocations.shift()(batch);
             await expect.poll(() => page.evaluate(() => window.fixtureAllocations)).toBe(1);
             await expect(send).toBeEnabled();
@@ -377,10 +385,10 @@ const digest = text => createHash("sha256").update(text).digest("hex");
             await captureInput("Last allocated input");
             await waiting("Last allocated input");
             await page.evaluate(() => window.dispatchEvent(new Event("online")));
-            assert.equal(allocationRequests, 2);
+            assert.equal(allocationRequests, 3);
             release();
             await post(22, batch[19], "Last allocated input");
-            assert.equal(allocationRequests, 2, "refill cannot supersede the last dispatched sibling");
+            assert.equal(allocationRequests, 3, "refill cannot supersede the last dispatched sibling");
             release();
             await settleOrder();
             await expect.poll(() => allocations.length).toBe(1);
@@ -392,10 +400,10 @@ const digest = text => createHash("sha256").update(text).digest("hex");
             release();
             await settleOrder();
 
-            phase = "refresh unused IDs on reconnect";
-            await page.evaluate(() => window.dispatchEvent(new Event("online")));
+            phase = "refresh unused IDs on a stream-only reconnect";
+            await page.evaluate(() => window.composerFixtureEvents.onerror());
             await expect.poll(() => allocations.length).toBe(1);
-            assert.equal(allocationRequests, 4);
+            assert.equal(allocationRequests, 5);
             const renewed = ids(41);
             await allocations.shift()(renewed);
             await expect.poll(() => page.evaluate(() => window.fixtureAllocations)).toBe(3);
