@@ -787,6 +787,10 @@ delivery; accepted queued work appears under **Queued messages**. Native FIFO
 and **Start next** still apply to that queue. The local dispatch order does not
 promise a combined execution order across steers, queued turns and other clients.
 
+For a new Codex message, the portal can reserve a message ID in advance and
+send without reading the full conversation. If the portal can’t verify that
+the ID is new, it checks history first.
+
 When a Codex Send needs a history check, its receipt shows **Checking history
 before sending…** while the check runs. You can still choose **Drop message**.
 The check pauses if you go offline or switch away from the tab. After a

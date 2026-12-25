@@ -5,6 +5,7 @@ const {chromium, expect} = require("@playwright/test");
 const baseURL = process.argv[2], capture = process.env.PORTAL_RETRY_SCREENSHOTS;
 const modesOnly = process.env.PORTAL_CODEX_MESSAGE_MODES_ONLY === "1";
 const discoveryOnly = process.env.PORTAL_CODEX_MESSAGE_DISCOVERY_ONLY === "1";
+const freshSendOnly = process.env.PORTAL_CODEX_FRESH_SEND_ONLY === "1";
 const previewChatWords = process.env.PORTAL_CODEX_PREVIEW_CHAT_WORDS === "1";
 const digest = text => createHash("sha256").update(text).digest("hex");
 (async () => {
@@ -15,13 +16,15 @@ const digest = text => createHash("sha256").update(text).digest("hex");
         viewport: member ? {width: 390, height: 844} : {width: 1440, height: 1000}});
       const page = await context.newPage(), sends = [], queuedBodies = [], errors = [], held = [], readHolds = [], discovery = [];
       const discoveryCursors = [], fixtureCursor = "a".repeat(48), reconnectedCursor = "b".repeat(48);
+      const allocations = [], messageRequestTimes = [];
+      let allocationRequests = 0;
       const threadId = member ? "member-thread" : "thread-1", label = member ? "mobile" : "desktop";
       let entries = [], holdReads = false, holdAck = true, ackCount = 0, interruptCount = 0, queueCount = 0;
       let discoveryReply, lost = false, validationRefusal = null, phase = "startup", transientRefusals = 0;
       let threadReads = 0, threadResponses = 0, streamHints = 0, lastTranscript = null;
       const acknowledged = new Map(), failedAcknowledgements = new Map();
       let lateLookupReply = false;
-      let threadStatus = "active", denyHistory = false, latestTurnId = "turn-1";
+      let threadStatus = freshSendOnly && !member ? "idle" : "active", denyHistory = false, latestTurnId = "turn-1";
       const nativeQueue = [];
       const transcriptTimeline = [];
       const uploadTimeline = [];
@@ -46,7 +49,24 @@ const digest = text => createHash("sha256").update(text).digest("hex");
         const pathname = new URL(request.url()).pathname;
         if (pathname.startsWith("/uploads/")) traceUpload("request-failed", {path: pathname, error: request.failure()?.errorText});
       });
-      await page.addInitScript(() => {
+      await page.addInitScript(freshSend => {
+        if (freshSend) {
+          window.fixtureAllocations = 0;
+          const fetch = window.fetch;
+          window.fetch = async (path, options) => {
+            const response = await fetch(path, options);
+            if (options?.headers?.["X-Workspace-Message-Discovery"] === "fresh") {
+              const read = response.json.bind(response);
+              response.json = async () => {
+                const value = await read();
+                // Observe completion after the caller has processed the JSON.
+                setTimeout(() => { window.fixtureAllocations++; }, 0);
+                return value;
+              };
+            }
+            return response;
+          };
+        }
         window.EventSource = class {
           constructor() {window.composerFixtureEvents = this; queueMicrotask(() => this.onopen?.());}
           addEventListener() {} close() {}
@@ -63,7 +83,7 @@ const digest = text => createHash("sha256").update(text).digest("hex");
           if (window.composerFault === "readback" && key === window.composerFaultKey) return null;
           return get.call(this, key);
         };
-      });
+      }, freshSendOnly);
       const serve = async route => {
         const operation = new URL(route.request().url()).pathname.split("/").at(-1);
         const json = (data, status = 200) => route.fulfill({status, json: data});
@@ -84,7 +104,16 @@ const digest = text => createHash("sha256").update(text).digest("hex");
           assert.equal(route.request().method(), "GET");
           assert.equal(route.request().postData(), null);
           assert.match(route.request().headers()["x-workspace-worker-condition"], new RegExp(`^[a-f0-9]{64}/${threadId}$`));
-          discoveryCursors.push(route.request().headers()["x-workspace-message-discovery"]);
+          const discoveryHeader = route.request().headers()["x-workspace-message-discovery"];
+          if (discoveryHeader === "fresh") {
+            allocationRequests++;
+            await new Promise(resolve => allocations.push(async ids => {
+              try { await json({clientUserMessageIds: ids}); }
+              finally { resolve(); }
+            }));
+            return;
+          }
+          discoveryCursors.push(discoveryHeader);
           await new Promise(resolve => discovery.push(async (result = {complete: true}, status = 200, next = fixtureCursor) => {
             try {
               if (!status) await route.abort("failed");
@@ -119,10 +148,13 @@ const digest = text => createHash("sha256").update(text).digest("hex");
           return json({acknowledgedClientUserMessageIds: attempts.map(row => row.clientUserMessageId)});
         }
         if (operation === "message") {
+          if (freshSendOnly) messageRequestTimes.push(performance.now());
           const body = route.request().postDataJSON(); sends.push({body, url: route.request().url(), condition: route.request().headers()["x-workspace-worker-condition"],
             discovery: route.request().headers()["x-workspace-message-discovery"]});
           if (validationRefusal) {const error = validationRefusal; validationRefusal = null; return json(error, 400);}
-          await new Promise(resolve => held.push(resolve));
+          if (!freshSendOnly || !body.message.startsWith("Consume hint ")) {
+            await new Promise(resolve => held.push(resolve));
+          }
           if (discoveryReply) {
             const progress = discoveryReply;
             discoveryReply = null;
@@ -154,7 +186,8 @@ const digest = text => createHash("sha256").update(text).digest("hex");
               turnId: "", clientUserMessageId: body.clientUserMessageId, steered: !previewChatWords}, 202);
           }
           if (lost) {lost = false; return route.abort("failed");}
-          return json({turnId: "turn-1", clientUserMessageId: body.clientUserMessageId, steered: true}, 202);
+          return json({turnId: "turn-1", clientUserMessageId: body.clientUserMessageId,
+            steered: !freshSendOnly || threadStatus === "active"}, 202);
         }
         if (operation === "interrupt") {interruptCount++; return json({ok: true});}
         if (operation === "reconcile") return json({ok: true});
@@ -165,11 +198,11 @@ const digest = text => createHash("sha256").update(text).digest("hex");
       };
       await page.route("**/api/sessions/example/**", serve);
       await page.route("**/codex/conversations/**", serve);
-      if (discoveryOnly) await page.route("**/example/**", async route => {
+      if (discoveryOnly || freshSendOnly) await page.route("**/example/**", async route => {
         if (new URL(route.request().url()).pathname !== "/example/") return route.fallback();
         const response = await route.fetch({ignoreHTTPSErrors: true});
         await route.fulfill({response, body: (await response.text()).replace('<body class="session-body"',
-          '<body data-codex-message-discovery="true" class="session-body"')});
+          `<body data-codex-message-discovery="true"${freshSendOnly ? ' data-codex-fresh-send="true"' : ""} class="session-body"`)});
       });
       const prompt = page.locator("#message-form textarea[name=message]"), send = page.locator("#message-send");
       const rows = page.locator("#message-receipts .message-receipt");
@@ -210,8 +243,18 @@ const digest = text => createHash("sha256").update(text).digest("hex");
         return page.evaluate(key => JSON.parse(localStorage.getItem(key)).map(file => file.id), draftKey);
       };
       try {
-        await load();
-        if (discoveryOnly) {
+        if (freshSendOnly) {
+          phase = "allocate before transcript readiness";
+          holdReads = true;
+          await page.goto(baseURL + `/example/${member ? "?member=implementer0" : ""}#codex`);
+          await expect.poll(() => allocations.length).toBe(1);
+          await expect.poll(() => readHolds.length).toBeGreaterThan(0);
+          assert.equal(threadResponses, 0, "allocation does not await History");
+          holdReads = false;
+          for (const resume of readHolds.splice(0)) resume();
+          await expect(send).toBeEnabled();
+        } else await load();
+        if (discoveryOnly || freshSendOnly) {
           const order = () => page.evaluate(thread => JSON.parse(sessionStorage.getItem(
             `workspace-portal.message-dispatch.example.${thread}`) || '{"entries":[]}').entries, threadId);
           const captureInput = async text => {await prompt.fill(text); await send.click();};
@@ -233,6 +276,109 @@ const digest = text => createHash("sha256").update(text).digest("hex");
             await row(text).getByRole("button", {name: "Drop message", exact: true}).click();
             await expect(row(text)).toHaveCount(0);
           };
+          if (freshSendOnly) {
+            const ids = start => Array.from({length: 20}, (_, i) =>
+              `00000000-0000-4000-8000-${String(start + i).padStart(12, "0")}`);
+            const batch = ids(1);
+            const post = async (index, id, text) => {
+              await expect.poll(() => sends.length).toBe(index + 1);
+              const {body, condition, discovery: mode} = sends[index];
+              assert.equal(body.clientUserMessageId, id);
+              assert.equal(body.message, text);
+              assert.equal(body.retry, false);
+              assert.match(condition, new RegExp(`^[a-f0-9]{64}/${threadId}$`));
+              assert.equal(mode, "send");
+            };
+            const settleOrder = () => expect.poll(async () => (await order()).length).toBe(0);
+
+            phase = "allocation does not block Send";
+            await captureInput("Allocation pending");
+            await checking("Allocation pending");
+            await read();
+            const fallbackID = (await order())[0].id;
+            assert.ok(!batch.includes(fallbackID));
+            await post(0, fallbackID, "Allocation pending");
+            release();
+            await settleOrder();
+            await allocations.shift()(batch);
+            await expect.poll(() => page.evaluate(() => window.fixtureAllocations)).toBe(1);
+
+            phase = "first and consecutive fresh sends";
+            const files = await attach("fast-file.txt");
+            await prompt.fill("First fresh input");
+            const started = performance.now();
+            await send.click();
+            await post(1, batch[0], "First fresh input");
+            const dispatchMs = messageRequestTimes[1] - started;
+            await expect(row("First fresh input")).toContainText("Sending…");
+            assert.deepEqual(sends[1].body.attachmentIds, files);
+            assert.equal(discoveryCursors.length, 1, "fresh dispatch skips the history GET");
+            await captureInput("Second fresh input");
+            await waiting("Second fresh input");
+            assert.equal(sends.length, 2);
+            release();
+            await post(2, batch[1], "Second fresh input");
+            assert.equal(discoveryCursors.length, 1);
+            release();
+            await settleOrder();
+
+            phase = "fresh POST marked for pre-submission continuation";
+            await captureInput("Fresh read continuation");
+            await post(3, batch[2], "Fresh read continuation");
+            discoveryReply = "continue/" + batch[2];
+            release();
+            await checking("Fresh read continuation");
+            await read();
+            await post(4, batch[2], "Fresh read continuation");
+            assert.deepEqual(sends[4], sends[3], "continuation keeps the same original intent");
+            release();
+            await settleOrder();
+
+            phase = "lost response after fresh dispatch";
+            await captureInput("Fresh input with lost reply");
+            await post(5, batch[3], "Fresh input with lost reply");
+            lost = true;
+            release();
+            await refresh();
+            await expect.poll(() => sends.length).toBe(7);
+            assert.equal(sends[6].body.clientUserMessageId, batch[3]);
+            assert.equal(sends[6].body.retry, true);
+            assert.equal(sends[6].discovery, undefined);
+            assert.equal(discoveryCursors.length, 2, "lost POST only looks up the original receipt");
+            release();
+            await settleOrder();
+
+            phase = "refill keeps the captured last sibling";
+            for (let i = 4; i < 18; i++) {
+              const text = `Consume hint ${i}`;
+              await captureInput(text);
+              await post(i + 3, batch[i], text);
+              await settleOrder();
+            }
+            await captureInput("Penultimate allocated input");
+            await post(21, batch[18], "Penultimate allocated input");
+            await captureInput("Last allocated input");
+            await waiting("Last allocated input");
+            assert.equal(allocationRequests, 1);
+            release();
+            await post(22, batch[19], "Last allocated input");
+            assert.equal(allocationRequests, 1, "refill cannot supersede the last dispatched sibling");
+            release();
+            await settleOrder();
+            await expect.poll(() => allocations.length).toBe(1);
+            const nextBatch = ids(21);
+            await allocations.shift()(nextBatch);
+            await expect.poll(() => page.evaluate(() => window.fixtureAllocations)).toBe(2);
+            await captureInput("Refilled input");
+            await post(23, nextBatch[0], "Refilled input");
+            release();
+            await settleOrder();
+            assert.equal(discoveryCursors.length, 2);
+            assert.deepEqual(errors, []);
+            console.log(`P34 ${label}: click to first mocked fresh POST ${dispatchMs.toFixed(1)} ms; fresh FIFO, files, no discovery, continuation, guarded loss and refill passed.`);
+            continue;
+          }
+
           const files = await attach("first-discovery.txt");
           files.push((await attach("second-discovery.txt")).at(-1));
           await captureInput("Discover before sending");
@@ -945,6 +1091,7 @@ const digest = text => createHash("sha256").update(text).digest("hex");
         throw error;
       } finally {
         for (const resume of [...held.splice(0), ...readHolds.splice(0)]) resume();
+        for (const respond of allocations.splice(0)) await respond([]).catch(() => {});
         await context.close();
       }
     }

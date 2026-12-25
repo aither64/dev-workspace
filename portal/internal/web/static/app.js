@@ -778,23 +778,25 @@
           }
           return !signal.aborted && canDispatch(original, false);
         };
-        discovery = read;
-        let ready = false;
-        try {
-          if (!read.current()) return;
-          publish();
-          ready = await advance.read(signal, read.current) && read.current();
-          if (!ready) return;
-        } catch (error) {
-          if (read.current()) {
-            discoveryStopped = original.id;
-            failed?.(error, original);
+        if (!read.current()) return;
+        if (!advance.takeFresh?.()) {
+          discovery = read;
+          let ready = false;
+          try {
+            publish();
+            ready = await advance.read(signal, read.current) && read.current();
+            if (!ready) return;
+          } catch (error) {
+            if (read.current()) {
+              discoveryStopped = original.id;
+              failed?.(error, original);
+            }
+            return;
+          } finally {
+            discovery = null;
+            if (!ready) publish();
+            if (read.rerun || entries[0] !== original) queueMicrotask(() => { void drain(); });
           }
-          return;
-        } finally {
-          discovery = null;
-          if (!ready) publish();
-          if (read.rerun || entries[0] !== original) queueMicrotask(() => { void drain(); });
         }
       }
       const firstDispatch = fresh.delete(original.id);
@@ -16259,6 +16261,32 @@
       return true;
     };
     const pairedDiscovery = codexBackend && body.dataset.codexMessageDiscovery === "true";
+    const discoveryPath = `/codex/conversations/${encodeURIComponent(conversationID)}/message/discovery`;
+    const freshSendSupported = pairedDiscovery && body.dataset.codexFreshSend === "true";
+    const dispatchLimit = 20;
+    const freshCaptured = new Set();
+    let freshSendIDs = [], needFreshSendIDs = true;
+    const prefetchFreshSendIDs = async () => {
+      if (!freshSendSupported || !dispatchInitialized || !needFreshSendIDs || freshCaptured.size ||
+          messageDispatcher.active || !codexOwner || !dispatchCurrent() || !interactive || executionHeld || document.hidden || navigator.onLine === false || pageReads.paused) return;
+      needFreshSendIDs = false;
+      const read = pageReads.begin(refreshPolicy.transcriptDeadlineMs);
+      try {
+        const response = await fetch(discoveryPath, {
+          cache: "no-store", redirect: "error", signal: read.signal,
+          headers: {"X-Workspace-Worker-Condition": `${codexOwner}/${dispatchThreadID}`,
+            "X-Workspace-Message-Discovery": "fresh"},
+        });
+        if (response.status !== 200 || response.headers.has("X-Workspace-Message-Discovery")) return;
+        const reply = await response.json();
+        const ids = reply?.clientUserMessageIds;
+        if (!read.isCurrent() || read.signal.aborted || !dispatchCurrent() ||
+            !Array.isArray(ids) || ids.length !== dispatchLimit || Object.keys(reply).length !== 1 || new Set(ids).size !== ids.length ||
+            !ids.every(id => typeof id === "string" && /^[0-9a-f]{8}-(?:[0-9a-f]{4}-){3}[0-9a-f]{12}$/.test(id))) return;
+        freshSendIDs = ids;
+      } catch (_) { /* A missing hint leaves ordinary discovery available. */ }
+      finally { read.finish(); }
+    };
     const discoveryTurn = () => JSON.stringify([latestThreadPayload?.latestTurnId, latestThreadPayload?.status]);
     let discoverySelection;
     const discoveryFor = (head, resume) => {
@@ -16279,12 +16307,13 @@
             !["accepted", "observed"].includes(pendingMessages.get(head.id)?.state) &&
             codexRequestedMode(saved) === codexRequestedMode(head) && discoveryTurn() === turn;
         },
+        takeFresh: () => freshCaptured.delete(head.id),
         async read(signal, current) {
           let delay = refreshPolicy.retryInitialMs, cursor = "";
           while (current()) {
             let response;
             try {
-              response = await fetch(`/codex/conversations/${encodeURIComponent(conversationID)}/message/discovery`, {
+              response = await fetch(discoveryPath, {
                 cache: "no-store", redirect: "error", signal: AbortSignal.any([signal, AbortSignal.timeout(refreshPolicy.transcriptDeadlineMs)]),
                 headers: {"X-Workspace-Worker-Condition": `${codexOwner}/${dispatchThreadID}`,
                   ...(cursor ? {"X-Workspace-Message-Discovery": cursor} : {})},
@@ -16329,6 +16358,7 @@
       reconcile: reconcileDispatchAttempt,
       recoveryCondition,
       discoveryFor: pairedDiscovery ? discoveryFor : undefined,
+      limit: dispatchLimit,
       key: messageDispatchStorageKey(slug, dispatchStorageID),
       canDispatch: (attempt, explicit) => dispatchInitialized && codexMemberReady && !document.hidden && navigator.onLine !== false && !pageReads.paused &&
         (!attempt.codexObservation || attempt.codexObservation === codexOwner) &&
@@ -16402,6 +16432,11 @@
           if (!["accepted", "observed"].includes(current?.state) && !current?.piNativePending) pendingMessages.set(entry.id, entry);
         }
         for (const id of dispatchOperations.keys()) if (!entries.some(entry => entry.id === id)) dispatchOperations.delete(id);
+        if (!active && freshSendSupported) {
+          for (const id of freshCaptured) if (!entries.some(entry => entry.id === id)) freshCaptured.delete(id);
+          // Refill only when the old batch has no unsent or in-flight sibling.
+          void prefetchFreshSendIDs();
+        }
         renderMessageReceipts(); updateMessageActions();
       },
       failed: (error, attempt, {recovering = false} = {}) => {
@@ -16427,7 +16462,11 @@
     });
     if (pairedDiscovery) {
       listen(window, "offline", () => messageDispatcher.pauseDiscovery());
-      listen(window, "online", () => { void messageDispatcher.drain(); });
+      listen(window, "online", () => {
+        void prefetchFreshSendIDs();
+        void messageDispatcher.drain();
+      });
+      if (freshSendSupported) listen(document, "visibilitychange", () => { void prefetchFreshSendIDs(); });
     }
     messageDispatcher.threadID = dispatchThreadID;
     messageDispatcher.operations = dispatchOperations;
@@ -16575,6 +16614,7 @@
       } else pendingMessages.set(entry.id, entry);
     }
     dispatchInitialized = true;
+    void prefetchFreshSendIDs();
     dropPendingMessage = id => {
       const attempt = pendingMessages.get(id);
       if (!attempt || checkingLegacyCodexReceipt(id) || attempt.piNativePending || attempt.dropped || attempt.context || attempt.action === "queue" ||
@@ -16812,11 +16852,16 @@
         if (codexBackend && isTerminalCodexSend(attempt)) return;
         if (attempt && attempt.delivery !== delivery) throw new Error("This message has an unresolved submission. Check its original delivery before changing its action.");
         const retry = Boolean(attempt);
-        attempt = {...(attempt || {id: crypto.randomUUID(), message, context: "", steered: threadActive,
+        messageDispatcher.checkCapacity();
+        const freshID = !retry && action === "send" && !executionHeld ? freshSendIDs.shift() : undefined;
+        if (freshID) {
+          freshCaptured.add(freshID);
+          needFreshSendIDs = freshSendIDs.length === 0;
+        }
+        attempt = {...(attempt || {id: freshID || crypto.randomUUID(), message, context: "", steered: threadActive,
           ...(codexBackend ? {requestedMode: action === "queue" ? "queue" : threadActive ? "steer" : "send"} : {}),
           ...(action === "send" && codexOwner ? {codexObservation: codexOwner} : {})}),
           action, retry, ...(delivery ? {delivery} : {}), attachmentIds: [...attachments]};
-        messageDispatcher.checkCapacity();
         newAttemptSaved = !retry;
         const saved = action === "queue" ? storeQueueAttempt(queueAttemptStorage, slug, threadID, attempt) : storeSendAttempt(sendAttemptStorage, slug, threadID, attempt);
         if (!saved) throw new Error("Browser storage is unavailable; messages cannot be submitted safely.");
@@ -16832,6 +16877,8 @@
       } catch (error) {
         error.notSent = !attempt?.retry;
         if (!captured && newAttemptSaved) {
+          freshCaptured.delete(attempt.id);
+          void prefetchFreshSendIDs();
           // Capture never starts HTTP. Only this freshly created, definitely
           // unsent identity can be removed when the ordered write fails.
           const removed = removeUnusedAttempt(attempt);
