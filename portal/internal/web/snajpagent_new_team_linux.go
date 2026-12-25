@@ -159,7 +159,7 @@ func (s *Server) snajpagentNewTeamActionAvailable(ctx context.Context, identity 
 	if !identity.NativeTeamFallback {
 		return installed.CheckNativeTeam(ctx) == nil
 	}
-	return validSnajpagentFullFallbackMenu(installed.providerMenu(identity)) &&
+	return validSnajpagentFullFallbackMenu(installed.baseMenu(identity)) &&
 		installed.CheckNativeTeamFallback != nil && installed.CheckNativeTeamFallback(ctx) == nil &&
 		installed.checkSelectionMenu(ctx, identity) == nil
 }

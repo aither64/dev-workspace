@@ -303,6 +303,38 @@ func TestManagedNewDirectWorkspaceModels(t *testing.T) {
 			if again := installed.receiptMenu(r); again == nil || again.AuthorityRevision != menu.AuthorityRevision || installed.providerMenu(id).AuthorityRevision != next.AuthorityRevision {
 				t.Fatal("retained choices lost or offered for a new worker")
 			}
+			if id.NativeTeamFallback {
+				next.Profiles[1].Models = next.Profiles[1].Models[1:]
+				if next.Validate() != nil || installed.providerMenu(id) != nil || installed.receiptMenu(r) == nil {
+					t.Fatal("expected only the retained list to cover the gateway fallback")
+				}
+				server := retainedFullComposerFixture(t).server
+				services := server.config.SnajpagentNew
+				services.CheckNativeTeam = context.Context.Err
+				server.config.EnableInternalSnajpagentCreation = true
+				server.config.snajpagentWebNew = nil
+				server.composeInstalledSnajpagentWebNew()
+				services.OriginalEffortFallbackMenu = &gateway
+				services.CheckOriginalEffortFallbackMenu = context.Context.Err
+				services.WorkspaceModels = installed.WorkspaceModels
+				services.CheckWorkspaceModels = context.Context.Err
+				if !server.snajpagentNewTeamRouteAvailable(t.Context(), r.Snajpagent) ||
+					server.snajpagentNewTeamRouteAvailable(t.Context(), id) {
+					t.Fatal("a new list without the gateway fallback must block only new starts")
+				}
+				services.CheckOriginalEffortFallbackMenu = nil
+				if server.snajpagentNewTeamRouteAvailable(t.Context(), r.Snajpagent) {
+					t.Fatal("retained list bypassed the original provider check")
+				}
+			}
+			if id.NativeDirect {
+				next.Profiles[1].Models = next.Profiles[1].Models[1:]
+				installed.GatewayProvider = "gateway"
+				installed.CheckNativeDirect, installed.CheckDirectProviderMenu = installed.CheckOriginalEffortFallbackMenu, installed.CheckOriginalEffortFallbackMenu
+				if installed.providerMenu(id) != nil || installed.checkSelectionMenu(t.Context(), r.Snajpagent) != nil || installed.receiptMenu(r) == nil {
+					t.Fatal("a new list without the Direct default blocked recovery")
+				}
+			}
 			installed.WorkspaceModels = installed.WorkspaceModels[1:]
 			if _, err := snajpagentAcceptedProvider(cfg, r, selected); err != nil {
 				t.Fatal(err)

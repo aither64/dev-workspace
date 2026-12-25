@@ -71,11 +71,11 @@ func (installed *SnajpagentNewServices) baseMenu(identity snajpagentCreationIden
 }
 
 func (installed *SnajpagentNewServices) checkSelectionMenu(ctx context.Context, identity snajpagentCreationIdentity) error {
-	if installed == nil || !installed.ManagedSessionV1 || installed.providerMenu(identity) == nil {
+	if installed == nil || !installed.ManagedSessionV1 || installed.baseMenu(identity) == nil {
 		return sessionlaunch.ErrHeld
 	}
 	if identity.ConfigDigest == "" && len(installed.WorkspaceModels) != 0 && (identity.NativeDirect || identity.OriginalEffortFallback) &&
-		(installed.CheckWorkspaceModels == nil || installed.CheckWorkspaceModels(ctx) != nil) {
+		(installed.providerMenu(identity) == nil || installed.CheckWorkspaceModels == nil || installed.CheckWorkspaceModels(ctx) != nil) {
 		return sessionlaunch.ErrHeld
 	}
 	if identity.NativeDirect {
