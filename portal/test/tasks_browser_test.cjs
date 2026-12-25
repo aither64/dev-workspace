@@ -35,7 +35,7 @@ const read = file => fs.readFileSync(path.join(web, file), "utf8");
     });
     await page.addScriptTag({content: read("static/tasks.js")});
     await page.evaluate(() => {
-      window.mountSessionTasks(window.fetch);
+      window.tasks = window.mountSessionTasks((...args) => window.fetch(...args));
       document.getElementById("tasks").classList.add("active");
       document.dispatchEvent(new CustomEvent("session-section-change", {detail: "tasks"}));
     });
@@ -67,6 +67,30 @@ const read = file => fs.readFileSync(path.join(web, file), "utf8");
     assert.deepEqual(calls[1].body.labels, ["ui", "needs review"]);
     assert.deepEqual(calls[1].body.depends, [2, 3]);
     assert.equal(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth), true);
+    // Clearing protected navigation must invalidate a completed fetch even
+    // when the transport could no longer cancel its response.
+    for (const selector of ["#tasks-list button", "#tasks-refresh"]) {
+      await page.evaluate(async selector => {
+        const fetch = window.fetch;
+        let release;
+        const gate = new Promise(resolve => { release = resolve; });
+        window.fetch = async (...args) => {
+          const data = await fetch(...args);
+          await gate;
+          return data;
+        };
+        document.querySelector(selector).click();
+        window.tasks.clear();
+        release();
+        await new Promise(resolve => setTimeout(resolve, 0));
+        window.fetch = fetch;
+      }, selector);
+      assert.equal(await row.count(), 0);
+      assert.equal(await page.locator("#task-detail").isVisible(), false);
+      assert.equal(await page.locator("#tasks-result").textContent(), "");
+      await page.locator("#tasks-refresh").click();
+      await row.waitFor();
+    }
     if (process.argv[2]) {
       const managed = await browser.newPage({ignoreHTTPSErrors: true});
       managed.setDefaultTimeout(7500);
