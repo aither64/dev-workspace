@@ -66,6 +66,30 @@ func (m LaunchMenu) Clone() LaunchMenu {
 	return copy
 }
 
+// WithModels applies workspace choices without replacing a provider source,
+// the initial selection or the original fallback policy.
+func WithModels(original, offers *LaunchMenu) *LaunchMenu {
+	if original == nil || offers == nil {
+		return original
+	}
+	if original.Validate() != nil || offers.Validate() != nil {
+		return nil
+	}
+	menu := original.Clone()
+	for i, source := range menu.Profiles {
+		next := offers.Profiles[i]
+		if source.HostProvider != next.HostProvider || source.Native != next.Native || source.BaseURL != next.BaseURL || source.KeyFile != next.KeyFile {
+			return nil
+		}
+		menu.Profiles[i].Models = next.Models
+	}
+	menu.AuthorityRevision = offers.AuthorityRevision
+	if menu.Validate() != nil {
+		return nil
+	}
+	return &menu
+}
+
 func (m LaunchMenu) Validate() error {
 	if !hexDigest.MatchString(m.AuthorityRevision) || len(m.Profiles) != 2 ||
 		m.Profiles[0].Native != Gateway || m.Profiles[1].Native != Subscription {

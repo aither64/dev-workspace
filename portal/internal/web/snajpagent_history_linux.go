@@ -147,8 +147,7 @@ func snajpagentHistoryServices(config Config) *SnajpagentHistoryServices {
 				return nil
 			}
 			protected.admitSend = func(ctx context.Context, _ SnajpagentReceiptScope, lead sessionlaunch.LeadCustody, selection snajpagentFrontierSelection) error {
-				selectable := protected.selectionMenu != nil && selection.Selectable &&
-					selection.AuthorityRevision == protected.selectionMenu.AuthorityRevision
+				selectable := installed.selectableSubscription(lead.Spec.Worker, selection)
 				if !selectable && !validSnajpagentFixedDirectSelection(lead.Spec.Worker, selection) && (selection.HostProvider != gateway || selection.Provider != string(providerconfig.Gateway)) {
 					return sessionlaunch.ErrHeld
 				}

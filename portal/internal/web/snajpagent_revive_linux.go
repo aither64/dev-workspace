@@ -148,7 +148,7 @@ func (s *Server) checkSnajpagentRetainedLaunch(ctx context.Context, scope Snajpa
 		}
 	}
 	if worker.AllowPrimarySelection || worker.NativeTeamFallback || worker.NativeDirect {
-		menu = installed.providerMenu(receipt.Snajpagent)
+		menu = installed.receiptMenu(receipt)
 		if menu == nil || len(menu.Profiles) != 2 || menu.Profiles[0].Native != providerconfig.Gateway ||
 			menu.Profiles[1].Native != providerconfig.Subscription {
 			return sessionlaunch.ErrHeld

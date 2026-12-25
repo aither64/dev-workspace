@@ -15,6 +15,7 @@ import (
 	"github.com/aither64/dev-workspace/portal/internal/snajpruntime/providerconfig"
 	"github.com/aither64/dev-workspace/portal/internal/snajpruntime/sessionlaunch"
 	"github.com/aither64/dev-workspace/portal/internal/snajpruntime/sessionview"
+	"github.com/aither64/dev-workspace/portal/internal/snajpruntime/supervisor"
 )
 
 func TestManagedNewDirectProviderCommitsRoleAndConsent(t *testing.T) {
@@ -243,5 +244,96 @@ func TestManagedNewDirectProviderCommitsRoleAndConsent(t *testing.T) {
 				t.Fatalf("changed authority matched the original direct INI: %v", err)
 			}
 		})
+	}
+}
+
+func TestManagedNewDirectWorkspaceModels(t *testing.T) {
+	config := providerconfig.Config{GatewayBaseURL: "https://gateway.invalid/v1", GatewayKeyFile: "/keys/gateway",
+		GatewayExactTokenCountOff: true, Primary: providerconfig.Selection{Profile: providerconfig.Gateway, Model: providerconfig.Model{ID: "first", Effort: "high"}}}
+	gateway := fullFallbackTestMenu(config, "gateway")
+	gateway.FallbackOriginalEffort = true
+	gateway.Fallback.Model.Effort = ""
+	gateway.Profiles[1].Models[0].Efforts = []string{"low", "high", "xhigh"}
+	direct := gateway.Clone()
+	direct.Fallback, direct.FallbackOriginalEffort = nil, false
+	direct.Initial = providerconfig.Selection{Profile: providerconfig.Subscription, Model: providerconfig.Model{ID: "gpt-6-luna", Effort: "low"}}
+	direct.Profiles[1].Models = append(direct.Profiles[1].Models, direct.Profiles[0].Models...)
+	offers := direct.Clone()
+	offers.Initial = gateway.Initial
+	offers.AuthorityRevision = planDigest("current")
+	for i := range offers.Profiles {
+		offers.Profiles[i].Models = append(offers.Profiles[i].Models, providerconfig.LaunchModel{ID: "second", Efforts: []string{"low", "medium", "high", "xhigh", "max", "ultra"}})
+	}
+	installed := &SnajpagentNewServices{OriginalEffortFallbackMenu: &gateway, DirectSelectionMenu: &direct, ManagedSessionV1: true,
+		WorkspaceModels: []*providerconfig.LaunchMenu{&offers}, CheckOriginalEffortFallbackMenu: func(context.Context) error { return nil }}
+	for _, id := range []snajpagentCreationIdentity{
+		{OriginalEffortFallback: true, NativeTeamFallback: true, IRCControlVersion: 2},
+		{OriginalEffortFallback: true},
+		{NativeDirect: true, IRCControlVersion: 2},
+	} {
+		r := snajpagentNewFixture()
+		r.Snajpagent = id
+		current := installed.providerMenu(id)
+		base := installed.baseMenu(id)
+		if current == nil || current.Validate() != nil || current.Initial != base.Initial || current.FallbackOriginalEffort != base.FallbackOriginalEffort {
+			t.Fatal("original settings lost")
+		}
+		if !snajpagentProfileAllowsModel(current.Profiles[0], "second", "ultra") || snajpagentProfileAllowsModel(base.Profiles[0], "second", "ultra") {
+			t.Fatal("offers leaked to an old launch")
+		}
+		for _, menu := range []*providerconfig.LaunchMenu{base, current} {
+			cfg := config
+			if id.NativeDirect {
+				cfg.Primary.Profile = providerconfig.Subscription
+			}
+			r.Request.Profile, r.Request.Model, r.Request.Effort = cfg.Primary.Profile, cfg.Primary.Model.ID, cfg.Primary.Model.Effort
+			ini, err := prepareSnajpagentLeadConfig(cfg, id, menu)
+			if err != nil {
+				t.Fatal(err)
+			}
+			r.Snajpagent.ConfigDigest = planDigest(string(ini))
+			selected := installed.receiptMenu(r)
+			if selected == nil || selected.AuthorityRevision != menu.AuthorityRevision {
+				t.Fatal("reopened a launch with a different model list")
+			}
+			next := offers.Clone()
+			next.AuthorityRevision = planDigest("next")
+			next.Profiles[0].Models[0].Efforts = append(next.Profiles[0].Models[0].Efforts, "other")
+			installed.WorkspaceModels = []*providerconfig.LaunchMenu{&next, &offers}
+			if again := installed.receiptMenu(r); again == nil || again.AuthorityRevision != menu.AuthorityRevision || installed.providerMenu(id).AuthorityRevision != next.AuthorityRevision {
+				t.Fatal("retained choices lost or offered for a new worker")
+			}
+			installed.WorkspaceModels = installed.WorkspaceModels[1:]
+			if _, err := snajpagentAcceptedProvider(cfg, r, selected); err != nil {
+				t.Fatal(err)
+			}
+		}
+	}
+	id := snajpagentCreationIdentity{OriginalEffortFallback: true}
+	if installed.checkSelectionMenu(t.Context(), id) == nil {
+		t.Fatal("new admission ignored withdrawn offers")
+	}
+	installed.CheckWorkspaceModels = func(context.Context) error { return nil }
+	if err := installed.checkSelectionMenu(t.Context(), id); err != nil {
+		t.Fatal(err)
+	}
+	worker := supervisor.WorkerRequest{AllowPrimarySelection: true, ConfigDigest: planDigest("launch")}
+	choice := snajpagentFrontierSelection{Selectable: true, ConfigDigest: worker.ConfigDigest, CatalogRevision: worker.ConfigDigest,
+		AuthorityRevision: offers.AuthorityRevision, HostProvider: "openai", Provider: string(providerconfig.Subscription), Model: "second", Effort: "ultra"}
+	if !installed.selectableSubscription(worker, choice) {
+		t.Fatal("subscription Send rejected after an admitted change")
+	}
+	choice.CatalogRevision = planDigest("unrelated")
+	if installed.selectableSubscription(worker, choice) {
+		t.Fatal("another launch authorized Send")
+	}
+	choice.CatalogRevision = worker.ConfigDigest
+	choice.AuthorityRevision = gateway.AuthorityRevision
+	if installed.selectableSubscription(worker, choice) {
+		t.Fatal("subscription model from a different menu authorized Send")
+	}
+	offers.Profiles[0].KeyFile = "/keys/other"
+	if installed.providerMenu(id) != nil {
+		t.Fatal("model offers changed a credential source")
 	}
 }

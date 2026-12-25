@@ -292,7 +292,7 @@ func (s *Server) proveSnajpagentColdMembers(ctx context.Context, a *snajpagentCo
 	}
 	catalog, installed := s.installedTeams.Catalog, s.config.SnajpagentNew
 	preset, err := teamruntime.FindCatalogPreset(*catalog, a.receipt.Request.Team.Preset.ID)
-	if err != nil || !matchesSnajpagentRetainedFullPreset(installed.providerMenu(a.receipt.Snajpagent), preset, a.receipt) {
+	if err != nil || !matchesSnajpagentRetainedFullPreset(installed.receiptMenu(a.receipt), preset, a.receipt) {
 		return sessionlaunch.ErrHeld
 	}
 	p.source.Room, p.source.RosterSHA256 = roster.RoomIRC, inputdelivery.Digest(roster)
@@ -468,7 +468,7 @@ func (s *Server) proveSnajpagentColdDeliveries(ctx context.Context, a *snajpagen
 	worker, installed := issuer.Spec.Worker, s.config.SnajpagentNew
 	composerScope := archiveComposerScope{ref: ref, owner: issuer.Owner, binding: issuer.Binding.Revision, receipt: a.proof,
 		initialID: issuer.Spec.InitialOperationID, configDigest: worker.ConfigDigest, provider: installed.GatewayProvider,
-		menu: installed.providerMenu(a.receipt.Snajpagent), stop: settled, stopID: stopID, nativeDirect: worker.NativeDirect,
+		menu: installed.receiptMenu(a.receipt), stop: settled, stopID: stopID, nativeDirect: worker.NativeDirect,
 		primaryDaybreak: worker.PrimaryDaybreak, fixedPrimarySelection: worker.FixedPrimarySelection,
 		directModel: providerconfig.Model{ID: a.receipt.Request.Model, Effort: a.receipt.Request.Effort}, continuity: writers}
 	if err := composerScope.readRetiredStops(ctx, store, a.scope.UserStateRoot); err != nil {

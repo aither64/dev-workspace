@@ -48,7 +48,7 @@ func (s *Server) snajpagentLimitsCredential(ctx context.Context, lead *snajpagen
 	if err != nil || lead.custody.Spec.Worker.ConfigDigest != lead.receipt.Snajpagent.ConfigDigest {
 		return provider, "", credential, sessionlaunch.ErrHeld
 	}
-	if _, err := snajpagentAcceptedProvider(config, lead.receipt, installed.providerMenu(lead.receipt.Snajpagent)); err != nil {
+	if _, err := snajpagentAcceptedProvider(config, lead.receipt, installed.receiptMenu(lead.receipt)); err != nil {
 		return provider, "", credential, err
 	}
 	catalog, err := installed.snajpagentProviderCatalog()

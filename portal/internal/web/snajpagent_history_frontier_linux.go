@@ -89,3 +89,21 @@ func validSnajpagentFixedDirectSelection(worker supervisor.WorkerRequest, select
 	return worker.NativeDirect && selection.NativeDirect && worker.PrimaryDaybreak == selection.PrimaryDaybreak &&
 		worker.ConfigDigest == selection.ConfigDigest && validSnajpagentFrontierSelection(selection)
 }
+
+// A selectable Solo owner can have the base, original-effort or workspace
+// menu. The bound launch supplies both the source revision and config digest.
+func (installed *SnajpagentNewServices) selectableSubscription(worker supervisor.WorkerRequest, selection snajpagentFrontierSelection) bool {
+	if !worker.AllowPrimarySelection || !selection.Selectable || !validSnajpagentFrontierSelection(selection) ||
+		selection.ConfigDigest != worker.ConfigDigest || selection.CatalogRevision != worker.ConfigDigest ||
+		selection.Provider != string(providerconfig.Subscription) || selection.HostProvider != "openai" {
+		return false
+	}
+	for _, menu := range append([]*providerconfig.LaunchMenu{installed.SelectionMenu, installed.OriginalEffortFallbackMenu}, installed.WorkspaceModels...) {
+		if menu != nil && menu.AuthorityRevision == selection.AuthorityRevision && len(menu.Profiles) == 2 &&
+			menu.Profiles[1].HostProvider == selection.HostProvider && menu.Profiles[1].Native == providerconfig.Subscription &&
+			snajpagentProfileAllowsModel(menu.Profiles[1], selection.Model, selection.Effort) {
+			return true
+		}
+	}
+	return false
+}

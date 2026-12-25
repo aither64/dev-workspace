@@ -192,7 +192,7 @@ func (installed *SnajpagentNewServices) checkFixedFallbackProvider(ctx context.C
 		installed.checkSelectionMenu(ctx, receipt.Snajpagent) != nil {
 		return sessionlaunch.ErrHeld
 	}
-	if err := proveSnajpagentFixedFallbackProvider(worker, receipt, installed.providerMenu(receipt.Snajpagent)); err != nil {
+	if err := proveSnajpagentFixedFallbackProvider(worker, receipt, installed.receiptMenu(receipt)); err != nil {
 		return err
 	}
 	return ctx.Err()
@@ -225,9 +225,13 @@ func (s *Server) eligibleSnajpagentPresetFor(preset teamruntime.Preset, direct b
 	}
 	installed := s.config.SnajpagentNew
 	if direct {
-		return installed != nil && snajpagentDirectMenuAllowsPreset(installed.DirectSelectionMenu, preset)
+		return installed != nil && snajpagentDirectMenuAllowsPreset(installed.providerMenu(snajpagentCreationIdentity{NativeDirect: true}), preset)
 	}
-	return installed == nil || snajpagentFullMenuAllowsPreset(installed.SelectionMenu, installed.GatewayProvider, preset)
+	if installed == nil {
+		return true
+	}
+	menu := installed.providerMenu(snajpagentCreationIdentity{OriginalEffortFallback: installed.OriginalEffortFallbackMenu != nil})
+	return snajpagentFullMenuAllowsPreset(menu, installed.GatewayProvider, preset)
 }
 
 func (s *Server) validSnajpagentNewPreset(preset teamruntime.Preset) bool {

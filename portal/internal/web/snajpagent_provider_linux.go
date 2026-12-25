@@ -351,7 +351,7 @@ func (a *snajpagentProviderRequest) admitLocked(ctx context.Context, identity ba
 	}
 	menu := a.runtime.services.protected.selectionMenu
 	if lead.custody.Spec.Worker.FixedPrimarySelection || a.providerIdentity.OriginalEffortFallback {
-		menu = a.server.config.SnajpagentNew.providerMenu(a.providerIdentity)
+		menu = a.server.config.SnajpagentNew.receiptMenu(lead.receipt)
 	}
 	if menu == nil && (access == primaryselection.ReadSelection || access == primaryselection.Change) {
 		release()

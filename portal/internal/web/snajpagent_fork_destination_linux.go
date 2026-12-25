@@ -105,7 +105,7 @@ func (s *Server) newSnajpagentWholeForkReceipt(ctx context.Context, lead *snajpa
 	if lead.custody.Spec.Worker.GoalPolicyV1 && !identity.GoalPolicyV1 {
 		return zero, providerconfig.Config{}, sessionlaunch.ErrHeld
 	}
-	ini, err := prepareSnajpagentLeadConfig(config, identity, s.config.SnajpagentNew.providerMenu(identity))
+	ini, err := prepareSnajpagentLeadConfig(config, identity, s.config.SnajpagentNew.receiptMenu(lead.receipt))
 	if err != nil {
 		return zero, providerconfig.Config{}, err
 	}

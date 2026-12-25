@@ -129,6 +129,32 @@ func loadSnajpagentCompanionMenus(authority snajpagentNewAuthority) (snajpagentC
 	return resolveSnajpagentCompanionMenus(data, authority)
 }
 
+// A separate offers file leaves the original supervisor authorities unchanged.
+// It can select models, never endpoints, credentials or fallback policy.
+func loadSnajpagentModels(authority snajpagentNewAuthority) ([]*providerconfig.LaunchMenu, error) {
+	data, err := readSnajpagentAuthorityFile("/etc/dev-workspaces/snajpagent-models.json", 0)
+	if err != nil {
+		return nil, err
+	}
+	return resolveSnajpagentModels(data, authority.GatewayProvider)
+}
+
+func resolveSnajpagentModels(data []byte, gateway string) ([]*providerconfig.LaunchMenu, error) {
+	var rows []snajpagentSelectionMenu
+	if json.Unmarshal(data, &rows) != nil || len(rows) == 0 {
+		return nil, errSnajpagentNewAuthority
+	}
+	menus := make([]*providerconfig.LaunchMenu, 0, len(rows))
+	for _, row := range rows {
+		menu, err := resolveSnajpagentLaunchMenu(row, gateway, 0)
+		if err != nil || menu.Fallback != nil {
+			return nil, errSnajpagentNewAuthority
+		}
+		menus = append(menus, menu)
+	}
+	return menus, nil
+}
+
 // Only mapped Daybreak starts use this additional declaration. Never
 // substitute it for the original menu, even if it is a strict superset.
 func loadSnajpagentDirectRoleMenu(authority snajpagentNewAuthority) (*providerconfig.LaunchMenu, error) {
@@ -184,6 +210,16 @@ func configureSnajpagentDirect(services *portalweb.SnajpagentNewServices, app st
 	}
 	if menus.Gateway != nil {
 		services.OriginalEffortFallbackMenu = menus.Gateway
+		if models, err := loadSnajpagentModels(authority); err == nil {
+			services.WorkspaceModels = models
+			services.CheckWorkspaceModels = func(ctx context.Context) error {
+				current, err := loadSnajpagentModels(authority)
+				if err != nil || !reflect.DeepEqual(models, current) {
+					return errSnajpagentNewAuthority
+				}
+				return ctx.Err()
+			}
+		}
 		services.CheckOriginalEffortFallbackMenu = checkSnajpagentCompanionMenu(authority, services.CheckAuthority, menus.Gateway, false)
 	}
 }

@@ -220,7 +220,7 @@ func (s *Server) installedSnajpagentProviderConfig(receipt snajpagentCreationRec
 	if err != nil {
 		return nil, err
 	}
-	return snajpagentAcceptedProvider(config, receipt, s.config.SnajpagentNew.providerMenu(receipt.Snajpagent))
+	return snajpagentAcceptedProvider(config, receipt, s.config.SnajpagentNew.receiptMenu(receipt))
 }
 
 func (s *Server) installedSnajpagentSelection(request snajpagentNewRequest) (providerconfig.Config, error) {
@@ -311,7 +311,7 @@ func (s *Server) admitInstalledSnajpagentConfig(ctx context.Context, config prov
 }
 
 func (s *Server) admitInstalledSnajpagentConfigWithPin(ctx context.Context, config providerconfig.Config, receipt snajpagentCreationReceipt, pin *SnajpagentEnrollmentPin) error {
-	menu := s.config.SnajpagentNew.providerMenu(receipt.Snajpagent)
+	menu := s.config.SnajpagentNew.receiptMenu(receipt)
 	if receipt.Snajpagent.authBound() && pin == nil ||
 		receipt.Snajpagent.NativeDirect && !snajpagentGatewayKeyReadable(config.GatewayKeyFile) {
 		return sessionlaunch.ErrHeld
@@ -351,7 +351,7 @@ func (s *Server) authorizeInstalledSnajpagentProviderWithPin(ctx context.Context
 	ctx, cancel := context.WithTimeout(ctx, snajpagentReceiptProviderTimeout(receipt))
 	defer cancel()
 	if pin == nil && s.installedSnajpagentNeedsEnrollment(receipt) && s.config.SnajpagentNew.OpenSubscriptionEnrollment != nil {
-		if _, err := snajpagentAcceptedProvider(config, receipt, s.config.SnajpagentNew.providerMenu(receipt.Snajpagent)); err != nil {
+		if _, err := snajpagentAcceptedProvider(config, receipt, s.config.SnajpagentNew.receiptMenu(receipt)); err != nil {
 			return providerconfig.Config{}, err
 		}
 		if err := check(ctx); err != nil {

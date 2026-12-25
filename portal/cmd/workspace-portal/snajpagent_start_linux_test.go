@@ -3,8 +3,10 @@
 package main
 
 import (
+	"crypto/sha256"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"io"
 	"net"
 	"net/http"
@@ -233,5 +235,43 @@ func TestSnajpagentStartUnixWrongPeer(t *testing.T) {
 	})
 	if conn != nil || !errors.Is(err, errSnajpagentStartPeer) {
 		t.Fatal("the dial returned a connection to a different service")
+	}
+}
+
+func TestSnajpagentStartWorkspaceModels(t *testing.T) {
+	lead := agentteams.Role{Purpose: "lead", Model: "gpt-6.1-sol", Effort: "high", Instructions: "test"}
+	team := agentteams.Team{TeamDigest: strings.Repeat("b", 64), Roles: map[string]agentteams.Role{"team_lead": lead}}
+	catalog := agentteams.Catalog{DefaultTeam: "delegated", CatalogDigest: strings.Repeat("c", 64), Teams: map[string]agentteams.Team{"delegated": team}}
+	base := providerconfig.LaunchMenu{
+		AuthorityRevision: strings.Repeat("a", 64),
+		Initial:           providerconfig.Selection{Profile: providerconfig.Gateway, Model: providerconfig.Model{ID: "first", Effort: "high"}},
+		Profiles: []providerconfig.LaunchProfile{
+			{HostProvider: "gateway", Label: "Gateway", Native: providerconfig.Gateway, BaseURL: "https://gateway.invalid/v1", KeyFile: "/keys/gateway", Protocol: providerconfig.ProtocolResponses},
+			{HostProvider: "openai", Label: "Subscription", Native: providerconfig.Subscription, BaseURL: "https://chatgpt.com/backend-api/codex", Protocol: providerconfig.ProtocolCodex},
+		}}
+	for i := range base.Profiles {
+		profile := &base.Profiles[i]
+		profile.Models = []providerconfig.LaunchModel{{ID: "first", Efforts: []string{"high"}}}
+		profile.EndpointSHA256 = fmt.Sprintf("%x", sha256.Sum256([]byte(profile.BaseURL)))
+	}
+	offers := base.Clone()
+	offers.AuthorityRevision = strings.Repeat("d", 64)
+	for i := range offers.Profiles {
+		offers.Profiles[i].Models = append(offers.Profiles[i].Models, providerconfig.LaunchModel{ID: "gpt-6.1-sol", Efforts: []string{"high", "ultra"}})
+	}
+	for _, profile := range base.Profiles {
+		for _, input := range []snajpagentStartInput{{Slug: startTestSlug}, {Slug: startTestSlug, Model: "gpt-6.1-sol", Effort: "ultra"}} {
+			if _, err := snajpagentStartForm(input, catalog, profile.HostProvider, &base, ""); err == nil {
+				t.Fatal("legacy menu accepted new model")
+			}
+			menu := providerconfig.WithModels(&base, &offers)
+			if menu == nil {
+				t.Fatal("workspace model list refused")
+			}
+			form, err := snajpagentStartForm(input, catalog, profile.HostProvider, menu, "")
+			if err != nil || form.Get("model") != "gpt-6.1-sol" || form.Get("provider") != profile.HostProvider || form.Get("team") != "delegated" || input.Effort != "" && form.Get("effort") != input.Effort {
+				t.Fatal("CLI and Web New disagree", err)
+			}
+		}
 	}
 }

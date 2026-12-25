@@ -432,7 +432,7 @@ func (s *Server) handoffManagedNewLocked(ctx context.Context, transition *os.Fil
 	runtime.gatewayTurns = s.snajpagentGatewayTurns()
 	spec := newSnajpagentLaunchSpec(receipt, runtime)
 	if installed := s.config.SnajpagentNew; installed != nil {
-		spec.Worker.AllowPrimarySelection = !receipt.Snajpagent.NativeDirect && receipt.Request.Team == nil && receipt.Request.Fork == nil && installed.providerMenu(receipt.Snajpagent) != nil
+		spec.Worker.AllowPrimarySelection = !receipt.Snajpagent.NativeDirect && receipt.Request.Team == nil && receipt.Request.Fork == nil && installed.receiptMenu(receipt) != nil
 	}
 	freshSelectable := spec.Worker.AllowPrimarySelection
 	controller := &sessionlaunch.Controller{

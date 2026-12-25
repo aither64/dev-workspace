@@ -206,6 +206,19 @@ func openSnajpagentStart(ctx context.Context, o snajpagentStartOptions, input sn
 				return errSnajpagentStartPeer
 			}
 		}
+		if menus, e := loadSnajpagentModels(authority); e == nil {
+			if provider == authority.GatewayProvider {
+				companion, e := loadSnajpagentCompanionMenus(authority)
+				if e != nil || companion.Gateway == nil {
+					return errSnajpagentStartPeer
+				}
+				menu = companion.Gateway
+			}
+			menu = providerconfig.WithModels(menu, menus[0])
+			if menu == nil {
+				return errSnajpagentStartPeer
+			}
+		}
 		form, err = snajpagentStartForm(input, *installed.Catalog, provider, menu, daybreakPreset)
 		return err
 	})
@@ -331,6 +344,13 @@ func snajpagentStartForm(input snajpagentStartInput, catalog agentteams.Catalog,
 	}
 	if input.Model != "" {
 		model, effort = input.Model, input.Effort
+	}
+	if menu.FallbackOriginalEffort {
+		candidate := *menu
+		candidate.Initial.Model = providerconfig.Model{ID: model, Effort: effort}
+		if candidate.Validate() != nil {
+			return nil, errSnajpagentStartInput
+		}
 	}
 	if !slices.ContainsFunc(menu.Profiles, func(profile providerconfig.LaunchProfile) bool {
 		return profile.HostProvider == provider && slices.ContainsFunc(profile.Models, func(row providerconfig.LaunchModel) bool {

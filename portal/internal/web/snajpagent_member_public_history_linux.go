@@ -92,7 +92,7 @@ func (s *Server) bindSnajpagentMemberStartupSource(ctx context.Context, op *Snaj
 	if err != nil {
 		return zero, sessionlaunch.ErrHeld
 	}
-	expected, err := prepareSnajpagentFullRoleConfig(config, role.Address, receipt.Snajpagent, installed.providerMenu(receipt.Snajpagent))
+	expected, err := prepareSnajpagentFullRoleConfig(config, role.Address, receipt.Snajpagent, installed.receiptMenu(receipt))
 	if err != nil {
 		return zero, sessionlaunch.ErrHeld
 	}

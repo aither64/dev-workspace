@@ -73,7 +73,7 @@ func (s *Server) readSnajpagentResumeTeam(ctx context.Context, scope SnajpagentR
 		if err != nil || receipt.Snajpagent.NativeTeamFallback && installed.checkSelectionMenu(ctx, receipt.Snajpagent) != nil {
 			return zero, sessionlaunch.ErrHeld
 		}
-		if !matchesSnajpagentRetainedFullPreset(installed.providerMenu(receipt.Snajpagent), current, receipt) {
+		if !matchesSnajpagentRetainedFullPreset(installed.receiptMenu(receipt), current, receipt) {
 			return zero, sessionlaunch.ErrHeld
 		}
 	}
@@ -193,7 +193,7 @@ func (s *Server) checkSnajpagentResumeMemberLaunch(ctx context.Context, scope Sn
 	}
 	var ini []byte
 	if worker.IRCStartupPeer {
-		ini, err = prepareSnajpagentFullRoleConfig(config, selected.Address, origin.Snajpagent, installed.providerMenu(origin.Snajpagent))
+		ini, err = prepareSnajpagentFullRoleConfig(config, selected.Address, origin.Snajpagent, installed.receiptMenu(origin))
 	} else {
 		ini, err = acceptedSnajpagentTeamIRCConfig(config, member.Incarnation, member.ConfigDigest)
 	}

@@ -213,7 +213,7 @@ func (s *Server) preflightSnajpagentArchive(ctx context.Context, request session
 			lead.Spec.Worker.ConfigDigest != retained.receipt.Snajpagent.ConfigDigest {
 			return sample, sessionlaunch.ErrHeld
 		}
-		frozen, err := snajpagentSelectableOrigin(installed.providerMenu(retained.receipt.Snajpagent), retained.receipt)
+		frozen, err := snajpagentSelectableOrigin(installed.receiptMenu(retained.receipt), retained.receipt)
 		if err != nil {
 			return sample, sessionlaunch.ErrHeld
 		}

@@ -253,7 +253,7 @@ func (s *Server) proveSnajpagentMemberDirectGateway(lead supervisor.WorkerReques
 		return false, nil
 	}
 	selected, addID, found := receipt.Request.Team.member(member.Selection.Address)
-	menu := installed.providerMenu(receipt.Snajpagent)
+	menu := installed.receiptMenu(receipt)
 	if !found || member.Selection != selected || member.AddID != addID ||
 		state.Provider != string(providerconfig.Gateway) || state.Model != selected.Model || state.Effort != selected.Effort ||
 		proveSnajpagentFixedFallbackProvider(lead, receipt, menu) != nil {

@@ -125,7 +125,7 @@ func (s *Server) continueSnajpagentNew(ctx context.Context, receipt snajpagentCr
 		runtime.HostStateRoot = installed.HostStateRoot
 		runtime.HostHelper = installed.HostHelper
 		runtime.SelectionMenu = nil
-		if selected := installed.providerMenu(receipt.Snajpagent); selected != nil {
+		if selected := installed.receiptMenu(receipt); selected != nil {
 			menu := selected.Clone()
 			runtime.SelectionMenu = &menu
 		}
@@ -830,7 +830,7 @@ func (s *Server) installedSnajpagentNeedsEnrollment(receipt snajpagentCreationRe
 	if installed == nil {
 		return false
 	}
-	menu := installed.providerMenu(receipt.Snajpagent)
+	menu := installed.receiptMenu(receipt)
 	return receipt.Snajpagent.authBound() || receipt.Snajpagent.OriginalEffortFallback || receipt.Request.Profile == providerconfig.Subscription ||
 		receipt.Request.Team == nil && menu != nil && len(menu.Profiles) == 2
 }

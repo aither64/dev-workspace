@@ -163,6 +163,10 @@ type SnajpagentNewServices struct {
 	// CheckNativeTeamGoals proves the fixed Full lead goal contract on the
 	// selected package. Goal policy, writes and fields remain separate grants.
 	CheckNativeTeamGoals func(context.Context) error
+	// Optional workspace offers for fresh managed launches. Retained workers
+	// keep the provider configuration they actually started with.
+	WorkspaceModels      []*providerconfig.LaunchMenu
+	CheckWorkspaceModels func(context.Context) error
 	// Direct New uses a separate root declaration and package qualification.
 	DirectSelectionMenu     *providerconfig.LaunchMenu
 	CheckDirectProviderMenu func(context.Context) error

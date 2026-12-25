@@ -117,11 +117,10 @@ func (s *Server) readSnajpagentForkInputs(ctx context.Context, lead *snajpagentH
 	}); err != nil {
 		return nil, err
 	}
-	identity := lead.receipt.Snajpagent
 	worker := lead.custody.Spec.Worker
 	composer := archiveComposerScope{ref: ref, owner: lead.custody.Owner, binding: lead.originalBinding.Revision,
 		receipt: receipt, initialID: initial.OperationID, configDigest: worker.ConfigDigest, provider: lead.receipt.Request.HostProvider,
-		menu: s.config.SnajpagentNew.providerMenu(identity), nativeDirect: worker.NativeDirect, primaryDaybreak: worker.PrimaryDaybreak,
+		menu: s.config.SnajpagentNew.receiptMenu(lead.receipt), nativeDirect: worker.NativeDirect, primaryDaybreak: worker.PrimaryDaybreak,
 		fixedPrimarySelection: worker.FixedPrimarySelection, directModel: providerconfig.Model{ID: lead.receipt.Request.Model, Effort: lead.receipt.Request.Effort}}
 	if err := composer.readRetiredStops(ctx, store, lead.audience.receipt.UserStateRoot); err != nil {
 		return nil, err

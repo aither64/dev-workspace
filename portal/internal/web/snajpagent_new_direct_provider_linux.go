@@ -24,7 +24,40 @@ func (receipt snajpagentCreationReceipt) matchesInstalledProvider(gateway string
 	return receipt.Request.HostProvider == gateway && receipt.Request.Profile == providerconfig.Gateway
 }
 
+// A saved launch selects its own model list by reproducing the accepted
+// configuration. Only the first workspace menu is offered for new starts.
+func (installed *SnajpagentNewServices) receiptMenu(receipt snajpagentCreationReceipt) *providerconfig.LaunchMenu {
+	id := receipt.Snajpagent
+	if id.ConfigDigest == "" {
+		return installed.providerMenu(id)
+	}
+	base := installed.baseMenu(id)
+	if base == nil || !id.NativeDirect && !id.OriginalEffortFallback || len(installed.WorkspaceModels) == 0 {
+		return base
+	}
+	for _, offers := range append([]*providerconfig.LaunchMenu{nil}, installed.WorkspaceModels...) {
+		menu := providerconfig.WithModels(base, offers)
+		if menu == nil {
+			continue
+		}
+		config := selectableProviderConfig(*menu)
+		config.Primary = providerconfig.Selection{Profile: receipt.Request.Profile, Model: providerconfig.Model{ID: receipt.Request.Model, Effort: receipt.Request.Effort}}
+		if _, err := snajpagentAcceptedProvider(config, receipt, menu); err == nil {
+			return menu
+		}
+	}
+	return nil
+}
+
 func (installed *SnajpagentNewServices) providerMenu(identity snajpagentCreationIdentity) *providerconfig.LaunchMenu {
+	original := installed.baseMenu(identity)
+	if len(installed.WorkspaceModels) == 0 || !identity.NativeDirect && !identity.OriginalEffortFallback {
+		return original
+	}
+	return providerconfig.WithModels(original, installed.WorkspaceModels[0])
+}
+
+func (installed *SnajpagentNewServices) baseMenu(identity snajpagentCreationIdentity) *providerconfig.LaunchMenu {
 	if identity.NativeDirect {
 		if teamruntime.IsBluePreset(identity.DaybreakPreset) {
 			return installed.DirectRoleMenu
@@ -39,6 +72,10 @@ func (installed *SnajpagentNewServices) providerMenu(identity snajpagentCreation
 
 func (installed *SnajpagentNewServices) checkSelectionMenu(ctx context.Context, identity snajpagentCreationIdentity) error {
 	if installed == nil || !installed.ManagedSessionV1 || installed.providerMenu(identity) == nil {
+		return sessionlaunch.ErrHeld
+	}
+	if identity.ConfigDigest == "" && len(installed.WorkspaceModels) != 0 && (identity.NativeDirect || identity.OriginalEffortFallback) &&
+		(installed.CheckWorkspaceModels == nil || installed.CheckWorkspaceModels(ctx) != nil) {
 		return sessionlaunch.ErrHeld
 	}
 	if identity.NativeDirect {
@@ -244,16 +281,22 @@ func (s *Server) snajpagentNewProviderOptions(ctx context.Context, gateway strin
 	if gateway == "" || !s.snajpagentTeamPackageAvailable() || installed.CheckTeam(ctx) != nil || installed.checkDirectProvider(ctx) != nil {
 		return ""
 	}
-	menu := installed.DirectSelectionMenu
+	directID := snajpagentCreationIdentity{NativeDirect: true}
+	menu := installed.providerMenu(directID)
+	if menu == nil || installed.checkSelectionMenu(ctx, directID) != nil {
+		return ""
+	}
 	gatewayProfile, direct := menu.Profiles[0], menu.Profiles[1]
 	if gatewayProfile.HostProvider != gateway {
 		return ""
 	}
 	gatewayOption := snajpagentNewProviderOption{ID: gateway, Label: gatewayProfile.Label}
-	if fallback := installed.OriginalEffortFallbackMenu; fallback != nil &&
+	if fallback := installed.providerMenu(snajpagentCreationIdentity{OriginalEffortFallback: true}); fallback != nil &&
 		s.snajpagentNewTeamRouteAvailable(ctx, snajpagentCreationIdentity{OriginalEffortFallback: true, NativeTeamFallback: true}) {
 		gatewayOption.StandardLeadOverride = true
-		gatewayOption.Models = snajpagentNewModels(fallback.Profiles[0].Models, fallback.Initial.Model, nil)
+		gatewayOption.Models = snajpagentNewModels(fallback.Profiles[0].Models, fallback.Initial.Model, func(_, effort string) bool {
+			return !fallback.FallbackOriginalEffort || snajpagentProfileAllowsModel(fallback.Profiles[1], fallback.Fallback.Model.ID, effort)
+		})
 	}
 	directOption := snajpagentNewProviderOption{
 		ID: direct.HostProvider, Label: direct.Label, Daybreak: true,

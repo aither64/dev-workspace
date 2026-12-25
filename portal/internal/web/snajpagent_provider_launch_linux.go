@@ -138,7 +138,7 @@ func (s *Server) runningDirectLaunch(lead sessionlaunch.LeadCustody, receipt sna
 	if err != nil || !receipt.Snajpagent.NativeDirect || !matchesSnajpagentLeadCommitment(lead, receipt) {
 		return zero, nil, sessionlaunch.ErrHeld
 	}
-	menu := installed.providerMenu(receipt.Snajpagent)
+	menu := installed.receiptMenu(receipt)
 	if menu != nil {
 		if ini, err := snajpagentAcceptedProvider(config, receipt, menu); err == nil {
 			selected := *menu
@@ -198,7 +198,11 @@ func (s *Server) snajpagentFixedPrimaryMenu(ctx context.Context, lead sessionlau
 	if err != nil {
 		return zero, nil, err
 	}
-	menu := *installed.providerMenu(receipt.Snajpagent)
+	selected := installed.receiptMenu(receipt)
+	if selected == nil {
+		return zero, nil, sessionlaunch.ErrHeld
+	}
+	menu := *selected
 	ini, err := snajpagentAcceptedProvider(config, receipt, &menu)
 	if err != nil {
 		return zero, nil, err
@@ -229,7 +233,7 @@ func (s *Server) snajpagentSelectionLaunch(ctx context.Context, lead sessionlaun
 			if installed == nil {
 				return nil, sessionlaunch.ErrHeld
 			}
-			selected = installed.providerMenu(receipt.Snajpagent)
+			selected = installed.receiptMenu(receipt)
 		}
 		menu, err = snajpagentSelectableOrigin(selected, receipt)
 		if err == nil {

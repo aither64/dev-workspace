@@ -98,7 +98,9 @@ automatic goals, use **Settings → Automation**.
 Eligible new Full sessions support changes within their original provider.
 When the lead is idle, open **Settings** beside the composer to change its
 model and reasoning effort. The choices depend on the session's provider and
-access settings.
+access settings. Each worker keeps the choices it started with.
+Changing the workspace model list affects new sessions. The command
+copied from **New** uses the same provider choices.
 
 **Next turn** shows the writer's confirmed primary selection. **Fallback** describes the
 frozen launch configuration. **Local readiness** describes the gateway key

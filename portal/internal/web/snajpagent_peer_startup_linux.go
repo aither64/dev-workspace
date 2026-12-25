@@ -129,7 +129,7 @@ func (s *Server) startSnajpagentIRCMember(ctx context.Context, config Snajpagent
 			return err
 		}
 	}
-	ini, err = prepareSnajpagentFullRoleConfig(provider, member.Address, receipt.Snajpagent, installed.providerMenu(receipt.Snajpagent))
+	ini, err = prepareSnajpagentFullRoleConfig(provider, member.Address, receipt.Snajpagent, installed.receiptMenu(receipt))
 	if err != nil {
 		return err
 	}
