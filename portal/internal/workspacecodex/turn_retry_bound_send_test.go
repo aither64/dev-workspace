@@ -296,7 +296,7 @@ func TestBoundDiscoverySDKEntryWhileQueueHeld(t *testing.T) {
 }
 
 func TestBoundDiscoveryContinuesAcrossSlowTargets(t *testing.T) {
-	const readBudget = 450 * time.Millisecond
+	const startBudget = 450 * time.Millisecond
 	const metadataDelay = 80 * time.Millisecond
 	targets := []string{boundCurrent, "switch-6", "switch-5", "switch-4", "switch-3", "switch-2", "switch-1", boundAncestor}
 	for _, mode := range []string{"cold", "warm", "changed lineage", "forged offset", "reconnect"} {
@@ -366,8 +366,10 @@ func TestBoundDiscoveryContinuesAcrossSlowTargets(t *testing.T) {
 			cursor := ""
 			for pass := range len(targets) * 2 {
 				read := w.client.ReadyReadContext()(t.Context())
-				deadline := time.Now().Add(readBudget)
-				next, err := w.client.AdvanceConversationMessageIndex(read, deadline, deadline, scope, cursor, key)
+				// As in the portal, a page admitted before the cutoff has
+				// a separate deadline to finish. Keep the sweep split across reads.
+				startBy := time.Now().Add(startBudget)
+				next, err := w.client.AdvanceConversationMessageIndex(read, startBy, startBy.Add(time.Second), scope, cursor, key)
 				if err != nil {
 					t.Fatalf("pass %d did not yield within the same read budget: %v", pass+1, err)
 				}

@@ -100,7 +100,13 @@ func TestCodexMessageDiscoveryHTTP(t *testing.T) {
 				return request(ctx, http.MethodGet, readPath, "", f.s.config.BaseURL, cursor, condition)
 			}
 			send := func(id, text string) *httptest.ResponseRecorder {
-				ctx, cancel := context.WithTimeout(t.Context(), time.Second)
+				// Only the cold case tests expiry. For a warm Send we count
+				// pages directly, independent of the runner's scheduling delay.
+				timeout := 5 * time.Second
+				if mode == "cold Send" {
+					timeout = time.Second
+				}
+				ctx, cancel := context.WithTimeout(t.Context(), timeout)
 				defer cancel()
 				return request(ctx, http.MethodPost, strings.TrimSuffix(route, "/discovery"),
 					fmt.Sprintf(`{"message":%q,"clientUserMessageId":%q,"retry":false}`, text, id), f.s.config.BaseURL, "")
@@ -510,8 +516,7 @@ func TestCodexMessageDiscoveryHTTP(t *testing.T) {
 			if memberCase || mode != "fast" && !partial {
 				return
 			}
-			// A normal Send must refresh the native head; the final request
-			// can only complete within its budget if it reuses the full fill.
+			// A normal Send must refresh just the head after the backfill.
 			warmPages := len(cursors())
 			if singleSlow {
 				f.wire.mu.Lock()
