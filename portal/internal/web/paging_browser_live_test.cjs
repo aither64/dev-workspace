@@ -6540,6 +6540,8 @@ async function checkPublicHistory(page, baseURL, slug) {
   await page.reload();
   await expect(page.locator("#transcript .message.user strong")).toHaveText("Original prompt");
   await expect(assistantRow.locator("strong")).toHaveText("Working preview");
+  await expect(assistantRow).toContainText("[source unavailable]");
+  await expect(assistantRow).not.toContainText("\ue200cite");
   await expect(assistantRow.locator("code")).toHaveText("inline code");
   await expect(assistantRow.getByRole("link", {name: "docs"})).toHaveAttribute("href", "https://example.com/docs");
   await expect(assistantRow).toContainText("image label");
@@ -6551,7 +6553,7 @@ async function checkPublicHistory(page, baseURL, slug) {
   assert.equal(workingPage.status(), 200);
   assert.equal(workingPage.headers()[projection.toLowerCase()], "public-v1");
   const workingText = (await workingPage.json()).entries.find(entry => entry.kind === "agentMessage").text;
-  assert.match(workingText, /^\*\*Working preview\*\*/);
+  assert.match(workingText, /^\*\*Working preview\*\* \[source unavailable\]/);
   await page.evaluate(() => {
     Object.defineProperty(navigator.clipboard, "writeText", {
       value: async text => { window.fixtureCopiedMessage = text; },

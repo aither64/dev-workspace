@@ -3220,7 +3220,7 @@ Codex processing retain their existing behavior. See the
 
 ## Citation links
 
-Web citations in assistant answers appear as numbered links. Hover over a number
+In Codex, web citations in assistant answers appear as numbered links. Hover over a number
 to see the source title. Numbers restart in each message, and repeated references
 to the same URL share a number. Copy message includes ordinary Markdown links.
 
@@ -3230,6 +3230,11 @@ visible while sources load and updates its links when resolution finishes. An
 unavailable source appears as `[source unavailable]`. Literal examples in code
 remain unchanged. Citation links pass through the same Markdown sanitizer as
 other message links; user messages and artifact previews do not resolve citations.
+
+Snajpagent history does not identify which URLs the citation markers refer
+to. The portal shows `[source unavailable]` for each group of markers in
+an answer. **Copy message** uses the same label. Code examples and your
+own messages keep the original text.
 
 The shared client's [citation contract](https://github.com/aither64/codex-web/blob/master/docs/reference.md#web-citations)
 owns source extraction, offsets and history resolution. This presentation does

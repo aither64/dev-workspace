@@ -2475,3 +2475,23 @@ func TestSnajpagentProtectedHistoryHTTPTransportFraming(t *testing.T) {
 		})
 	}
 }
+
+func TestSnajpagentCitationDisplay(t *testing.T) {
+	token := "\ue200cite\ue202turn123view0\ue202turn456search1\ue202turn456view0\ue201"
+	prefix := "Příliš 🐈 **Answer** "
+	code := "\n\n`" + token + "`\n\n```\n" + token + "\n```\n\n[source unavailable]: https://example.test/unrelated"
+	answer := backend.TranscriptEntry{Kind: "agentMessage", Text: prefix + token + code, TurnID: "turn", TurnStatus: "completed"}
+	user := backend.TranscriptEntry{Kind: "userMessage", Text: token}
+	page := backend.TranscriptPage{Transcript: backend.Transcript{Entries: []backend.TranscriptEntry{user, answer}}}
+	newTestServer(t).presentSnajpagentHistory(&page)
+	want := prefix + "[source unavailable]" + code
+	got := page.Entries[1]
+	if got.Text != want || strings.Contains(got.HTML, "<a ") || strings.Count(got.HTML, token) != 2 || !strings.Contains(got.HTML, "<strong>Answer</strong> [source unavailable]") ||
+		page.Entries[0].Text != token || !strings.Contains(page.Entries[0].HTML, token) {
+		t.Fatalf("citation presentation: %#v", page.Entries)
+	}
+	page.Entries = []backend.TranscriptEntry{answer}
+	if !projectSnajpagentEarlierMessages(&page) || page.Entries[0].Text != want {
+		t.Fatal("earlier plain text lost the citation fallback")
+	}
+}

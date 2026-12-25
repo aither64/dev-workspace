@@ -12,6 +12,7 @@ import (
 	"os"
 	"path/filepath"
 	"reflect"
+	"regexp"
 	"strconv"
 	"strings"
 	"sync"
@@ -36,6 +37,9 @@ import (
 	"github.com/aither64/dev-workspace/portal/internal/teamruntime"
 	"github.com/aither64/dev-workspace/portal/internal/uploads"
 	"github.com/google/uuid"
+	"github.com/yuin/goldmark"
+	"github.com/yuin/goldmark/ast"
+	"github.com/yuin/goldmark/text"
 	"golang.org/x/sys/unix"
 )
 
@@ -4100,12 +4104,51 @@ func (p *snajpagentProtectedHistoryPage) ReadPage(ctx context.Context, id backen
 
 const snajpagentHistoryMarkdownHeader = "X-Workspace-History-Markdown"
 
+var snajpagentCitation = regexp.MustCompile("\ue200cite(?:\ue202turn[0-9]+[a-z]+[0-9]+)+\ue201")
+
+// The display reader has no web reference to URL mapping. Use the shared
+// unavailable label in the presentation copy, including plain text and Copy.
+func snajpagentDisplayText(entry backend.TranscriptEntry) (plain, markdown string) {
+	if entry.Kind != "agentMessage" || !strings.Contains(entry.Text, "\ue200cite") {
+		return entry.Text, entry.Text
+	}
+	source := []byte(entry.Text)
+	doc := goldmark.New().Parser().Parse(text.NewReader(source))
+	var display, escaped strings.Builder
+	last := 0
+	_ = ast.Walk(doc, func(node ast.Node, entering bool) (ast.WalkStatus, error) {
+		if entering && node.Kind() == ast.KindCodeSpan {
+			return ast.WalkSkipChildren, nil
+		}
+		if t, ok := node.(*ast.Text); entering && ok {
+			for _, match := range snajpagentCitation.FindAllIndex(t.Segment.Value(source), -1) {
+				before := entry.Text[last : t.Segment.Start+match[0]]
+				display.WriteString(before)
+				escaped.WriteString(before)
+				display.WriteString("[source unavailable]")
+				// A reference definition in the answer must not turn the label into a link.
+				escaped.WriteString(`\[source unavailable\]`)
+				last = t.Segment.Start + match[1]
+			}
+		}
+		return ast.WalkContinue, nil
+	})
+	if last == 0 {
+		return entry.Text, entry.Text
+	}
+	display.WriteString(entry.Text[last:])
+	escaped.WriteString(entry.Text[last:])
+	return display.String(), escaped.String()
+}
+
 func (s *Server) presentSnajpagentHistory(page *backend.TranscriptPage) {
 	rendered := false
 	for i := range page.Entries {
 		entry := &page.Entries[i]
 		if entry.Text != "" && (entry.Kind == "userMessage" || entry.Kind == "agentMessage") {
-			entry.HTML = string(s.renderMarkdown(entry.Text, false))
+			plain, markdown := snajpagentDisplayText(*entry)
+			entry.Text = plain
+			entry.HTML = string(s.renderMarkdown(markdown, false))
 			rendered = true
 		}
 	}

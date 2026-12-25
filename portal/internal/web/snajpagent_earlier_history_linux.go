@@ -232,7 +232,8 @@ func projectSnajpagentEarlierMessages(page *backend.TranscriptPage) bool {
 			return false
 		}
 		hasText = hasText || entry.Text != ""
-		entries = append(entries, backend.TranscriptEntry{Kind: entry.Kind, Text: entry.Text, ItemID: entry.ItemID,
+		plain, _ := snajpagentDisplayText(entry)
+		entries = append(entries, backend.TranscriptEntry{Kind: entry.Kind, Text: plain, ItemID: entry.ItemID,
 			TurnID: entry.TurnID, TurnStatus: entry.TurnStatus, Timestamp: entry.Timestamp})
 	}
 	if !hasText {

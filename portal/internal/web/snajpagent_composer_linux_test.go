@@ -609,7 +609,7 @@ func servePublicHistoryBrowserPage(t *testing.T, f *protectedDirectHTTPFixture, 
 		return
 	}
 	status, sequence, answer := "active", uint64(100),
-		"**Working preview** `inline code` [docs](https://example.com/docs) ![image label](/markdown-unrequested.png)\n\n<div id=\"markdown-raw\">Raw HTML</div>"
+		"**Working preview** \ue200cite\ue202turn123view0\ue202turn456view1\ue201 `inline code` [docs](https://example.com/docs) ![image label](/markdown-unrequested.png)\n\n<div id=\"markdown-raw\">Raw HTML</div>"
 	stage := r.Header.Get("X-Fixture-Public-Stage")
 	switch stage {
 	case "working":
