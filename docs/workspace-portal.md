@@ -830,7 +830,9 @@ through **Send**. If the previous lead still has an unresolved delivery,
 **Send** stays unavailable and your draft stays in the composer.
 
 **Waiting for delivery** means the portal saved your message. **Accepted**
-means the lead recorded it. If the reply to **Send** gets lost, the portal
+means the lead recorded it. If a turn is running, **Send** waits for it
+to finish. Reloading the same tab keeps the queued message text. Other
+tabs show only its status. If the reply to **Send** gets lost, the portal
 checks the original receipt by ID while you still have access.
 If a **Steer now** or **Queue next** request has no receipt, the tab asks
 the portal to settle that ID. The portal returns an existing receipt or

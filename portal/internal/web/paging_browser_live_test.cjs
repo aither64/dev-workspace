@@ -1996,8 +1996,7 @@ async function checkProtectedDurableActiveComposer(page, baseURL, slug) {
       ].entries()) {
         await expect(modeLabel(pending.nth(index), mode)).toBeVisible();
         const text = pending.nth(index).getByText(body, {exact:true});
-        // The server collection may provide a plain status row with no local text.
-        if (index !== 0) await expect(text).toBeVisible();
+        await expect(text).toBeVisible();
       }
     };
     await expectMixedModes();
@@ -2020,6 +2019,7 @@ async function checkProtectedDurableActiveComposer(page, baseURL, slug) {
     await expect(draft).toHaveValue("Later draft before the first acknowledgement");
     await expect(pending.filter({hasText:repeated})).toHaveCount(2);
     await expectMixedModes();
+    await expect(plainCard).toContainText("Waiting for the current turn to finish");
     await expect.poll(() => lookups).toEqual([posts[0].clientUserMessageId]);
     assert.equal(posts.length, 1, "the FIFO waits for exact-ID recovery");
     lookup.resolve();

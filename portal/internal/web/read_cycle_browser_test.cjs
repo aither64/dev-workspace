@@ -2832,6 +2832,54 @@ test("an acknowledged Queue or Steer keeps an exact Drop intent across reload be
   }
 });
 
+test("a failed preview write or cleanup cannot block accepted or subsequent messages", async () => {
+  for (const failCleanup of [false, true]) {
+    const f = protectedInboxFixture(), inbox = f.doc();
+    await f.refresh(inbox);
+    assert.ok(f.capture(inbox, 1, "send"));
+    if (!failCleanup) f.fail("inbox.send-previews");
+    f.onAdmit(async () => f.receipt(1, "send"));
+    await inbox.drain();
+    assert.equal(inbox.rows(() => false)[0].state, "queued");
+    assert.equal(f.state("inbox").entries.length, 0);
+    if (failCleanup) {
+      assert.equal(f.state("inbox.send-previews").length, 1);
+      f.fail("inbox.send-previews");
+      f.setRows([f.receipt(1, "send", "sent")]);
+      await f.refresh(inbox);
+    }
+    assert.equal(f.failures, 0);
+    assert.ok(f.capture(inbox, 2, "queue"));
+    f.onAdmit(async () => f.receipt(2, "queue"));
+    await inbox.drain();
+    assert.equal(f.failures, 0);
+    assert.equal(f.state("inbox.pending").entries[0].id, f.id(2));
+    assert.deepEqual(f.calls, [["post", f.id(1)], ["post", f.id(2)]]);
+  }
+});
+
+test("plain Send reload shows only a matching live receipt and never resubmits", async () => {
+  const f = protectedInboxFixture(), first = f.doc(), queued = f.receipt(1, "send");
+  await f.refresh(first);
+  assert.ok(f.capture(first, 1, "send"));
+  f.onAdmit(async () => queued);
+  await first.drain();
+  first.pause();
+  assert.equal(f.state("inbox.pending"), null);
+  for (const row of [{...queued, sequence: 2}, {...queued, scope: "f".repeat(64)}, queued]) {
+    const reopened = f.doc();
+    f.setRows([row]);
+    await f.refresh(reopened, false);
+    assert.equal(reopened.rows(() => false)[0]?.message ?? "", row === queued ? "Input 1" : "");
+    reopened.pause();
+  }
+  const done = f.doc();
+  f.setRows([{...queued, state: "sent"}]);
+  await f.refresh(done, false);
+  assert.deepEqual(f.state("inbox.send-previews"), []);
+  assert.deepEqual(f.calls, [["post", f.id(1)]]);
+});
+
 test("a later exact plain Send collection can observe RetryIntake requeue without a stale rewind", async () => {
   const f = protectedInboxFixture(), inbox = f.doc(), held = deferred();
   const queued = f.receipt(1, "send"), dispatching = f.receipt(1, "send", "dispatching");

@@ -2965,6 +2965,10 @@
     const legacyRefusals = legacyKey ? refusalFile(`${legacyKey}.refused`) : {value: {entries: []}};
     const pending = readSaved(pendingKey, {entries: []}, value =>
       validRows(value?.entries, row => row.owner === owner && !row.message.startsWith("/") && validTarget(row) && validDropIntent(row)));
+    // Older tabs reject ordinary Send in the pending Steer/Queue store.
+    // These previews only supply text for an independently confirmed receipt.
+    const previews = readSaved(`${key}.send-previews`, [], rows => validRows(rows, row =>
+      row.owner === owner && api.validSelection(row.scope) && Number.isSafeInteger(row.sequence) && row.sequence > 0));
     const draft = readSaved(draftKey, {owner}, validOwnedDraft);
     const save = (record, next) => {
       try {
@@ -2975,7 +2979,11 @@
         record.raw = value;
         record.value = next;
         return true;
-      } catch (_) { storageFailure(); return false; }
+      } catch (_) {
+        // A missing preview only affects text shown after reload.
+        if (record !== previews) storageFailure();
+        return false;
+      }
     };
     const refusalRows = () => [...(legacyRefusals.value?.entries || []), ...(retained.value?.entries || [])];
     const savedRefusal = (binding, id) => refusalRows().findLast(row => row.id === id && row.owner === binding.owner);
@@ -3114,6 +3122,16 @@
       const row = preserve || receipt === previous ? previous : {...receipt, observed: ++observation};
       if ((saved || waiting && (waiting.mode || freshOnly)) && !echoes.has(id)) echoes.set(id, echo(saved || waiting, binding));
       statuses.set(id, row);
+      if (!freshOnly && previews.value) {
+        const preview = previews.value.find(entry => entry.id === id && inInbox(entry, binding) && entry.sequence === row.sequence);
+        if (terminal(row)) {
+          if (preview) save(previews, previews.value.filter(entry => entry !== preview));
+        } else if (row.mode === "send") {
+          if (preview && !echoes.has(id)) echoes.set(id, echo(preview, binding));
+          if (!preview && waiting) save(previews, [...previews.value.slice(1 - limit),
+            {id, owner, scope, sequence: row.sequence, message: waiting.message}]);
+        }
+      }
       const persisted = saved || waiting && (waiting.mode || freshOnly) ? settleText(binding, waiting, saved, row) :
         !waiting || row.state !== "not_sent" || retainRefusal(binding, waiting);
       if (persisted && submitting?.id === id && !(waiting?.dropRequested && row.state === "queued")) submitting.prove();
@@ -3549,7 +3567,7 @@
             submitting?.id === entry.id ? "submitting" :
             entry.deferred || fresh.has(entry.id) ? "waiting" : "unconfirmed";
           displayed.push({id: entry.id, state, mode: deliveryMode(entry), requestedMode: deliveryMode(entry), droppable: true, dropping: withdrawals.has(entry.id),
-            message: freshOnly || entry.mode !== undefined || echoes.get(entry.id)?.owner === binding.owner ? entry.message : ""});
+            message: entry.message});
         }
         for (const row of pendingRows()) {
           if (inInbox(row, binding) && !statuses.has(row.id) && !retainedRows.has(row.id) && !waitingFor(binding, row.id)) {
@@ -9140,6 +9158,11 @@
         },
         label(row) {
           if (row.dropping) return "Dropping message…";
+          if (row.state === "queued" && row.mode === "send" && !activitySnapshot?.stale &&
+              activitySnapshot?.currentState === "working" && activitySnapshot[protectedActivityRead] > idleThroughActivityRead &&
+              Date.now() <= activitySnapshot.observedAtMs + refreshPolicy.activityActiveFreshMs) {
+            return "Waiting for the current turn to finish";
+          }
           return {waiting: "Waiting to send", submitting: "Submitting…", unconfirmed: "Portal acceptance could not be confirmed.",
             queued: "Waiting for delivery", dispatching: "Sending…", pending: "Message delivery is pending.",
             sent: "Accepted", not_sent: "Not sent", unknown: "Message delivery could not be confirmed.",
