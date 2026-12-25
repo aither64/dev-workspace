@@ -1,7 +1,7 @@
 "use strict";
 
 // Run with the portal Playwright check environment. The HTTP tests own
-// admission and persistence. Here the actual dialog drives the request bodies.
+// admission and persistence. Here the task page drives the request bodies.
 const {chromium} = require("@playwright/test");
 const fs = require("node:fs");
 const path = require("node:path");
@@ -16,13 +16,24 @@ const read = file => fs.readFileSync(path.join(web, file), "utf8");
     page.setDefaultTimeout(5000);
     page.on("pageerror", error => { throw error; });
     const panel = read("templates/tasks.html").split('{{define "tasks-panel"}}')[1].split("{{end}}")[0];
-    await page.setContent('<body data-session="sample">' + panel + "</body>");
+    await page.route("https://example.test/**", route => route.fulfill({contentType: "text/html",
+      body: '<body data-session="sample">' + panel + "</body>"}));
+    await page.goto("https://example.test/sample/?tab=tasks");
     await page.addStyleTag({content: read("static/style.css") + read("static/tasks.css")});
     await page.evaluate(() => {
-      const items = [];
+      const items = window.items = [];
+      window.reads = [];
+      const later = window.setTimeout;
+      window.setTimeout = (fn, delay, ...args) => {
+        if (delay !== 19577) return later(fn, delay, ...args);
+        window.tick = fn;
+        return later(fn, delay);
+      };
       window.calls = [];
       window.fetch = async (path, options) => {
         let response = {owners: ["lead", "worker"], items, scope: "scope", readOnly: false, notifyVia: "send"};
+        if (!options.body) window.reads.push(path);
+        if (path.endsWith("?count=1")) return {known: true, value: 7};
         if (options.body) {
           const body = JSON.parse(options.body);
           window.calls.push({body, scope: options.headers["X-Task-Scope"]});
@@ -35,7 +46,10 @@ const read = file => fs.readFileSync(path.join(web, file), "utf8");
     });
     await page.addScriptTag({content: read("static/tasks.js")});
     await page.evaluate(() => {
-      window.tasks = window.mountSessionTasks((...args) => window.fetch(...args));
+      const onSection = () => document.dispatchEvent(new CustomEvent("session-section-change", {detail: "tasks"}));
+      window.addEventListener("popstate", onSection);
+      window.tasks = window.mountSessionTasks((...args) => window.fetch(...args),
+        (_, section, name, snapshot) => { window.count = snapshot?.value; }, {detailsDeadlineMs: 10000, detailsMs: 19577});
       document.getElementById("tasks").classList.add("active");
       document.dispatchEvent(new CustomEvent("session-section-change", {detail: "tasks"}));
     });
@@ -47,7 +61,7 @@ const read = file => fs.readFileSync(path.join(web, file), "utf8");
     await page.locator('[name="owner"]').selectOption("worker");
     assert.equal(await page.locator('button[value="send"]').isVisible(), false);
     await page.locator('[name="title"]').press("Enter");
-    const row = page.locator("#tasks-list button");
+    const row = page.locator("#tasks-list a");
     await row.waitFor();
     assert.match(await row.textContent(), /<strong>Handle the bug<\/strong>.*High priority/);
     assert.match(await row.textContent(), /needs review/);
@@ -67,10 +81,53 @@ const read = file => fs.readFileSync(path.join(web, file), "utf8");
     assert.deepEqual(calls[1].body.labels, ["ui", "needs review"]);
     assert.deepEqual(calls[1].body.depends, [2, 3]);
     assert.equal(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth), true);
-    // Clearing protected navigation must invalidate a completed fetch even
-    // when the transport could no longer cancel its response.
-    for (const selector of ["#tasks-list button", "#tasks-refresh"]) {
-      await page.evaluate(async selector => {
+    assert.equal(await page.locator("#tasks-refresh, dialog").count(), 0);
+    await row.hover();
+    assert.equal(await row.evaluate(el => getComputedStyle(el.parentElement).backgroundColor), "rgb(23, 30, 41)");
+    await page.evaluate(async () => {
+      const row = document.querySelector(".task-row");
+      window.reads = [];
+      await window.tick();
+      window.sameNode = row === document.querySelector(".task-row");
+      window.items[0].title = "Updated";
+      await window.tick();
+    });
+    assert.equal(await page.evaluate(() => window.sameNode), true);
+    assert.deepEqual(await page.evaluate(() => window.reads), Array(2).fill("/api/sessions/sample/tasks"));
+    assert.match(await row.textContent(), /Updated/);
+    await row.click();
+    await page.locator("#task-form").waitFor();
+    assert.equal(new URL(page.url()).hash, "#tasks/tree/1");
+    assert.equal(await page.locator("#task-board").isVisible(), false);
+    await page.locator('[name="note"]').fill("Unsaved work");
+    await page.evaluate(async () => {
+      window.reads = [];
+      document.dispatchEvent(new Event("visibilitychange"));
+      await window.tick();
+    });
+    assert.deepEqual(await page.evaluate(() => window.reads), []);
+    assert.equal(await page.locator('[name="note"]').inputValue(), "Unsaved work");
+    await page.goBack();
+    await row.waitFor();
+    assert.equal(await page.locator("#tasks-search").inputValue(), "DEV-" + 1);
+    await page.goForward();
+    await page.locator("#task-form").waitFor();
+    await page.locator("#task-back").click();
+    await row.waitFor();
+    await page.evaluate(async () => {
+      window.reads = [];
+      document.getElementById("tasks").classList.remove("active");
+      document.dispatchEvent(new CustomEvent("session-section-change", {detail: "team"}));
+    });
+    assert.deepEqual(await page.evaluate(() => window.reads), ["/api/sessions/sample/tasks?count=1"]);
+    assert.equal(await page.evaluate(() => window.count), 7);
+    await page.evaluate(() => {
+      document.getElementById("tasks").classList.add("active");
+      document.dispatchEvent(new CustomEvent("session-section-change", {detail: "tasks"}));
+    });
+    // Retired scope must invalidate even a response past the transport's abort.
+    for (const detail of [false, true]) {
+      await page.evaluate(async detail => {
         const fetch = window.fetch;
         let release;
         const gate = new Promise(resolve => { release = resolve; });
@@ -79,17 +136,21 @@ const read = file => fs.readFileSync(path.join(web, file), "utf8");
           await gate;
           return data;
         };
-        document.querySelector(selector).click();
+        if (detail) document.querySelector(".task-row").click();
+        else window.tick();
         window.tasks.clear();
         release();
         await new Promise(resolve => setTimeout(resolve, 0));
         window.fetch = fetch;
-      }, selector);
+      }, detail);
       assert.equal(await row.count(), 0);
       assert.equal(await page.locator("#task-detail").isVisible(), false);
       assert.equal(await page.locator("#tasks-result").textContent(), "");
-      await page.locator("#tasks-refresh").click();
-      await row.waitFor();
+      assert.equal(await page.evaluate(() => window.count), undefined);
+      if (!detail) {
+        await page.evaluate(() => document.dispatchEvent(new CustomEvent("session-section-change", {detail: "tasks"})));
+        await row.waitFor();
+      }
     }
     if (process.argv[2]) {
       const managed = await browser.newPage({ignoreHTTPSErrors: true});
@@ -109,23 +170,40 @@ const read = file => fs.readFileSync(path.join(web, file), "utf8");
       await managed.locator('#task-form [name="priority"]').selectOption("high");
       await managed.locator('#task-form [name="note"]').fill("Waiting on a screen recording");
       await managed.locator('#task-form button[value="save"]').click();
-      await managed.locator("#tasks-list button").nth(1).waitFor();
-      assert.match(await managed.locator("#tasks-list button").first().textContent(), /Check layout/);
-      await managed.locator("#tasks-view").selectOption("group");
-      const child = managed.locator("#tasks-list .subtask");
+      await managed.locator("#tasks-list a").nth(1).waitFor();
+      await managed.getByText("Tasks (1)", {exact: true}).waitFor();
+      await managed.locator("#tasks-priority-order").click();
+      assert.match(await managed.locator("#tasks-list a").first().textContent(), /Check layout/);
+      await managed.locator("#tasks-tree").click();
+      const child = managed.locator("#tasks-list ul ul a");
       await child.waitFor();
       assert.match(await child.textContent(), /Waiting on a screen recording/);
-      assert.match(await managed.locator("#tasks-list button").first().textContent(), /0 of 1 subtask done/);
+      assert.match(await managed.locator("#tasks-list a").first().textContent(), /0\/1 subtasks/);
       await managed.locator("#tasks-new").click();
       await managed.locator('#task-form [name="kind"]').selectOption("milestone");
       await managed.locator('#task-form [name="title"]').fill("Another milestone");
       await managed.locator('#task-form button[value="save"]').click();
-      await managed.locator("#tasks-list button").nth(2).waitFor();
+      await managed.locator("#tasks-list a").nth(2).waitFor();
+      const collapse = managed.locator("#tasks-list [aria-expanded]");
+      await collapse.click();
+      assert.equal(await child.isVisible(), false);
+      await collapse.click();
+      await managed.locator("#tasks-milestones").click();
+      await managed.locator(".task-overview").getByText("Another milestone").click();
+      await managed.locator("#task-form").waitFor();
+      await managed.reload();
+      await managed.locator("#task-form").waitFor();
+      assert.equal(await managed.locator('#task-form [name="title"]').inputValue(), "Another milestone");
+      await managed.locator("#task-back").click();
+      await managed.locator(".task-overview").waitFor();
+      await managed.locator(".task-overview button").click();
+      assert.equal(await managed.locator("#tasks-milestone").inputValue(), "3");
+      await managed.locator("#tasks-milestone").selectOption("");
       await managed.locator("#tasks-label").selectOption("mobile");
-      const only = managed.locator("#tasks-list button");
+      const only = managed.locator("#tasks-list a");
       assert.equal(await only.count(), 1);
       await only.click();
-      await managed.locator("#task-detail").waitFor();
+      await managed.locator("#task-form").waitFor();
       assert.equal(await managed.locator('#task-form [name="labels"]').inputValue(), "mobile, review");
       assert.equal(await managed.locator('#task-form [name="parent"]').inputValue(), "1");
       await managed.locator('#task-form [name="status"]').selectOption("blocked");
@@ -143,14 +221,15 @@ const read = file => fs.readFileSync(path.join(web, file), "utf8");
       }, {times: 1});
       await only.click();
       await managed.getByText("The parent or milestone changed.", {exact: false}).waitFor();
-      assert.equal(await managed.locator("#task-detail").isVisible(), false);
+      assert.equal(await managed.locator("#task-form").isVisible(), false);
+      await managed.locator("#task-back").click();
       await only.click();
-      await managed.locator("#task-detail").waitFor();
+      await managed.locator("#task-form").waitFor();
       await managed.route("**/tasks", route => route.fulfill({status: 404,
         json: {code: "conversation_scope_retired", error: "Session navigation is unavailable."}}));
       await managed.locator('#task-form button[value="save"]').click();
       await managed.locator("#task-detail").waitFor({state: "hidden"});
-      assert.equal(await managed.locator("#tasks-list button").count(), 0);
+      assert.equal(await managed.locator("#tasks-list a").count(), 0);
       assert.equal(await managed.locator('#task-form [name="title"]').inputValue(), "");
     }
   } finally { await browser.close(); }

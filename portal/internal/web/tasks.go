@@ -5,6 +5,7 @@ import (
 	"net/http"
 	"strconv"
 
+	"github.com/aither64/dev-workspace/portal/internal/session"
 	"github.com/aither64/dev-workspace/portal/internal/tasks"
 )
 
@@ -18,6 +19,21 @@ func (s *Server) tasksAPI(w http.ResponseWriter, r *http.Request, slug string, p
 	expected := r.Header.Get("X-Task-Scope")
 	switch r.Method {
 	case http.MethodGet:
+		if r.URL.RawQuery == "count=1" {
+			w.Header().Set("Cache-Control", "no-store")
+			m, err := session.FindTracking(s.config.Workspace, slug)
+			if err != nil || protected != (m.Backend != nil) {
+				fail(409, "Task count unavailable.")
+				return
+			}
+			n, err := tasks.Unfinished(r.Context(), s.config.UserStateRoot, m, expected)
+			if err != nil {
+				fail(409, "Task count unavailable.")
+				return
+			}
+			s.writeJSON(w, http.StatusOK, countSnapshot{Known: true, Value: n})
+			return
+		}
 		if id := r.URL.Query().Get("id"); id != "" {
 			req.Action = "get"
 			req.ID, _ = strconv.Atoi(id)
