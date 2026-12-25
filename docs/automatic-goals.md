@@ -7,8 +7,9 @@ lead's thread, not the combined cost of separately created team members.
 
 ## Authorization and state
 
-Portal creation forms offer automatic goals, enabled by default for a new Codex
-session. The accepted request freezes the explicit `automaticGoals` boolean.
+Automatic goals are off by default in new Codex sessions, including forks
+and sessions started from a plan. Select **Manage goals automatically** to
+opt in. The accepted request freezes the explicit `automaticGoals` boolean.
 Omission in an older request stays omitted and means off; it never acquires the
 new default during retry. The private initializer flag is bound to that accepted
 portal receipt. New CLI-only sessions start with automatic goals off. Restarting

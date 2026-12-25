@@ -12249,8 +12249,7 @@
               model: selected?.dataset.leadModel || "", effort: selected?.dataset.leadEffort || "",
               ...savedProviderChoice("snajpagent")};
             const retainedFullGoals = snajpagentDraft?.team ? snajpagentDraft.automaticGoals : undefined;
-            const automaticGoals = retainedFullGoals ?? (selectedCreationOption(form)?.dataset.automaticGoalsSupported === "true" ||
-              (original === "codex" && codexPair?.automaticGoals === false) ? false : undefined);
+            const automaticGoals = retainedFullGoals ?? (selectedCreationOption(form)?.dataset.automaticGoalsSupported === "true" ? false : undefined);
             ordinaryTeam = {team: savedRequest.draft.team, catalogDigest: savedRequest.draft.catalogDigest,
               catalogRejected: savedRequest.draft.catalogRejected};
             savedRequest.selectBackend(requested, {provider, ...policy,

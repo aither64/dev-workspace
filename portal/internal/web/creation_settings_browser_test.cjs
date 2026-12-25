@@ -726,7 +726,7 @@ async function snajpagentFullTeam(page, policy) {
   });
   await page.goto(baseURL + "/fixture/full-team");
   await expect(backend).toBeEnabled();
-  await expect(automaticGoals).toBeChecked();
+  await expect(automaticGoals).not.toBeChecked();
   await expect(form.locator("[name=uploadScope]")).not.toHaveValue("");
   await team.selectOption("lead_reviewed");
   await backend.selectOption("snajpagent");
@@ -792,6 +792,7 @@ async function snajpagentFullTeam(page, policy) {
   assert.equal((await readDraft()).automaticGoals, false);
   await page.setExtraHTTPHeaders({"X-Fixture-Goals": "full"});
   await page.reload();
+  await expect(backend).toBeEnabled();
   await expect(automaticGoals).toBeVisible();
   await expect(automaticGoals).not.toBeChecked();
   await automaticGoals.check();

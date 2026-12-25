@@ -80,7 +80,7 @@
         </div>
         {{if or .CodexAutomaticGoalsSupported .SnajpagentAutomaticGoalsSupported (and .AgentTeams.Managed .SnajpagentGateway)}}
         <div data-automatic-goals{{if not .CodexAutomaticGoalsSupported}} hidden{{end}}>
-          <label class="checkbox"><input name="automaticGoals" type="checkbox"{{if or .CodexAutomaticGoalsSupported .SnajpagentAutomaticGoalsSupported}} checked{{end}}> Manage goals automatically</label>
+          <label class="checkbox"><input name="automaticGoals" type="checkbox"> Manage goals automatically</label>
           <p class="muted" data-automatic-goals-help>Let the lead create and update a goal for work you request in chat.</p>
           <p class="notice warning" data-automatic-goals-conflict role="status" hidden>Turn off automatic goals to start a Full team.</p>
         </div>
