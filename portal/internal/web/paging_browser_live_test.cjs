@@ -2300,6 +2300,14 @@ async function checkComposerDiscoveryOrder(page, baseURL, slug, outcome) {
         currentState:idle ? "idle" : "working", currentTurnId:idle ? "" : turn}});
   });
   await page.route("**/queue", route => route.fulfill({json:[]}));
+  // If resolution is temporarily unavailable, explicit withdrawal can
+  // still settle the lost submission.
+  await page.route(url => url.pathname.endsWith("/deliveries") && url.search === "?resolve=missing", route => {
+    checked(route);
+    assert.ok(postedEnded);
+    assert.equal(route.request().postDataJSON().clientUserMessageId, steerId);
+    return route.fulfill({status:503, json:{code:"delivery_unavailable"}});
+  });
   await page.route("**/deliveries{,/**}", async route => {
     checked(route);
     const request = route.request(), id = /\/deliveries\/([^/]+)$/.exec(new URL(request.url()).pathname)?.[1];

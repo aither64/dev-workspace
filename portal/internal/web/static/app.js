@@ -3279,7 +3279,14 @@
               if (mode !== "send" && !first && !entry.deferred && !entry.dropRequested && live() &&
                   !savedPending(id) && !statuses.has(id) && !conflictingReceipts.has(id) &&
                   head(access())?.id === id && !head(access()).dropRequested && canWithdraw(access())) {
-                receipt = await wait(requestReceipt(() => api.admit(binding, entry, true)));
+                try {
+                  receipt = await wait(requestReceipt(() => api.admit(binding, entry, true)));
+                } catch (error) {
+                  // A temporary resolution failure leaves the message unconfirmed.
+                  // Keep the list's explicit Drop action available for that ID.
+                  if (error.status === 503 && error.code === "delivery_unavailable") return;
+                  throw error;
+                }
               }
             }
             receipt ||= statuses.get(id);
