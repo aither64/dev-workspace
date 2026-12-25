@@ -79,6 +79,14 @@ Run the application check with `nix build --no-link --print-build-logs
 
 ## Codex Send discovery
 
+The paired composer can request a batch of message IDs while the conversation
+loads. The server skips history only on the first use of a reserved ID for the
+same worker, thread, connection and receipt lineage. The batch holds up to one
+tab's sending order in memory. A missing or retired reservation takes the usual
+history path. A return or reconnect can refresh the batch once its captured
+messages have left first dispatch. Allocation leaves the original submission
+and receipt checks in place.
+
 Before a waiting Send starts, the paired viewer may request scoped discovery
 on the ready Codex client. Each discovery step must enter the SDK within
 seven seconds of GET entry. The GET can yield earlier using the longest

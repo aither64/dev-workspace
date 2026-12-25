@@ -15864,7 +15864,11 @@
     pendingRerun = false; queueRerun = false;
     pendingNotice.cancel(); queueNotice.cancel(); detailsNotice.cancel(); historyNotice.cancel();
   };
-  resumeConversationReads = () => { void refreshPending(true); void refreshQueue(true); };
+  resumeConversationReads = () => {
+    messageDispatcher?.refreshSendIDs?.();
+    void refreshPending(true);
+    void refreshQueue(true);
+  };
   if (pageReads.paused) pauseConversationReads();
 
   function scheduleRefresh(delay = 200) {
@@ -16265,11 +16269,14 @@
     const freshSendSupported = pairedDiscovery && body.dataset.codexFreshSend === "true";
     const dispatchLimit = 20;
     const freshCaptured = new Set();
-    let freshSendIDs = [], needFreshSendIDs = true;
+    let freshSendIDs = [], needFreshSendIDs = true, freshSendPending = false, freshSendConnected = false;
     const prefetchFreshSendIDs = async () => {
-      if (!freshSendSupported || !dispatchInitialized || !needFreshSendIDs || freshCaptured.size ||
+      if (!freshSendSupported || !dispatchInitialized || !needFreshSendIDs || freshSendPending || freshCaptured.size ||
           messageDispatcher.active || !codexOwner || !dispatchCurrent() || !interactive || executionHeld || document.hidden || navigator.onLine === false || pageReads.paused) return;
       needFreshSendIDs = false;
+      freshSendPending = true;
+      // A replacement may retire the server's old batch even if its reply is lost.
+      freshSendIDs = [];
       const read = pageReads.begin(refreshPolicy.transcriptDeadlineMs);
       try {
         const response = await fetch(discoveryPath, {
@@ -16284,8 +16291,25 @@
             !Array.isArray(ids) || ids.length !== dispatchLimit || Object.keys(reply).length !== 1 || new Set(ids).size !== ids.length ||
             !ids.every(id => typeof id === "string" && /^[0-9a-f]{8}-(?:[0-9a-f]{4}-){3}[0-9a-f]{12}$/.test(id))) return;
         freshSendIDs = ids;
+        needFreshSendIDs = false;
       } catch (_) { /* A missing hint leaves ordinary discovery available. */ }
-      finally { read.finish(); }
+      finally {
+        read.finish();
+        freshSendPending = false;
+        // A return during a failed read can request one replacement once it ends.
+        if (needFreshSendIDs) void prefetchFreshSendIDs();
+      }
+    };
+    const refreshSendIDs = (fromStream = false) => {
+      if (!freshSendSupported) return;
+      if (fromStream) {
+        const wasConnected = freshSendConnected;
+        freshSendConnected = true;
+        // A visible or online return can already have replaced this batch.
+        if (!wasConnected || freshSendIDs.length) return;
+      }
+      needFreshSendIDs = true;
+      void prefetchFreshSendIDs();
     };
     const discoveryTurn = () => JSON.stringify([latestThreadPayload?.latestTurnId, latestThreadPayload?.status]);
     let discoverySelection;
@@ -16463,13 +16487,13 @@
     if (pairedDiscovery) {
       listen(window, "offline", () => messageDispatcher.pauseDiscovery());
       listen(window, "online", () => {
-        void prefetchFreshSendIDs();
+        refreshSendIDs();
         void messageDispatcher.drain();
       });
-      if (freshSendSupported) listen(document, "visibilitychange", () => { void prefetchFreshSendIDs(); });
     }
     messageDispatcher.threadID = dispatchThreadID;
     messageDispatcher.operations = dispatchOperations;
+    if (freshSendSupported) messageDispatcher.refreshSendIDs = refreshSendIDs;
     const pendingCheckedAt = new Map();
     reconcilePiPendingMessages = async (id = null) => {
       if (!dispatchCurrent() || !piDeliveryReady() || !interactive || executionHeld || liveSettingsSaving ||
@@ -16856,7 +16880,7 @@
         const freshID = !retry && action === "send" && !executionHeld ? freshSendIDs.shift() : undefined;
         if (freshID) {
           freshCaptured.add(freshID);
-          needFreshSendIDs = freshSendIDs.length === 0;
+          needFreshSendIDs ||= freshSendIDs.length === 0;
         }
         attempt = {...(attempt || {id: freshID || crypto.randomUUID(), message, context: "", steered: threadActive,
           ...(codexBackend ? {requestedMode: action === "queue" ? "queue" : threadActive ? "steer" : "send"} : {}),
@@ -17825,6 +17849,7 @@
         document.getElementById("conversation-connection"), state, () => sync.retry(),
       );
       if (state.status === "connected" && lastSyncStatus !== "connected") {
+        messageDispatcher?.refreshSendIDs?.(true);
         void piWorkflows?.refresh();
         void refreshPending(true);
         void refreshQueue(true);

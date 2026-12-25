@@ -52,10 +52,13 @@ const digest = text => createHash("sha256").update(text).digest("hex");
       await page.addInitScript(freshSend => {
         if (freshSend) {
           window.fixtureAllocations = 0;
+          window.fixtureAllocationAborts = 0;
           const fetch = window.fetch;
           window.fetch = async (path, options) => {
+            const allocation = options?.headers?.["X-Workspace-Message-Discovery"] === "fresh";
+            if (allocation) options.signal.addEventListener("abort", () => { window.fixtureAllocationAborts++; }, {once: true});
             const response = await fetch(path, options);
-            if (options?.headers?.["X-Workspace-Message-Discovery"] === "fresh") {
+            if (allocation) {
               const read = response.json.bind(response);
               response.json = async () => {
                 const value = await read();
@@ -300,8 +303,22 @@ const digest = text => createHash("sha256").update(text).digest("hex");
             await post(0, fallbackID, "Allocation pending");
             release();
             await settleOrder();
+
+            phase = "aborted allocation gets one replacement on return";
+            const setHidden = hidden => page.evaluate(value => {
+              Object.defineProperty(document, "hidden", {value, configurable: true});
+              document.dispatchEvent(new Event("visibilitychange"));
+            }, hidden);
+            await setHidden(true);
+            await expect.poll(() => page.evaluate(() => window.fixtureAllocationAborts)).toBe(1);
+            await allocations.shift()(ids(101)).catch(() => {});
+            assert.equal(allocationRequests, 1, "an abort does not retry in the hidden tab");
+            await setHidden(false);
+            await expect.poll(() => allocations.length).toBe(1);
+            assert.equal(allocationRequests, 2);
             await allocations.shift()(batch);
             await expect.poll(() => page.evaluate(() => window.fixtureAllocations)).toBe(1);
+            await expect(send).toBeEnabled();
 
             phase = "first and consecutive fresh sends";
             const files = await attach("fast-file.txt");
@@ -359,10 +376,11 @@ const digest = text => createHash("sha256").update(text).digest("hex");
             await post(21, batch[18], "Penultimate allocated input");
             await captureInput("Last allocated input");
             await waiting("Last allocated input");
-            assert.equal(allocationRequests, 1);
+            await page.evaluate(() => window.dispatchEvent(new Event("online")));
+            assert.equal(allocationRequests, 2);
             release();
             await post(22, batch[19], "Last allocated input");
-            assert.equal(allocationRequests, 1, "refill cannot supersede the last dispatched sibling");
+            assert.equal(allocationRequests, 2, "refill cannot supersede the last dispatched sibling");
             release();
             await settleOrder();
             await expect.poll(() => allocations.length).toBe(1);
@@ -373,9 +391,21 @@ const digest = text => createHash("sha256").update(text).digest("hex");
             await post(23, nextBatch[0], "Refilled input");
             release();
             await settleOrder();
+
+            phase = "refresh unused IDs on reconnect";
+            await page.evaluate(() => window.dispatchEvent(new Event("online")));
+            await expect.poll(() => allocations.length).toBe(1);
+            assert.equal(allocationRequests, 4);
+            const renewed = ids(41);
+            await allocations.shift()(renewed);
+            await expect.poll(() => page.evaluate(() => window.fixtureAllocations)).toBe(3);
+            await captureInput("Input after reconnect");
+            await post(24, renewed[0], "Input after reconnect");
+            release();
+            await settleOrder();
             assert.equal(discoveryCursors.length, 2);
             assert.deepEqual(errors, []);
-            console.log(`P34 ${label}: click to first mocked fresh POST ${dispatchMs.toFixed(1)} ms; fresh FIFO, files, no discovery, continuation, guarded loss and refill passed.`);
+            console.log(`P34 ${label}: click to first mocked fresh POST ${dispatchMs.toFixed(1)} ms; FIFO, files, no discovery, continuation, guarded loss, allocation abort and reconnect passed.`);
             continue;
           }
 
@@ -1086,6 +1116,7 @@ const digest = text => createHash("sha256").update(text).digest("hex");
         })).catch(() => null);
         console.error(JSON.stringify({fixture: "composer-handoff", member, phase, pageErrors: errors,
           messageRequests: sends.length, held: held.length, ackCount, interruptCount, queueCount,
+          allocationRequests, discoveryRequests: discoveryCursors.length,
           threadReads, threadResponses, streamHints, holdReads, readHolds: readHolds.length, lastTranscript, transcriptTimeline,
           uploadState, uploadTimeline}));
         throw error;
