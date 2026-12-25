@@ -107,6 +107,15 @@ func TestInstalledSnajpagentSelectionMenuIsSchemaThreeAndCanonical(t *testing.T)
 		directWithPrivate := strings.Replace(directWire, gatewayProfile, privateGateway, 1)
 		companion := `{"schema":1,"workspace_name":"fixture","selection_menu":` + directWithPrivate +
 			`,"gateway_selection_menu":` + gatewayWire + `,"fallback":{"daybreak":true,"effort":"original","model":"gpt-6-sol"}}` + "\n"
+		extra := `,{"efforts":["xhigh"],"model":"gpt-6-astra"}`
+		extended := strings.Replace(companion, `],"provider":"fixture-gateway"`, extra+`],"provider":"fixture-gateway"`, 1)
+		if _, err := resolveSnajpagentCompanionMenus([]byte(extended), decoded); err == nil {
+			t.Fatal("unpaired private model accepted")
+		}
+		extended = strings.Replace(extended, `],"provider":"openai"`, extra+`],"provider":"openai"`, 1)
+		if _, err := resolveSnajpagentCompanionMenus([]byte(extended), decoded); err != nil {
+			t.Fatal(err)
+		}
 		fresh, err := resolveSnajpagentCompanionMenus([]byte(companion), decoded)
 		if err != nil || fresh.Gateway == nil || !fresh.Gateway.FallbackOriginalEffort ||
 			fresh.Gateway.Fallback.Model.ID != "gpt-6-sol" || !reflect.DeepEqual(fresh.Gateway.Profiles[0], menu.Profiles[0]) ||

@@ -6308,7 +6308,7 @@ module DevSession
                identity['ircControlVersion'].eql?(2) && (identity['nativeDirect'] == true || identity['nativeTeamFallback'] == true)) &&
              (!identity.key?('originalEffortFallback') || identity['originalEffortFallback'] == true &&
                managed['profile'] == 'codex-lb' && !identity.key?('nativeDirect') && (!team || identity['nativeTeamFallback'] == true)) &&
-             (!identity.key?('daybreakPreset') || identity['daybreakPreset'] == 'gpt-6-sol' && identity['primaryDaybreak'] == true) &&
+             (!identity.key?('daybreakPreset') || managed_daybreak_preset?(identity['daybreakPreset']) && identity['primaryDaybreak'] == true) &&
              input.is_a?(Hash) && input['daybreak'] == identity['primaryDaybreak'] && input['daybreakPreset'] == identity['daybreakPreset'] &&
              (!input.key?('daybreak') || input['daybreak'] == true) &&
              (!identity.key?('ircControlVersion') || (identity['ircControlVersion'].eql?(team ? 2 : 1) &&
@@ -6346,6 +6346,15 @@ module DevSession
       preset
     end
 
+    def managed_daybreak_preset?(marker)
+      return true if marker == 'gpt-6-sol'
+      return false unless marker.is_a?(String) && marker.bytesize <= 128
+
+      version, *models = marker.split('_', -1)
+      version == 'roles1' && models.length == 4 && models[0] != models[2] &&
+        models.all? { |model| model.match?(/\A[A-Za-z0-9][A-Za-z0-9.-]*\z/) }
+    end
+
     def managed_new_reservation_input?(input, snapshot, goal_policy, preset)
       return false unless input.is_a?(Hash)
 
@@ -6373,7 +6382,7 @@ module DevSession
                     %w[team catalog].all? { |key| input[key] == {'present' => false, 'value' => ''} }
                   end
       (required - input.keys).empty? && (input.keys - required - optional - %w[daybreakPreset]).empty? &&
-        (!input.key?('daybreakPreset') || input['daybreakPreset'] == 'gpt-6-sol' && input['daybreak'] == true && input['provider'] == 'openai') &&
+        (!input.key?('daybreakPreset') || managed_daybreak_preset?(input['daybreakPreset']) && input['daybreak'] == true && input['provider'] == 'openai') &&
         optional.all? { |key| !input.key?(key) || booleans.include?(input[key]) } && (input['automaticGoals'] != true || goal_policy) &&
         input['backend'] == 'snajpagent' && valid_files &&
         input['date'].is_a?(String) && Date.iso8601(input['date']).iso8601 == input['date'] &&

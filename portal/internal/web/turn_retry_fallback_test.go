@@ -314,3 +314,12 @@ func TestPassivePortalRequestsPreserveFallback(t *testing.T) {
 		target.Release()
 	}
 }
+
+func TestPairedDaybreakEmptyPolicyStopsNewFallback(t *testing.T) {
+	viewer := t.TempDir()
+	writeDaybreakFixture(t, filepath.Join(viewer, "share/dev-workspace/provider-fallback.json"), `{"schema":1,"maxTransitionsPerChain":1,"rules":[]}`, 0444)
+	planner := retryFallbackPlanner{server: &Server{config: Config{CodexDaybreakPolicyRoot: viewer}}}
+	if plan, err := planner.PlanFallback(t.Context(), turnretry.Scope{}, &turnretry.State{}, turnretry.Observation{}); err != nil || plan != nil {
+		t.Fatalf("viewer withdrawal left a new plan: %v %v", plan, err)
+	}
+}

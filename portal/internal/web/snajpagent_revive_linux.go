@@ -164,7 +164,7 @@ func (s *Server) checkSnajpagentRetainedLaunch(ctx context.Context, scope Snajpa
 		worker.AllowPrimarySelection && (receipt.Request.Team != nil || receipt.retainedForkSource() != "") ||
 		!receipt.Snajpagent.matchesProvider(worker) || receipt.Snajpagent.FixedPrimarySelection != worker.FixedPrimarySelection ||
 		worker.NativeTeamFallback && (installed.CheckNativeTeamFallback == nil || installed.CheckNativeTeamFallback(ctx) != nil) ||
-		worker.NativeDirect && installed.checkDirectProvider(ctx) != nil ||
+		worker.NativeDirect && installed.checkSelectionMenu(ctx, receipt.Snajpagent) != nil ||
 		receipt.Request.Team != nil && worker.GoalPolicyV1 && installed.checkNativeTeamGoals(ctx) != nil ||
 		worker.IRCControl && (installed.CheckTeam == nil || installed.CheckTeam(ctx) != nil) {
 		return sessionlaunch.ErrHeld
@@ -240,7 +240,7 @@ func (s *Server) openSnajpagentDirectResumeEnrollment(ctx context.Context, scope
 	receipt, raw, err := readSnajpagentLifecycleReceipt(scope)
 	if err != nil || !record.nativeDirect() || !record.matchesReceiptProvider(receipt.Snajpagent) ||
 		receipt.ReceiptID != record.Sample.ReceiptID || planDigest(string(raw)) != record.Sample.ReceiptSHA256 ||
-		s.config.SnajpagentNew.checkDirectProvider(ctx) != nil {
+		s.config.SnajpagentNew.checkSelectionMenu(ctx, receipt.Snajpagent) != nil {
 		return nil, model, sessionlaunch.ErrHeld
 	}
 	pin, err := s.openInstalledSnajpagentNewEnrollment(ctx, receipt)

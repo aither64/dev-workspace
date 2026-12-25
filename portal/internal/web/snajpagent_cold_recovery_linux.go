@@ -109,7 +109,7 @@ func (s *Server) recoverSnajpagentCold(parent context.Context, slug, boot string
 				s.requireSnajpagentProviderAdmission(slug) != nil || installed.CheckHistoryPair(ctx) != nil ||
 				(receipt.Request.Team != nil || receipt.Snajpagent.IRCControlVersion != 0) &&
 					(installed.CheckTeam == nil || installed.CheckTeam(ctx) != nil) ||
-				receipt.Snajpagent.NativeDirect && installed.checkDirectProvider(ctx) != nil {
+				receipt.Snajpagent.NativeDirect && installed.checkSelectionMenu(ctx, receipt.Snajpagent) != nil {
 				return sessionlaunch.ErrHeld
 			}
 			return ctx.Err()

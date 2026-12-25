@@ -9,6 +9,7 @@ import (
 	"path/filepath"
 	"regexp"
 	"slices"
+	"strings"
 
 	"github.com/aither64/codex-web/codex"
 )
@@ -18,14 +19,46 @@ const DaybreakBluePreset = "blue-v2"
 var daybreakPresetModelPattern = regexp.MustCompile(`^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$`)
 
 type DaybreakStartingPolicy struct {
-	Schema      int    `json:"schema"`
-	Model       string `json:"model,omitempty"`
-	CodexPolicy string `json:"codexPolicy,omitempty"`
-	OfferCodex  *bool  `json:"offerCodex,omitempty"`
+	Schema           int    `json:"schema"`
+	Model            string `json:"model,omitempty"`
+	CodexPolicy      string `json:"codexPolicy,omitempty"`
+	OfferCodex       *bool  `json:"offerCodex,omitempty"`
+	SnajpagentPolicy string `json:"snajpagentPolicy,omitempty"`
 }
 
 func (p DaybreakStartingPolicy) OffersBlue() bool {
-	return p.CodexPolicy == DaybreakBluePreset && p.OfferCodex != nil && *p.OfferCodex
+	return IsBluePreset(p.CodexPolicy) && p.OfferCodex != nil && *p.OfferCodex
+}
+
+// A versioned marker travels in the existing request and receipt field.
+// It binds both standard -> Daybreak pairs, so a retained roster can be
+// checked without looking up today's policy. Model IDs here exclude '_'.
+var rolePreset = regexp.MustCompile(`^roles1_([A-Za-z0-9][A-Za-z0-9.-]*)_([A-Za-z0-9][A-Za-z0-9.-]*)_([A-Za-z0-9][A-Za-z0-9.-]*)_([A-Za-z0-9][A-Za-z0-9.-]*)$`)
+
+func roleModels(marker string) []string {
+	if len(marker) > 128 {
+		return nil
+	}
+	parts := rolePreset.FindStringSubmatch(marker)
+	if parts == nil || parts[1] == parts[3] {
+		return nil
+	}
+	return parts
+}
+
+func IsBluePreset(marker string) bool {
+	return marker == DaybreakBluePreset || roleModels(marker) != nil
+}
+
+func ValidDirectPreset(marker string) bool {
+	return marker == "gpt-6-sol" || roleModels(marker) != nil
+}
+
+func (p DaybreakStartingPolicy) DirectPreset() string {
+	if p.SnajpagentPolicy != "" {
+		return p.SnajpagentPolicy
+	}
+	return p.Model
 }
 
 // LoadDaybreakStartingPreset returns the legacy homogeneous model.
@@ -57,9 +90,11 @@ func LoadDaybreakStartingPolicy(packageRoot string) (DaybreakStartingPolicy, err
 	}
 	legacy := policy.Schema == 1 && policy.Model != "" && policy.CodexPolicy == "" && policy.OfferCodex == nil
 	blue := policy.Schema == 2 && policy.CodexPolicy == DaybreakBluePreset && policy.OfferCodex != nil
+	mapped := policy.Schema == 3 && roleModels(policy.CodexPolicy) != nil &&
+		policy.OfferCodex != nil && ValidDirectPreset(policy.SnajpagentPolicy) && policy.Model != ""
 	canonical, _ := json.Marshal(policy)
-	if (!legacy && !blue) ||
-		policy.Model != "" && (!daybreakPresetModelPattern.MatchString(policy.Model) || policy.Model == DaybreakBluePreset) ||
+	if (!mapped && (!(legacy || blue) || policy.SnajpagentPolicy != "")) ||
+		policy.Model != "" && (!daybreakPresetModelPattern.MatchString(policy.Model) || policy.Model == DaybreakBluePreset || strings.HasPrefix(policy.Model, "roles1_")) ||
 		!bytes.Equal(data, append(canonical, '\n')) {
 		return DaybreakStartingPolicy{}, errors.New("invalid Daybreak starting preset policy")
 	}
@@ -70,7 +105,14 @@ func LoadDaybreakStartingPolicy(packageRoot string) (DaybreakStartingPolicy, err
 // The caller can replace the lead's pair after projection and before validation.
 func ProjectDaybreakPreset(base Preset, model string) (Preset, error) {
 	if model == DaybreakBluePreset {
-		return projectDaybreakBluePreset(base)
+		return projectDaybreakRoles(base, "gpt-6.3-astra", daybreakBlueAstra, "gpt-6.2-sol", daybreakBlueSol)
+	}
+	if strings.HasPrefix(model, "roles1_") {
+		pairs := roleModels(model)
+		if pairs == nil {
+			return Preset{}, errors.New("invalid Daybreak model mapping")
+		}
+		return projectDaybreakRoles(base, pairs[1], pairs[2], pairs[3], pairs[4])
 	}
 	if !daybreakPresetModelPattern.MatchString(model) {
 		return Preset{}, errors.New("invalid Daybreak starting model")
@@ -90,13 +132,13 @@ const (
 	daybreakBlueSol   = "gpt-6.1-sol"
 )
 
-func projectDaybreakBluePreset(base Preset) (Preset, error) {
+func projectDaybreakRoles(base Preset, first, firstTarget, second, secondTarget string) (Preset, error) {
 	model := func(source string) (string, error) {
 		switch source {
-		case "gpt-6.3-astra":
-			return daybreakBlueAstra, nil
-		case "gpt-6.2-sol":
-			return daybreakBlueSol, nil
+		case first:
+			return firstTarget, nil
+		case second:
+			return secondTarget, nil
 		default:
 			return "", errors.New("starting team has no Daybreak Blue projection")
 		}
@@ -117,6 +159,16 @@ func projectDaybreakBluePreset(base Preset) (Preset, error) {
 		}
 	}
 	return projected, nil
+}
+
+func MatchesDaybreakModel(marker, model string) bool {
+	if pairs := roleModels(marker); pairs != nil {
+		return model == pairs[2] || model == pairs[4]
+	}
+	if marker == DaybreakBluePreset {
+		return IsDaybreakBlueProjectedModel(model)
+	}
+	return marker == model
 }
 
 // IsDaybreakBlueProjectedModel checks the saved policy's model vocabulary

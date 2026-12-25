@@ -197,6 +197,14 @@ func (p retryFallbackPlanner) worker(ctx context.Context) (workerProviderSnapsho
 }
 
 func (p retryFallbackPlanner) PlanFallback(ctx context.Context, scope turnretry.Scope, state *turnretry.State, o turnretry.Observation) (*turnretry.FallbackPlan, error) {
+	// A verified viewer can withdraw new automatic routing while the
+	// original runtime retains the policy needed for pending operations.
+	if p.server != nil && p.server.config.CodexDaybreakPolicyRoot != "" {
+		viewer, err := providerfallback.Read(filepath.Join(p.server.config.CodexDaybreakPolicyRoot, "share/dev-workspace/provider-fallback.json"))
+		if err != nil || viewer.Schema != 0 && len(viewer.Rules) == 0 {
+			return nil, err
+		}
+	}
 	config, err := p.client.ProviderFallbackConfig()
 	if err != nil {
 		return nil, err

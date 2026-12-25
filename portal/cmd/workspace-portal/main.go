@@ -928,7 +928,7 @@ func teamPresetCommand(args []string) error {
 			}
 			daybreakModel := policy.Model
 			if policy.OffersBlue() {
-				daybreakModel = teamruntime.DaybreakBluePreset
+				daybreakModel = policy.CodexPolicy
 			}
 			if daybreakModel != "" {
 				catalog, err := codexproviders.ReadCatalog(codexproviders.CatalogPath())
@@ -940,7 +940,7 @@ func teamPresetCommand(args []string) error {
 					return err
 				}
 				if subscription.Kind == "subscription" {
-					blue = daybreakModel == teamruntime.DaybreakBluePreset
+					blue = policy.OffersBlue()
 					preset, err = teamruntime.ProjectDaybreakPreset(preset, daybreakModel)
 					if err != nil {
 						return err

@@ -1582,6 +1582,13 @@ configuration and launch helpers on the registered runtime. To withdraw the
 offer during a portal-only reconnect, keep a compatible viewer and inventory
 reader while saved requests are pending.
 
+For direct Snajpagent starts, the paired primary writer supplies its
+schema 3 policy to both New and Start. Earlier primary writers use the
+profile's model. Install the separate role menu before selecting a writer
+that offers mapped models. Keep both menus for retained work. An explicit
+empty provider fallback policy on the viewer stops fresh automatic switches.
+The registered runtime still owns recovery for pending operations.
+
 Before selecting a paired viewer that offers or withdraws Blue, run the
 candidate's inventory command under the release lock. Use the exact reviewed
 viewer output, the selected runtime, and every registered workspace root.
@@ -1598,7 +1605,8 @@ Pass the original runtime as both Pi package arguments.
 
 Add one `--workspace` argument for each other registered root. The command
 reads the viewer's marker for pending Codex requests in the named workspace
-and uses the original runtime for Pi. A viewer with `offerCodex: false`
+and checks the primary writer for mapped Snajpagent requests. It uses
+the original runtime for Pi. A viewer with `offerCodex: false`
 can read saved Blue requests. If the inventory refuses the candidate,
 keep the current selection until a compatible viewer passes.
 
@@ -2115,13 +2123,16 @@ implementers)**. They contain five through nine members including the lead.
 Names are a presentation of the installed catalog; retained creation snapshots
 and existing rosters keep their saved names, settings and instructions.
 
-On workspaces that offer Daybreak Blue for Codex subscription, choose
-**Daybreak** under **Starting preset** to use GPT-6 Astra and GPT-6.1 Sol.
+Choose **Daybreak** under **Starting preset** to use the workspace's
+Daybreak models. Codex and Snajpagent can share the same model choices
+or use separate settings. Codex checks Daybreak Blue access for each
+role. Snajpagent checks the direct subscription menu and, for teams,
+the private IRC gateway menu.
 Each role keeps its starting reasoning effort. **Starting models** shows the
 team's settings before creation. A compatible model and effort chosen in
 **Options** apply to the lead only. If a saved draft asks you to review the
 preset, choose **Use Daybreak settings** or switch to **Standard**.
-For a paired viewer, **Copy** includes the viewer's public `dev-session`
+For Codex with a paired viewer, **Copy** includes the viewer's public `dev-session`
 path and workspace. Run that command on the host while the viewer is active
 and Daybreak Blue is available.
 

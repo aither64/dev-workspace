@@ -113,13 +113,13 @@ func matchesSnajpagentRetainedFullPreset(menu *providerconfig.LaunchMenu, curren
 		// The receipt and frozen roster own the inherited seat settings. The
 		// installed preset proves the same catalogue policy on reopen.
 		return saved.ID == current.ID && saved.CatalogDigest == current.CatalogDigest && saved.TeamDigest == current.TeamDigest &&
-			(!receipt.Snajpagent.NativeDirect || snajpagentDirectPresetSelection(menu, saved, receipt.Snajpagent.DaybreakPreset != "") == nil)
+			(!receipt.Snajpagent.NativeDirect || snajpagentDirectPresetSelection(menu, saved, receipt.Snajpagent.DaybreakPreset) == nil)
 	}
 	current, err := snajpagentResolveStartingRoles(current, receipt.Snajpagent, receipt.Request.Model, receipt.Request.Effort)
 	if err != nil || !reflect.DeepEqual(current, saved) {
 		return false
 	}
-	return !receipt.Snajpagent.NativeDirect || snajpagentDirectPresetSelection(menu, current, receipt.Snajpagent.DaybreakPreset != "") == nil
+	return !receipt.Snajpagent.NativeDirect || snajpagentDirectPresetSelection(menu, current, receipt.Snajpagent.DaybreakPreset) == nil
 }
 
 func matchesSnajpagentMemberPredecessor(record SnajpagentArchiveRecord, i int, m teamruntime.SnajpagentRosterMember,
@@ -188,7 +188,7 @@ func (s *Server) checkSnajpagentResumeMemberLaunch(ctx context.Context, scope Sn
 	}
 	config, err := s.installedSnajpagentSelection(request)
 	if err != nil || !worker.NativeDirect && checkInstalledSnajpagentEnrollment(ctx, config, installed) != nil ||
-		worker.NativeDirect && installed.checkDirectProvider(ctx) != nil {
+		worker.NativeDirect && installed.checkSelectionMenu(ctx, origin.Snajpagent) != nil {
 		return sessionlaunch.ErrHeld
 	}
 	var ini []byte

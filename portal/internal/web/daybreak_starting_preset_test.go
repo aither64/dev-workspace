@@ -16,6 +16,29 @@ import (
 	"github.com/aither64/dev-workspace/portal/internal/teamruntime"
 )
 
+const mappedPolicy = `{"schema":3,"model":"gpt-6-sol","codexPolicy":"roles1_gpt-6.2-sol_gpt-6.1-sol_gpt-6.3-astra_gpt-6-astra","offerCodex":true,"snajpagentPolicy":"roles1_gpt-6.2-sol_gpt-6.1-sol_gpt-6.3-astra_gpt-6-astra"}` + "\n"
+
+func TestMappedDaybreakAdmission(t *testing.T) {
+	s, marker, _, _ := bluePresetTestServer(t)
+	writeDaybreakFixture(t, marker, mappedPolicy, 0600)
+	writeDaybreakFixture(t, filepath.Join(s.config.PackageRoot, "share/dev-workspace/daybreak-starting-preset.json"), mappedPolicy, 0600)
+	index := httptest.NewRecorder()
+	s.Handler().ServeHTTP(index, httptest.NewRequest(http.MethodGet, "/", nil))
+	for _, want := range []string{`data-direct-daybreak-lead-model="gpt-6.1-sol"`, `data-daybreak-blue-lead-model="gpt-6.1-sol"`, `data-codex-daybreak-policy="roles1_`} {
+		if !strings.Contains(index.Body.String(), want) {
+			t.Fatalf("missing %s", want)
+		}
+	}
+	fields := url.Values{"team": {"lead_reviewed"}, "catalogDigest": {s.installedTeams.Catalog.CatalogDigest}, "daybreak": {"true"}, "daybreakPreset": {"roles1_gpt-6.2-sol_gpt-6.1-sol_gpt-6.3-astra_gpt-6-astra"}}
+	if reply := postPreparation(t, s, preparationTestID(989), "Mapped request", "", fields); reply.Code != http.StatusAccepted {
+		t.Fatalf("%d: %s", reply.Code, reply.Body.String())
+	}
+	fields.Set("daybreakPreset", teamruntime.DaybreakBluePreset)
+	if reply := postPreparation(t, s, preparationTestID(990), "Stale request", "", fields); reply.Code != http.StatusConflict {
+		t.Fatalf("stale policy: %d", reply.Code)
+	}
+}
+
 const bluePresetMarker = `{"schema":2,"model":"gpt-6-sol","codexPolicy":"blue-v2","offerCodex":true}` + "\n"
 const bluePresetModels = `[
   {"model":"gpt-6.2-sol","supportedReasoningEfforts":[{"reasoningEffort":"high"},{"reasoningEffort":"xhigh"}]},
@@ -315,5 +338,21 @@ echo '[{"model":"fixture-model","supportedReasoningEfforts":[{"reasoningEffort":
 	stale := postPreparation(t, server, preparationTestID(924), "Synthetic initial request", "", original)
 	if stale.Code != http.StatusConflict || !strings.Contains(stale.Body.String(), "preparation_daybreak_rejected") {
 		t.Fatalf("stale fresh request: %d %s", stale.Code, stale.Body.String())
+	}
+}
+
+func TestPairedDaybreakWriterOwnsDirectSelection(t *testing.T) {
+	s, viewer, _, _ := bluePresetTestServer(t)
+	writeDaybreakFixture(t, viewer, mappedPolicy, 0600)
+	writer := t.TempDir()
+	s.config.SnajpagentNew = &SnajpagentNewServices{PairedWriter: &SnajpagentPairedWriter{PackageRoot: writer}}
+	legacy, err := s.directDaybreakStartingPolicy()
+	if err != nil || legacy.DirectPreset() != "gpt-6-sol" {
+		t.Fatalf("viewer changed retained writer: %v", err)
+	}
+	writeDaybreakFixture(t, filepath.Join(writer, "share/dev-workspace/daybreak-starting-preset.json"), mappedPolicy, 0600)
+	policy, err := s.directDaybreakStartingPolicy()
+	if err != nil || policy.DirectPreset() != "roles1_gpt-6.2-sol_gpt-6.1-sol_gpt-6.3-astra_gpt-6-astra" {
+		t.Fatalf("writer did not supply the direct preset: %v", err)
 	}
 }

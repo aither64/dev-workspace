@@ -26,6 +26,9 @@ func (receipt snajpagentCreationReceipt) matchesInstalledProvider(gateway string
 
 func (installed *SnajpagentNewServices) providerMenu(identity snajpagentCreationIdentity) *providerconfig.LaunchMenu {
 	if identity.NativeDirect {
+		if teamruntime.IsBluePreset(identity.DaybreakPreset) {
+			return installed.DirectRoleMenu
+		}
 		return installed.DirectSelectionMenu
 	}
 	if identity.OriginalEffortFallback {
@@ -39,7 +42,17 @@ func (installed *SnajpagentNewServices) checkSelectionMenu(ctx context.Context, 
 		return sessionlaunch.ErrHeld
 	}
 	if identity.NativeDirect {
-		return installed.checkDirectProvider(ctx)
+		if err := installed.checkDirectProvider(ctx); err != nil {
+			return err
+		}
+		if teamruntime.IsBluePreset(identity.DaybreakPreset) {
+			if installed.CheckDirectRoleMenu == nil || !validSnajpagentDirectMenu(installed.DirectRoleMenu) ||
+				installed.DirectRoleMenu.Profiles[0].HostProvider != installed.GatewayProvider {
+				return sessionlaunch.ErrHeld
+			}
+			return installed.CheckDirectRoleMenu(ctx)
+		}
+		return nil
 	}
 	check := installed.CheckProviderMenu
 	if identity.OriginalEffortFallback {
@@ -79,7 +92,7 @@ func validSnajpagentDirectMenu(menu *providerconfig.LaunchMenu) bool {
 }
 
 func snajpagentDirectMenuAllowsPreset(menu *providerconfig.LaunchMenu, preset teamruntime.Preset) bool {
-	return validSnajpagentDirectMenu(menu) && snajpagentDirectPresetSelection(menu, preset, false) == nil
+	return validSnajpagentDirectMenu(menu) && snajpagentDirectPresetSelection(menu, preset, "") == nil
 }
 
 func snajpagentProfileAllowsModel(profile providerconfig.LaunchProfile, model, effort string) bool {
@@ -88,22 +101,25 @@ func snajpagentProfileAllowsModel(profile providerconfig.LaunchProfile, model, e
 	})
 }
 
-func snajpagentDirectAllowsRole(menu *providerconfig.LaunchMenu, model, effort string, full, marked bool) bool {
-	if marked && model != "gpt-6-sol" && (model != "gpt-6-luna" || effort != "low") {
+func snajpagentDirectAllowsRole(menu *providerconfig.LaunchMenu, model, effort string, full bool, marker string) bool {
+	if marker != "" && !teamruntime.MatchesDaybreakModel(marker, model) && (model != "gpt-6-luna" || effort != "low") {
 		return false
 	}
 	return snajpagentProfileAllowsModel(menu.Profiles[1], model, effort) &&
 		(!full || snajpagentProfileAllowsModel(menu.Profiles[0], model, effort))
 }
 
-func snajpagentDirectPresetSelection(menu *providerconfig.LaunchMenu, preset teamruntime.Preset, marked bool) error {
+func snajpagentDirectPresetSelection(menu *providerconfig.LaunchMenu, preset teamruntime.Preset, marker string) error {
+	if !validSnajpagentDirectMenu(menu) {
+		return errManagedNewDirectPair
+	}
 	// The separate gateway profile supplies the same literal pair for the
 	// isolated private IRC reply path.
-	if !snajpagentDirectAllowsRole(menu, preset.LeadModel, preset.LeadEffort, true, marked) {
+	if !snajpagentDirectAllowsRole(menu, preset.LeadModel, preset.LeadEffort, true, marker) {
 		return fmt.Errorf("%w for lead (%s/%s)", errManagedNewDirectPair, preset.LeadModel, preset.LeadEffort)
 	}
 	for _, member := range preset.Members {
-		if !snajpagentDirectAllowsRole(menu, member.Model, member.Effort, true, marked) {
+		if !snajpagentDirectAllowsRole(menu, member.Model, member.Effort, true, marker) {
 			return fmt.Errorf("%w for %s (%s/%s)", errManagedNewDirectPair, member.Address, member.Model, member.Effort)
 		}
 	}
@@ -117,7 +133,7 @@ func (s *Server) managedNewProviderSelection(ctx context.Context, input preparat
 		if err := s.requireDaybreakStartingPreset(input); err != nil {
 			return providerconfig.Config{}, err
 		}
-		if !identity.PrimaryDaybreak || identity.DaybreakPreset != "gpt-6-sol" {
+		if !identity.PrimaryDaybreak || !teamruntime.ValidDirectPreset(identity.DaybreakPreset) {
 			return providerconfig.Config{}, errPreparationDaybreakPreset
 		}
 	}
@@ -126,7 +142,7 @@ func (s *Server) managedNewProviderSelection(ctx context.Context, input preparat
 		if !s.snajpagentTeamPackageAvailable() || installed.CheckTeam(ctx) != nil {
 			return providerconfig.Config{}, sessionlaunch.ErrHeld
 		}
-		if err := installed.checkDirectProvider(ctx); err != nil {
+		if err := installed.checkSelectionMenu(ctx, identity); err != nil {
 			return providerconfig.Config{}, err
 		}
 		profile = providerconfig.Subscription
@@ -140,7 +156,7 @@ func (s *Server) managedNewProviderSelection(ctx context.Context, input preparat
 	if profile == providerconfig.Subscription {
 		menu := installed.providerMenu(identity)
 		_, err := providerconfig.PrepareDirect(config, *menu, input.Daybreak)
-		if err != nil || identity.DaybreakPreset != "" && !snajpagentDirectAllowsRole(menu, input.Model.Value, input.Effort.Value, input.Team.Present, true) {
+		if err != nil || identity.DaybreakPreset != "" && !snajpagentDirectAllowsRole(menu, input.Model.Value, input.Effort.Value, input.Team.Present, identity.DaybreakPreset) {
 			return providerconfig.Config{}, fmt.Errorf("%w for lead (%s/%s)", errManagedNewDirectPair, input.Model.Value, input.Effort.Value)
 		}
 	}
@@ -171,7 +187,7 @@ func (s *Server) managedNewPreset(ctx context.Context, input preparationInput) (
 	}
 	menu := installed.providerMenu(identity)
 	if identity.NativeDirect {
-		if err := snajpagentDirectPresetSelection(menu, preset, identity.DaybreakPreset != ""); err != nil {
+		if err := snajpagentDirectPresetSelection(menu, preset, identity.DaybreakPreset); err != nil {
 			return teamruntime.Preset{}, err
 		}
 	} else if !snajpagentFullMenuAllowsPreset(menu, installed.GatewayProvider, preset) {
@@ -246,17 +262,23 @@ func (s *Server) snajpagentNewProviderOptions(ctx context.Context, gateway strin
 	}
 	if gatewayOption.StandardLeadOverride || installed.standardDirectLeadOverrideAvailable(ctx) {
 		directOption.StandardFullTeamModels = snajpagentNewModels(direct.Models, menu.Initial.Model, func(model, effort string) bool {
-			return snajpagentDirectAllowsRole(menu, model, effort, true, false)
+			return snajpagentDirectAllowsRole(menu, model, effort, true, "")
 		})
 		directOption.StandardLeadOverride = len(directOption.StandardFullTeamModels) > 0
 	}
-	if model, err := teamruntime.LoadDaybreakStartingPreset(s.config.PackageRoot); err == nil && model == "gpt-6-sol" {
-		directOption.DaybreakModels = snajpagentNewModels(direct.Models, menu.Initial.Model, func(model, effort string) bool {
-			return snajpagentDirectAllowsRole(menu, model, effort, false, true)
-		})
-		directOption.FullTeamModels = snajpagentNewModels(direct.Models, menu.Initial.Model, func(model, effort string) bool {
-			return snajpagentDirectAllowsRole(menu, model, effort, true, true)
-		})
+	if policy, err := s.directDaybreakStartingPolicy(); err == nil && teamruntime.ValidDirectPreset(policy.DirectPreset()) {
+		marker := policy.DirectPreset()
+		identity := snajpagentCreationIdentity{NativeDirect: true, PrimaryDaybreak: true, DaybreakPreset: marker}
+		if installed.checkSelectionMenu(ctx, identity) == nil {
+			menu := installed.providerMenu(identity)
+			direct := menu.Profiles[1]
+			directOption.DaybreakModels = snajpagentNewModels(direct.Models, menu.Initial.Model, func(model, effort string) bool {
+				return snajpagentDirectAllowsRole(menu, model, effort, false, marker)
+			})
+			directOption.FullTeamModels = snajpagentNewModels(direct.Models, menu.Initial.Model, func(model, effort string) bool {
+				return snajpagentDirectAllowsRole(menu, model, effort, true, marker)
+			})
+		}
 	}
 	options := struct {
 		DefaultProvider string                        `json:"defaultProvider"`

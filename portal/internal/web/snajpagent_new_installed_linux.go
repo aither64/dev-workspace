@@ -170,7 +170,7 @@ func (s *Server) checkSnajpagentNewActionPolicy(ctx context.Context, receipt sna
 			(installed.SelectionMenu != nil || receipt.Snajpagent.OriginalEffortFallback) && installed.checkSelectionMenu(ctx, receipt.Snajpagent) != nil {
 			return sessionlaunch.ErrHeld
 		}
-		if receipt.Snajpagent.NativeDirect && installed.checkDirectProvider(ctx) != nil {
+		if receipt.Snajpagent.NativeDirect && installed.checkSelectionMenu(ctx, receipt.Snajpagent) != nil {
 			return sessionlaunch.ErrHeld
 		}
 		if receipt.Snajpagent.IRCControlVersion != 0 {

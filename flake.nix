@@ -190,6 +190,7 @@
     in
     {
       lib = {
+        daybreakStartingPolicySchema = 3;
         coordinationCommandLibrary = "${self}/libexec/workspace-coordination-command.rb";
         inherit
           hostPaths

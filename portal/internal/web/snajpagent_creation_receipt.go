@@ -25,6 +25,7 @@ import (
 	"github.com/aither64/dev-workspace/portal/internal/snajpruntime/providerconfig"
 	"github.com/aither64/dev-workspace/portal/internal/snajpruntime/sessionlaunch"
 	"github.com/aither64/dev-workspace/portal/internal/snajpruntime/supervisor"
+	"github.com/aither64/dev-workspace/portal/internal/teamruntime"
 	"golang.org/x/sys/unix"
 )
 
@@ -244,7 +245,7 @@ func (r snajpagentCreationReceipt) validate(workspaceName, workspace, slug strin
 		!validSnajpagentCreationSetting(request.Effort, 63) {
 		return errors.New("invalid snajpagent New provider selection")
 	}
-	if identity.DaybreakPreset != "" && (identity.DaybreakPreset != "gpt-6-sol" || !identity.PrimaryDaybreak) ||
+	if identity.DaybreakPreset != "" && (!teamruntime.ValidDirectPreset(identity.DaybreakPreset) || !identity.PrimaryDaybreak) ||
 		identity.OriginalEffortFallback && (identity.NativeDirect || request.Profile != providerconfig.Gateway ||
 			request.Kind != "new" && !wholeFork || request.Plan != nil || request.Fork != nil || request.Team != nil && !identity.NativeTeamFallback) ||
 		identity.PrimaryDaybreak && !identity.NativeDirect ||
@@ -353,8 +354,11 @@ func decodeSnajpagentCreationReceipt(data []byte, workspaceName, workspace, slug
 			return receipt, errors.New("invalid native provider launch flag")
 		}
 	}
-	if v, present := identity["daybreakPreset"]; present && string(v) != `"gpt-6-sol"` {
-		return receipt, errors.New("invalid Daybreak starting preset")
+	if v, present := identity["daybreakPreset"]; present {
+		var marker string
+		if json.Unmarshal(v, &marker) != nil || !teamruntime.ValidDirectPreset(marker) || string(v) != `"`+marker+`"` {
+			return receipt, errors.New("invalid Daybreak starting preset")
+		}
 	}
 	if v, present := identity["ircControlVersion"]; present && string(v) != "1" && string(v) != "2" {
 		return receipt, errors.New("invalid snajpagent IRC launch marker")

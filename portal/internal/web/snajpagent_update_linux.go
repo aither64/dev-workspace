@@ -277,7 +277,7 @@ func (s *Server) withSnajpagentUpdate(ctx context.Context, slug, operation, targ
 				s.requireSnajpagentProviderAdmission(slug) != nil || installed.CheckHistoryPair(ctx) != nil ||
 				(receipt.Request.Team != nil || receipt.Snajpagent.IRCControlVersion != 0) &&
 					(installed.CheckTeam == nil || installed.CheckTeam(ctx) != nil) ||
-				receipt.Snajpagent.NativeDirect && installed.checkDirectProvider(ctx) != nil {
+				receipt.Snajpagent.NativeDirect && installed.checkSelectionMenu(ctx, receipt.Snajpagent) != nil {
 				return sessionlaunch.ErrHeld
 			}
 			if operation != "" {

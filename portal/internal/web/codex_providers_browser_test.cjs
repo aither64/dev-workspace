@@ -346,7 +346,7 @@ function creationSelectionHelpers() {
     "  const fixedCreationProvider = ","  const creationProviderProjections = ","  const creationProviderOptions = ",
     "  const creationProviderProfile = ","  const piCreationDigest = ","  const creationProviderAllowed = ",
     "  const creationDaybreakSupported = ","  const creationDaybreakEnabled = ","  const creationUsesSubscription = ",
-    "  const daybreakBluePreset = ","  const installedCreationDaybreakPreset = ",
+    "  const daybreakBluePreset = ","  const roleDaybreakPreset = ","  const installedCreationDaybreakPreset = ",
     "  const creationDaybreakPreset = ","  const creationLeadEdited = ","  const creationPresetLead = ",
     "  const applyCreationPresetDraft = ","  const startingModelRows = ","  const renderCreationStartingPreset = ",
     "  const fixedTeamOptions = ","  const defaultCreationTeam = ",
@@ -368,8 +368,29 @@ function creationSelectionHelpers() {
   const providerHelp=source.indexOf("  const updateCreationProviderHelp = ",providerValue);
   assert(providerValue>0 && providerHelp>providerValue);
   return vm.runInNewContext(block+source.slice(providerValue,providerHelp)+
-    '\n({isPiCreation,textOnlyCreation,fixedCreationProvider,fixedTeamOption,fixedCreationLead,creationProviderOptions,creationProviderProfile,creationProviderAllowed,installedCreationDaybreakPreset,creationPresetLead,applyCreationPresetDraft,updateAutomaticGoalsCreation,creationSelectionEpoch,invalidateCreationSelection})');
+    '\n({isPiCreation,textOnlyCreation,fixedCreationProvider,fixedTeamOption,fixedCreationLead,creationProviderOptions,creationProviderProfile,creationProviderAllowed,installedCreationDaybreakPreset,creationPresetLead,startingModelRows,applyCreationPresetDraft,updateAutomaticGoalsCreation,creationSelectionEpoch,invalidateCreationSelection})');
 }
+
+test("one Daybreak choice previews per-role models with a lead-only edit", () => {
+  const ui = creationSelectionHelpers();
+  const marker = "roles1_sol_next_astra_other";
+  const member = JSON.stringify([{role:"designer",model:"other",effort:"xhigh"}]);
+  const team = {value:"delegated",dataset:{leadModel:"sol",leadEffort:"high",
+    daybreakBlueLeadModel:"next",daybreakBlueMembers:member,
+    directDaybreakLeadModel:"next",directDaybreakMembers:member}};
+  for (const direct of [false,true]) {
+    const option = {dataset:{},hasAttribute:key=>direct && key==="data-text-only"};
+    const form = {id:"new-session-form",dataset:{codexDaybreakPolicy:marker,directDaybreakPolicy:marker,
+      daybreakStartingModel:"legacy"},elements:{team:{selectedOptions:[team]},
+      backend:{value:direct?"snajpagent":"codex",selectedOptions:[option]},
+      daybreak:{value:"true",dataset:{preset:marker}},model:{value:"override"},effort:{value:"xhigh"}}};
+    assert.equal(ui.installedCreationDaybreakPreset(form),marker);
+    assert.equal(ui.creationPresetLead(form).model,"next");
+    assert.equal(ui.creationPresetLead(form).effort,"high");
+    assert.equal(JSON.stringify(ui.startingModelRows(form)),JSON.stringify([
+      {role:"lead",model:"override",effort:"xhigh"},{role:"designer",model:"other",effort:"xhigh"}]));
+  }
+});
 
 test("20 one-second ticks coalesce catalog reads; pause retires old success/error/finally", async () => {
   const {createProviderPreview}=await import(moduleURL);

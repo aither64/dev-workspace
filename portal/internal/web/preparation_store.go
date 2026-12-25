@@ -158,7 +158,7 @@ func managedNewInput(input preparationInput) (string, bool) {
 		}
 	}
 	return text, input.Backend == snajpagentNewBackend && input.PiProviderDigest == "" && (!input.Daybreak || input.Provider == "openai") && selection &&
-		(input.DaybreakPreset == "" || input.Daybreak && input.DaybreakPreset == "gpt-6-sol") &&
+		(input.DaybreakPreset == "" || input.Daybreak && teamruntime.ValidDirectPreset(input.DaybreakPreset)) &&
 		validManagedNewTeamInput(input) &&
 		codexproviders.ValidID(input.Provider) && input.Model.Present && input.Effort.Present &&
 		validSnajpagentCreationSetting(input.Model.Value, 255) && validSnajpagentCreationSetting(input.Effort.Value, 63) &&
@@ -341,20 +341,17 @@ func validatePreparation(record sessionPreparation, workspace string) error {
 		if !validDaybreakPresetInput(input) || preset == nil {
 			return errors.New("invalid Daybreak starting settings")
 		}
-		blue := input.DaybreakPreset == teamruntime.DaybreakBluePreset
+		blue := teamruntime.IsBluePreset(input.DaybreakPreset)
 		if blue && (!input.Team.Present || !input.Catalog.Present ||
 			strings.TrimSpace(input.Team.Value) != preset.ID || input.Catalog.Value != preset.CatalogDigest) {
 			return errors.New("invalid Daybreak starting team")
 		}
 		matches := func(model string) bool {
-			if blue {
-				return teamruntime.IsDaybreakBlueProjectedModel(model)
-			}
-			return model == input.DaybreakPreset
+			return teamruntime.MatchesDaybreakModel(input.DaybreakPreset, model)
 		}
 		leadModel := strings.TrimSpace(input.Model.Value)
 		if leadModel == "" && !matches(preset.LeadModel) || blue && leadModel != "" &&
-			(leadModel == teamruntime.DaybreakBluePreset || leadModel != preset.LeadModel ||
+			(teamruntime.IsBluePreset(leadModel) || leadModel != preset.LeadModel ||
 				strings.TrimSpace(input.Effort.Value) != preset.LeadEffort) {
 			return errors.New("invalid Daybreak starting settings")
 		}
@@ -607,6 +604,7 @@ func InspectRetainedPiPreparations(ctx context.Context, stateRoot string, worksp
 type PairedCodexPreparationPolicy struct {
 	Workspace string
 	Policy    teamruntime.DaybreakStartingPolicy
+	Direct    teamruntime.DaybreakStartingPolicy
 }
 
 func (packages *PiDirectPackagePreflight) InspectPreparations(ctx context.Context, stateRoot string, workspaces []string) ([]PiPreparationReference, error) {
@@ -699,9 +697,13 @@ func (packages *PiDirectPackagePreflight) InspectPreparations(ctx context.Contex
 				policy, err := loadTargetDaybreak()
 				if paired != nil && record.Schema == 1 && workspace == paired.Workspace {
 					policy = paired.Policy
+				} else if paired != nil && workspace == paired.Workspace && (record.Schema == 4 || record.Schema == 5) && paired.Direct.Schema == 3 {
+					policy = paired.Direct
 				}
 				marker := record.Snapshot.Input.DaybreakPreset
-				if err != nil || marker != policy.Model && marker != policy.CodexPolicy {
+				// Schema 3 readers can validate earlier mappings from the marker itself.
+				readable := policy.Schema == 3 && teamruntime.IsBluePreset(marker)
+				if err != nil || !readable && marker != policy.Model && marker != policy.CodexPolicy {
 					return nil, errors.New("target package cannot continue a saved Daybreak starting preset")
 				}
 			}

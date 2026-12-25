@@ -175,6 +175,21 @@ func TestManagedNewDirectProviderCommitsRoleAndConsent(t *testing.T) {
 					t.Fatalf("accepted noncanonical provider flag %s", invalid)
 				}
 			}
+			// Installing the roles authority must not change Send, reopen,
+			// or the worker INI for a receipt accepted on the old authority.
+			expanded := menu.Clone()
+			expanded.AuthorityRevision = strings.Repeat("e", 64)
+			for i := range expanded.Profiles {
+				expanded.Profiles[i].Models = append(expanded.Profiles[i].Models, providerconfig.LaunchModel{ID: "gpt-6.1-sol", Efforts: []string{"high", "xhigh"}})
+			}
+			installed.DirectRoleMenu = &expanded
+			installed.CheckDirectRoleMenu = allow
+			if err := s.checkSnajpagentFixedProvider(t.Context(), &snajpagentHistoryLead{custody: lead, receipt: reopened}); err != nil {
+				t.Fatalf("retained Send held after adding a role menu: %v", err)
+			}
+			if retained, err := s.installedSnajpagentProviderConfig(reopened); err != nil || !bytes.Equal(retained, ini) {
+				t.Fatalf("retained direct launch changed: %v", err)
+			}
 			// This fixture has no host App Server. Direct admission must use
 			// its frozen menu and the exact local pin, with the catalog left
 			// to the native runtime.

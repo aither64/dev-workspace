@@ -77,6 +77,7 @@ func TestSnajpagentStartContract(t *testing.T) {
 		{"delegated_4", "fixture", "", "delegated_4", "team-model", "high"},
 		{"solo", "fixture", "", "", "solo-model", "low"},
 		{"solo", "openai", "gpt-6-sol", "", "gpt-6-sol", "high"},
+		{"delegated", "openai", "roles1_team-model_gpt-6-sol_c_d", "delegated", "gpt-6-sol", "high"},
 	} {
 		input.Team, input.Daybreak = tc.team, tc.daybreakPreset != ""
 		form, err := snajpagentStartForm(input, catalog, tc.provider, &menu, tc.daybreakPreset)

@@ -11481,7 +11481,9 @@
   const creationUsesSubscription = form => (creationProviderValue(form) ||
     form.elements.provider?.dataset.providerDefault) === "openai";
   const daybreakBluePreset = "blue-v2";
+  const roleDaybreakPreset = marker => marker === daybreakBluePreset || marker?.startsWith("roles1_");
   const installedCreationDaybreakPreset = form =>
+    (textOnlyCreation(form) && form.dataset.directDaybreakPolicy) ||
     (!isPiCreation(form) && !textOnlyCreation(form) && form.dataset.codexDaybreakPolicy) ||
     form.dataset.daybreakStartingModel || "";
   const creationDaybreakPreset = form => creationDaybreakEnabled(form) ?
@@ -11497,7 +11499,8 @@
       (pi ? team?.dataset.piLeadModel : team?.dataset.leadModel) || form.elements.model.value;
     const effort = (useProviderDefault && profile?.defaultEffort) ||
       (pi ? team?.dataset.piLeadEffort : team?.dataset.leadEffort) || form.elements.effort.value;
-    const projectedModel = projection === daybreakBluePreset ? team?.dataset.daybreakBlueLeadModel : projection;
+    const projectedModel = roleDaybreakPreset(projection) ?
+      (textOnlyCreation(form) ? team?.dataset.directDaybreakLeadModel : team?.dataset.daybreakBlueLeadModel) : projection;
     return {model: projectedModel || model, effort};
   };
   const applyCreationPresetDraft = (form, draft) => {
@@ -11517,11 +11520,12 @@
     const {model, effort} = form.elements;
     const lead = {role: "lead", model: model.value, effort: effort.value};
     let members = [];
-    const encoded = projected === daybreakBluePreset ? team?.dataset.daybreakBlueMembers :
+    const encoded = roleDaybreakPreset(projected) ?
+      (textOnlyCreation(form) ? team?.dataset.directDaybreakMembers : team?.dataset.daybreakBlueMembers) :
       isPiCreation(form) ? team?.dataset.piStartingMembers : team?.dataset.startingMembers;
     try { members = JSON.parse(encoded || "[]"); }
     catch (_) { /* A missing display projection cannot add starting members. */ }
-    return [lead, ...members.map(member => projected && projected !== daybreakBluePreset ?
+    return [lead, ...members.map(member => projected && !roleDaybreakPreset(projected) ?
       {...member, model: projected} : member)];
   };
   const renderCreationStartingPreset = form => {
@@ -11570,7 +11574,9 @@
         issue = "Checking Daybreak availability…";
       } else if (!supported || preset && !subscription) issue = "Choose Codex subscription to enable Daybreak.";
       else if (legacy || preset && preset !== installed ||
-          preset === daybreakBluePreset && !form.elements.team?.selectedOptions?.[0]?.dataset.daybreakBlueLeadModel) {
+          roleDaybreakPreset(preset) && !(textOnlyCreation(form) ?
+            form.elements.team?.selectedOptions?.[0]?.dataset.directDaybreakLeadModel :
+            form.elements.team?.selectedOptions?.[0]?.dataset.daybreakBlueLeadModel)) {
         issue = "Use the current Daybreak preset or switch to Standard.";
       } else if (installed) {
         const projectedProvider = creationProviderProfile(form);
@@ -11581,7 +11587,7 @@
               !model.supportedReasoningEfforts?.some(effort => effort.reasoningEffort === row.effort)) return false;
           if (projectedProvider) return projectedProvider.daybreak === true;
           const programs = model.availableAccessPrograms;
-          if (preset === daybreakBluePreset) {
+          if (roleDaybreakPreset(preset)) {
             return programs?.cyber?.includes("daybreakBlue") && programs.daybreakAvailability === "available" &&
               catalog.filter(entry => entry.model === row.model).length === 1;
           }
@@ -12058,7 +12064,7 @@
           copy.disabled = true;
           return;
         }
-        const blue = creationDaybreakPreset(form) === daybreakBluePreset;
+        const blue = !textOnlyCreation(form) && roleDaybreakPreset(creationDaybreakPreset(form));
         const {codexDaybreakCli, codexDaybreakCliWorkspace} = form.dataset;
         if (blue && (!codexDaybreakCli || !codexDaybreakCliWorkspace || !form.elements.team?.value)) {
           output.value = "";

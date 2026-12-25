@@ -14,7 +14,7 @@ func validDaybreakPresetInput(input preparationInput) bool {
 	model := input.DaybreakPreset
 	inheritedCodex := input.Backend == "" && input.Provider == ""
 	return input.Daybreak && (input.Provider == "openai" || inheritedCodex) &&
-		(model != teamruntime.DaybreakBluePreset || input.Backend == "") &&
+		(!teamruntime.IsBluePreset(model) || input.Backend == "" || input.Backend == snajpagentNewBackend && teamruntime.ValidDirectPreset(model)) &&
 		model != "" && len(model) <= 128 && strings.TrimSpace(model) == model &&
 		validateCreationSettingValue(model) == nil
 }
@@ -27,6 +27,18 @@ func (s *Server) codexDaybreakStartingPolicy() (teamruntime.DaybreakStartingPoli
 	return teamruntime.LoadDaybreakStartingPolicy(root)
 }
 
+// A paired Start helper runs from the selected primary. Its immutable
+// policy owns direct selection. Older primaries inherit the original runtime.
+func (s *Server) directDaybreakStartingPolicy() (teamruntime.DaybreakStartingPolicy, error) {
+	if installed := s.config.SnajpagentNew; installed != nil && installed.PairedWriter != nil {
+		policy, err := teamruntime.LoadDaybreakStartingPolicy(installed.PairedWriter.PackageRoot)
+		if err != nil || policy.Schema == 3 {
+			return policy, err
+		}
+	}
+	return teamruntime.LoadDaybreakStartingPolicy(s.config.PackageRoot)
+}
+
 func (s *Server) requireDaybreakStartingPreset(input preparationInput) error {
 	if !validDaybreakPresetInput(input) {
 		return errPreparationDaybreakPreset
@@ -34,7 +46,7 @@ func (s *Server) requireDaybreakStartingPreset(input preparationInput) error {
 	var selected string
 	if input.Backend == "" {
 		if policy, err := s.codexDaybreakStartingPolicy(); err == nil && policy.OffersBlue() {
-			selected = teamruntime.DaybreakBluePreset
+			selected = policy.CodexPolicy
 		}
 		catalog, state, err := s.providerState()
 		if err != nil || input.Provider == "" && state.Active != "openai" {
@@ -46,8 +58,12 @@ func (s *Server) requireDaybreakStartingPreset(input preparationInput) error {
 		}
 	}
 	if selected == "" {
-		var err error
-		selected, err = teamruntime.LoadDaybreakStartingPreset(s.config.PackageRoot)
+		policy, err := teamruntime.LoadDaybreakStartingPolicy(s.config.PackageRoot)
+		selected = policy.Model
+		if input.Backend == snajpagentNewBackend {
+			policy, err = s.directDaybreakStartingPolicy()
+			selected = policy.DirectPreset()
+		}
 		if err != nil {
 			return errPreparationDaybreakPreset
 		}

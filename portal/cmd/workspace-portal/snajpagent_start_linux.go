@@ -164,7 +164,7 @@ func handleSnajpagentStart(args []string) error {
 
 func openSnajpagentStart(ctx context.Context, o snajpagentStartOptions, input snajpagentStartInput) (*http.Client, func(), url.Values, error) {
 	var form url.Values
-	client, cleanup, err := openSelectedSnajpagentPortal(ctx, o, func() error {
+	client, cleanup, err := openSelectedSnajpagentPortal(ctx, o, func(selection *portalServingSelection) error {
 		authority, err := loadInstalledSnajpagentNewAuthority()
 		if err != nil || authority.OwnerUID != os.Geteuid() || authority.WorkspaceName != o.install.workspaceName ||
 			authority.WorkspaceRoot != o.install.workspace || authority.GatewayTurns != string(portalweb.GatewayTurnsWrite) {
@@ -194,8 +194,15 @@ func openSnajpagentStart(ctx context.Context, o snajpagentStartOptions, input sn
 		}
 		var daybreakPreset string
 		if input.Daybreak {
-			daybreakPreset, err = teamruntime.LoadDaybreakStartingPreset(o.install.packageRoot)
-			if err != nil || daybreakPreset != "" && daybreakPreset != "gpt-6-sol" {
+			policy, err := teamruntime.LoadDaybreakStartingPolicy(selection.primaryPackage())
+			if err == nil && policy.Schema != 3 {
+				policy, err = teamruntime.LoadDaybreakStartingPolicy(o.install.packageRoot)
+			}
+			daybreakPreset = policy.DirectPreset()
+			if err == nil && teamruntime.IsBluePreset(daybreakPreset) {
+				menu, err = loadSnajpagentDirectRoleMenu(authority)
+			}
+			if err != nil || daybreakPreset != "" && !teamruntime.ValidDirectPreset(daybreakPreset) {
 				return errSnajpagentStartPeer
 			}
 		}
@@ -205,7 +212,7 @@ func openSnajpagentStart(ctx context.Context, o snajpagentStartOptions, input sn
 	return client, cleanup, form, err
 }
 
-func openSelectedSnajpagentPortal(ctx context.Context, o snajpagentStartOptions, prepare func() error) (*http.Client, func(), error) {
+func openSelectedSnajpagentPortal(ctx context.Context, o snajpagentStartOptions, prepare func(*portalServingSelection) error) (*http.Client, func(), error) {
 	install := o.install
 	group, err := processCgroup(os.Getpid())
 	if err != nil || !canonicalAbsolutePath(group) || isManagedOperatorPeerGroup(group) {
@@ -248,7 +255,7 @@ func openSelectedSnajpagentPortal(ctx context.Context, o snajpagentStartOptions,
 			return errSnajpagentStartPeer
 		}
 		if prepare != nil {
-			return prepare()
+			return prepare(selection)
 		}
 		return nil
 	})
@@ -316,7 +323,11 @@ func snajpagentStartForm(input snajpagentStartInput, catalog agentteams.Catalog,
 		model, effort = menu.Initial.Model.ID, menu.Initial.Model.Effort
 	}
 	if daybreakPreset != "" {
-		model = daybreakPreset
+		projected, err := teamruntime.ProjectDaybreakPreset(preset, daybreakPreset)
+		if err != nil {
+			return nil, errSnajpagentStartInput
+		}
+		model = projected.LeadModel
 	}
 	if input.Model != "" {
 		model, effort = input.Model, input.Effort

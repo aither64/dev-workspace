@@ -234,6 +234,10 @@ class DevSessionTest < Minitest::Test
       assert_equal('invalid portal session preparation identity', error.message)
 
       identity.delete('nativeTeamFallback')
+      identity['daybreakPreset'] = input['daybreakPreset'] = 'roles1_sol_next_astra_other'
+      runner.send(:require_managed_new_reservation!, record)
+      identity['daybreakPreset'] = input['daybreakPreset'] = 'roles1_sol_next_sol_other'
+      assert_raises(DevSession::Error) { runner.send(:require_managed_new_reservation!, record) }
       identity['daybreakPreset'] = input['daybreakPreset'] = 'gpt-6-sol'
       runner.send(:require_managed_new_reservation!, record)
       identity['originalEffortFallback'] = true

@@ -166,7 +166,7 @@ func (s *Server) snajpagentNewTeamActionAvailable(ctx context.Context, identity 
 
 func (s *Server) snajpagentNewTeamRouteAvailable(ctx context.Context, identity snajpagentCreationIdentity) bool {
 	return s.snajpagentNewTeamActionAvailable(ctx, identity) &&
-		(!identity.NativeDirect || s.config.SnajpagentNew.checkDirectProvider(ctx) == nil)
+		(!identity.NativeDirect || s.config.SnajpagentNew.checkSelectionMenu(ctx, identity) == nil)
 }
 
 // Full keeps its original fixed gateway selection. A mixed worker may use
@@ -174,7 +174,7 @@ func (s *Server) snajpagentNewTeamRouteAvailable(ctx context.Context, identity s
 func (s *Server) checkSnajpagentFixedProvider(ctx context.Context, lead *snajpagentHistoryLead) error {
 	if lead.custody.Spec.Worker.NativeDirect {
 		installed := s.config.SnajpagentNew
-		if !matchesSnajpagentLeadCommitment(lead.custody, lead.receipt) || installed.checkDirectProvider(ctx) != nil {
+		if !matchesSnajpagentLeadCommitment(lead.custody, lead.receipt) || installed.checkSelectionMenu(ctx, lead.receipt.Snajpagent) != nil {
 			return sessionlaunch.ErrHeld
 		}
 		_, err := s.installedSnajpagentProviderConfig(lead.receipt)

@@ -249,12 +249,13 @@ func TestManagedNewNamingThenExactNamedHandoff(t *testing.T) {
 }
 
 func TestManagedNewDirectNamingThenExactNamedHandoff(t *testing.T) {
-	t.Run("legacy unmarked Daybreak", func(t *testing.T) { testManagedNewDirectNamingThenExactNamedHandoff(t, true, false) })
-	t.Run("marked Daybreak preset", func(t *testing.T) { testManagedNewDirectNamingThenExactNamedHandoff(t, true, true) })
-	t.Run("Standard direct lead override", func(t *testing.T) { testManagedNewDirectNamingThenExactNamedHandoff(t, false, false) })
+	t.Run("legacy unmarked Daybreak", func(t *testing.T) { testManagedNewDirectNamingThenExactNamedHandoff(t, true, false, false) })
+	t.Run("role Daybreak preset", func(t *testing.T) { testManagedNewDirectNamingThenExactNamedHandoff(t, true, true, true) })
+	t.Run("marked Daybreak preset", func(t *testing.T) { testManagedNewDirectNamingThenExactNamedHandoff(t, true, true, false) })
+	t.Run("Standard direct lead override", func(t *testing.T) { testManagedNewDirectNamingThenExactNamedHandoff(t, false, false, false) })
 }
 
-func testManagedNewDirectNamingThenExactNamedHandoff(t *testing.T, daybreakEnabled, marked bool) {
+func testManagedNewDirectNamingThenExactNamedHandoff(t *testing.T, daybreakEnabled, marked, mapped bool) {
 	t.Helper()
 	f := newManagedNamingFixture(t)
 	s, ctx := f.server, t.Context()
@@ -319,7 +320,16 @@ func testManagedNewDirectNamingThenExactNamedHandoff(t *testing.T, daybreakEnabl
 	if !daybreakEnabled {
 		leadModel, leadEffort = astra, "xhigh"
 	}
-	if marked {
+	const roleMarker = "roles1_gpt-6.2-sol_gpt-6.1-sol_gpt-6.3-astra_gpt-6-astra"
+	legacyMenu := menu.Clone()
+	if mapped {
+		writeDaybreakFixture(t, filepath.Join(s.config.PackageRoot, "share/dev-workspace/daybreak-starting-preset.json"), mappedPolicy, 0600)
+		for i := range menu.Profiles {
+			menu.Profiles[i].Models = append(menu.Profiles[i].Models, providerconfig.LaunchModel{ID: "gpt-6.1-sol", Efforts: []string{"high", "xhigh"}}, providerconfig.LaunchModel{ID: "gpt-6-astra", Efforts: []string{"xhigh"}})
+		}
+		leadModel, leadEffort = "gpt-6.1-sol", "high"
+		f.form.Set("daybreakPreset", roleMarker)
+	} else if marked {
 		markerDirectory := filepath.Join(s.config.PackageRoot, "share", "dev-workspace")
 		if err := os.MkdirAll(markerDirectory, 0755); err != nil {
 			t.Fatal(err)
@@ -334,6 +344,11 @@ func testManagedNewDirectNamingThenExactNamedHandoff(t *testing.T, daybreakEnabl
 		f.form.Set("daybreakPreset", daybreak)
 	}
 	installed.DirectSelectionMenu = &menu
+	if mapped {
+		installed.DirectSelectionMenu = &legacyMenu
+		installed.DirectRoleMenu = &menu
+		installed.CheckDirectRoleMenu = allow
+	}
 
 	pinOpens, pinCloses, pinSamples := 0, 0, 0
 	installed.OpenSubscriptionEnrollment = func(context.Context) (*SnajpagentEnrollmentPin, error) {
@@ -497,7 +512,9 @@ func testManagedNewDirectNamingThenExactNamedHandoff(t *testing.T, daybreakEnabl
 	}
 	architectModel, implementerModel := astra, sol
 	marker := ""
-	if marked {
+	if mapped {
+		architectModel, implementerModel, marker = "gpt-6-astra", "gpt-6.1-sol", roleMarker
+	} else if marked {
 		architectModel, implementerModel, marker = daybreak, daybreak, daybreak
 	}
 	if team := receipt.Request.Team; team == nil || len(team.Preset.Members) != 6 || receipt.Snajpagent.DaybreakPreset != marker ||
@@ -529,6 +546,9 @@ func testManagedNewDirectNamingThenExactNamedHandoff(t *testing.T, daybreakEnabl
 	raw, err := os.ReadFile(s.creationPath(slug))
 	if err != nil {
 		t.Fatal(err)
+	}
+	if mapped {
+		writeDaybreakFixture(t, filepath.Join(s.config.PackageRoot, "share/dev-workspace/daybreak-starting-preset.json"), bluePresetMarker, 0600)
 	}
 	if response := f.request(ctx); response.Code != http.StatusAccepted {
 		t.Fatalf("exact direct replay = %d %s", response.Code, response.Body.String())

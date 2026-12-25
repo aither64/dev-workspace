@@ -722,7 +722,11 @@ func piTeamPreflightWithServingPair(args []string, readPair func(serveOptions, b
 		if err != nil {
 			return err
 		}
-		packages.PairedCodexPolicy = &web.PairedCodexPreparationPolicy{Workspace: *pairedRoot, Policy: policy}
+		primary, err := teamruntime.LoadDaybreakStartingPolicy(selection.primaryPackage())
+		if err != nil {
+			return err
+		}
+		packages.PairedCodexPolicy = &web.PairedCodexPreparationPolicy{Workspace: *pairedRoot, Policy: policy, Direct: primary}
 	}
 	ctx, cancel := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)
 	defer cancel()

@@ -167,6 +167,9 @@ type SnajpagentNewServices struct {
 	DirectSelectionMenu     *providerconfig.LaunchMenu
 	CheckDirectProviderMenu func(context.Context) error
 	CheckNativeDirect       func(context.Context) error
+	// Only receipts with the roles1 marker use this separate launch authority.
+	DirectRoleMenu      *providerconfig.LaunchMenu
+	CheckDirectRoleMenu func(context.Context) error
 	// OriginalEffortFallbackMenu is selected only at fresh New or by its exact receipt.
 	OriginalEffortFallbackMenu      *providerconfig.LaunchMenu
 	CheckOriginalEffortFallbackMenu func(context.Context) error

@@ -17,6 +17,8 @@ import (
 
 const snajpagentDirectAuthorityPath = "/etc/dev-workspaces/snajpagent-direct.json"
 
+const snajpagentDirectRolePath = "/etc/dev-workspaces/snajpagent-direct-roles-v1.json"
+
 type snajpagentCompanionMenus struct {
 	Direct, Gateway *providerconfig.LaunchMenu
 }
@@ -49,7 +51,7 @@ func resolveSnajpagentCompanionMenus(data []byte, authority snajpagentNewAuthori
 	direct, err := companion.SelectionMenu.wire()
 	if err != nil || len(direct.Profiles) != 2 || direct.Fallback != nil ||
 		direct.Initial != (snajpagentSelectionWire{Provider: "openai", Model: "gpt-6-luna", Effort: "low"}) ||
-		!snajpagentDirectGatewayMatches(legacy.Profiles[0], direct.Profiles[0], newFallback) {
+		!snajpagentDirectGatewayMatches(legacy.Profiles[0], direct.Profiles[0], direct.Profiles[1], newFallback) {
 		return menus, errSnajpagentNewAuthority
 	}
 	menus.Direct, err = resolveSnajpagentLaunchMenu(companion.SelectionMenu, authority.GatewayProvider, 1)
@@ -89,18 +91,34 @@ func resolveSnajpagentCompanionMenus(data []byte, authority snajpagentNewAuthori
 	return menus, nil
 }
 
-func snajpagentDirectGatewayMatches(legacy, direct snajpagentSelectionProfileWire, newFallback bool) bool {
+func snajpagentDirectGatewayMatches(legacy, direct, subscription snajpagentSelectionProfileWire, newFallback bool) bool {
 	if reflect.DeepEqual(legacy, direct) {
 		return true
 	}
-	if !newFallback || legacy.Provider != direct.Provider || len(direct.Models) != len(legacy.Models)+1 ||
+	if !newFallback || legacy.Provider != direct.Provider || len(direct.Models) <= len(legacy.Models) ||
 		!reflect.DeepEqual(legacy.Models, direct.Models[:len(legacy.Models)]) {
 		return false
 	}
 	sol := direct.Models[len(legacy.Models)]
-	return sol.Model == "gpt-6-sol" && len(sol.Efforts) != 0 && !slices.ContainsFunc(sol.Efforts, func(effort string) bool {
+	if sol.Model != "gpt-6-sol" || len(sol.Efforts) == 0 || slices.ContainsFunc(sol.Efforts, func(effort string) bool {
 		return effort != "high" && effort != "xhigh"
-	})
+	}) {
+		return false
+	}
+	// Additional private IRC pairs must be declared by the direct subscription too.
+	for _, extra := range direct.Models[len(legacy.Models)+1:] {
+		matched := false
+		for _, row := range subscription.Models {
+			if reflect.DeepEqual(row, extra) {
+				matched = true
+				break
+			}
+		}
+		if !matched {
+			return false
+		}
+	}
+	return true
 }
 
 func loadSnajpagentCompanionMenus(authority snajpagentNewAuthority) (snajpagentCompanionMenus, error) {
@@ -109,6 +127,30 @@ func loadSnajpagentCompanionMenus(authority snajpagentNewAuthority) (snajpagentC
 		return snajpagentCompanionMenus{}, err
 	}
 	return resolveSnajpagentCompanionMenus(data, authority)
+}
+
+// Only mapped Daybreak starts use this additional declaration. Never
+// substitute it for the original menu, even if it is a strict superset.
+func loadSnajpagentDirectRoleMenu(authority snajpagentNewAuthority) (*providerconfig.LaunchMenu, error) {
+	data, err := readSnajpagentAuthorityFile(snajpagentDirectRolePath, 0)
+	if err != nil {
+		return nil, err
+	}
+	menus, err := resolveSnajpagentCompanionMenus(data, authority)
+	if err != nil || menus.Gateway == nil {
+		return nil, errSnajpagentNewAuthority
+	}
+	return menus.Direct, nil
+}
+
+func checkSnajpagentRoleMenu(authority snajpagentNewAuthority, menu *providerconfig.LaunchMenu) func(context.Context) error {
+	return func(ctx context.Context) error {
+		current, err := loadSnajpagentDirectRoleMenu(authority)
+		if err != nil || !reflect.DeepEqual(current, menu) {
+			return errSnajpagentNewAuthority
+		}
+		return ctx.Err()
+	}
 }
 
 // Passive reads reprove the original package. New and covered Resume also
@@ -130,6 +172,10 @@ func configureSnajpagentDirect(services *portalweb.SnajpagentNewServices, app st
 	}
 	if services.CheckNativeDirect != nil {
 		services.DirectSelectionMenu = menus.Direct
+		if roles, err := loadSnajpagentDirectRoleMenu(authority); err == nil {
+			services.DirectRoleMenu = roles
+			services.CheckDirectRoleMenu = checkSnajpagentRoleMenu(authority, roles)
+		}
 		services.CheckDirectProviderMenu = checkSnajpagentCompanionMenu(authority, services.CheckNativeDirect, menus.Direct, true)
 	}
 	if menus.Gateway != nil {
@@ -161,7 +207,20 @@ func bindSnajpagentDirectMenu(authority snajpagentNewAuthority, checkNativeDirec
 	if err != nil {
 		return nil
 	}
-	return checkSnajpagentCompanionMenu(authority, checkNativeDirect, menus.Direct, true)
+	base := checkSnajpagentCompanionMenu(authority, checkNativeDirect, menus.Direct, true)
+	// Supervisors bind the declarations present when they start. Retained
+	// supervisors from before the additional declaration keep their original check.
+	roles, err := loadSnajpagentDirectRoleMenu(authority)
+	if err != nil {
+		return base
+	}
+	check := checkSnajpagentRoleMenu(authority, roles)
+	return func(ctx context.Context) error {
+		if err := base(ctx); err != nil {
+			return err
+		}
+		return check(ctx)
+	}
 }
 
 func checkSnajpagentCompanionMenu(authority snajpagentNewAuthority, checkAuthority func(context.Context) error,

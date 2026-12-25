@@ -59,6 +59,10 @@ func TestProjectDaybreakBluePreservesRosterAndEfforts(t *testing.T) {
 			base := Preset{ID: tt.id, LeadModel: sol.Model, LeadEffort: tt.effort, Members: tt.members,
 				LeadInstructions: "Lead.", CatalogDigest: "catalog", TeamDigest: "team", Roles: []string{"lead"}}
 			projected, err := ProjectDaybreakPreset(base, DaybreakBluePreset)
+			mapped, mapErr := ProjectDaybreakPreset(base, "roles1_gpt-6.2-sol_gpt-6.1-sol_gpt-6.3-astra_gpt-6-astra")
+			if mapErr != nil || !reflect.DeepEqual(mapped, projected) {
+				t.Fatalf("role mapping differs: %+v %v", mapped, mapErr)
+			}
 			if err != nil || projected.LeadModel != "gpt-6.1-sol" || len(projected.Members) != len(base.Members) {
 				t.Fatalf("Blue lead projection: %#v, %v", projected, err)
 			}
@@ -150,6 +154,34 @@ func TestLoadDaybreakStartingPresetExactOptionalPolicy(t *testing.T) {
 		}
 		if model, err := LoadDaybreakStartingPreset(root); model != test.model || (err == nil) != (test.model != "") {
 			t.Fatalf("policy %q = %q, %v", test.body, model, err)
+		}
+	}
+}
+
+func TestDaybreakPolicyPerBackend(t *testing.T) {
+	root := t.TempDir()
+	path := filepath.Join(root, "share/dev-workspace/daybreak-starting-preset.json")
+	if err := os.MkdirAll(filepath.Dir(path), 0700); err != nil {
+		t.Fatal(err)
+	}
+	body := `{"schema":3,"model":"gpt-6-sol","codexPolicy":"roles1_a_b_c_d","offerCodex":true,"snajpagentPolicy":"roles1_a_e_c_d"}` + "\n"
+	if err := os.WriteFile(path, []byte(body), 0600); err != nil {
+		t.Fatal(err)
+	}
+	policy, err := LoadDaybreakStartingPolicy(root)
+	if err != nil || !policy.OffersBlue() || policy.Model != "gpt-6-sol" {
+		t.Fatalf("policy: %+v %v", policy, err)
+	}
+	base := Preset{LeadModel: "a", Members: []MemberSpec{{Model: "c"}}}
+	for marker, want := range map[string]string{policy.CodexPolicy: "b", policy.DirectPreset(): "e"} {
+		preset, err := ProjectDaybreakPreset(base, marker)
+		if err != nil || preset.LeadModel != want || preset.Members[0].Model != "d" {
+			t.Fatalf("projection: %+v %v", preset, err)
+		}
+	}
+	for _, bad := range []string{"roles1_a_b_c", "roles1_a_b_a_c", "roles1_a_b_._d", "roles1_a_b_x_d"} {
+		if _, err := ProjectDaybreakPreset(base, bad); err == nil {
+			t.Fatalf("accepted %q", bad)
 		}
 	}
 }
