@@ -1360,12 +1360,17 @@ async function checkProtectedDurableComposer(browser, baseURL, slug, scenario) {
     fileFixture = true;
     const mountAttached = async () => {
       const target = await mount();
-      await target.page.evaluate(record => {
-        const key = document.body.dataset.protectedDirectKey;
+      // Seed the draft on navigation, after the outgoing page's upload
+      // refresh can no longer overwrite it.
+      const key = await target.page.locator("body").getAttribute("data-protected-direct-key");
+      await target.page.addInitScript(({key, record}) => {
+        if (sessionStorage.fixtureAttachmentSeeded) return;
+        sessionStorage.fixtureAttachmentSeeded = "1";
         localStorage.setItem(`workspace-portal.protected-uploads.${key}`,
           JSON.stringify([{...record, clientId: record.id, creation: "created"}]));
-      }, file);
+      }, {key, record:file});
       await target.page.reload();
+      await expect(target.page.locator("#message-uploads .codex-attachment")).toContainText("Ready");
       return target;
     };
     const readAttempt = (target, id) => target.page.evaluate(id => {
@@ -1660,13 +1665,16 @@ async function checkProtectedDurableActiveComposer(page, baseURL, slug) {
       '<meta name="protected-conversation-binding" data-durable-delivery="2"')});
   });
   const checkScope = route => assert.equal(route.request().headers()["x-workspace-conversation-scope"], scope);
-  await page.route("**/thread/page", route => {
+  const initialRead = Promise.withResolvers();
+  await page.route("**/thread/page", async route => {
     checkScope(route);
+    await initialRead.promise;
     return json(route, {threadId, entries: history, status: active ? "active" : "idle", hasOlder: false},
       origins ? {"X-Workspace-History-Queue-Origins": origins} : {});
   });
-  await page.route("**/activity", route => {
+  await page.route("**/activity", async route => {
     checkScope(route);
+    await initialRead.promise;
     return json(route, {threadId, observedAtMs: Date.now() + elapsed, currentState: active ? "working" : "idle",
       currentTurnId: active ? turn : ""}, active ? {
       "X-Workspace-Steer-Frontier": steerSelection, "X-Workspace-Queue-Frontier": queueSelection,
@@ -1956,6 +1964,12 @@ async function checkProtectedDurableActiveComposer(page, baseURL, slug) {
     await page.goto(target);
     await expect.poll(() => listed).toBeGreaterThan(0);
     await draft.fill("Earlier plain Send");
+    await expect(page.locator("#message-send")).toBeDisabled();
+    await draft.press("Enter");
+    await expect(draft).toHaveValue("Earlier plain Send");
+    assert.equal(plain, undefined);
+    initialRead.resolve();
+    await expect(page.locator("#message-send")).toBeEnabled();
     await draft.press("Enter");
     const plainCard = pending.filter({hasText:"Earlier plain Send"});
     await expect(plainCard).toHaveAttribute("data-receipt-state", "queued");
@@ -6715,6 +6729,7 @@ async function checkProtectedRoomClock(page, baseURL, slug, mode, stepped) {
   const rows = page.locator('[data-transcript-entry-key^="team-irc:"]');
   const notice = page.locator("#protected-transcript-source");
   const aborts = () => page.evaluate(() => window.roomAborts);
+  if (stepped) await expect.poll(() => calls.slice()).toEqual(["irc-status"]);
   await page.locator('[data-transcript-filter="team"]').click();
   await expect.poll(() => calls.slice()).toEqual(["irc-status"]);
   if (mode === "combined") await page.clock.fastForward(4_000);
@@ -6737,12 +6752,15 @@ async function checkProtectedRoomClock(page, baseURL, slug, mode, stepped) {
   if (mode === "view") await page.locator('[data-transcript-filter="messages"]').click();
   if (mode === "pause") await page.locator("#session-tab-team").click();
   if (mode === "authority") await page.locator("#team").evaluate(node => { node.dataset.protectedTeam = "a".repeat(64); });
-  if (["view", "pause", "authority"].includes(mode)) {
+  if (mode === "view" && stepped) {
+    await expect(rows).toHaveCount(0);
+    await page.locator('[data-transcript-filter="team"]').click();
+  } else if (["view", "pause", "authority"].includes(mode)) {
     await expect.poll(aborts).toHaveLength(1);
   }
   gates.read.resolve();
   await released.read.promise;
-  if (mode === "combined" || mode === "fast") {
+  if (mode === "combined" || mode === "fast" || mode === "view" && stepped) {
     await expect.poll(async () => await rows.count() > 0 || (await aborts()).length > 0).toBe(true);
     console.log("Room clock", mode, stepped ? "stepped" : "one-shot",
       JSON.stringify({rows: await rows.count(), aborts: await aborts()}));
@@ -6771,7 +6789,8 @@ async function checkProtectedReadSteps(page, baseURL, slug) {
   const firstNewest = Promise.withResolvers(), finalNewest = Promise.withResolvers();
   const firstRoom = Promise.withResolvers(), finalRoom = Promise.withResolvers(), dropPausedRoom = Promise.withResolvers();
   const errors = [];
-  let qualified = false, holdLead = false, roomMode = "long", leadLandings = 0;
+  let qualified = false, holdLead = false, roomMode = "warm", leadLandings = 0;
+  const warm = [];
   let working = false, activityUpdates = 0;
   const pageReply = (threadId, text, turn, cursor = null, status = "idle") => ({
     threadId, status, hasOlder: cursor !== null, olderCursor: cursor,
@@ -6833,7 +6852,11 @@ async function checkProtectedReadSteps(page, baseURL, slug) {
     const step = request.headers()[stepHeader];
     assert.equal(request.method(), "POST");
     assert.equal(request.headers()["x-workspace-team-scope"], teamScope);
-    const headers = {...request.headers(), "X-Fixture-IRC-Sequence": "40"};
+    const headers = {...request.headers(), "X-Fixture-IRC-Sequence": "45"};
+    if (roomMode === "warm") {
+      warm.push([input.action, step]);
+      return route.continue({headers: {...headers, "X-Fixture-IRC-Sequence": "40"}});
+    }
     if (input.action === "irc-status") {
       roomStatus.push(step);
       return route.continue({headers});
@@ -6863,6 +6886,7 @@ async function checkProtectedReadSteps(page, baseURL, slug) {
   qualified = true;
   await page.reload();
   await expect.poll(() => traces.newest[0]?.step, {message: "qualified lead mount opts into read steps"}).toBe("1");
+  await expect.poll(() => warm.slice()).toEqual([["irc-status", undefined], ["irc-read", "1"]]);
   await page.clock.fastForward(18_000);
   firstNewest.resolve();
   await expect.poll(() => traces.newest[1]?.step).toBe(newestStep);
@@ -6887,16 +6911,19 @@ async function checkProtectedReadSteps(page, baseURL, slug) {
   const team = page.locator('[data-transcript-filter="team"]');
   const messages = page.locator('[data-transcript-filter="messages"]');
   const roomRows = page.locator('[data-transcript-entry-key^="team-irc:"]');
+  assert.equal(warm.filter(([action]) => action === "irc-read").length, 1, "same signed window needs no rescan");
+  roomMode = "long";
   await team.click();
+  await expect(roomRows.last()).toContainText("Shared content 40");
   await expect.poll(() => traces.room[0]?.step).toBe("1");
   await page.clock.fastForward(5_000);
   firstRoom.resolve();
   await expect.poll(() => traces.room[1]?.step).toBe(roomStep);
   try {
     await page.clock.fastForward(5_000);
-    await expect(roomRows).toHaveCount(0);
+    await expect(roomRows.last()).toContainText("Shared content 40");
   } finally { finalRoom.resolve(); }
-  await expect(roomRows.last()).toContainText("Shared content 40");
+  await expect(roomRows.last()).toContainText("Shared content 45");
   assert.deepEqual(roomStatus, [undefined], "continuation does not repeat Room status");
   assert.deepEqual(traces.room.map(({step}) => step), ["1", roomStep]);
   assert.equal(traces.room[0].body, traces.room[1].body);
@@ -6917,6 +6944,7 @@ async function checkProtectedReadSteps(page, baseURL, slug) {
   await expect(page.locator("#protected-transcript-source")).toHaveText("The team room is unavailable.");
   assert.deepEqual(traces.room.map(({step}) => step), ["1", roomStep, "1", pausedRoomStep, "1"]);
   assert.deepEqual(roomStatus, [undefined, undefined, undefined], "a dropped opted-in read does not restart with status");
+  await expect(roomRows.last()).toContainText("Shared content 45");
   await messages.click();
 
   const picker = page.locator("#codex-member");
@@ -6926,12 +6954,12 @@ async function checkProtectedReadSteps(page, baseURL, slug) {
 
   roomMode = "long";
   await team.click();
-  await expect(roomRows.last()).toContainText("Shared content 40");
+  await expect(roomRows.last()).toContainText("Shared content 45");
   const before = {newest: traces.newest.length, room: traces.room.length, landings: leadLandings, status: roomStatus.length};
   holdLead = true;
   await picker.selectOption("lead");
   await expect(page.locator("#conversation-connection")).toContainText("Couldn’t load the conversation.");
-  await expect(roomRows.last()).toContainText("Shared content 40");
+  await expect(roomRows.last()).toContainText("Shared content 45");
   await expect(page.locator("#message-send")).toBeDisabled();
   assert.equal(leadLandings, before.landings + 1);
   assert.deepEqual(traces.newest.slice(before.newest).map(({step}) => step), ["1", newestStep]);

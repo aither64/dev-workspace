@@ -4220,6 +4220,10 @@
       return plain && !steering ? {binding, entry: {selection: binding.selection}} : null;
     };
     const canCapturePortal = ({binding, entry}) => Boolean(deliverySelection(entry) && inbox && !blocked &&
+      // The landing can grant Send before Activity supplies the active turn.
+      // Never capture that temporary default as a request to wait for idle.
+      (deliveryMode(entry) !== "send" || !composerOffers || composerOffers()?.idle ||
+        inbox.usesMode("send") && !inbox.usesMode("steer")) &&
       inbox.size < limit && inbox.canCapture(binding, entry));
     const resumeReservedDirect = (state, original) => {
       const offer = liveActions().send;
@@ -7621,7 +7625,9 @@
       roomEpoch?.phase === "ready" : !roomClosing && !roomLanding?.closing && roomLandingCurrent() && teamScope && roomGeneration &&
       room.hasAttribute("data-team-irc-automatic") && teamScope === room.dataset.protectedTeam &&
       roomGeneration === room.dataset.teamIrc;
-    const roomCurrent = () => currentHistoryScope() && showRoom() && roomBound();
+    // A scoped Room belongs to the open conversation, including its Messages filter.
+    const warmRoom = () => readSteps && !acceptInterval && !member && !earlierHistory && !leadLandingPending && !leadLandingRejected;
+    const roomCurrent = () => currentHistoryScope() && (showRoom() || warmRoom()) && roomBound();
     const communicationBound = () => communicationScope && communicationScope === communicationPanel.dataset.communicationScope;
     const discardRoom = () => {
       roomPage = null;
@@ -7831,6 +7837,7 @@
             before = olderPage && roomPage?.route === route ? roomPage.before : 0;
           } else if (routes[0].token !== route) throw new Error();
           boundary = status.boundary;
+          if (!showRoom() && !before && !roomStatus && !roomRechecking && roomPage?.boundary === boundary) return;
           // The validated status should leave a full budget for the signed page.
           read.renew();
           try {
@@ -7906,7 +7913,7 @@
         const gapFloor = (continuing ? roomPage.gapFloor : 0) || (disjoint ? lastSeen : 0);
         const cursor = continuing && !before && !disjoint && roomPage.before !== undefined ?
           Math.min(roomPage.before, nextBefore) : nextBefore;
-        roomPage = {route, before: cursor, stream: incompletePage ? "" : stream || (continuing ? roomPage.stream : ""),
+        roomPage = {route, boundary: before ? roomPage.boundary : boundary, before: cursor, stream: incompletePage ? "" : stream || (continuing ? roomPage.stream : ""),
           gapFloor: cursor > gapFloor ? gapFloor : 0};
         roomRows = next;
         roomLossWake = false;
@@ -7928,6 +7935,12 @@
             roomLossWake = true;
             sync.scheduleRefresh(0);
           }
+        } else if (readSteps && roomPage && !roomRechecking &&
+            (read.signal.reason?.name === "TimeoutError" || error.name === "TypeError" ||
+              [502, 503, 504].includes(error.status))) {
+          // A transport failure cannot renew the cursor. Keep already signed
+          // rows until the next successful Newest or a change of authority.
+          roomPage = {...roomPage, before: undefined, gapFloor: 0};
         } else {
           discardRoom();
         }
@@ -8177,7 +8190,7 @@
         control.setAttribute("aria-selected", String(selected));
         control.tabIndex = selected ? 0 : -1;
       }
-      if (!showRoom()) { pauseRoomRead(); roomReads.resume(); }
+      if (!showRoom() && !warmRoom()) { pauseRoomRead(); roomReads.resume(); }
       page.dispatchEvent(new browser.CustomEvent("session-transcript-filter-change", {detail: member ? "" : filter}));
       renderRows(new Set(), false);
       renderHistoryControls();
@@ -8786,8 +8799,8 @@
         if (working) {
           displayedOffer = null;
           planView?.clear();
-          composer?.update(!passiveDelivery);
         }
+        composer?.update(!passiveDelivery);
         if (!leadLandingPending) void queueView?.read(false, false, passiveDelivery);
       }});
     const refresh = (queueChanged, sent, attempt) => {
@@ -8886,6 +8899,7 @@
           // Dispatch the scoped page or its required binding before optional reads.
           if (!historyDispatched) {
             historyDispatched = true;
+            if (!checkBinding && warmRoom() && !roomPage) void updateRoom();
             void peerActivity?.refresh();
             if (!leadLanding) {
               void stop?.read();
@@ -9009,7 +9023,7 @@
           restoredReadingPosition = applyPage(reply.result, isCurrent, "newest", undefined, reply.passiveDelivery);
           if (isCurrent()) latestFailed = false;
           sourceWarning();
-          if (!reply.countRefresh) void updateRoom();
+          if (!reply.countRefresh && (showRoom() || warmRoom())) void updateRoom();
         } catch (error) {
           readingPosition?.cancel();
           loseHistory(true, reply.passiveDelivery, Boolean(roomEpoch && roomViewerCurrent()));
@@ -9211,7 +9225,14 @@
         hasFreshNewest: () => newestApplied,
         frontier: () => member ? memberFrontier : displayedOffer?.ordinary ? "" : displayedOffer?.selection || "",
         ordinaryFrontier: () => !member && displayedOffer?.ordinary ? displayedOffer.selection : "",
-        composerOffers: composerEnabled ? () => member ? null : activeOffers : null,
+        composerOffers: composerEnabled ? () => {
+          if (member) return null;
+          const recentActivity = activitySnapshot?.[protectedActivityRead] > idleThroughActivityRead;
+          const idle = recentActivity ? !activitySnapshot.stale && activitySnapshot.currentState === "idle" &&
+            Date.now() <= activitySnapshot.observedAtMs + refreshPolicy.activityIdleFreshMs :
+            newestApplied && newestStatus === "idle";
+          return {...activeOffers, idle};
+        } : null,
         consume: () => { if (member) memberFrontier = ""; else consume(); }, refresh, presentPending: queueView?.presentPending,
         holdPreview: () => !historyVisible || historyStale,
         historyDisplayOnly: () => Boolean(earlierHistory),

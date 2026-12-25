@@ -2815,6 +2815,12 @@ current room grant. It keeps the other links and the room history in place.
 Archive withdraws the room, and a verified Revive joins the replacement
 writers before they resume work.
 
+On leads that support stepped reads, opening **Conversation** starts
+loading the room alongside the transcript. Switching between **Messages**
+and **Team** keeps that read in progress. A temporary connection failure
+leaves the last verified messages visible until the room refreshes.
+Losing access clears them.
+
 For Full teams that support whole-room recovery, the protected Team page
 includes the current room epoch and phase even while access is closed.
 The browser compares independently authorized pages to check that the
