@@ -70,7 +70,7 @@ func TestSessionTasksHTTP(t *testing.T) {
 		req.Header.Set("X-Task-Scope", scope)
 		w := httptest.NewRecorder()
 		handler.ServeHTTP(w, req)
-		if w.Code != status {
+		if w.Code != status || scope == "previous" && !strings.Contains(w.Body.String(), `"code":"task_scope_changed"`) {
 			t.Fatal(w.Code, w.Body.String())
 		}
 		var result tasks.Result
@@ -115,6 +115,7 @@ func TestSessionTasksHTTP(t *testing.T) {
 	if len(detail.History) != 2 || detail.Items[0].Status != "doing" {
 		t.Fatal(detail)
 	}
+	request("GET", "", "", "previous", "", 409)
 	request("GET", "?count=1", "", "previous", "", 409)
 	for _, body := range []string{
 		`{"action":"create","kind":"milestone","title":"Ship"}`,

@@ -152,6 +152,26 @@ const read = file => fs.readFileSync(path.join(web, file), "utf8");
         await row.waitFor();
       }
     }
+    // A tracking-only session can acquire a conversation between polls.
+    await page.evaluate(() => {
+      history.replaceState(null, "", "?tab=tasks");
+      document.dispatchEvent(new CustomEvent("session-section-change"));
+    });
+    await row.waitFor();
+    await page.evaluate(async () => {
+      window.reads = [];
+      window.fetch = async path => {
+        window.reads.push(path);
+        throw Object.assign(new Error("Session identity changed. Reload the session."), {code: "task_scope_changed"});
+      };
+      await window.tick();
+      document.dispatchEvent(new Event("visibilitychange"));
+      await window.tick();
+    });
+    assert.equal(await row.count(), 0);
+    assert.equal(await page.locator("#tasks-new").isVisible(), false);
+    assert.match(await page.locator("#tasks-result").textContent(), /Reload the session/);
+    assert.deepEqual(await page.evaluate(() => window.reads), ["/api/sessions/sample/tasks"]);
     if (process.argv[2]) {
       const managed = await browser.newPage({ignoreHTTPSErrors: true});
       managed.setDefaultTimeout(7500);

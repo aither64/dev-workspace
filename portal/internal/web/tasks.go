@@ -1,6 +1,7 @@
 package web
 
 import (
+	"errors"
 	"io"
 	"net/http"
 	"strconv"
@@ -15,6 +16,13 @@ func (d pageData) HasTasks() bool {
 
 func (s *Server) tasksAPI(w http.ResponseWriter, r *http.Request, slug string, protected bool) {
 	fail := func(code int, msg string) { s.writeJSON(w, code, map[string]string{"error": msg}) }
+	conflict := func(err error, message string) {
+		if errors.Is(err, tasks.ErrScopeChanged) {
+			s.writeJSON(w, http.StatusConflict, map[string]string{"code": "task_scope_changed", "error": tasks.ErrScopeChanged.Error()})
+			return
+		}
+		fail(http.StatusConflict, message)
+	}
 	req := tasks.Request{Action: "list"}
 	expected := r.Header.Get("X-Task-Scope")
 	switch r.Method {
@@ -28,7 +36,7 @@ func (s *Server) tasksAPI(w http.ResponseWriter, r *http.Request, slug string, p
 			}
 			n, err := tasks.Unfinished(r.Context(), s.config.UserStateRoot, m, expected)
 			if err != nil {
-				fail(409, "Task count unavailable.")
+				conflict(err, "Task count unavailable.")
 				return
 			}
 			s.writeJSON(w, http.StatusOK, countSnapshot{Known: true, Value: n})
@@ -61,7 +69,7 @@ func (s *Server) tasksAPI(w http.ResponseWriter, r *http.Request, slug string, p
 	c := tasks.Caller{HostProfile: s.config.HostProfile, Browser: true, Protected: protected, AuthorityDir: s.config.AuthorityDir, Root: s.config.UserStateRoot, Workspace: s.config.Workspace, Slug: slug, Actor: "operator", DevSession: s.config.DevSession}
 	result, err := c.Execute(r.Context(), req, expected)
 	if err != nil {
-		fail(409, tasks.PublicError(err))
+		conflict(err, tasks.PublicError(err))
 		return
 	}
 	w.Header().Set("Cache-Control", "no-store")

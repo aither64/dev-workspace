@@ -99,6 +99,7 @@ type Space struct {
 	Send                                func(ctx context.Context, slug, owner, messageID, text string) error
 }
 
+var ErrScopeChanged = errors.New("Session identity changed. Reload the session.")
 var ErrConflict = errors.New("The task changed. Refresh and check the latest version before saving.")
 var ErrDenied = errors.New("You cannot make this change in this session.")
 
@@ -106,9 +107,11 @@ var ErrDenied = errors.New("You cannot make this change in this session.")
 // portal section must not create or upgrade a task database.
 func Unfinished(ctx context.Context, root string, m *session.Summary, expected string) (int, error) {
 	scope, err := Scope(m)
-	if err != nil || scope == "" || expected != "" && scope != expected ||
-		!filepath.IsAbs(root) || !filepath.IsAbs(m.Workspace) {
+	if err != nil || scope == "" || !filepath.IsAbs(root) || !filepath.IsAbs(m.Workspace) {
 		return 0, ErrDenied
+	}
+	if expected != "" && scope != expected {
+		return 0, ErrScopeChanged
 	}
 	dir := userstate.WorkspaceDirectory(root, "tasks", m.Workspace)
 	uri := url.URL{Scheme: "file", Path: filepath.Join(dir, "tasks.sqlite")}

@@ -106,11 +106,13 @@ func (s *Server) withSnajpagentNavigation(w http.ResponseWriter, req *http.Reque
 
 	ctx, cancel := context.WithTimeout(req.Context(), 15*time.Second)
 	defer cancel()
-	repositoryDetails := req.Method == http.MethodGet && req.URL.EscapedPath() == "/api/sessions/"+slug+"/details" &&
-		(req.URL.RawQuery == snajpagentRepositoryCountQuery || req.URL.RawQuery == snajpagentRepositoriesQuery)
-	repositoryDetailsUnavailable := func(err error) bool {
+	path := req.URL.EscapedPath()
+	passiveRead := req.Method == http.MethodGet && (path == "/api/sessions/"+slug+"/tasks" ||
+		path == "/api/sessions/"+slug+"/details" &&
+			(req.URL.RawQuery == snajpagentRepositoryCountQuery || req.URL.RawQuery == snajpagentRepositoriesQuery))
+	passiveReadUnavailable := func(err error) bool {
 		// Interruptions and missing tracking evidence cannot establish scope loss.
-		if !repositoryDetails || errors.Is(err, errSnajpagentHistoryAuthority) || errors.Is(err, errSnajpagentNavigationScopeChanged) {
+		if !passiveRead || errors.Is(err, errSnajpagentHistoryAuthority) || errors.Is(err, errSnajpagentNavigationScopeChanged) {
 			return false
 		}
 		if req.Context().Err() == nil {
@@ -174,7 +176,7 @@ func (s *Server) withSnajpagentNavigation(w http.ResponseWriter, req *http.Reque
 		switch {
 		case errors.Is(err, errSnajpagentHistoryAuthority):
 			runtime.clearHistoryGrants(order, false)
-		case !scopeChanged && repositoryDetailsUnavailable(err):
+		case !scopeChanged && passiveReadUnavailable(err):
 			return true
 		case errors.Is(err, errSnajpagentHistoryBusy):
 			refuse(http.StatusServiceUnavailable, "navigation_unavailable")
@@ -206,7 +208,7 @@ func (s *Server) withSnajpagentNavigation(w http.ResponseWriter, req *http.Reque
 		return recheck(ctx)
 	}
 	if err := verify(ctx); err != nil {
-		if !repositoryDetailsUnavailable(err) {
+		if !passiveReadUnavailable(err) {
 			retired()
 		}
 		return true

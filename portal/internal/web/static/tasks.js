@@ -286,7 +286,7 @@ window.mountSessionTasks = (sendRequest, updateRailCount, policy) => {
         "Saved. Delivery unconfirmed. Check the conversation before sending again.";
       if (page === editing && panel.classList.contains("active")) back();
     } catch (e) {
-      if (started === generation) notice(editing ? error : result, e instanceof TypeError ?
+      if (started === generation && !scopeChanged(e)) notice(editing ? error : result, e instanceof TypeError ?
         "Connection lost. Check the task and conversation before trying again." : e.message, true);
     } finally {
       if (started === generation) {
@@ -297,7 +297,14 @@ window.mountSessionTasks = (sendRequest, updateRailCount, policy) => {
   };
   // Only the visible list needs a full snapshot. Other sections use a
   // count-only read. An editor holds its original version until saved.
-  let timer, reader, count, displayed, inPage = true, mode = "", editing = "";
+  let timer, reader, count, displayed, inPage = true, retired = false, mode = "", editing = "";
+  function scopeChanged(e) {
+    if (e.code !== "task_scope_changed") return false;
+    retired = true;
+    controller.clear();
+    notice(result, e.message, true);
+    return true;
+  }
   let returnTop = 0, returnFocus = "", feedback = "";
   function report(snapshot) {
     count = updateRailCount(document, "tasks", "Tasks", snapshot, count);
@@ -339,7 +346,7 @@ window.mountSessionTasks = (sendRequest, updateRailCount, policy) => {
         if (!feedback.includes("unconfirmed")) feedback = "";
       }
     } catch (e) {
-      if (reader !== active) return;
+      if (reader !== active || scopeChanged(e)) return;
       report(null);
       const message = e.name === "TimeoutError" || e instanceof TypeError ? "Could not load tasks." : e.message;
       if (editing) notice(error, message, true);
@@ -352,6 +359,7 @@ window.mountSessionTasks = (sendRequest, updateRailCount, policy) => {
     }
   }
   function sync() {
+    if (retired) return;
     const visible = inPage && !document.hidden;
     const selected = panel.classList.contains("active");
     const route = /^#tasks\/(tree|priority|milestones)(?:\/(new|[1-9][0-9]*))?$/.exec(location.hash);
@@ -415,7 +423,7 @@ window.mountSessionTasks = (sendRequest, updateRailCount, policy) => {
   window.addEventListener("pagehide", () => { inPage = false; stop(); });
   window.addEventListener("pageshow", () => { inPage = true; sync(); });
   queueMicrotask(sync);
-  return {
+  const controller = {
     clear() {
       ++generation;
       stop();
@@ -436,4 +444,5 @@ window.mountSessionTasks = (sendRequest, updateRailCount, policy) => {
       notice(error, "");
     },
   };
+  return controller;
 };
