@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -800,4 +801,40 @@ func TestTeamMCPSessionTasksChild(t *testing.T) {
 	call("member-thread", `{"action":"update","id":1,"version":2,"status":"done"}`, true)
 	call("member-thread", `{"action":"update","id":1,"version":2,"actor":"lead","status":"done"}`, true)
 	call("lead-thread", `{"action":"update","id":1,"version":2,"status":"done"}`, false)
+}
+
+func TestTeamMCPPairedTasksOnly(t *testing.T) {
+	_, deps, args := teamMCPFixture(t)
+	for _, bad := range [][]string{
+		append(args[:6:6], "--paired-tasks", "../other"),
+		append(args, "--paired-tasks", "test"),
+	} {
+		if _, err := parseTeamMCPBinding(bad, io.Discard); err == nil {
+			t.Fatalf("accepted %v", bad)
+		}
+	}
+	deps.forwardCalls = true
+	deps.run = func(context.Context, teamMCPInvocation) error {
+		t.Fatal("paired call forwarded to the retained reporting package")
+		return nil
+	}
+	input := teamMCPRequestLine(t, 1, "tools/list", map[string]any{})
+	for i, name := range []string{"maintain_goal", "session_tasks"} {
+		input += teamMCPRequestLine(t, i+2, "tools/call", map[string]any{
+			"name": name, "arguments": map[string]any{"action": "list"}, "_meta": map[string]any{"threadId": "lead-thread"}})
+	}
+	var out bytes.Buffer
+	if err := teamMCPCommand(append(args[:6:6], "--paired-tasks", "test"), strings.NewReader(input), &out, io.Discard, deps); err != nil {
+		t.Fatal(err)
+	}
+	responses := teamMCPResponses(t, out.String())
+	tools := teamMCPResult(t, responses[0])["tools"].([]any)
+	if len(tools) != 1 || tools[0].(map[string]any)["name"] != "session_tasks" {
+		t.Fatal(tools)
+	}
+	for _, response := range responses[1:] {
+		if teamMCPResult(t, response)["isError"] != true {
+			t.Fatal("accepted foreign tool or absent viewer", response)
+		}
+	}
 }

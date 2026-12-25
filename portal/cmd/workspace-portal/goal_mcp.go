@@ -78,7 +78,7 @@ func (b teamMCPBinding) maintainGoal(ctx context.Context, raw, meta json.RawMess
 	return teamMCPToolResult(string(data), false)
 }
 
-func (b teamMCPBinding) lockSelectedPackage(ctx context.Context) (*os.File, error) {
+func (b teamMCPBinding) lockTransition(ctx context.Context) (*os.File, error) {
 	transition, err := os.OpenFile(filepath.Join(b.stateRoot, "transition.lock"), os.O_RDWR, 0)
 	if err != nil {
 		return nil, err
@@ -103,22 +103,33 @@ func (b teamMCPBinding) lockSelectedPackage(ctx context.Context) (*os.File, erro
 		case <-time.After(10 * time.Millisecond):
 		}
 	}
-	profile, err := filepath.EvalSymlinks(b.hostProfile)
-	if err != nil {
-		return nil, err
-	}
-	executable, err := os.Executable()
-	if err != nil {
-		return nil, err
-	}
-	executable, err = filepath.EvalSymlinks(executable)
-	if err != nil || executable != filepath.Join(profile, "bin", "workspace-portal") {
-		return nil, errors.New("tool package is no longer selected")
-	}
 	if err := maintenance.RequireAdmission(b.stateRoot, b.hostProfile, b.workspace); err != nil {
 		return nil, err
 	}
 	keep = true
+	return transition, nil
+}
+
+func (b teamMCPBinding) lockSelectedPackage(ctx context.Context) (*os.File, error) {
+	transition, err := b.lockTransition(ctx)
+	if err != nil {
+		return nil, err
+	}
+	profile, err := filepath.EvalSymlinks(b.hostProfile)
+	if err != nil {
+		transition.Close()
+		return nil, err
+	}
+	executable, err := os.Executable()
+	if err != nil {
+		transition.Close()
+		return nil, err
+	}
+	executable, err = filepath.EvalSymlinks(executable)
+	if err != nil || executable != filepath.Join(profile, "bin", "workspace-portal") {
+		transition.Close()
+		return nil, errors.New("tool package is no longer selected")
+	}
 	return transition, nil
 }
 

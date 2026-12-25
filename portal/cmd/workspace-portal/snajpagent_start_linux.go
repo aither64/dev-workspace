@@ -263,14 +263,8 @@ func openSelectedSnajpagentPortal(ctx context.Context, o snajpagentStartOptions,
 			if selection.check() != nil {
 				return errSnajpagentStartPeer
 			}
-			allow := portalOperatorPolicy(selection.executable, selection.executable, "", uint32(os.Geteuid()))
-			if allow == nil {
-				return errSnajpagentStartPeer
-			}
 			var err error
-			conn, err = dialSnajpagentStartPortal(ctx, install.unixSocket, func(peer operatorPeer) bool {
-				return installedPortalGroup(peer.cgroup, install.workspaceName) && allow(peer) && selection.check() == nil
-			})
+			conn, err = dialSelectedPortal(ctx, install.unixSocket, install.workspaceName, selection)
 			return err
 		})
 		return conn, err
@@ -279,6 +273,16 @@ func openSelectedSnajpagentPortal(ctx context.Context, o snajpagentStartOptions,
 		return nil, nil, err
 	}
 	return client, closeClient, nil
+}
+
+func dialSelectedPortal(ctx context.Context, socket, name string, selection *portalServingSelection) (net.Conn, error) {
+	allow := portalOperatorPolicy(selection.executable, selection.executable, "", uint32(os.Geteuid()))
+	if allow == nil {
+		return nil, errSnajpagentStartPeer
+	}
+	return dialSnajpagentStartPortal(ctx, socket, func(peer operatorPeer) bool {
+		return installedPortalGroup(peer.cgroup, name) && allow(peer) && selection.check() == nil
+	})
 }
 
 func dialSnajpagentStartPortal(ctx context.Context, socket string, allow func(operatorPeer) bool) (net.Conn, error) {
