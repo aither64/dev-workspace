@@ -998,6 +998,8 @@ const composerSuccessorWriterSHA256 = "4d93dcef9fab035bade8a962845b70d5ee52bc589
 
 const composerTaskWriterSHA256 = "40936c14d7beb782ffd533b9597dba33c60cec8ab2b8c7c0611982e7c4c481bf" // 5232b58b
 
+const composerHostToolsWriterSHA256 = "7a6c29be7b697becbc4412479033d33997b41c434b6849d71216cdc80f309a7e" // 8ac06ab1
+
 func (s *portalServingSelection) pairedWriterAllowsFreshDurableComposer(app, digest string) bool {
 	if app == "" {
 		return false
@@ -1018,6 +1020,12 @@ func (s *portalServingSelection) pairedWriterAllowsFreshDurableComposer(app, dig
 		return len(chain) == 0
 	case composerSuccessorWriterSHA256:
 		return len(chain) == 1 && chain[0].WriterSHA256 == composerSWriterSHA256
+	case composerHostToolsWriterSHA256:
+		if len(chain) != 3 || chain[0].WriterSHA256 != composerTaskWriterSHA256 {
+			return false
+		}
+		chain = chain[1:]
+		fallthrough
 	case composerTaskWriterSHA256:
 		return len(chain) == 2 && chain[0].WriterSHA256 == composerSuccessorWriterSHA256 && chain[1].WriterSHA256 == composerSWriterSHA256
 	}

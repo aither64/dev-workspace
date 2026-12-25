@@ -1110,6 +1110,11 @@ func TestPortalServingFreshDurableComposerWriter(t *testing.T) {
 		{App: "successor", WriterSHA256: successorDigest},
 		{App: "S", WriterSHA256: composerSWriterSHA256},
 	}
+	savedTasks := savedSuccessor
+	savedTasks.declaredPrimary = "host-tools"
+	savedTasks.ordinaryPredecessors = append([]portalServingOrdinaryPredecessor{
+		{App: "later", WriterSHA256: composerTaskWriterSHA256},
+	}, savedSuccessor.ordinaryPredecessors...)
 	legacy := portalServingSelection{declaredPrimary: "N", savedPrimary: "H", previousPrimary: "D", packageRoot: "B"}
 	display := portalServingSelection{packageRoot: "B"}
 	for _, tt := range []struct {
@@ -1131,6 +1136,12 @@ func TestPortalServingFreshDurableComposerWriter(t *testing.T) {
 		{"successor crossed writer", savedS, "successor", rebasedWriterSHA256, false},
 		{"saved successor", savedSuccessor, "successor", successorDigest, true},
 		{"saved crossed digest", savedSuccessor, "successor", composerSWriterSHA256, false},
+		{"host tools writer", savedTasks, "host-tools", composerHostToolsWriterSHA256, true},
+		{"host tools missing task writer", savedSuccessor, "later", composerHostToolsWriterSHA256, false},
+		{"host tools crossed app", savedTasks, "later", composerHostToolsWriterSHA256, false},
+		{"retained task writer", savedTasks, "later", composerTaskWriterSHA256, true},
+		{"retained successor", savedTasks, "successor", successorDigest, true},
+		{"retained S", savedTasks, "S", composerSWriterSHA256, true},
 		{"task writer", savedSuccessor, "later", composerTaskWriterSHA256, true},
 		{"task writer missing successor", savedS, "successor", composerTaskWriterSHA256, false},
 		{"task writer crossed app", savedSuccessor, "successor", composerTaskWriterSHA256, false},

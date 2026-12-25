@@ -590,6 +590,23 @@ let
         viewer = "/nix/store/05rw3a3xz0xmrhbd31bxrdwg062j05j3-snajpagent-0.99.9-ad9f7708";
       };
     };
+    "8ac06ab1b4c867e4dbd4455118727f95ed6c833b" = {
+      sha256 = "7a6c29be7b697becbc4412479033d33997b41c434b6849d71216cdc80f309a7e";
+      testStoreSHA256 = "1045089d83a4adf434537c293dcb070d5cb1304e373e96fefec51ffd0b567e38";
+      teamFallback = true;
+      fixedPrimarySelection = true;
+      directSubscription = true;
+      fileContinuity = true;
+      wholeFork = true;
+      wholeForkDirectV1 = true;
+      roomRecovery = true;
+      boundFailedDirect = true;
+      # Host tool v2 writer qualified with both retained passive readers.
+      ordinaryReaders = {
+        own = "/nix/store/lqsmlqnz856ywr4ncknljgfnl5d5gwzv-snajpagent-0.99.9-a1794748";
+        viewer = "/nix/store/05rw3a3xz0xmrhbd31bxrdwg062j05j3-snajpagent-0.99.9-ad9f7708";
+      };
+    };
   };
   nativeProof =
     if managedSessionPackage == null then { }
