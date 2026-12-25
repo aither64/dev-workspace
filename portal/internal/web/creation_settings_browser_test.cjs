@@ -1134,13 +1134,18 @@ async function protectedScheduledWake(page) {
   assert.equal(sends[0].message, "One fixture message");
   assert.equal(sends[0].retry, false);
 
-  await page.reload();
-  await page.clock.runFor(300);
-  await expect(badge).toHaveText("Sleeping");
+  // Reload can finish before the conversation module schedules its first
+  // activity read. Advance the paused clock while that read starts.
+  const reloadWithActivity = async expected => {
+    await page.reload();
+    await expect.poll(async () => {
+      await page.clock.runFor(100);
+      return badge.textContent();
+    }).toBe(expected);
+  };
+  await reloadWithActivity("Sleeping");
   memberWake = undefined;
-  await page.reload();
-  await page.clock.runFor(300);
-  await expect(badge).toHaveText("Idle");
+  await reloadWithActivity("Idle");
   await expect(time).toContainText("idle");
   leadWake = await now() + 2_000;
   await page.locator("#codex-member").selectOption("lead");
@@ -1152,9 +1157,7 @@ async function protectedScheduledWake(page) {
   assert.equal(counters.lead, leadReads, "selected wake expiration performs no read");
   leadWake = await now() + 20_000;
   working = true;
-  await page.reload();
-  await page.clock.runFor(300);
-  await expect(badge).toHaveText("Working");
+  await reloadWithActivity("Working");
   await expect(time).toContainText("this turn");
   await expect(page.locator("#codex-work")).not.toContainText("Wakes at");
   assert.equal(sends.length, 1, "expiry, refresh and reload never repeat Send");
