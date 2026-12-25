@@ -77,8 +77,9 @@ If a single item is too large for a native reply, `compact: true` indicates
 that the portal has the full description, labels, dependencies and roster.
 The saved version and requested history stay in the reply.
 
-On a paired installation, use the serving viewer's absolute `bin/dev-session`
-path for tasks. The retained CLI may predate the tracker.
+If the paired viewer declares a separate `primaryPackage`, use the viewer's
+absolute `bin/dev-session` path for tasks. A passive viewer without a separate
+primary cannot run this command. Use the Tasks tab in that case.
 
 The CLI accepts the same JSON on standard input. Run `dev-session tasks` to
 list items in the current session. Outside a session, supply its slug after
