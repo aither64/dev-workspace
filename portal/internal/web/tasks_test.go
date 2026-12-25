@@ -139,6 +139,14 @@ func TestSessionTasksBrowser(t *testing.T) {
 	web := httptest.NewUnstartedServer(nil)
 	f.config.BaseURL = "https://" + web.Listener.Addr().String()
 	f.openMounted(t, current, current)
+	tracking := filepath.Join(f.config.Workspace, "work", "tracking-only")
+	if err := os.MkdirAll(tracking, 0700); err != nil {
+		t.Fatal(err)
+	}
+	writeWebTrackingFiles(t, tracking, "active")
+	if err := os.WriteFile(filepath.Join(tracking, "portal.yml"), []byte("schema: 1\nslug: tracking-only\nrepositories: []\nartifacts: []\n"), 0600); err != nil {
+		t.Fatal(err)
+	}
 	web.Config.Handler = f.server.Handler()
 	web.StartTLS()
 	defer web.Close()
