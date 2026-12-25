@@ -1193,7 +1193,7 @@ test("shipped goal markup keeps one row on desktop/touch and supports keyboard f
       assert.equal(await page.locator("#goal-strip, #goal-dialog, #goal-set, #goal-management-hint").count(), 0);
       await page.goto(`${baseURL}/goal-index-fixture/`);
       assert.equal(await page.locator('#new-session-form [name="automaticGoals"]').count(), 1);
-      assert(await page.locator('#new-session-form [name="automaticGoals"]').evaluate(el => !el.closest("details") && el.checked));
+      assert(await page.locator('#new-session-form [name="automaticGoals"]').evaluate(el => !el.closest("details") && !el.checked));
       await expect(page.locator('[data-automatic-goals] label')).toHaveText("Manage goals automatically");
       await context.close();
     }
