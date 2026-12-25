@@ -361,15 +361,74 @@ func TestSessionTasksPriority(t *testing.T) {
 	run(t, s, `{"action":"create","title":"C","priority":"high","depends":[1]}`)
 	run(t, s, `{"action":"create","title":"D","priority":"high"}`)
 	run(t, s, `{"action":"create","title":"E","priority":"high"}`)
+	run(t, s, `{"action":"create","title":"F","priority":"lowest"}`)
+	run(t, s, `{"action":"create","title":"G","priority":"highest"}`)
 	tasks := run(t, s, `{"action":"list","ready":true}`).Items
-	if len(tasks) != 4 || tasks[0].ID != 4 || tasks[1].ID != 5 || tasks[2].Priority != "normal" || tasks[3].ID != 1 {
+	if len(tasks) != 6 || tasks[0].ID != 7 || tasks[1].ID != 4 || tasks[2].ID != 5 || tasks[3].Priority != "normal" || tasks[4].ID != 1 || tasks[5].ID != 6 {
 		t.Fatal(tasks)
+	}
+	for _, priority := range []string{"highest", "lowest"} {
+		got := run(t, s, `{"action":"list","priority":"`+priority+`"}`).Items
+		if len(got) != 1 || got[0].Priority != priority {
+			t.Fatal(got)
+		}
 	}
 	run(t, s, `{"action":"update","id":1,"version":1,"status":"done"}`)
 	if got := run(t, s, `{"action":"list","ready":true,"priority":"high"}`).Items[0].ID; got != 3 {
 		t.Fatal(got)
 	}
 	reject(t, s, `{"action":"update","id":3,"version":1,"priority":"urgent"}`)
+}
+
+func TestChildMilestones(t *testing.T) {
+	s := testSpace(t)
+	run(t, s, `{"action":"create","kind":"milestone","title":"Launch"}`)
+	run(t, s, `{"action":"create","kind":"milestone","title":"Portal","milestone":1}`)
+	run(t, s, `{"action":"create","kind":"milestone","title":"Next"}`)
+	run(t, s, `{"action":"create","title":"Direct","milestone":1,"status":"done"}`)
+	run(t, s, `{"action":"create","title":"Feature","milestone":2}`)
+	run(t, s, `{"action":"create","title":"Review","parent":5,"status":"blocked"}`)
+	run(t, s, `{"action":"create","title":"Obsolete","parent":5,"status":"dropped"}`)
+	for _, request := range []string{
+		`{"action":"create","kind":"milestone","title":"Deep","milestone":2}`,
+		`{"action":"create","kind":"milestone","title":"Wrong","milestone":4}`,
+		`{"action":"update","id":1,"version":1,"milestone":3}`,
+		`{"action":"update","id":1,"version":1,"milestone":2}`,
+		`{"action":"update","id":3,"version":1,"milestone":3}`,
+		`{"action":"update","id":2,"version":2,"milestone":0}`,
+	} {
+		reject(t, s, request)
+	}
+	member := s
+	member.Actor = "builder"
+	reject(t, member, `{"action":"update","id":2,"version":1,"milestone":3}`)
+	check := func(id string, want Progress) {
+		t.Helper()
+		item := run(t, s, `{"action":"get","id":`+id+`}`).Items[0]
+		if item.Progress == nil || *item.Progress != want || item.Subtasks != nil {
+			t.Fatal(item)
+		}
+	}
+	check("1", Progress{Done: 1, Total: 3, Blocked: 1})
+	check("2", Progress{Total: 2, Blocked: 1})
+	if got := run(t, s, `{"action":"list","milestone":1}`).Items; len(got) != 5 {
+		t.Fatal(got)
+	}
+	if got := run(t, s, `{"action":"list","milestone":1,"ready":true}`).Items; len(got) != 1 || got[0].ID != 5 {
+		t.Fatal(got)
+	}
+	if got := run(t, s, `{"action":"list","milestone":2}`).Items; len(got) != 3 {
+		t.Fatal(got)
+	}
+	run(t, s, `{"action":"update","id":2,"version":1,"milestone":3}`)
+	check("1", Progress{Done: 1, Total: 1})
+	check("3", Progress{Total: 2, Blocked: 1})
+	run(t, s, `{"action":"update","id":2,"version":2,"milestone":0}`)
+	check("3", Progress{})
+	check("2", Progress{Total: 2, Blocked: 1})
+	if sub := run(t, s, `{"action":"get","id":6}`).Items[0]; sub.Milestone != 2 || sub.Version != 1 {
+		t.Fatal(sub)
+	}
 }
 
 func TestSessionTasksOrganization(t *testing.T) {
@@ -449,8 +508,34 @@ func TestSessionTasksUpgrade(t *testing.T) {
 	}
 	defer db.Close()
 	var version int
-	if err := db.QueryRow("PRAGMA user_version").Scan(&version); err != nil || version != 2 {
+	if err := db.QueryRow("PRAGMA user_version").Scan(&version); err != nil || version != 3 {
 		t.Fatal(version, err)
+	}
+}
+
+func TestSessionTasksUpgradeFromThreePriorities(t *testing.T) {
+	s := testSpace(t)
+	run(t, s, `{"action":"create","kind":"milestone","title":"Launch"}`)
+	run(t, s, `{"action":"create","title":"Legacy","milestone":1,"priority":"low","note":"Saved before upgrade"}`)
+	db, err := open(t.Context(), s.Root, s.Workspace)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db.Close()
+	if _, err := db.Exec("PRAGMA user_version=2"); err != nil {
+		t.Fatal(err)
+	}
+	run(t, s, `{"action":"create","title":"Later","milestone":1,"priority":"lowest"}`)
+	var version int
+	if err := db.QueryRow("PRAGMA user_version").Scan(&version); err != nil || version != 3 {
+		t.Fatal(version, err)
+	}
+	got := run(t, s, `{"action":"get","id":2}`)
+	if got.Items[0].Milestone != 1 || got.Items[0].Priority != "low" || len(got.History) != 1 || got.History[0].Note != "Saved before upgrade" {
+		t.Fatal(got)
+	}
+	if items := run(t, s, `{"action":"list","ready":true}`).Items; len(items) != 2 || items[0].ID != 2 || items[1].ID != 3 {
+		t.Fatal(items)
 	}
 }
 

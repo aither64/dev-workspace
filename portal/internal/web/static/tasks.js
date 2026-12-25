@@ -7,7 +7,7 @@ window.mountSessionTasks = (sendRequest, updateRailCount, policy) => {
   const url = "/api/sessions/" + encodeURIComponent(document.body.dataset.session) + "/tasks";
   const list = byID("tasks-list"), detail = byID("task-detail"), form = byID("task-form");
   const owner = byID("tasks-owner"), status = byID("tasks-status"), milestone = byID("tasks-milestone");
-  const priority = byID("tasks-priority"), priorities = {high: "High", normal: "Normal", low: "Low"};
+  const priority = byID("tasks-priority"), priorities = {highest: "Highest", high: "High", normal: "Normal", low: "Low", lowest: "Lowest"};
   const label = byID("tasks-label");
   const ref = id => "DEV-" + id;
   const title = t => ref(t.id) + " · " + t.title;
@@ -37,14 +37,26 @@ window.mountSessionTasks = (sendRequest, updateRailCount, policy) => {
   async function request(path = "", body, signal) {
     const headers = board ? {"X-Task-Scope": board.scope} : {};
     return sendRequest(url + path, body ?
-      {method: "POST", headers, body: JSON.stringify(body)} :
+      {method: "POST", headers: {...headers, "X-Task-Editor": "2"}, body: JSON.stringify(body)} :
       {headers, signal, cache: "no-store"});
   }
   const milestones = () => board.items.filter(t => t.kind === "milestone");
+  function milestoneOptions() {
+    const groups = new Map();
+    for (const m of milestones()) {
+      const parent = m.milestone || 0;
+      if (!groups.has(parent)) groups.set(parent, []);
+      groups.get(parent).push(m);
+    }
+    return (groups.get(0) || []).flatMap(m => [
+      [m.id, title(m)], ...(groups.get(m.id) || []).map(child => [child.id, "↳ " + title(child)]),
+    ]);
+  }
+  const completion = stats => stats.done + " of " + stats.total + " done";
   const progress = items => {
     const total = items.filter(t => t.status !== "dropped").length;
     const done = items.filter(t => t.status === "done").length;
-    return {total, done, text: done + " of " + total + " done"};
+    return completion({total, done});
   };
   const views = [...panel.querySelectorAll("[data-view]")], filters = byID("tasks-filters");
   const collapsed = new Set();
@@ -87,27 +99,27 @@ window.mountSessionTasks = (sendRequest, updateRailCount, policy) => {
   function render() {
     if (!board) return;
     const focus = document.activeElement?.dataset.taskFocus;
+    const all = new Map(board.items.map(t => [t.id, t]));
+    const selected = Number(milestone.value);
+    function matchesMilestone(t) {
+      if (!milestone.value) return true;
+      if (!selected) return t.kind !== "milestone" && !t.milestone;
+      return t.id === selected || t.milestone === selected || all.get(t.milestone)?.milestone === selected;
+    }
     const matches = t => (!owner.value || owner.value === (t.owner || "-")) &&
       (!status.value || status.value === t.status) &&
       (!priority.value || priority.value === t.priority) &&
-      (!milestone.value || milestone.value === String(t.kind === "milestone" ? t.id : t.milestone || 0)) &&
+      matchesMilestone(t) &&
       (!label.value || t.labels?.includes(label.value)) &&
       (title(t) + " " + (t.description || "")).toLowerCase().includes(search.value.trim().toLowerCase());
-    const all = new Map(board.items.map(t => [t.id, t]));
-    const groups = new Map(), children = new Map();
-    const group = (map, id, t) => {
-      if (!map.has(id)) map.set(id, []);
-      map.get(id).push(t);
-    };
-    for (const t of board.items) {
-      if (t.milestone) group(groups, t.milestone, t);
-    }
+    const children = new Map();
     const overview = view === "milestones";
     const visible = overview ? milestones() : board.items.filter(matches);
     const ids = new Set(visible.map(t => t.id));
     for (const t of visible) {
-      const parent = ids.has(t.parent) ? t.parent : ids.has(t.milestone) ? t.milestone : 0;
-      group(children, view === "tree" ? parent : 0, t);
+      const parent = view === "priority" ? 0 : ids.has(t.parent) ? t.parent : ids.has(t.milestone) ? t.milestone : 0;
+      if (!children.has(parent)) children.set(parent, []);
+      children.get(parent).push(t);
     }
     function link(t, nested) {
       const row = node("a", "", "task-row");
@@ -117,7 +129,7 @@ window.mountSessionTasks = (sendRequest, updateRailCount, policy) => {
       main.append(node("span", ref(t.id), "task-id"), node("strong", t.title));
       const meta = [];
       if (t.kind !== "task") meta.push(kinds[t.kind]);
-      if (t.kind === "milestone" && !overview) meta.push(progress(groups.get(t.id) || []).text);
+      if (t.kind === "milestone" && !overview) meta.push(completion(t.progress));
       if (t.subtasks) meta.push(t.subtasks.done + "/" + t.subtasks.total + " subtasks");
       if (t.parent && nested !== t.parent) meta.push("Under " + ref(t.parent));
       if (t.milestone && !nested && !milestone.value) meta.push(all.get(t.milestone).title);
@@ -131,14 +143,21 @@ window.mountSessionTasks = (sendRequest, updateRailCount, policy) => {
         main.append(note);
       }
       const state = t.status === "done" ? "complete" : t.waiting || t.status === "blocked" ? "pending" : "";
-      row.append(main, node("span", priorities[t.priority] + " priority", "task-priority " + t.priority),
+      row.append(main, node("span", priorities[t.priority], "task-priority " + t.priority),
         node("span", t.owner || "Unassigned", "task-owner"), node("span", states[t.status], "operation-state " + state));
       return row;
     }
     function branch(parent) {
       const ul = node("ul", "");
       for (const t of children.get(parent) || []) {
-        const li = node("li", ""), line = node("div", "", "task-line " + t.kind);
+        const li = node("li", "");
+        ul.append(li);
+        if (overview) {
+          li.append(summary(t, parent));
+          if (children.has(t.id)) li.append(branch(t.id));
+          continue;
+        }
+        const line = node("div", "", "task-line " + t.kind);
         li.append(line);
         if (children.has(t.id)) {
           const toggle = node("button", "", "quiet");
@@ -161,25 +180,23 @@ window.mountSessionTasks = (sendRequest, updateRailCount, policy) => {
           li.append(nested);
         }
         line.append(link(t, parent));
-        ul.append(li);
       }
       return ul;
     }
-    function summary(t) {
+    function summary(t, parent) {
       const card = node("article", "", "operation-item task-overview");
-      card.append(link(t, 0));
+      card.append(link(t, parent));
       if (t.description) card.append(node("p", t.description, "muted"));
-      const work = groups.get(t.id) || [], stats = progress(work);
-      const blocked = work.filter(item => item.status === "blocked").length;
+      const stats = t.progress;
       const footer = node("footer", "");
       if (stats.total) {
-        const meter = node("progress", stats.text);
+        const meter = node("progress", completion(stats));
         meter.max = stats.total;
         meter.value = stats.done;
         meter.setAttribute("aria-label", t.title);
         footer.append(meter);
       }
-      footer.append(node("span", stats.text + (blocked ? " · " + blocked + " blocked" : "")));
+      footer.append(node("span", completion(stats) + (stats.blocked ? " · " + stats.blocked + " blocked" : "")));
       const show = node("button", "View tasks", "quiet");
       show.type = "button";
       show.dataset.taskFocus = "show-" + t.id;
@@ -187,6 +204,7 @@ window.mountSessionTasks = (sendRequest, updateRailCount, policy) => {
         for (const field of filters.querySelectorAll("input, select")) field.value = "";
         milestone.value = String(t.id);
         collapsed.delete(t.id);
+        for (const child of children.get(t.id) || []) collapsed.delete(child.id);
         byID("tasks-tree").click();
         byID("tasks-tree").focus();
       };
@@ -196,7 +214,6 @@ window.mountSessionTasks = (sendRequest, updateRailCount, policy) => {
     }
     if (!visible.length) list.replaceChildren(node("p", overview ? "No milestones yet." :
       board.items.length ? "No items match these filters." : "No tasks or milestones yet.", "empty"));
-    else if (overview) list.replaceChildren(...visible.map(summary));
     else list.replaceChildren(branch(0));
     if (focus) list.querySelector('[data-task-focus="' + focus + '"]')?.focus({preventScroll: true});
   }
@@ -204,24 +221,33 @@ window.mountSessionTasks = (sendRequest, updateRailCount, policy) => {
     add.hidden = board.readOnly;
     const items = board.items.filter(t => t.kind !== "milestone");
     const count = milestones().length;
-    byID("tasks-summary").textContent = progress(items).text + " · " + count + (count === 1 ? " milestone" : " milestones") + (board.readOnly ? " · Read only" : "");
+    byID("tasks-summary").textContent = progress(items) + " · " + count + (count === 1 ? " milestone" : " milestones") + (board.readOnly ? " · Read only" : "");
     const owners = new Set([...board.owners, ...items.map(t => t.owner).filter(Boolean)]);
     options(owner, [["", "All owners"], ["-", "Unassigned"], ...[...owners].map(o => [o, o])]);
     options(priority, [["", "All priorities"], ...Object.entries(priorities)]);
     options(status, [["", "All statuses"], ...Object.entries(states)]);
-    options(milestone, [["", "All milestones"], ["0", "No milestone"], ...milestones().map(m => [m.id, title(m)])]);
+    options(milestone, [["", "All milestones"], ["0", "No milestone"], ...milestoneOptions()]);
     const labels = [...new Set(board.items.flatMap(t => t.labels || []))].sort();
     options(label, [["", "All labels"], ...labels.map(value => [value, value])]);
     byID("task-labels").replaceChildren(...labels.map(value => new Option(value, value)));
     render();
   }
+  function configureMilestone(value) {
+    const goal = fields.kind.value === "milestone";
+    byID("task-milestone-label").textContent = goal ? "Parent milestone" : "Milestone";
+    fields.parent.closest("label").hidden = goal;
+    const choices = goal ? milestones().filter(m => !m.milestone && m.id !== current?.id).map(m => [m.id, title(m)]) :
+      milestoneOptions();
+    options(fields.milestone, [[0, "None"], ...choices], value);
+  }
+  fields.kind.onchange = () => configureMilestone(fields.milestone.value);
   function delivery() {
     const target = fields.owner.value;
     const canSend = target && target !== "lead" && board.owners.includes(target) && !["done", "dropped", "blocked"].includes(fields.status.value);
     const goal = fields.kind.value === "milestone";
     fields.parent.disabled = goal || Boolean(current?.subtasks);
     const parent = !goal && board.items.find(t => t.id === Number(fields.parent.value));
-    fields.milestone.disabled = goal || Boolean(parent);
+    fields.milestone.disabled = goal ? Boolean(current && milestones().some(m => m.milestone === current.id)) : Boolean(parent);
     if (parent) fields.milestone.value = String((current?.parent === parent.id ? current.milestone : parent.milestone) || 0);
     send.hidden = board.readOnly || !current || !canSend || board.notifyVia !== "send";
     byID("task-delivery").textContent = board.readOnly ? "" : board.notifyVia === "room" && canSend ?
@@ -232,8 +258,12 @@ window.mountSessionTasks = (sendRequest, updateRailCount, policy) => {
   }
   function edit(data) {
     current = data?.items[0];
-    if (current?.parent && !board.items.some(t => t.id === current.parent && !t.parent && t.milestone === current.milestone) ||
-        current?.milestone && !milestones().some(m => m.id === current.milestone)) {
+    const parentChanged = current?.parent && !board.items.some(t =>
+      t.id === current.parent && !t.parent && t.milestone === current.milestone);
+    const milestoneChanged = current?.milestone && !milestones().some(m =>
+      m.id === current.milestone && (current.kind !== "milestone" || !m.milestone));
+    const hasChildren = current?.kind === "milestone" && current.milestone && milestones().some(m => m.milestone === current.id);
+    if (parentChanged || milestoneChanged || hasChildren) {
       throw new Error("The parent or milestone changed. Go back to the list and reopen the task.");
     }
     if (data) Object.assign(board, {readOnly: data.readOnly, owners: data.owners, notifyVia: data.notifyVia});
@@ -246,7 +276,7 @@ window.mountSessionTasks = (sendRequest, updateRailCount, policy) => {
     const owners = new Set(board.owners);
     if (current?.owner) owners.add(current.owner);
     options(fields.owner, [["", "Unassigned"], ...[...owners].map(o => [o, o])], current?.owner || "");
-    options(fields.milestone, [[0, "None"], ...milestones().map(m => [m.id, title(m)])], current?.milestone || 0);
+    configureMilestone(current?.milestone || 0);
     const parents = board.items.filter(t => t.kind !== "milestone" && !t.parent && t.id !== current?.id);
     options(fields.parent, [[0, "None"], ...parents.map(t => [t.id, title(t)])], current?.parent || 0);
     fields.labels.value = current?.labels?.join(", ") || "";
@@ -330,6 +360,9 @@ window.mountSessionTasks = (sendRequest, updateRailCount, policy) => {
         signal.throwIfAborted();
         const snapshot = JSON.stringify(data);
         if (snapshot !== displayed) {
+          if (data.items.some(t => t.kind === "milestone" && !t.progress)) {
+            throw new Error("The task editor changed. Reload the page before editing.");
+          }
           board = data;
           populate();
           displayed = snapshot;

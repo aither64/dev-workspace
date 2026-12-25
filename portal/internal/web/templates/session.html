@@ -14,7 +14,7 @@
   {{end}}
   <link rel="stylesheet" href="/codex/assets/conversation.css?v=16">
   <link rel="stylesheet" href="/static/style.css?v=161">
-  {{if .HasTasks}}<link rel="stylesheet" href="/static/tasks.css?v=3">{{end}}
+  {{if .HasTasks}}<link rel="stylesheet" href="/static/tasks.css?v=4">{{end}}
   <link rel="stylesheet" href="/codex/assets/uploads.css?v=3">
 </head>
 <body class="session-body" data-session="{{.Session.Slug}}" data-session-backend="{{.SessionBackend}}" data-conversation-scope="{{.ConversationScope}}" data-pi-team-scope="{{.PiTeamScope}}" data-pi-workflow="{{.PiWorkflow}}" data-session-observation="{{.Session.ObservationIdentity}}"{{if .CodexMessageDiscovery}} data-codex-message-discovery="true"{{end}}{{if .CodexFreshSend}} data-codex-fresh-send="true"{{end}} data-thread-id="{{if .SelectedThreadID}}{{.SelectedThreadID}}{{else}}{{.Session.Codex.ThreadID}}{{end}}" data-root-thread-id="{{.Session.Codex.ThreadID}}" data-conversation-id="{{.ConversationID}}" data-selected-member="{{.SelectedMember}}" data-lifecycle-target-id="{{.LifecycleTargetID}}" data-target-identity-version="2" data-archived="{{.Session.Archived}}" data-interactive="{{.ConversationInteractive}}" data-execution-held="{{.ConversationHeld}}" data-lifecycle="{{.Session.Lifecycle}}" data-pending-lifecycle="{{.PendingLifecycle}}"{{if .ProtectedLead}} data-protected-lead{{end}}{{if .ProtectedLifecycle}} data-protected-lifecycle{{end}}{{if .LifecycleOnly}} data-lifecycle-only{{end}}{{if .ProtectedNavigation}} data-protected-navigation="true"{{end}}{{if .ProtectedPaging}} data-protected-paging="true"{{end}}{{if .ProtectedTurns}} data-protected-turns="true"{{end}}{{if .ProtectedReadSteps}} data-protected-read-steps="1"{{end}}{{if .ProtectedComposer}} data-protected-composer="true"{{end}}{{if .ProtectedDirectKey}} data-protected-direct-key="{{.ProtectedDirectKey}}"{{end}}>
@@ -323,7 +323,7 @@
   {{template "session-goal-dialog" .}}
   {{if .ProtectedLead}}{{template "session-fork-dialog" .}}{{end}}
   {{if or (not .ProtectedLead) .ProtectedLifecycle}}{{template "session-lifecycle-dialogs" .}}{{end}}
-  {{if .HasTasks}}<script src="/static/tasks.js?v=5" defer></script>{{end}}
+  {{if .HasTasks}}<script src="/static/tasks.js?v=6" defer></script>{{end}}
   <script src="/static/app.js?v=1755" defer></script>
   {{if not .ProtectedLead}}
   <script src="/static/session-attention-store.js?v=4" defer></script>

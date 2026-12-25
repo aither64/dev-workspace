@@ -61,6 +61,12 @@ func (s *Server) tasksAPI(w http.ResponseWriter, r *http.Request, slug string, p
 			fail(400, "Check the task fields.")
 			return
 		}
+		// Earlier forms reset unknown priorities and always detach child
+		// milestones. Refuse their edits instead of silently losing data.
+		if (req.Action == "update" || req.Action == "send") && r.Header.Get("X-Task-Editor") != "2" {
+			fail(http.StatusConflict, "The task editor changed. Reload the page before saving.")
+			return
+		}
 	default:
 		w.Header().Set("Allow", "GET, POST")
 		w.WriteHeader(http.StatusMethodNotAllowed)

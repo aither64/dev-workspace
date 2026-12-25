@@ -68,6 +68,7 @@ func TestSessionTasksHTTP(t *testing.T) {
 		req := httptest.NewRequest(method, "/api/sessions/example/tasks"+path, strings.NewReader(body))
 		req.Header.Set("Origin", origin)
 		req.Header.Set("X-Task-Scope", scope)
+		req.Header.Set("X-Task-Editor", "2")
 		w := httptest.NewRecorder()
 		handler.ServeHTTP(w, req)
 		if w.Code != status || scope == "previous" && !strings.Contains(w.Body.String(), `"code":"task_scope_changed"`) {
@@ -110,6 +111,14 @@ func TestSessionTasksHTTP(t *testing.T) {
 	s.config.TransitionLock = previousLock
 	request("POST", "", origin, "previous", create, 409)
 	request("POST", "", origin, list.Scope, create, 200)
+	legacy := httptest.NewRequest("POST", "/api/sessions/example/tasks", strings.NewReader(`{"action":"update","id":1,"version":1,"priority":"high"}`))
+	legacy.Header.Set("Origin", origin)
+	legacy.Header.Set("X-Task-Scope", list.Scope)
+	refused := httptest.NewRecorder()
+	handler.ServeHTTP(refused, legacy)
+	if refused.Code != 409 || !strings.Contains(refused.Body.String(), "Reload the page") {
+		t.Fatal(refused.Code, refused.Body.String())
+	}
 	request("POST", "", origin, list.Scope, `{"action":"update","id":1,"version":1,"note":"In progress","status":"doing"}`, 200)
 	detail := request("GET", "?id=1", "", list.Scope, "", 200)
 	if len(detail.History) != 2 || detail.Items[0].Status != "doing" {
