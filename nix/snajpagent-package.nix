@@ -6,7 +6,7 @@ let
   # GitHub flake snapshots lack tags. Preserve the pinned source's reachable version base.
   version = "0.99.9-${builtins.substring 0 8 revision}";
 in
-pkgs.stdenv.mkDerivation {
+pkgs.stdenv.mkDerivation ({
   pname = "snajpagent";
   inherit version;
   src = snajpagent;
@@ -57,4 +57,7 @@ pkgs.stdenv.mkDerivation {
     mainProgram = "snajpagent";
     platforms = pkgs.lib.platforms.linux;
   };
-}
+} // pkgs.lib.optionalAttrs (revision == "ad9f7708577e7394db2a16f4f55287a0d11aa9de") {
+  # Only the passive reader needs this backport. Keep writer derivations intact.
+  patches = [ ./patches/snajpagent-display-selection.patch ];
+})

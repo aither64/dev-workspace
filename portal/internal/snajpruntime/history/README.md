@@ -83,6 +83,13 @@ sources on the same operator grant through publication. The older explicit
 owner-specific display witness remains a separate source. Display rows carry
 no lifecycle, delivery, or protected close evidence.
 
+The patched gateway display reader follows committed model and effort changes
+between turns. Each scan starts with the launch configuration, checks the
+recorded previous selection and verifies the new pair against that provider's
+launch settings. Subsequent responses and compactions must match the selected
+model and its continuation scope. A provider change needs separate reader
+support. Earlier readers can refuse pages after the first selection change.
+
 When a serving package admits a fresh primary and an earlier primary, each
 owner keeps its exact grant and reader qualification. Eligible owners of
 either role can display timer wakes through the qualified reader. A proved

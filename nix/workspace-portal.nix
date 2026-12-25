@@ -107,9 +107,14 @@ let
     revision = "a17947484e2e88c959052ae3b2dc05c2a26ab9da";
     sha256 = "be1e7bea2fccc4146f162afe9fa5281bec6fead3f625df889eea7e19bad2b8b2";
   };
+  # Keep the original reader available for existing recovery pairs.
+  selectionReader = "/nix/store/0h8ssdalifswlvazhrmysqd480w2lx5j-snajpagent-0.99.9-ad9f7708";
+  readsSelections = ordinaryPrimaryViewer && ordinaryPredecessors != [ ]
+    && primaryServingReader != null && toString primaryServingReader.package == selectionReader;
   ordinaryViewerReaderProof = {
     revision = "ad9f7708577e7394db2a16f4f55287a0d11aa9de";
-    sha256 = "9d930e4338d0cf152536a18f9b418ccf19ab58ed9ddbe88afcc06b013e289f1d";
+    sha256 = if readsSelections then "1c1cb9d137f2647e05a16064b1513f99e84e2b368ceb9d684d0c95fa48812162"
+      else "9d930e4338d0cf152536a18f9b418ccf19ab58ed9ddbe88afcc06b013e289f1d";
   };
   newPrimaryOwnWriter = (portalServing.useOwnWriter or false)
     && managedSessionPackage != null
@@ -260,7 +265,7 @@ let
         && (!ordinaryPrimaryOwnWriter || toString previousPrimary == toString (builtins.head ordinaryPredecessors).package)
         && (!ordinaryPrimaryOwnWriter || toString reader.package == ordinaryWriterProof.ordinaryReaders.own)
         && (!ordinaryPrimaryViewer || (
-          toString primaryServingReader.package == ordinaryWriterProof.ordinaryReaders.viewer
+          (readsSelections || toString primaryServingReader.package == ordinaryWriterProof.ordinaryReaders.viewer)
           && (primaryServingReader.readSteps or false) && (primaryServingReader.sessionTiming or false)
         ))
       ))
