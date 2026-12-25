@@ -323,7 +323,7 @@
   {{template "session-goal-dialog" .}}
   {{if .ProtectedLead}}{{template "session-fork-dialog" .}}{{end}}
   {{if or (not .ProtectedLead) .ProtectedLifecycle}}{{template "session-lifecycle-dialogs" .}}{{end}}
-  {{if .HasTasks}}<script src="/static/tasks.js?v=2" defer></script>{{end}}
+  {{if .HasTasks}}<script src="/static/tasks.js?v=3" defer></script>{{end}}
   <script src="/static/app.js?v=1753" defer></script>
   {{if not .ProtectedLead}}
   <script src="/static/session-attention-store.js?v=4" defer></script>

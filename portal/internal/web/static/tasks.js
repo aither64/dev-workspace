@@ -16,7 +16,7 @@ window.mountSessionTasks = sendRequest => {
   const save = form.querySelector('[value="save"]'), send = form.querySelector('[value="send"]');
   const kinds = {task: "Task", bug: "Bug", feature: "Feature", milestone: "Milestone"};
   const states = {todo: "To do", doing: "In progress", blocked: "Blocked", review: "In review", done: "Done", dropped: "Dropped"};
-  let board, current, busy = false;
+  let board, current, busy = false, generation = 0;
 
   const node = (tag, text, cls = "") => {
     const el = document.createElement(tag);
@@ -42,17 +42,21 @@ window.mountSessionTasks = sendRequest => {
   }
   async function run(action) {
     if (busy) return;
+    const started = generation;
     busy = refresh.disabled = add.disabled = save.disabled = send.disabled = byID("task-close").disabled = true;
     try {
       await action();
     } catch (e) {
-      if (e.name !== "AbortError") {
+      if (started === generation && e.name !== "AbortError") {
         const message = e instanceof TypeError ? "Connection lost. Refresh the list before trying again." : e.message;
         notice(dialog.open ? error : result, message, true);
       }
     } finally {
-      busy = refresh.disabled = add.disabled = save.disabled = send.disabled = byID("task-close").disabled = false;
+      if (started === generation) setIdle();
     }
+  }
+  function setIdle() {
+    busy = refresh.disabled = add.disabled = save.disabled = send.disabled = byID("task-close").disabled = false;
   }
   const milestones = () => board.items.filter(t => t.kind === "milestone");
   const progress = items => {
@@ -97,7 +101,11 @@ window.mountSessionTasks = sendRequest => {
         row.append(labels);
       }
       if (t.latest) row.append(node("span", t.latest.actor + " · " + new Date(t.latest.at).toLocaleString() + " · " + t.latest.note, "task-note"));
-      row.onclick = () => run(async () => edit(await request("?id=" + t.id)));
+      row.onclick = () => run(async () => {
+        const started = generation;
+        const data = await request("?id=" + t.id);
+        if (started === generation) edit(data);
+      });
       list.append(row);
     }
     for (const goal of milestones()) append(goal, false);
@@ -110,7 +118,10 @@ window.mountSessionTasks = sendRequest => {
   }
   async function load(message = "") {
     notice(result, "Loading tasks…");
-    board = await request();
+    const started = generation;
+    const data = await request();
+    if (started !== generation) return;
+    board = data;
     add.hidden = board.readOnly;
     const items = board.items.filter(t => t.kind !== "milestone");
     const count = milestones().length;
@@ -186,7 +197,9 @@ window.mountSessionTasks = sendRequest => {
       depends: fields.depends.value.split(/[, ]+/).filter(Boolean).map(value => Number(value.replace(/^DEV-/i, ""))), note: fields.note.value};
     run(async () => {
       notice(error, notify ? "Saving and sending…" : "Saving…");
+      const started = generation;
       const saved = (await request("", body)).items[0];
+      if (started !== generation) return;
       dialog.close();
       await load(!notify ? "Saved." : saved.delivery === "sent" ? "Assignment sent." :
         "Saved. Delivery unconfirmed. Check the conversation before sending again.");
@@ -203,6 +216,8 @@ window.mountSessionTasks = sendRequest => {
   if (panel.classList.contains("active")) run(load);
   return {
     clear() {
+      ++generation;
+      setIdle();
       board = current = null;
       dialog.close();
       form.reset();
