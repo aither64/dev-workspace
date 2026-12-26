@@ -109,7 +109,10 @@ let
   };
   # Keep the original reader available for existing recovery pairs.
   selectionReader = "/nix/store/0h8ssdalifswlvazhrmysqd480w2lx5j-snajpagent-0.99.9-ad9f7708";
+  peerReader = "/nix/store/4g2bylmn6rq6s8gh3lhcd5fpswniz4p5-snajpagent-0.99.9-ad9f7708";
   providerReaders = {
+    "${peerReader}" =
+      "d66559a713c11539de07d193fd5ff7d6cd573d32c82b82448ab83f57266f02a7";
     "/nix/store/5a10dim5wy16v0a6zm53i6inp3wbagni-snajpagent-0.99.9-ad9f7708" =
       "d203a618d7618cadfe424755cda3e35db9356664bfd66ff3aa3475cdf1395619";
     "/nix/store/gfqim1ham2l8ivqgcmhp38whmgqyr5f5-snajpagent-0.99.9-ad9f7708" =
@@ -161,6 +164,13 @@ let
       sha256 = "7a6c29be7b697becbc4412479033d33997b41c434b6849d71216cdc80f309a7e";
       testStoreSHA256 = "1045089d83a4adf434537c293dcb070d5cb1304e373e96fefec51ffd0b567e38";
       teamProvider = false;
+      peerSelection = false;
+    } else if package != null && (proof.peerSelection or false) &&
+      toString package == "/nix/store/amk4hlgd0jwwxaymy8d7dma79akdfx4y-dev-workspace-0.2.0"
+    then proof // {
+      sha256 = "ebbdf0ef1a801c06e87adb561c2ffa05babb9a3991b21342d726dbfcc78f86b2";
+      testStoreSHA256 = "4223eeed98f5bd4de08792628c6b8fff7cf6e07b1d43118de2479e136b059e42";
+      peerSelection = false;
     } else proof;
   ordinaryWriterProof = ordinaryProof primaryPackage ordinarySelectionRevision;
   validOrdinaryPredecessor = pin:
@@ -290,7 +300,8 @@ let
         && (!ordinaryPrimaryOwnWriter || toString previousPrimary == toString (builtins.head ordinaryPredecessors).package)
         && (!ordinaryPrimaryOwnWriter || toString reader.package == ordinaryWriterProof.ordinaryReaders.own)
         && (!ordinaryPrimaryViewer || (
-          (if ordinaryWriterProof.teamProvider or false then readsProviders
+          (if ordinaryWriterProof.peerSelection or false then toString primaryServingReader.package == peerReader
+           else if ordinaryWriterProof.teamProvider or false then readsProviders
            else readsProviders || readsSelections || toString primaryServingReader.package == ordinaryWriterProof.ordinaryReaders.viewer)
           && (primaryServingReader.readSteps or false) && (primaryServingReader.sessionTiming or false)
         ))
@@ -622,8 +633,9 @@ let
       };
     };
     "8ac06ab1b4c867e4dbd4455118727f95ed6c833b" = {
-      sha256 = "ebbdf0ef1a801c06e87adb561c2ffa05babb9a3991b21342d726dbfcc78f86b2";
-      testStoreSHA256 = "4223eeed98f5bd4de08792628c6b8fff7cf6e07b1d43118de2479e136b059e42";
+      sha256 = "424427bdd6c08b36a8a5c0687c0ae6ecf0f7ae48b327bcf34c138e454cdf5935";
+      testStoreSHA256 = "9428268f883702c0c3356c5371026c65c200a4ef7245010e99bf980cfa9db4d0";
+      peerSelection = true;
       teamProvider = true;
       teamFallback = true;
       fixedPrimarySelection = true;
@@ -1700,6 +1712,10 @@ buildGoModule ({
           provider_marker="$out/share/dev-workspace/snajpagent-native-team-provider.json"
           printf '%s\n' '{"schema":1,"native_team_provider_contract":1}' >"$provider_marker"
           chmod 0444 "$provider_marker"
+        ''}${lib.optionalString (nativeProof.peerSelection or false) ''
+          peer_marker="$out/share/dev-workspace/snajpagent-native-peer-selection.json"
+          printf '%s\n' '{"schema":1,"native_peer_selection_contract":1}' >"$peer_marker"
+          chmod 0444 "$peer_marker"
         ''}
       )
     ''}${lib.optionalString nativeWholeForkQualified ''

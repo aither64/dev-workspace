@@ -1,0 +1,64 @@
+--- a/src/app.c
++++ b/src/app.c
+@@ -13961,6 +13961,7 @@
+ {
+     const struct snag_config *config = app->config;
+     if (!provider || !model || !effort ||
++        (app->ui.managed_peer_startup && strcmp(provider->name, config->provider)) ||
+         (provider != &config->providers[0] && provider != &config->providers[1]) ||
+         (provider == &config->providers[1] && !snag_provider_dispatch_guard_available()) ||
+         provider_model_is_alias(provider, model) ||
+@@ -15031,6 +15032,11 @@
+         if (managed->irc_v2 &&
+             snag_config_provider(&config, config.provider)->leading_instructions)
+             goto invalid;
++        /* Typed team peers may select a pair on their original provider.
++         * Never enable the general settings or lead launch options. */
++        if (managed->irc_v2 && (managed->peer || (managed->resume && managed->resume->peer_end)) &&
++            (team_fallback || direct_primary))
++            app.managed_fixed_primary_selection = true;
+         if (app.managed_fixed_primary_selection && !team_fallback && !direct_primary)
+             goto invalid;
+         config.auto_update = false;
+@@ -15256,7 +15262,8 @@
+             }
+ #if SNAJPAGENT_VM
+             if (app.managed_fixed_primary_selection) {
+-                if (!managed_fixed_primary_pair(&app, resume_provider, resume_model,
++                if ((managed->resume->peer_end && strcmp(resume_provider->name, config.provider)) ||
++                    !managed_fixed_primary_pair(&app, resume_provider, resume_model,
+                         resume_effort) || app.session.fallback_model[0])
+                     goto invalid;
+             } else if (snag_app_typed_subscription(&app) &&
+--- a/src/history_helper.c
++++ b/src/history_helper.c
+@@ -2808,7 +2808,8 @@
+             &after->before, type);
+         if (!pager->startup_verified) return snag_errno(EBADMSG);
+     } else if (pager->startup && pager->startup_passive) {
+-        pager->startup_passive = startup_passive_record(type, data);
++        pager->startup_passive = (record->kind == SNAG_BINARY_MODEL_SELECTED &&
++            snag_string_in(type, "model_selection_changed")) || startup_passive_record(type, data);
+     }
+
+     if (pager->turn_close) {
+@@ -3847,7 +3848,7 @@
+         name ? snag_config_provider(restore->profiles, name) : NULL;
+     const char *model = snag_json_string(data, "new_model");
+     const char *effort = snag_json_string(data, "new_effort");
+-    bool valid = provider &&
++    bool valid = provider && (!pager->startup || !strcmp(name, restore->fixed_provider)) &&
+         !pager->turn.compact[0] &&
+         string_is(data, "old_provider", restore->fixed_provider) &&
+         string_is(data, "old_model", restore->fixed_model) &&
+@@ -3918,7 +3919,9 @@
+         return snag_errno(ENOTSUP);
+     }
+     if (restore->fixed_provider && type && !strcmp(type, "model_selection_changed")) {
+-        if (!pager->count || pager->turn_close || pager->turn.start || pager->turn.input ||
++        if (record->kind != SNAG_BINARY_MODEL_SELECTED ||
++            (!pager->count && !(pager->startup_verified && pager->startup_passive)) ||
++            pager->turn_close || pager->turn.start || pager->turn.input ||
+             !protected_restore_change_primary(restore, data))
+             return snag_errno(ENOTSUP);
+     } else if (type && !strcmp(type, "response_started")) {

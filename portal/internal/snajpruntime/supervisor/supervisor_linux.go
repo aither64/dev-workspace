@@ -482,3 +482,8 @@ func sameUIDPeer(conn *net.UnixConn) *syscall.Ucred {
 	}
 	return caller
 }
+
+// ReadPeerSelectionMarker qualifies model changes on an existing managed peer.
+func ReadPeerSelectionMarker(app string) (bool, error) {
+	return readManagedMarker(app, "snajpagent-native-peer-selection.json", "{\"schema\":1,\"native_peer_selection_contract\":1}\n", true)
+}

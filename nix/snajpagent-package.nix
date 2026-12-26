@@ -61,6 +61,7 @@ pkgs.stdenv.mkDerivation ({
   # Only the passive reader walks the entire journal for a display page.
   patches = [
     ./patches/snajpagent-display-selection.patch
+    ./patches/snajpagent-peer-reader.patch
     ./patches/snajpagent-display-scan.patch
   ];
   buildInputs = development.buildInputs ++ [ pkgs.nettle ];
@@ -71,5 +72,5 @@ pkgs.stdenv.mkDerivation ({
     ./scan-test
   '';
 } // pkgs.lib.optionalAttrs (revision == "8ac06ab1b4c867e4dbd4455118727f95ed6c833b") {
-  patches = [ ./patches/snajpagent-team-provider.patch ];
+  patches = [ ./patches/snajpagent-team-provider.patch ./patches/snajpagent-peer-writer.patch ];
 })

@@ -7,11 +7,102 @@ from pathlib import Path
 import sys
 import time
 import unittest
+from unittest.mock import patch
 
 import test_managed_team_fallback as native
 
 
 class TeamProvider(native.ManagedTeamFallback):
+    def owner(self, name, peer=False, **kwargs):
+        # Include the additional launch pair for the peer too.
+        if peer:
+            kwargs["fixed_primary"] = True
+        return super().owner(name, peer=peer, **kwargs)
+
+    def launch(self, name, **kwargs):
+        if kwargs.get("peer"):
+            # Never grant a peer the lead's selection switch.
+            kwargs["fixed_primary"] = False
+        return super().launch(name, **kwargs)
+
+    def check_peer(self, direct, assign):
+        self.display_reader = Path(sys.argv[1]).resolve()
+        self.server.runtime_response = lambda count: native.response(text="worker response")
+        endpoint = b"team/0123456789abcdef0123456789abcdef".ljust(256, b"\0")
+        self.enterContext(patch("test_managed_team_irc.ENDPOINT", endpoint))
+        lead, peer, _, lead_state = self.start_fixed_primary(direct)
+        view, journal, *_ = peer
+        config = journal.parents[3] / "frozen.ini"
+        original = config.read_bytes()
+        with closing(native.View(journal.parent)) as fresh:
+            state = fresh.until("state")["state"]
+        setup = self.public_display_setup(journal, startup=state["startup"],
+                                          witness=self.watermark(view.states[0]))
+        provider = state["provider"]
+        revision = state["settings_revision"]
+
+        def select(target, effort):
+            return view.result(self.send_primary_selection(
+                view, target, native.OTHER_MODEL, effort, revision))
+
+        other = "codex-lb" if direct else "codex"
+        self.assertEqual(select(other, "high")["status"], "rejected")
+        self.assertEqual(select(provider, "low")["status"], "rejected")
+        changed = select(provider, "high")
+        self.assertEqual(changed["status"], "committed", changed)
+        state = view.until("state", lambda row: row["state"]["seq"] >= changed["seq"])["state"]
+        self.assertEqual(select(provider, "high")["status"], "rejected")
+        self.assertEqual(lead[0].states[-1]["model"], lead_state["model"])
+        if assign:
+            self.send_room(lead, "@peer synthetic scoped task", self.joined_room(lead))
+            state = self.idle_after_terminal(view, journal, changed)
+            path, wire = self.server.calls[-1]
+            self.assertEqual(path, native.CODEX_PATH + "/responses" if direct else native.GATEWAY_PATH)
+            self.assertEqual((wire["model"], wire["reasoning"]["effort"]), (native.OTHER_MODEL, "high"))
+            if not direct:
+                page = self.public_display(journal, setup, [], self.watermark(state))
+                self.assertEqual(page["type"], "protected_public_page")
+        else:
+            anchor = {"startup": state["startup"]}
+            boundary = native.read_boundary(journal)
+            for live in (False, True):
+                page = self.protected(peer, boundary, anchor, live=live, reader=self.display_reader)
+                self.assertEqual((page["type"], page.get("rows")), ("protected_turns_page", []))
+            with patch.object(native, "BINARY", self.display_reader):
+                snapshot = self.role_snapshot(peer, boundary, anchor)
+                self.assertEqual((snapshot["type"], snapshot.get("rows")), ("protected_role_snapshot", []))
+        self.assertEqual(config.read_bytes(), original)
+        self.release_team(lead, peer)
+        stopped, bound, proof, idle = self.seal(peer)
+        startup = idle["startup"]
+        if not assign:
+            page = self.protected(stopped, bound, {"startup": startup}, sealed=bound, reader=self.display_reader)
+            self.assertEqual((page["type"], page.get("rows")), ("protected_turns_page", []))
+        self.assertTrue(proof["direct_covered"])
+        paths = (journal.parent, journal.with_name("lock"), journal)
+        prefix = ":".join(str(value) for path in paths
+                          for value in (path.stat().st_dev, path.stat().st_ino))
+        cut = (prefix + ":{seq}:{end}:{sha256}".format(**bound) +
+               ":peer:{end}:{sha256}:{context_sha256}".format(**startup) +
+               ":" + proof["auth_revision"])
+        restored, *_ = self.launch("peer", root=journal.parents[3], resume=(journal.parent.name, cut),
+                                   environment=self.environment, auth_dir=self.auth)
+        self.assertEqual(restored.states[-1]["startup"], startup)
+        self.assertEqual(tuple(restored.states[-1][key] for key in ("provider", "model", "effort")),
+                         (provider, native.OTHER_MODEL, "high"))
+
+    def test_idle_peer(self):
+        self.check_peer(None, False)
+
+    def test_idle_subscription_peer(self):
+        self.check_peer(True, False)
+
+    def test_gateway_peer(self):
+        self.check_peer(None, True)
+
+    def test_subscription_peer(self):
+        self.check_peer(True, True)
+
     def private_reply(self, peer):
         self.server.gateway_handler = lambda handler, packet, count: handler.reply(
             native.tool_response(count, name="irc_send",

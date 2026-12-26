@@ -1,0 +1,34 @@
+--- a/src/history_helper.c
++++ b/src/history_helper.c
+@@ -2802,7 +2802,8 @@
+             &after->before, type);
+         if (!pager->startup_verified) return snag_errno(EBADMSG);
+     } else if (pager->startup && pager->startup_passive) {
+-        pager->startup_passive = startup_passive_record(type, data);
++        pager->startup_passive = (record->kind == SNAG_BINARY_MODEL_SELECTED &&
++            snag_string_in(type, "model_selection_changed")) || startup_passive_record(type, data);
+     }
+
+     if (pager->turn_close) {
+@@ -5650,7 +5650,7 @@
+     return exact ? 0 : snag_errno(EBADMSG);
+ }
+
+-/* Replay each lead selection from the immutable launch profiles. */
++/* Replay each authorized selection from the immutable launch profiles. */
+ static bool
+ display_primary_allowed(const struct snag_config *config,
+     const struct snag_provider_config *provider, const char *model, const char *effort)
+@@ -5669,8 +5669,10 @@
+     const struct snag_provider_config *provider = name ? snag_config_provider(config, name) : NULL;
+     const char *model = snag_json_string(data, "new_model");
+     const char *effort = snag_json_string(data, "new_effort");
+-    if (page->source->startup || page->snapshot || page->failed_direct.input ||
+-        !page->input_seen || page->input || page->turn[0] || page->compact[0] ||
++    if ((page->source->startup ? !page->witness_verified || provider != page->provider :
++            !page->input_seen) ||
++        page->snapshot || page->failed_direct.input || page->irc.input ||
++        page->input || page->turn[0] || page->compact[0] ||
+         page->response.response_id[0] || (page->timers && page->timers->pending_input) ||
+         !string_is(data, "old_provider", page->provider->name) ||
+         !string_is(data, "old_model", page->model) || !string_is(data, "old_effort", page->effort) ||
