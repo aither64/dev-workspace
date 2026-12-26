@@ -293,3 +293,70 @@ func (p *HelperPool) checkReadStep(source *helperSource, slot *helperSlot, step 
 	}
 	return nil
 }
+
+// StartLeadPage serializes fresh page requests before they acquire any
+// runtime locks. Between HTTP requests a pending step reserves the native
+// reader, even though its exchange lane has been released. Only the matching
+// continuation can advance it. The caller must release after publication.
+func (p *HelperPool) StartLeadPage(ctx context.Context, handle string) (func(), error) {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	continuation := handle != "" && handle != "1"
+	if continuation {
+		// A strict continuation can change readers. Keep its place from
+		// admission through fallback and publication, even if its old slot
+		// retires. BeginReadStep still verifies the exact route and scope.
+		if !p.hasLeadStep(handle) {
+			return nil, ErrReadStepDenied
+		}
+	} else {
+		if p.pageReaders+p.pageActive >= maxReadsPerHelper {
+			return nil, ErrHelperUnavailable
+		}
+		p.pageReaders++
+		for !p.closed && ctx.Err() == nil && (p.pageActive != 0 || p.hasLeadStep("")) {
+			if p.pageChanged == nil {
+				p.pageChanged = make(chan struct{})
+			}
+			changed := p.pageChanged
+			p.mu.Unlock()
+			select {
+			case <-ctx.Done():
+			case <-changed:
+			}
+			p.mu.Lock()
+		}
+		p.pageReaders--
+	}
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	if p.closed {
+		return nil, ErrSourceLost
+	}
+	p.pageActive++
+	return func() {
+		p.mu.Lock()
+		defer p.mu.Unlock()
+		p.pageActive--
+		p.notifyPageReaders()
+	}, nil
+}
+
+// Called with mu held. Room, goals and members do not use the lead page reader.
+func (p *HelperPool) hasLeadStep(handle string) bool {
+	for member, slot := range p.slots {
+		if member.protected && member.name == "lead" && !member.room && !member.objective && !member.forkTransfer &&
+			slot.step != nil && (handle == "" || slot.step.handle == handle) {
+			return true
+		}
+	}
+	return false
+}
+
+func (p *HelperPool) notifyPageReaders() {
+	if p.pageChanged != nil {
+		close(p.pageChanged)
+		p.pageChanged = nil
+	}
+}

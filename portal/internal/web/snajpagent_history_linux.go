@@ -2974,6 +2974,7 @@ func (s *Server) resolveSnajpagentProtectedHistory(ctx context.Context, slug, re
 	ctx, cancel := context.WithCancel(ctx)
 	stopServer := context.AfterFunc(s.operationContext, cancel)
 	stopGrant := context.AfterFunc(grant.ctx, cancel)
+	var releasePage func()
 	var lead *snajpagentHistoryLead
 	var unpin, unlockPublication, unlockDestination, closePublicStore, closeEarlierStore func()
 	var renewal snajpagentLeadRenewal
@@ -3017,6 +3018,9 @@ func (s *Server) resolveSnajpagentProtectedHistory(ctx context.Context, slug, re
 			if lead != nil {
 				lead.release()
 			}
+			if releasePage != nil {
+				releasePage()
+			}
 			stopGrant()
 			stopServer()
 			cancel()
@@ -3036,6 +3040,12 @@ func (s *Server) resolveSnajpagentProtectedHistory(ctx context.Context, slug, re
 		}
 	}()
 
+	if grant.helpers != nil {
+		releasePage, err = grant.helpers.StartLeadPage(ctx, readStep)
+		if err != nil {
+			return target, err
+		}
+	}
 	lead, err = s.openProtectedHistoryLeadWithRoom(ctx, scope, nil, true)
 	if err != nil {
 		retire = ctx.Err() == nil && !errors.Is(err, errSnajpagentHistoryBusy)

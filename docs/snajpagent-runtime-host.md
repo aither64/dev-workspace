@@ -555,6 +555,12 @@ unavailable or cannot be verified and saved, the existing passive
 receipt lookup handles the saved attempt. Neither path resubmits the
 message. A waiting follower still needs its own admission.
 
+When tabs open the same lead conversation, each new page waits for
+the active scan to finish or for its continuation to expire. Up to eight
+page starts can share the wait. The portal takes session locks and checks
+the current worker after the wait. A tab that closes stops waiting. Room,
+activity and team member reads can continue independently.
+
 An earlier-only History response requires the mounted client's
 `X-Workspace-History-Accept: earlier-v1` header and a qualified retained
 reader for an original fixed mixed lead. A definite change to the named

@@ -52,6 +52,12 @@ type HelperPool struct {
 	closed   bool
 	order    uint64
 	timeout  time.Duration
+
+	// Each protected grant owns one pool. Page starts wait outside the
+	// session locks. A continuation always goes directly to its own slot.
+	pageActive  int
+	pageReaders int
+	pageChanged chan struct{}
 }
 
 func NewHelperPool() *HelperPool {
@@ -314,6 +320,7 @@ func (p *HelperPool) evictIdle(request helperMember) bool {
 func (p *HelperPool) retireLocked(member helperMember, slot *helperSlot) {
 	if p.slots[member] == slot {
 		delete(p.slots, member)
+		p.notifyPageReaders()
 	}
 	if slot.step != nil {
 		slot.step.timer.Stop()
@@ -337,6 +344,7 @@ func (p *HelperPool) retire(member helperMember, slot *helperSlot) {
 func (p *HelperPool) Close() {
 	p.mu.Lock()
 	p.closed = true
+	p.notifyPageReaders()
 	for member, slot := range p.slots {
 		p.retireLocked(member, slot)
 	}
