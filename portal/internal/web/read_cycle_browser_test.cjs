@@ -2004,7 +2004,7 @@ test("failed native thread displays matching idle timing without clearing its er
  h.api.transcript(transcript);
  const idle=h.snapshot({currentState:"idle",latestTurnStatus:"failed",completedAtMs:99000});
  let reading=h.api.refresh(true);h.reads[0].resolve(idle);await reading;
- assert.equal(h.visible()["codex-work-label"],"Idle");
+ assert.equal(h.visible()["codex-work-label"],"Turn failed");
  assert.match(h.visible()["codex-work-elapsed"],/ idle$/);
  assert.doesNotMatch(h.visible()["codex-duration"],/Update unavailable/);
  assert.equal(h.context.latestThreadPayload.status,"systemError");
@@ -2046,11 +2046,11 @@ test("unloaded idle recovery displays fresh timing without resuming execution",a
   assert.equal(h.visible()["codex-work-label"],"Activity unavailable","unloaded alone does not prove idle");
   const proof=h.context.threadStatusBadge.capture();
   h.context.threadStatusBadge.recovery(proof,{state:"idle",executionHeld:true});
-  assert.equal(h.visible()["codex-work-label"],"Idle");assert.match(h.visible()["codex-work-elapsed"],/ idle$/);
+  assert.equal(h.visible()["codex-work-label"],terminal==="failed"?"Turn failed":"Idle");assert.match(h.visible()["codex-work-elapsed"],/ idle$/);
   const before=h.visible();reading=h.api.refresh(true);
   assert.deepEqual(h.visible(),before,"a cold refresh retains the verified idle display");
   h.reads[1].resolve({...idle,idleMs:9000});await reading;
-  assert.equal(h.visible()["codex-work-label"],"Idle");assert.notDeepEqual(h.visible(),before);
+  assert.equal(h.visible()["codex-work-label"],terminal==="failed"?"Turn failed":"Idle");assert.notDeepEqual(h.visible(),before);
   assert.equal(h.context.executionHeld,true);assert.equal(h.context.dispatchReadReady,false);
   assert.equal(h.context.latestThreadPayload.status,"notLoaded","display cannot rewrite native status");
   reading=h.api.refresh(true);
@@ -2381,6 +2381,12 @@ test("mounted protected Work shows authenticated timing and retries failed Activ
   display.fail(true);
   assert.equal(summary.hidden, true, "denial clears retained timing");
 
+  display.show({...covered, observedAtMs: now, currentState: "working", turnPhase: "compacting"}, "0");
+  assert.equal(showText("codex-work-label"), "Compacting context");
+  assert.equal(showText("codex-status"), "Compacting context");
+  display.show({...openIdle("goals_active"), turnPhase: "response_failed"}, "0");
+  assert.equal(showText("codex-work-label"), "Model response failed");
+  assert.equal(showText("codex-status"), "Model response failed");
   display.show(openIdle("goals_active"), "0");
   assert.equal(showText("codex-work-label"), "Goals active");
   assert.equal(summary.textContent, idleText(11));
@@ -2389,7 +2395,7 @@ test("mounted protected Work shows authenticated timing and retries failed Activ
   assert.equal(summary.textContent, idleText(12));
   now += 34_001;
   timer();
-  assert.equal(showText("codex-work-label"), "Goals active");
+  assert.equal(showText("codex-work-label"), "Activity unavailable", "expired goal state cannot establish current work");
   assert.equal(summary.textContent, idleText(12) + " · Update unavailable", "expired idle timing stays frozen");
   display.show({...covered, observedAtMs: now, coverageComplete: true, coverageStartMs: undefined}, "0");
   assert.equal(summary.hidden, true, "the older response's serialized zeros never establish coverage");
@@ -2427,7 +2433,7 @@ test("mounted protected Work shows authenticated timing and retries failed Activ
   assert.equal(delay, 30_000, "Idle activity can remain valid until its freshness budget ends");
   now += delay;
   await stop.read();
-  assert.equal(showText("codex-status"), "Idle");
+  assert.equal(showText("codex-status"), "Activity unavailable");
   assert.equal(delay, 5_000, "an expired Idle sample must not choose the Idle interval");
   stop.clear();
   assert.equal(timer, null, "scope invalidation cancels the pending retry");

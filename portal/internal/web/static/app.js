@@ -1708,6 +1708,19 @@
   const activityStatusPresentation = (snapshot, active, team = {}, backendLabel = "Codex", wake = null) => {
     const state = snapshot?.currentState;
     if (snapshot?.stale) return {label: "Activity unavailable", detail: "Activity update unavailable."};
+    if (active && state === "working" && snapshot.turnPhase === "compacting") {
+      return {label: "Compacting context", detail: `${backendLabel} is compacting the conversation`};
+    }
+    if (!active && (state === "idle" || state === "goals_active")) {
+      const phase = snapshot.turnPhase;
+      const failure = phase === "response_failed" ? "Model response failed" :
+        phase === "compaction_failed" ? "Context compaction failed" :
+          phase === "failed" || snapshot.latestTurnStatus === "failed" ? "Turn failed" : "";
+      if (failure) return {label: failure, detail: state === "goals_active" ?
+        `${failure}. Pause the active goal to deliver queued messages.` :
+        `${failure}. Check the last messages before continuing.`, warning: true};
+      if (state === "goals_active") return {label: "Goals active", detail: "Goals active"};
+    }
     const otherWork = team.present && (state === "waiting" || state === "idle" && !active) ?
       team.stale ? {label: "Team status unavailable", detail: "Team activity update unavailable."} :
         {label: team.label, detail: team.text} : null;
@@ -6271,8 +6284,7 @@
       const age = snapshot ? Math.max(0, now - snapshot.observedAtMs) : Infinity;
       const fresh = !failed && age <= budget;
       const wake = fresh ? scheduledWakePresentation(snapshot, now, wakeFreshUntil) : null;
-      const status = state === "goals_active" ? {label: "Goals active", detail: "Goals active"} :
-        snapshot ? activityStatusPresentation(snapshot, active, {}, "Snajpagent", wake) :
+      const status = snapshot ? activityStatusPresentation(snapshot, active, {}, "Snajpagent", wake) :
           failed ? {label: failure, detail: failure} : {label: "Loading activity…", detail: "Loading activity…"};
       // Per-turn presentation remains available to older Activity responses.
       const view = snapshot ? activityPresentation(snapshot, age, Infinity) : null;
@@ -6290,20 +6302,20 @@
       const badgeDetail = failed ? failure : snapshot && !fresh ? `Last observed: ${status.detail}` :
         attached === "1" ? "Another client had input control at the last check." :
           attached === "0" ? "No other client had input control at the last check." : status.detail;
-      renderBadge(failed ? failure : snapshot ? status.label : "Connecting", active && fresh,
-        wake && badgeDetail !== status.detail ? `${status.detail} · ${badgeDetail}` : badgeDetail,
-        failed || Boolean(snapshot && !fresh));
+      renderBadge(failed ? failure : snapshot && !fresh ? "Activity unavailable" : snapshot ? status.label : "Connecting", active && fresh,
+        (wake || status.warning) && badgeDetail !== status.detail ? `${status.detail} · ${badgeDetail}` : badgeDetail,
+        failed || Boolean(status.warning || snapshot && !fresh));
       const count = active && fresh && hasProtectedTurnCounts(snapshot) ? view.counts : "";
       const countTitle = count && snapshot[protectedTurnCounts] === "sampled" ? "Counts from the latest conversation update." : undefined;
       const team = ["idle", "waiting", "goals_active"].includes(state) ? peerWork?.() : null;
       let workStatus = status;
-      if (team?.present) {
+      if (team?.present && !status.warning) {
         const projected = activityStatusPresentation(
           state === "goals_active" ? {...snapshot, currentState: "idle"} : snapshot, false, team, "Snajpagent", wake);
         workStatus = state === "goals_active" ?
           {label: `${status.label} · ${projected.label}`, detail: `${status.detail} · ${projected.detail}`} : projected;
       }
-      if (snapshot && !fresh) workStatus = {...workStatus, detail: `Last observed: ${status.detail}`};
+      if (snapshot && !fresh) workStatus = {label: "Activity unavailable", detail: `Last observed: ${status.detail}`};
       renderWork({status: workStatus, count, countTitle, time, total, totalTitle: timing?.coverageReason || "",
         teamWork: team?.present, waiting: state === "waiting" || Boolean(wake)});
       refreshQueueWait?.();
@@ -9173,13 +9185,18 @@
         label(row) {
           if (row.dropping) return "Dropping message…";
           if (row.state === "queued" && row.mode === "send" && !activitySnapshot?.stale &&
-              activitySnapshot?.currentState === "working" && activitySnapshot[protectedActivityRead] > idleThroughActivityRead &&
+              activitySnapshot?.[protectedActivityRead] > idleThroughActivityRead &&
               Date.now() <= activitySnapshot.observedAtMs + refreshPolicy.activityActiveFreshMs) {
-            return "Waiting for the current turn to finish";
+            if (activitySnapshot.currentState === "goals_active") {
+              return "Waiting for the active goal to finish. Pause the goal to send now.";
+            }
+            if (activitySnapshot.currentState === "working") return "Waiting for the current turn to finish";
           }
           return {waiting: "Waiting to send", submitting: "Submitting…", unconfirmed: "Portal acceptance could not be confirmed.",
             queued: "Waiting for delivery", dispatching: "Sending…", pending: "Message delivery is pending.",
-            sent: "Accepted", not_sent: "Not sent", unknown: "Message delivery could not be confirmed.",
+            sent: "Accepted", not_sent: row.mode === "steer" ?
+              "Not sent. This instruction didn’t reach the turn. Use Send to try again." :
+              "Not sent. This message won’t retry automatically.", unknown: "Message delivery could not be confirmed.",
             withdrawal_unconfirmed: "Message withdrawal could not be confirmed.",
             withdrawn: "Message dropped."}[row.state];
         },

@@ -1214,6 +1214,12 @@ assert.equal(activityStatusLabel({currentState: "waiting", waitReason: "approval
 assert.equal(activityStatusLabel({currentState: "idle"}, false, {...peerWork, stale: true}), "Team status unavailable");
 assert.equal(activityStatusLabel({currentState: "working"}, true, peerWork), "Working");
 assert.equal(activityStatusLabel({currentState: "idle"}, false), "Idle");
+assert.equal(activityStatusLabel({currentState: "working", turnPhase: "compacting"}, true), "Compacting context");
+assert.equal(activityStatusLabel({currentState: "idle", turnPhase: "compacting"}, false), "Idle");
+assert.equal(activityStatusLabel({currentState: "idle", latestTurnStatus: "failed"}, false), "Turn failed");
+assert.equal(activityStatusLabel({currentState: "idle", turnPhase: "response_failed"}, false, peerWork), "Model response failed");
+assert.equal(activityStatusLabel({currentState: "goals_active", turnPhase: "compaction_failed"}, false), "Context compaction failed");
+assert.equal(activityStatusLabel({currentState: "working", turnPhase: "compacting", stale: true}, true), "Activity unavailable");
 assert.deepEqual(activityStatusPresentation({currentState: "working"}, true), {label: "Working", detail: "Codex is working"});
 assert.deepEqual(activityStatusPresentation({currentState: "working"}, true, {}, "Pi"), {label: "Working", detail: "Pi is working"});
 assert.deepEqual(activityStatusPresentation({currentState: "idle"}, false, peerWork), {label: peerWork.label, detail: peerWork.text});

@@ -831,6 +831,12 @@ After recovery, a Snajpagent lead with automatic delivery accepts plain text
 through **Send**. If the previous lead still has an unresolved delivery,
 **Send** stays unavailable and your draft stays in the composer.
 
+The status bar shows **Compacting context** while Codex or Snajpagent
+summarizes the conversation. A failed turn can leave a message marked
+**Accepted**. Check the last reply before asking the agent to continue.
+If a Snajpagent goal stays active after a failure, pause it to let queued
+messages through. You can resume the goal when the turn ends.
+
 **Waiting for delivery** means the portal saved your message. **Accepted**
 means the lead recorded it. If a turn is running, **Send** waits for it
 to finish. Reloading the same tab keeps the queued message text. Other

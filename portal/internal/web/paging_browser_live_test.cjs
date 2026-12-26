@@ -2090,6 +2090,7 @@ async function checkProtectedDurableActiveComposer(page, baseURL, slug) {
     await forward(1_100);
     await expect.poll(() => lookups).toContain(originalID);
     await expect(originalSteer).toHaveAttribute("data-receipt-state", "not_sent");
+    await expect(originalSteer).toContainText("Use Send to try again.");
     await expect(draft).toHaveValue("Keep the later draft through settlement");
     await draft.fill("");
     const settledLookups = lookups.filter(id => id === originalID).length;

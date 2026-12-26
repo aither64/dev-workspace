@@ -355,6 +355,7 @@ func (s *Server) resolveSnajpagentStopActivity(ctx context.Context, slug string)
 		if err != nil || !proved || !snajpagentStopExecution(custody, state) {
 			return withheld, sessionlaunch.ErrHeld
 		}
+		snapshot.TurnPhase = ownerlaunch.ActivityPhase(dotdir, custody.Owner, state)
 		attached := sampleSnajpagentController(readCtx, dotdir, executable, custody.Owner, custody.Supervisor.ControlGroup)
 		var selector, queue, steer string
 		canStop := s.snajpagentSelectedStop() && client.Supports(sessionview.GoalPauseCapability) &&

@@ -1117,6 +1117,7 @@ func readSnajpagentMemberActivity(ctx context.Context, client *sessionview.Clien
 	if err != nil || !proved || peer == nil || client.Identity() != (sessionview.Identity{SessionID: owner.SessionID, InstanceID: owner.InstanceID}) {
 		return backend.ActivitySnapshot{}, sessionview.State{}, "", sessionview.ErrIdentity
 	}
+	snapshot.TurnPhase = ownerlaunch.ActivityPhase(dotdir, owner, state)
 	return snapshot, state, sampleSnajpagentController(ctx, dotdir, executable, owner, group), nil
 }
 
