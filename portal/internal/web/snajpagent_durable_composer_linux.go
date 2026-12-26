@@ -331,8 +331,6 @@ func (s *Server) dispatchSnajpagentIssuedComposer(ctx context.Context, store *in
 	exchange snajpagentComposerExchange, controller sessionview.Controller,
 ) error {
 	pass := snajpagentPlainSendPassFrom(ctx)
-	ctx, cancel := context.WithTimeout(ctx, snajpagentSnapshotTimeout)
-	defer cancel()
 	mayHaveIssued := false
 	receipt, err := exchange.dispatch(ctx, controller, func(ctx context.Context) error {
 		if err := ctx.Err(); err != nil {
@@ -350,6 +348,17 @@ func (s *Server) dispatchSnajpagentIssuedComposer(ctx context.Context, store *in
 		if !mayHaveIssued {
 			return s.finishUnwrittenSnajpagentComposer(ctx, store, row, issued, delivery, err)
 		}
+		return err
+	}
+	result, err := retainSnajpagentComposer(ctx, delivery, &issued, receipt, delivery.checkRead)
+	if err != nil || result.Outcome != backend.Pending {
+		return err
+	}
+	// The native worker checks the originating controller again at append.
+	// Keep it attached through admission, within the worker's issue deadline.
+	// A lost reply leaves this attempt pending for passive lookup.
+	receipt, err = exchange.await(ctx)
+	if err != nil {
 		return err
 	}
 	_, err = retainSnajpagentComposer(ctx, delivery, &issued, receipt, delivery.checkRead)

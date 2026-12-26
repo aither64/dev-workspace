@@ -156,6 +156,8 @@ func TestSnajpagentDurableComposerIssueAndLookup(t *testing.T) {
 		{"settled Stop supersedes Queue", "", "", "settled", inputdelivery.ManagedIntakeQueue, errSnajpagentDurableComposerStopChanged},
 		{"unresolved Stop holds ended Steer", "", "", "pending", inputdelivery.ManagedIntakeSteer, stop.ErrHeld},
 		{"missing saved Stop holds ended Steer", "", "", "missing", inputdelivery.ManagedIntakeSteer, sessionlaunch.ErrHeld},
+		{"pending Steer", turn, "steering_added", "", inputdelivery.ManagedIntakeSteer, nil},
+		{"pending Queue", turn, "future_turn_queued", "", inputdelivery.ManagedIntakeQueue, nil},
 		{"lost Steer reply", turn, "steering_added", "", inputdelivery.ManagedIntakeSteer, nil},
 		{"lost Queue reply without current Queue read", turn, "future_turn_queued", "", inputdelivery.ManagedIntakeQueue, nil},
 	} {
@@ -291,6 +293,17 @@ func TestSnajpagentDurableComposerIssueAndLookup(t *testing.T) {
 						inFlight.Native == nil || inFlight.Native.RequestID != nativeID || inFlight.AttemptKey().ExternalID == key.ID {
 						return fmt.Errorf("native frame lacks exact precommitted private issue: %w", err)
 					}
+					if strings.HasPrefix(test.name, "pending ") {
+						reply := initialInputFrame{"type": "result", "id": nativeID, "status": "pending"}
+						if request.TurnID != "" {
+							reply["turn_id"] = request.TurnID
+						}
+						if err := w.reply(reply); err != nil {
+							return err
+						}
+						reply["status"], reply["seq"], reply["event"], reply["draft_cleared"] = "committed", 121, test.event, 0
+						return w.reply(reply)
+					}
 					// Drop the first native reply after receiving the one frame.
 					return nil
 				})
@@ -305,6 +318,14 @@ func TestSnajpagentDurableComposerIssueAndLookup(t *testing.T) {
 				if test.unissued != nil {
 					if !errors.Is(issueErr, test.unissued) || !reflect.DeepEqual(current, queued) {
 						return fmt.Errorf("unissued observation changed the head: %v", issueErr)
+					}
+					return nil
+				}
+				if strings.HasPrefix(test.name, "pending ") {
+					attempt, err := store.LoadIntakeAttempt(ctx, current)
+					if issueErr != nil || err != nil || attempt.InputProof.State != inputdelivery.ManagedProofAccepted ||
+						attempt.InputProof.Sequence != 121 || attempt.InputProof.Event != test.event || attempt.InputProof.RequestID != nativeID {
+						return fmt.Errorf("terminal receipt lost after pending: %v, %v, %s", issueErr, err, attempt.InputProof.State)
 					}
 					return nil
 				}
