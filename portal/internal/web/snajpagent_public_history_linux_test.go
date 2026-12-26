@@ -549,6 +549,25 @@ func TestSnajpagentPublicInputWitnessBindsAcceptedSteer(t *testing.T) {
 		t.Fatal(err)
 	}
 	inputs[15] = input
+	t.Run("Steer after a team model change", func(t *testing.T) {
+		changed := *lead
+		changed.receipt.Request.Model = "launch-model"
+		changed.receipt.Request.Effort = "low"
+		changed.publicLaunchConfig = []byte("[agent]\n[model-limit codex-lb/test-model]\nreasoning_efforts = [\"high\"]\n")
+		if _, err := snajpagentPublicSteerInput(&changed, accepted); err == nil {
+			t.Fatal("unselectable worker accepted a change")
+		}
+		changed.custody.Spec.Worker.FixedPrimarySelection = true
+		if got, err := snajpagentPublicSteerInput(&changed, accepted); err != nil || got != input {
+			t.Fatal("lost the verified selection", err)
+		}
+		for _, mismatch := range []string{"codex-lb/other", "codex/test-model", "codex-lb/test-model"} {
+			changed.publicLaunchConfig = []byte("[agent]\n[model-limit " + mismatch + "]\nreasoning_efforts = [\"low\"]\n")
+			if _, err := snajpagentPublicSteerInput(&changed, accepted); err == nil {
+				t.Fatal("out-of-menu steer accepted")
+			}
+		}
+	})
 
 	native := history.Row{ID: "event/15/steering_added", Role: "user", Text: "Masked native Steer",
 		Input: history.ProtectedTurnInput{Sequence: 15}}

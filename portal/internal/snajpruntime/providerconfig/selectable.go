@@ -257,6 +257,18 @@ func prepareSelectable(config Config, menu LaunchMenu, primaryDaybreak bool) (Pr
 	return Prepared{INI: []byte(ini.String()), Profiles: profiles}, nil
 }
 
+// LaunchPermits checks a historical choice against a verified worker INI.
+// It never consults the current host menu or authorizes a new selection.
+func LaunchPermits(ini []byte, profile ProfileID, model, effort string) bool {
+	if !nativeModelID.MatchString(model) || (profile != Gateway && profile != Subscription) {
+		return false
+	}
+	_, tail, ok := strings.Cut(string(ini), "\n[model-limit "+string(profile)+"/"+model+"]\nreasoning_efforts = ")
+	line, _, _ := strings.Cut(tail, "\n")
+	var efforts []string
+	return ok && json.Unmarshal([]byte(line), &efforts) == nil && slices.Contains(efforts, effort)
+}
+
 // DirectLaunchChoices recovers the choices from a verified worker snapshot.
 // The current declaration supplies the provider endpoints and credentials.
 // Callers must render the result and verify the original receipt before use.

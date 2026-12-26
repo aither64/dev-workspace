@@ -2599,6 +2599,7 @@ type snajpagentHistoryLead struct {
 	receipt              snajpagentCreationReceipt
 	selection            snajpagentFrontierSelection
 	selectionLaunch      *primaryselection.SelectionLaunch
+	publicLaunchConfig   []byte
 	fork                 *history.ForkPageOrigin
 	automaticGoal        bool
 	runtimeLock          *os.File

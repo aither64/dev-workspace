@@ -14,7 +14,7 @@ import (
 	"github.com/aither64/dev-workspace/portal/internal/snajpruntime/ownerlaunch"
 	"github.com/aither64/dev-workspace/portal/internal/snajpruntime/providerconfig"
 	"github.com/aither64/dev-workspace/portal/internal/snajpruntime/sessionview"
-	"github.com/aither64/dev-workspace/portal/internal/snajpruntime/supervisor"
+
 	"github.com/aither64/dev-workspace/portal/internal/teamruntime"
 )
 
@@ -164,9 +164,8 @@ func (s *Server) publishSnajpagentPublicRoom(ctx context.Context, w http.Respons
 		return teamruntime.ErrSnajpagentTeamHeld
 	}
 	step("paired_startup")
-	launch, err := supervisor.ReadWorkerLaunch(custody.Spec.InstanceDirectory, custody.Supervisor,
-		custody.Worker, custody.Owner, executable, services.authDirectory)
-	if err != nil || launch.Request != custody.Spec.Worker || launch.Native.ConfigDigest != retained.receipt.Snajpagent.ConfigDigest {
+	launch, err := readSnajpagentPublicLaunch(lead, executable, services.authDirectory)
+	if err != nil {
 		return teamruntime.ErrSnajpagentTeamHeld
 	}
 	selected := snajpagentPublicHistoryReader{executable: reader, witness: witness}

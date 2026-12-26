@@ -348,6 +348,7 @@ func readSnajpagentPublicLaunch(lead *snajpagentHistoryLead, executable, authDir
 	if err != nil || launch.Request != custody.Spec.Worker || launch.Native.ConfigDigest != lead.receipt.Snajpagent.ConfigDigest {
 		return supervisor.WorkerLaunchProjection{}, sessionlaunch.ErrHeld
 	}
+	lead.publicLaunchConfig = launch.Config
 	return launch, nil
 }
 
@@ -1131,7 +1132,9 @@ func snajpagentPublicSteerIntent(lead *snajpagentHistoryLead, row inputdelivery.
 	if !recorded.valid() || recorded.NativeDirect || recorded.PrimaryDaybreak ||
 		recorded.ConfigDigest != lead.custody.Spec.Worker.ConfigDigest ||
 		recorded.Provider != string(request.Profile) || recorded.HostProvider != request.HostProvider ||
-		recorded.Model != request.Model || recorded.Effort != request.Effort {
+		(recorded.Model != request.Model || recorded.Effort != request.Effort) &&
+			(!lead.custody.Spec.Worker.FixedPrimarySelection || recorded.Selectable ||
+				!providerconfig.LaunchPermits(lead.publicLaunchConfig, request.Profile, recorded.Model, recorded.Effort)) {
 		return zero, detail, sessionlaunch.ErrHeld
 	}
 	canonical, err := json.Marshal(detail)
