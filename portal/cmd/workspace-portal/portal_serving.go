@@ -55,6 +55,7 @@ type portalServingSelection struct {
 	recoveryPackage, recoveryWriter, recoveryReader   string
 	updatePackage, updateWriter, updateReader         string
 	updateHost                                        string
+	updateSources                                     []string
 	previousPrimaryWriter, savedPrimaryWriter         string
 	savedRReader, originalSavedRReader                string
 	savedNReader, originalSavedNReader                string
@@ -226,16 +227,23 @@ func matchesServingWriter(writer, actual, app string) bool {
 }
 
 func (s *portalServingSelection) isUpdateWriterLink(writer string) bool {
-	// The target shares R's native executable, but each app owns its own receipts.
+	// The target shares a native executable. Each app owns its own receipts.
 	return s.updatePackage != "" && writer == filepath.Join(s.updatePackage, "bin", "snajpagent")
 }
 
 func (s *portalServingSelection) failedDirectReaderMode(writer, reader string) history.FailedDirectProofMode {
-	if writer == "" || reader == "" || s.isUpdateWriterLink(writer) {
+	if writer == "" || reader == "" {
 		return 0
 	}
 	actual, err := filepath.EvalSymlinks(writer)
 	if err != nil {
+		return 0
+	}
+	if s.isUpdateWriterLink(writer) {
+		if len(s.updateSources) > 0 && reader == s.boundFailedDirectReader && reader == s.updateReader &&
+			actual == s.primaryWriter && actual == s.updateWriter {
+			return history.FailedDirectBound
+		}
 		return 0
 	}
 	for _, predecessor := range s.ordinaryPredecessors {

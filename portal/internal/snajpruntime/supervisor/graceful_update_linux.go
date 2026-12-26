@@ -14,13 +14,14 @@ import (
 const gracefulUpdateMarkerLimit = 4096
 
 // GracefulUpdateMarker is the qualification for an exact update-only target.
-// The sole source must match the installed host policy.
+// The ordered source list must match the installed host policy.
 type GracefulUpdateMarker struct {
+	Primary string
 	Sources []string
 	Reader  string
 }
 
-// ReadGracefulUpdateMarker admits only the schema-2 qualification in the
+// ReadGracefulUpdateMarker checks the legacy pair or current primary in the
 // selected immutable app. Callers independently check the source and reader.
 func ReadGracefulUpdateMarker(app string) (GracefulUpdateMarker, error) {
 	if !storePattern.MatchString(app) || !validPath(app) {
@@ -57,7 +58,7 @@ func decodeGracefulUpdateMarker(data []byte, app string) (GracefulUpdateMarker, 
 	if token, err := decoder.Token(); err != nil || token != json.Delim('{') {
 		return marker, ErrIdentity
 	}
-	fields := map[string]any{"schema": &schema, "sources": &marker.Sources, "reader": &marker.Reader}
+	fields := map[string]any{"schema": &schema, "sources": &marker.Sources, "reader": &marker.Reader, "primary": &marker.Primary}
 	for decoder.More() {
 		token, err := decoder.Token()
 		key, ok := token.(string)
@@ -70,6 +71,12 @@ func decodeGracefulUpdateMarker(data []byte, app string) (GracefulUpdateMarker, 
 			return GracefulUpdateMarker{}, ErrIdentity
 		}
 	}
+	_, missingPrimary := fields["primary"]
+	if schema == 2 && missingPrimary {
+		delete(fields, "primary")
+	} else if schema != 3 || !storePattern.MatchString(marker.Primary) || !validPath(marker.Primary) || marker.Primary == app {
+		return GracefulUpdateMarker{}, ErrIdentity
+	}
 	if token, err := decoder.Token(); err != nil || token != json.Delim('}') || len(fields) != 0 {
 		return GracefulUpdateMarker{}, ErrIdentity
 	}
@@ -77,13 +84,16 @@ func decodeGracefulUpdateMarker(data []byte, app string) (GracefulUpdateMarker, 
 		return GracefulUpdateMarker{}, ErrIdentity
 	}
 	readerRoot, readerPath := strings.CutSuffix(marker.Reader, "/bin/snajpagent")
-	if schema != 2 || !readerPath || !storePattern.MatchString(readerRoot) || !validPath(marker.Reader) ||
-		readerRoot == app || len(marker.Sources) != 1 {
+	if !readerPath || !storePattern.MatchString(readerRoot) || !validPath(marker.Reader) ||
+		readerRoot == app || readerRoot == marker.Primary || len(marker.Sources) == 0 || len(marker.Sources) > 8 || schema == 2 && len(marker.Sources) != 1 {
 		return GracefulUpdateMarker{}, ErrIdentity
 	}
-	source := marker.Sources[0]
-	if !storePattern.MatchString(source) || !validPath(source) || source == app || source == readerRoot {
-		return GracefulUpdateMarker{}, ErrIdentity
+	seen := map[string]bool{app: true, readerRoot: true, marker.Primary: true}
+	for _, source := range marker.Sources {
+		if !storePattern.MatchString(source) || !validPath(source) || seen[source] {
+			return GracefulUpdateMarker{}, ErrIdentity
+		}
+		seen[source] = true
 	}
 	return marker, nil
 }

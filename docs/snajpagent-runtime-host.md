@@ -273,8 +273,18 @@ Retry the original exact stop on the same boot to record drain after an
 asynchronous stop. A stored terminal reply can be replayed after a later
 request without stopping the later unit.
 
-**Update and restart** uses conditional whole-unit Stop for one selected
-managed session. The portal saves the exact accepted request in
+Choose **More session actions** → **Update and restart**. From a shell,
+use the selected viewer's command. If the stable CLI still points to an
+older package, run
+`"$viewer/bin/dev-session" restart <slug> --backend snajpagent --update`
+with `viewer` set to the current viewer package directory. Check the
+current and proposed versions before confirming. The action restarts
+the lead and all its workers together. It keeps their conversations,
+assignments and model choices. It leaves other sessions running.
+Older workers without the drain protocol cannot use this action.
+
+The portal stops the session only if the selected invocation still owns
+the whole unit. The portal saves the exact accepted request in
 `restart-update-operations.json` before dispatch and records Stop intent there
 before calling the helper. It checks the drained invocation and stopped
 conversation files, then reuses Cold recovery for the declared successor.
@@ -412,30 +422,34 @@ verbs, with a compatible managed caller.
 
 ### Changing the application of a drained instance
 
-The ordinary Update client requires one independently qualified Update-only
-package and an ordinary host add-on. The current serving selection leaves
-that pair unset. Its assisted Room recovery helper has a separate policy
-and cannot run an ordinary Update. The ordinary add-on authorizes exactly one workspace,
-incumbent helper, source application and target application. Keep the
-source, target and approved passive reader rooted through recovery.
-Authorize only the exact add-on executable for noninteractive sudo.
-The incumbent helper retains Inspect, Stop, ordinary Start and Cold,
-and the existing unit retains its startup authority. The ordinary add-on
-packages `libexec/workspace-snajpagent-update-host.rb` separately. The
-incumbent and assisted recovery recipes keep their own sources.
+Build a separate application with `nix/snajpagent-update-target.nix`.
+Supply the new supervisor application, the current primary, its qualified
+passive reader and the exact source applications that passed the drain
+and resume tests. The supervisor uses the primary's native executable
+and predecessor list. Workers use the
+portal socket to locate the viewer that serves their updated session.
+The viewer checks both the original and current packages for worktree
+commands.
+Use a viewer with `updatePackage`, `updateHost` and, for teams, a qualified
+`updateRoomVerifier`. The viewer routes History by the application path
+in the receipt. Update, status and Retry use its portal socket. Attach
+uses the viewer command and New keeps using the primary command.
 
-An optional ordinary viewer sets `updatePackage` and `updateHost` together.
-The Update target is a separate application outside the serving chain. The
-marker and helper policy name the exact saved N application. If the target
-shares R's native executable, the viewer resolves History through the exact
-target application's writer link. Update, its status and Retry use the
-selected viewer's verified portal socket. Attach uses the viewer command
-while New retains the selected primary command.
+Set `services.dev-workspaces.snajpagentRuntime.new.update` on the host
+to the same `target` and ordered `sources` paths. The host grants the
+workspace owner noninteractive sudo for the exact update helper. The
+existing helper still handles Inspect, Stop, ordinary Start and Cold.
+Assisted Room recovery has a separate policy. Keep the viewer, helper,
+source applications, target and reader rooted while a session or a
+pending operation depends on them.
 
-The operand-free `start-update` reports `{"schema":2,"outcome":"update_ready"}`
-after checking the installed incumbent authority and the target's
-schema-2 `snajpagent-update.json`. The marker must name the same source
-and the qualified passive reader. This check opens no instance.
+Run the installed update helper with just `start-update` to check the
+incumbent authority and the target's `snajpagent-update.json` without
+opening an instance. A successful check returns
+`{"schema":2,"outcome":"update_ready"}`. The schema 3 marker names
+the primary, reader and approved ordinary predecessors. The legacy
+schema 2 marker still admits only the original N to R pair. Each
+restart must match one exact source and its stopped transfer record.
 
 A live conditional Stop must reach the helper runner before the
 original five-minute admission deadline. After dispatch, the service's

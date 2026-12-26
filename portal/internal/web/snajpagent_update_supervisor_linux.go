@@ -6,6 +6,7 @@ import (
 	"context"
 	"errors"
 	"os"
+	"slices"
 
 	"github.com/aither64/dev-workspace/portal/internal/agentbackend"
 	"github.com/aither64/dev-workspace/portal/internal/session"
@@ -17,15 +18,15 @@ import (
 // CheckSnajpagentUpdateSupervisor routes the authenticated launch credential
 // before Ready. Worker admission still owns the locks and stage checks.
 func CheckSnajpagentUpdateSupervisor(ctx context.Context, scope SnajpagentReceiptScope, current supervisor.Descriptor,
-	digest, sourceApp string, check func(context.Context) error,
-) error {
+	digest string, sources []string, check func(context.Context) error,
+) (string, error) {
 	if !scope.valid() || check == nil || check(ctx) != nil {
-		return sessionlaunch.ErrHeld
+		return "", sessionlaunch.ErrHeld
 	}
 	receipt, raw, err := readSnajpagentLifecycleReceipt(scope)
 	if err != nil || receipt.Request.Kind != "new" || !receipt.hasInitialInput() ||
 		receipt.Request.Fork != nil || receipt.Request.WholeFork != nil {
-		return sessionlaunch.ErrHeld
+		return "", sessionlaunch.ErrHeld
 	}
 	proof := SnajpagentReceiptAdmission{ExpectedReceiptID: receipt.ReceiptID, ExpectedReceiptSHA256: planDigest(string(raw)),
 		DeletionHistorySHA256: receipt.DeletionHistorySHA256}
@@ -42,11 +43,11 @@ func CheckSnajpagentUpdateSupervisor(ctx context.Context, scope SnajpagentReceip
 	c := snajpagentContinuityController(scope)
 	binding, err := c.Bindings.LoadRetained(scope.Slug)
 	if err != nil {
-		return err
+		return "", err
 	}
 	teams, err := teamruntime.NewStore(scope.UserStateRoot, scope.Workspace)
 	if err != nil {
-		return err
+		return "", err
 	}
 	var verifyTeam sessionlaunch.TeamBindingRead
 	if receipt.Request.Team != nil {
@@ -59,11 +60,12 @@ func CheckSnajpagentUpdateSupervisor(ctx context.Context, scope SnajpagentReceip
 		}
 		c.ResumeTeam = &sessionlaunch.ManagedResumeTeamAdmission{Binding: verifyTeam}
 	} else if _, err := teams.LoadSnajpagent(scope.Slug); !errors.Is(err, os.ErrNotExist) {
-		return sessionlaunch.ErrHeld
+		return "", sessionlaunch.ErrHeld
 	}
 	lead, err := openSnajpagentLeadCustody(ctx, scope, binding, admit, true, verifyTeam, snajpagentCreationReceipt.hasInitialInput)
-	if err != nil || lead.Spec.Descriptor.AppStorePath != sourceApp || !snajpagentRestartShape(receipt, lead, verifyTeam != nil) {
-		return sessionlaunch.ErrHeld
+	sourceApp := lead.Spec.Descriptor.AppStorePath
+	if err != nil || !slices.Contains(sources, sourceApp) || !snajpagentRestartShape(receipt, lead, verifyTeam != nil) {
+		return "", sessionlaunch.ErrHeld
 	}
 	creation := retainedSnajpagentCreationRef(receipt)
 	c.Admit = func(ctx context.Context, ref agentbackend.SessionRef, id string) error {
@@ -75,20 +77,23 @@ func CheckSnajpagentUpdateSupervisor(ctx context.Context, scope SnajpagentReceip
 	}
 	link, direct, err := c.UpdateSupervisorLink(ctx, lead, current, digest)
 	if err != nil {
-		return err
+		return "", err
 	}
 	saved, err := readSnajpagentTransferSource(ctx, scope, link.OperationID, link.SourceSHA256, true)
 	if err != nil || saved.ReceiptID != proof.ExpectedReceiptID || saved.ReceiptSHA256 != proof.ExpectedReceiptSHA256 ||
 		saved.Update.SourceApp != sourceApp || saved.Update.TargetApp != current.AppStorePath {
-		return sessionlaunch.ErrHeld
+		return "", sessionlaunch.ErrHeld
 	}
 	if direct {
 		op, found, err := readSnajpagentUpdateReceipt(scope)
 		if err != nil || !found || op.Options.JournalID != link.OperationID || op.Options.TargetID != saved.UpdateTargetID ||
 			!op.Options.JournalExpected || op.Options.JournalEvidence != snajpagentUpdateSourceAdmissionSHA256(saved) ||
 			op.Phase != "stopping" && op.State != "complete" {
-			return sessionlaunch.ErrHeld
+			return "", sessionlaunch.ErrHeld
 		}
 	}
-	return c.Admit(ctx, creation.Session, creation.ReceiptID)
+	if err := c.Admit(ctx, creation.Session, creation.ReceiptID); err != nil {
+		return "", err
+	}
+	return sourceApp, nil
 }

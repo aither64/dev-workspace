@@ -23,16 +23,26 @@ func installedSnajpagentUpdateSupervisor(ctx context.Context, authority snajpage
 		return "", nil, nil
 	}
 	if err != nil || current.AppStorePath != app || current.ReplacesRequestID == "" ||
-		current.Workspace != options.workspace || snajpagentDirectWriterDigest(marker.Reader) != rebasedViewerReaderSHA256 {
+		current.Workspace != options.workspace {
 		return "", nil, errPortalServingSelection
 	}
-	sourceApp := marker.Sources[0]
+
 	read := func(root string) ([]byte, error) {
 		return readSnajpagentAuthorityFile(filepath.Join(root, "share/dev-workspace/portal-serving.json"), 0)
 	}
-	source, err := readSnajpagentUpdateSupervisorSource(options, sourceApp, read)
-	if err != nil {
-		return "", nil, err
+	var source *portalServingSelection
+	if marker.Primary == "" {
+		source, err = readSnajpagentUpdateSupervisorSource(options, marker.Sources[0], read)
+		if err != nil || snajpagentDirectWriterDigest(marker.Reader) != rebasedViewerReaderSHA256 {
+			return "", nil, errPortalServingSelection
+		}
+	} else {
+		source, err = readPortalServingPackage(options, filepath.Join(marker.Primary, "bin", "workspace-portal"), false, read)
+		if err != nil || !source.useOwnWriter || !source.freshManagedNew || source.primaryPackage() != marker.Primary ||
+			!source.qualifiedUpdateSources(marker.Sources) || portalServingOrdinaryOwnReaderSHA256 == "" ||
+			snajpagentDirectWriterDigest(source.primaryReader) != portalServingOrdinaryOwnReaderSHA256 {
+			return "", nil, errPortalServingSelection
+		}
 	}
 	options.servingLinksHome = authority.OwnerHome
 	if err := bindPortalServingLinks(options, source); err != nil {
@@ -42,17 +52,27 @@ func installedSnajpagentUpdateSupervisor(ctx context.Context, authority snajpage
 	if err != nil {
 		return "", nil, err
 	}
-	sourceNative, err := snajpagentReadNative(sourceApp)
-	if err != nil || snajpagentDirectWriterDigest(sourceNative) != originalNWriterSHA256 ||
-		checkPortalServingReader(source.primaryReader, sourceNative) != nil ||
-		snajpagentDirectWriterDigest(source.primaryReader) != originalNOwnReaderSHA256 {
-		return "", nil, errPortalServingSelection
+	// The launch credential and stopped transfer select exactly one of
+	// the approved sources. Validate the entire immutable list before Ready.
+	natives := map[string]string{app: targetNative}
+	for _, root := range marker.Sources {
+		expected := originalNWriterSHA256
+		if marker.Primary != "" {
+			expected = source.ordinaryPredecessor(root).WriterSHA256
+		} else if snajpagentDirectWriterDigest(source.primaryReader) != originalNOwnReaderSHA256 {
+			return "", nil, errPortalServingSelection
+		}
+		native, err := snajpagentReadNative(root)
+		if err != nil || snajpagentDirectWriterDigest(native) != expected || checkPortalServingReader(source.primaryReader, native) != nil {
+			return "", nil, errPortalServingSelection
+		}
+		natives[root] = native
 	}
 	catalog, err := loadSnajpagentTeamCatalog(options.packageRoot)
 	if err != nil {
 		return "", nil, err
 	}
-	for _, root := range []string{sourceApp, app} {
+	for root := range natives {
 		peer, err := loadSnajpagentTeamCatalog(root)
 		if err != nil || peer.CatalogDigest != catalog.CatalogDigest {
 			return "", nil, errPortalServingSelection
@@ -62,12 +82,12 @@ func installedSnajpagentUpdateSupervisor(ctx context.Context, authority snajpage
 		if source.check() != nil || paths.checkCurrent(ctx, options.packageRoot, authority, incumbentNative) != nil {
 			return errPortalServingSelection
 		}
-		for _, pair := range []struct{ app, native string }{{sourceApp, sourceNative}, {app, targetNative}} {
+		for root, expected := range natives {
 			selected := options
-			selected.packageRoot = pair.app
+			selected.packageRoot = root
 			native, err := verifySnajpagentGatewayTurnsPackageWith(selected, authority, 0,
 				verifySnajpagentNewPackageFiles, snajpagentReadNative)
-			if err != nil || native != pair.native {
+			if err != nil || native != expected {
 				return errPortalServingSelection
 			}
 		}
@@ -76,9 +96,12 @@ func installedSnajpagentUpdateSupervisor(ctx context.Context, authority snajpage
 	scope := portalweb.SnajpagentReceiptScope{
 		WorkspaceName: options.workspaceName, Workspace: options.workspace, UserStateRoot: paths.UserStateRoot, Slug: current.Slug,
 	}
-	if err := portalweb.CheckSnajpagentUpdateSupervisor(ctx, scope, current, digest, sourceApp, check); err != nil {
+	sourceApp, err := portalweb.CheckSnajpagentUpdateSupervisor(ctx, scope, current, digest, marker.Sources, check)
+	if err != nil {
 		return "", nil, err
 	}
+	// Retain only the authenticated source and target for recurring checks.
+	natives = map[string]string{sourceApp: natives[sourceApp], app: targetNative}
 	return sourceApp, check, nil
 }
 

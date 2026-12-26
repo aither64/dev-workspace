@@ -41,6 +41,19 @@ let
       };
     };
   withNew = evaluateNew { };
+  withUpdate = evaluateNew {
+    gatewayTurns = "write";
+    update = {
+      target = "/nix/store/aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa-target";
+      sources = [
+        "/nix/store/bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb-one"
+        "/nix/store/cccccccccccccccccccccccccccccccc-two"
+      ];
+    };
+  };
+  updateGrants = config: builtins.filter
+    (command: nixpkgs.lib.hasSuffix "/bin/workspace-snajpagent-update-host" command.command)
+    (nixpkgs.lib.concatMap (rule: rule.commands) config.security.sudo.extraRules);
   withGatewayDisabled = evaluateNew { gatewayTextV1 = false; };
   withGatewayEnabled = evaluateNew { gatewayTextV1 = true; };
   withNullTurns = evaluateNew { gatewayTurns = null; };
@@ -173,6 +186,11 @@ let
 in
 assert !(disabled.systemd.services ? "workspace-snajpagent-session@");
 assert grants disabled == [ ];
+assert updateGrants withWriteTurns == [ ];
+assert builtins.length (updateGrants withUpdate) == 1;
+assert (builtins.head (updateGrants withUpdate)).options == [ "NOPASSWD" ];
+assert grants withUpdate == grants withWriteTurns;
+assert authorityMatches withUpdate (schema3 "write");
 assert !(disabled.environment.etc ? ${authorityPath});
 assert !(enabled.environment.etc ? ${authorityPath});
 assert authorityMatches withNew schema1;

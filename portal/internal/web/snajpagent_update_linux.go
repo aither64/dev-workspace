@@ -72,12 +72,19 @@ func (s *Server) checkSnajpagentGracefulRestart(ctx context.Context, source, tar
 	return installed.CheckUpdate(ctx, source, target)
 }
 
-// Only the retained N writer is in the reviewed ordinary Update scope.
+// Legacy pairs admit N only. Current targets name specific ordinary predecessors.
 // Selection cannot reuse an established writer role as its target.
 func (installed *SnajpagentNewServices) ordinaryUpdateSelection(source, target string) bool {
-	if installed == nil || installed.SavedNWriter == nil || installed.UpdateWriter == nil || installed.CheckUpdate == nil ||
+	if installed == nil || installed.UpdateWriter == nil || installed.CheckUpdate == nil ||
 		!snajpagentUpdatePackageRoot(source) || !snajpagentUpdatePackageRoot(target) ||
-		installed.SavedNWriter.PackageRoot != source || installed.UpdateWriter.PackageRoot != target {
+		source == target || installed.UpdateWriter.PackageRoot != target {
+		return false
+	}
+	if len(installed.UpdateSources) == 0 {
+		if installed.SavedNWriter == nil || installed.SavedNWriter.PackageRoot != source {
+			return false
+		}
+	} else if !slices.Contains(installed.UpdateSources, source) || !slices.ContainsFunc(installed.SavedOrdinaryWriters, func(w *SnajpagentPairedWriter) bool { return w != nil && w.PackageRoot == source }) {
 		return false
 	}
 	for _, writer := range []*SnajpagentPairedWriter{installed.PairedWriter, installed.SavedRWriter, installed.SavedNWriter,

@@ -175,7 +175,7 @@ func TestSnajpagentDetachedUpdateSupervisorAdmitsExactIssue(t *testing.T) {
 			}
 			saveArm()
 			check := func(ctx context.Context) error { return ctx.Err() }
-			if err := CheckSnajpagentUpdateSupervisor(ctx, scope, d, host.Digest, sourceApp, check); err != nil {
+			if actual, err := CheckSnajpagentUpdateSupervisor(ctx, scope, d, host.Digest, []string{"/other", sourceApp}, check); err != nil || actual != sourceApp {
 				admitted, admitErr := openSnajpagentTransferAdmission(ctx, scope, op.Options.JournalID, check)
 				if admitErr != nil {
 					t.Fatalf("bootstrapping before Running: %v (admission: %v)", err, admitErr)
@@ -186,14 +186,18 @@ func TestSnajpagentDetachedUpdateSupervisorAdmitsExactIssue(t *testing.T) {
 			}
 			arm.Phase, arm.Running = sessionlaunch.HostRunning, &host
 			saveArm()
-			if err := CheckSnajpagentUpdateSupervisor(ctx, scope, d, host.Digest, sourceApp, check); err != nil {
+			if actual, err := CheckSnajpagentUpdateSupervisor(ctx, scope, d, host.Digest, []string{"/other", sourceApp}, check); err != nil || actual != sourceApp {
 				t.Fatal("bootstrapping before Ready:", err)
 			}
 			crossed := d
 			crossed.AppStorePath = sourceApp
-			if CheckSnajpagentUpdateSupervisor(ctx, scope, crossed, host.Digest, sourceApp, check) == nil ||
-				CheckSnajpagentUpdateSupervisor(ctx, scope, d, host.Digest, targetApp, check) == nil ||
-				CheckSnajpagentUpdateSupervisor(ctx, scope, d, planDigest("crossed digest"), sourceApp, check) == nil {
+			checkSource := func(current supervisor.Descriptor, digest, source string) error {
+				_, err := CheckSnajpagentUpdateSupervisor(ctx, scope, current, digest, []string{source}, check)
+				return err
+			}
+			if checkSource(crossed, host.Digest, sourceApp) == nil ||
+				checkSource(d, host.Digest, targetApp) == nil ||
+				checkSource(d, planDigest("crossed digest"), sourceApp) == nil {
 				t.Fatal("crossed credential or package acquired Team")
 			}
 			transitionPath := filepath.Join(scope.UserStateRoot, "transition.lock")

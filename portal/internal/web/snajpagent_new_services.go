@@ -125,7 +125,9 @@ type SnajpagentNewServices struct {
 	// drained update. CheckUpdate validates the installed pair without a host
 	// exchange. Explicit preflight uses CheckUpdateHelper before permitting Stop.
 	UpdateWriter *SnajpagentPairedWriter
-	CheckUpdate  func(context.Context, string, string) error
+	// UpdateSources contains only qualified ordinary predecessors. Empty retains the legacy N pair.
+	UpdateSources []string
+	CheckUpdate   func(context.Context, string, string) error
 	// OpenUpdateRoomVerifier qualifies the passive correction for an exact Update pair.
 	OpenUpdateRoomVerifier func(context.Context, string, string) (string, error)
 	// UpdateHostHelper is optional and is never used for ordinary host operations.

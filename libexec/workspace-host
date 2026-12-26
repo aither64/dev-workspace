@@ -1908,6 +1908,10 @@ module DevWorkspaceHost
 
       name = extract_workspace_option!(argv)
       entry = registry.select(name:, cwd: Dir.pwd, environment_name: @env['DEV_WORKSPACE_NAME'])
+      if (viewer = update_owner_dispatch(entry))
+        exec(serving_cli_target(viewer), '--workspace', entry.fetch('name'), *argv)
+        return
+      end
       managed_lifecycle = @env['DEV_WORKSPACE_PAIRED_MANAGED_LIFECYCLE'] == '1'
       if managed_lifecycle && (!%w[archive delete revive].include?(argv.first) || !argv.include?('--portal-authorized'))
         raise Error, 'paired managed lifecycle requires an authorized portal command'
@@ -2456,6 +2460,40 @@ module DevWorkspaceHost
       # the paired Go helper while the inherited profile stays on A.
       viewer_attach = command == 'attach' && (declaration.key?('recoveryPackage') || declaration.key?('updatePackage'))
       [original, (managed_start || paired_daybreak || viewer_command || viewer_attach) ? package_root : (primary || package_root)]
+    end
+
+    # The detached supervisor cannot embed its viewer (which depends on
+    # the supervisor). Route its workers through the live viewer so that
+    # Worktree can verify both the original and the adopted application.
+    def update_owner_dispatch(entry)
+      path = File.join(package_root, 'share/dev-workspace/snajpagent-update.json')
+      return unless File.file?(path)
+
+      marker = parse_strict_json_object(File.binread(path, 4097), 'update package', 4096)
+      return if marker['schema'] == 2
+
+      viewer = update_portal_package(instance_runtime(entry).fetch(:portal))
+      declaration, = portal_serving_declaration(viewer, allow_primary_package: true)
+      unless marker['schema'] == 3 && declaration.fetch('updatePackage', nil) == package_root &&
+             declaration.fetch('primaryPackage') == marker['primary'] &&
+             entry.values_at('name', 'root') == declaration.values_at('workspaceName', 'workspaceRoot')
+        raise Error, 'the selected portal does not serve this updated session'
+      end
+      viewer
+    rescue SystemCallError
+      raise Error, 'the selected portal is unavailable for this updated session'
+    end
+
+    def update_portal_package(path)
+      UNIXSocket.open(path) do |socket|
+        pid, uid = socket.getsockopt(Socket::SOL_SOCKET, Socket::SO_PEERCRED).data.unpack('i!I!')
+        executable = File.readlink("/proc/#{pid}/exe")
+        root = executable.delete_suffix('/bin/workspace-portal')
+        unless uid == Process.euid && root != executable && portal_serving_store_path?(root)
+          raise Error, 'the updated session requires its selected workspace portal'
+        end
+        root
+      end
     end
 
     def recovery_owner_dispatch(entry)

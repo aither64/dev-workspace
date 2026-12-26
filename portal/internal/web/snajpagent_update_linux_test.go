@@ -75,6 +75,16 @@ func TestSnajpagentUpdateSelectionKeepsOriginalWriterRoles(t *testing.T) {
 			t.Errorf("ordinary Update admitted saved ordinary target %q", writer.PackageRoot)
 		}
 	}
+	current := installed
+	first, second := installed.SavedOrdinaryWriters[0].PackageRoot, installed.SavedOrdinaryWriters[2].PackageRoot
+	current.UpdateSources = []string{first}
+	if !current.ordinaryUpdateSelection(first, target) || current.ordinaryUpdateSelection(second, target) || current.ordinaryUpdateSelection(source, target) {
+		t.Fatal("ordinary source qualification crossed package roles")
+	}
+	current.UpdateSources = []string{first, second, source}
+	if !current.ordinaryUpdateSelection(second, target) || current.ordinaryUpdateSelection(source, target) {
+		t.Fatal("Update source needs both the marker and a retained ordinary writer")
+	}
 	installed.CheckUpdate = nil
 	if installed.ordinaryUpdateSelection(source, target) {
 		t.Fatal("ordinary Update selected a pair without installed authority")

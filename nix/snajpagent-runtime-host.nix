@@ -19,6 +19,14 @@ let
       if new == null || new.teamAuthority == null then null
       else { schema = 1; } // new.teamAuthority;
   };
+  update = if new == null then null else new.update;
+  updateTools = pkgs.callPackage ./snajpagent-update-host-package.nix {
+    inherit (cfg) stateRoot;
+    inherit (update) sources target;
+    ownerUid = owner.uid;
+    workspace = new.workspaceRoot;
+    incumbentHelper = "${tools}/bin/workspace-snajpagent-host";
+  };
   validStateRoot =
     lib.hasPrefix "/" cfg.stateRoot
     && builtins.match ".*[[:space:]%:\"].*" cfg.stateRoot == null
@@ -70,6 +78,16 @@ in
             workspaceName = lib.mkOption { type = lib.types.str; };
             workspaceRoot = lib.mkOption { type = lib.types.str; };
             gatewayProvider = lib.mkOption { type = lib.types.str; };
+            update = lib.mkOption {
+              default = null;
+              description = "Authorize the detached Update helper for exact application paths, rooted by the serving profile.";
+              type = lib.types.nullOr (lib.types.submodule {
+                options = {
+                  target = lib.mkOption { type = lib.types.str; };
+                  sources = lib.mkOption { type = lib.types.listOf lib.types.str; };
+                };
+              });
+            };
             teamAuthority = lib.mkOption {
               default = null;
               type = lib.types.nullOr (lib.types.submodule {
@@ -310,7 +328,10 @@ in
             command = "${tools}/bin/workspace-snajpagent-host";
             options = [ "NOPASSWD" ];
           }
-        ];
+        ] ++ lib.optional (update != null) {
+          command = "${updateTools}/bin/workspace-snajpagent-update-host";
+          options = [ "NOPASSWD" ];
+        };
       }
     ];
 

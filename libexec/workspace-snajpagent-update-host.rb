@@ -658,15 +658,24 @@ module WorkspaceSnajpagentHost
     end
 
     target, sources = policy.values_at('target', 'sources')
-    unless package_path?(target, store_root) && sources.is_a?(Array) && sources.length == 1 &&
+    unless package_path?(target, store_root) && sources.is_a?(Array) && sources.length.between?(1, 8) && sources.uniq == sources &&
            sources.all? { |app| app != target && package_path?(app, store_root) }
       raise Invalid, 'update_pair_unqualified'
     end
 
     marker = parse(read(File.join(target, 'share/dev-workspace/snajpagent-update.json'), 4096, uid:, authority: true))
     reader = marker.is_a?(Hash) && marker['reader']
-    unless marker.is_a?(Hash) && marker.keys.sort == %w[reader schema sources] &&
-           marker['schema'].is_a?(Integer) && marker['schema'] == 2 && marker['sources'] == sources &&
+    qualified = if marker.is_a?(Hash) && marker['schema'].is_a?(Integer) && marker['sources'] == sources
+                  case marker['schema']
+                  when 2
+                    marker.keys.sort == %w[reader schema sources] && sources.length == 1
+                  when 3
+                    primary = marker['primary']
+                    marker.keys.sort == %w[primary reader schema sources] && package_path?(primary, store_root) &&
+                      ![target, *sources].include?(primary) && reader != "#{primary}/bin/snajpagent"
+                  end
+                end
+    unless qualified &&
            match?(reader, %r{\A#{Regexp.escape(store_root)}/[a-z0-9]{32}-[^/[:cntrl:]]+/bin/snajpagent\z}) &&
            ![target, *sources].include?(reader.delete_suffix('/bin/snajpagent'))
       raise Invalid, 'update_pair_unqualified'

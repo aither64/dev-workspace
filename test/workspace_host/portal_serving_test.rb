@@ -696,6 +696,20 @@ class WorkspaceHostTest < Minitest::Test
       assert_equal(successor_argv, execution)
       execution.clear
       assert_snajpagent_start_dispatch(host, paths, runtime, web)
+      host.define_singleton_method(:package_root) { update_target }
+      assert_nil(host.send(:update_owner_dispatch, entry))
+      File.write(update_marker, JSON.generate('schema' => 3, 'primary' => successor_of_s, 'sources' => [next_app],
+                                              'reader' => rebased_viewer.fetch('reader')))
+      host.define_singleton_method(:update_portal_package) { |_path| web }
+      assert_equal(web, host.send(:update_owner_dispatch, entry))
+      assert_raises(DevWorkspaceHost::Error) { host.send(:update_owner_dispatch, entry.merge('root' => '/crossed')) }
+      [update_viewer.merge('updatePackage' => next_app), update_viewer.merge('primaryPackage' => newest)].each do |bad|
+        File.write(web_marker, JSON.generate(bad))
+        assert_raises(DevWorkspaceHost::Error) { host.send(:update_owner_dispatch, entry) }
+      end
+      File.write(web_marker, JSON.generate(update_viewer))
+      host.define_singleton_method(:package_root) { web }
+      assert_equal([runtime, web], host.send(:dispatch_serving_packages, entry, 'worktree'))
       update = %w[restart session --backend snajpagent --update]
       retry_receipt = 'a' * 64
       update_retry = %w[restart session --backend=snajpagent --update] + ["--retry=#{retry_receipt}"]

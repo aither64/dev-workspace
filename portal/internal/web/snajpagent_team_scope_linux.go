@@ -109,7 +109,7 @@ type SnajpagentTeamConfig struct {
 	// ReleasedColdSupervisor is selected structurally by the installed command.
 	// The private launch proof still needs current locks and the exact issue.
 	ReleasedColdSupervisor bool
-	// OrdinaryUpdateSource is the measured N app for a detached successor.
+	// OrdinaryUpdateSource is the measured source app for a detached successor.
 	// Its existing worker and Room admissions must prove this exact lineage.
 	OrdinaryUpdateSource string
 }

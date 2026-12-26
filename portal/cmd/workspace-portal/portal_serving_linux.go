@@ -1004,6 +1004,13 @@ func (s *portalServingSelection) pairedWriterAllowsFreshDurableComposer(app, dig
 	if app == "" {
 		return false
 	}
+	// A detached target is outside the New chain. Keep Steer and Queue
+	// only for the measured peer-selection build with its checked reader.
+	if app == s.updatePackage {
+		return len(s.updateSources) != 0 && s.updateWriter != "" && s.updateWriter == s.primaryWriter &&
+			s.updateReader != "" && s.updateReader == s.primaryReader && ordinaryBoundDirectProof() &&
+			digest == portalServingOrdinaryWriterSHA256 && digest == "424427bdd6c08b36a8a5c0687c0ae6ecf0f7ae48b327bcf34c138e454cdf5935"
+	}
 	ordinaryPrimary := s.hasSeparatePrimary() && s.savedR != "" && app == s.primaryPackage()
 	// Only qualified writers with their exact predecessor chain may use
 	// the durable composer. Retained owners keep the same check as New.
@@ -1036,6 +1043,12 @@ func (s *portalServingSelection) pairedWriterAllowsFreshDurableComposer(app, dig
 // History are qualified together. Original D and H keep their Direct grants.
 func (s *portalServingSelection) pairedWriterDirectCapabilities(app, digest string) (bool, bool, error) {
 	if app != "" && app == s.updatePackage {
+		if len(s.updateSources) > 0 {
+			if s.updateWriter == "" || s.updateWriter != s.primaryWriter || digest != portalServingOrdinaryWriterSHA256 {
+				return false, false, errPortalServingSelection
+			}
+			return ordinaryBoundDirectProof(), false, nil
+		}
 		// Update qualification does not inherit R's Failed Direct readmission proof.
 		if s.updateWriter == "" || digest != rebasedWriterSHA256 {
 			return false, false, errPortalServingSelection

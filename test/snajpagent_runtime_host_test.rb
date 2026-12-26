@@ -507,6 +507,19 @@ class SnajpagentRuntimeHostTest < Minitest::Test
       Host.require_update_marker!(policy.merge('sources' => multi), store_root: @store_root, uid: Process.uid)
     end
     assert_equal 'update_pair_unqualified', error.message
+    current = qualification.merge('schema' => 3, 'sources' => multi,
+                                  'primary' => File.join(@store_root, "#{'e' * 32}-primary"))
+    File.write(marker, JSON.generate(current))
+    Host.require_update_marker!(policy.merge('sources' => multi), store_root: @store_root, uid: Process.uid)
+    assert_raises(Host::Invalid) do
+      Host.require_update_marker!(policy.merge('sources' => multi.reverse), store_root: @store_root, uid: Process.uid)
+    end
+    [@package, target, current['reader'].delete_suffix('/bin/snajpagent')].each do |other|
+      File.write(marker, JSON.generate(current.merge('primary' => other)))
+      assert_raises(Host::Invalid) do
+        Host.require_update_marker!(policy.merge('sources' => multi), store_root: @store_root, uid: Process.uid)
+      end
+    end
     File.write(marker, JSON.generate(qualification))
     Host.require_update_marker!(policy, store_root: @store_root, uid: Process.uid)
     File.write(authority_path, JSON.generate(authority.merge('host_helper' => target)))

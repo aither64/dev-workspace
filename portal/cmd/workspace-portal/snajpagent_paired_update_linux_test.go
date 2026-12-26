@@ -67,6 +67,14 @@ func TestPortalServingUpdateRoutesLiteralAppBeforeSharedRWriter(t *testing.T) {
 	if selection.failedDirectReaderMode(updateLink, selection.savedRReader) != 0 {
 		t.Fatal("Update inherited the saved R Failed Direct proof")
 	}
+	current := selection
+	current.primaryWriter = native
+	current.primaryReader = selection.updateReader
+	current.boundFailedDirectReader = selection.updateReader
+	current.updateSources = []string{"/qualified"}
+	if current.failedDirectReaderMode(updateLink, selection.updateReader) == 0 || current.failedDirectReaderMode(updateLink, selection.savedRReader) != 0 {
+		t.Fatal("Update lost the primary proof or used the wrong reader")
+	}
 	for _, marker := range []struct {
 		sources []string
 		reader  string
@@ -84,5 +92,56 @@ func TestPortalServingUpdateRoutesLiteralAppBeforeSharedRWriter(t *testing.T) {
 	selection.check = func() error { return errPortalServingSelection }
 	if reader, err := selection.openHistoryReader(t.Context(), updateLink); reader != "" || !errors.Is(err, errPortalServingSelection) {
 		t.Fatalf("stale selection kept Update History: %q, %v", reader, err)
+	}
+}
+
+func TestPortalServingUpdateTargetsCurrentPrimary(t *testing.T) {
+	s := portalServingSelection{declaredPrimary: "/head", primaryReader: "/reader", savedN: "/legacy", ordinaryPredecessors: []portalServingOrdinaryPredecessor{{App: "/one"}, {App: "/two"}}}
+	marker := supervisor.GracefulUpdateMarker{Primary: "/head", Reader: "/reader", Sources: []string{"/two", "/one"}}
+	if !s.matchesUpdateMarker(marker) {
+		t.Fatal("current pair refused")
+	}
+	for _, change := range []func(*supervisor.GracefulUpdateMarker){
+		func(m *supervisor.GracefulUpdateMarker) { m.Primary = "/other" },
+		func(m *supervisor.GracefulUpdateMarker) { m.Reader = "/other" },
+		func(m *supervisor.GracefulUpdateMarker) { m.Sources = []string{"/two", "/legacy"} },
+		func(m *supervisor.GracefulUpdateMarker) { m.Sources = []string{"/head"} },
+	} {
+		crossed := marker
+		change(&crossed)
+		if s.matchesUpdateMarker(crossed) {
+			t.Fatalf("crossed marker %+v", crossed)
+		}
+	}
+}
+
+func TestPortalServingUpdateKeepsDurableComposer(t *testing.T) {
+	const digest = "424427bdd6c08b36a8a5c0687c0ae6ecf0f7ae48b327bcf34c138e454cdf5935"
+	oldW, oldR := portalServingOrdinaryWriterSHA256, portalServingOrdinaryViewerReaderSHA256
+	oldBoundW, oldBoundR := portalServingBoundFailedDirectWriterSHA256, portalServingBoundFailedDirectReaderSHA256
+	t.Cleanup(func() {
+		portalServingOrdinaryWriterSHA256, portalServingOrdinaryViewerReaderSHA256 = oldW, oldR
+		portalServingBoundFailedDirectWriterSHA256, portalServingBoundFailedDirectReaderSHA256 = oldBoundW, oldBoundR
+	})
+	portalServingOrdinaryWriterSHA256, portalServingOrdinaryViewerReaderSHA256 = digest, "reader-sha"
+	portalServingBoundFailedDirectWriterSHA256, portalServingBoundFailedDirectReaderSHA256 = digest, "reader-sha"
+	s := portalServingSelection{primaryWriter: "writer", primaryReader: "reader", updateWriter: "writer", updateReader: "reader", updatePackage: "update", updateSources: []string{"source"}}
+	if !s.pairedWriterAllowsFreshDurableComposer("update", digest) || s.pairedWriterAllowsFreshDurableComposer("update", composerTaskWriterSHA256) {
+		t.Fatal("wrong detached composer writer")
+	}
+	for _, change := range []func(*portalServingSelection){
+		func(v *portalServingSelection) { v.updateSources = nil },
+		func(v *portalServingSelection) { v.primaryWriter = "other" },
+		func(v *portalServingSelection) { v.updateReader = "other" },
+	} {
+		crossed := s
+		change(&crossed)
+		if crossed.pairedWriterAllowsFreshDurableComposer("update", digest) {
+			t.Fatal("unqualified composer writer")
+		}
+	}
+	portalServingBoundFailedDirectReaderSHA256 = ""
+	if s.pairedWriterAllowsFreshDurableComposer("update", digest) {
+		t.Fatal("lost proof")
 	}
 }
