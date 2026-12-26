@@ -58,7 +58,18 @@ pkgs.stdenv.mkDerivation ({
     platforms = pkgs.lib.platforms.linux;
   };
 } // pkgs.lib.optionalAttrs (revision == "ad9f7708577e7394db2a16f4f55287a0d11aa9de") {
-  patches = [ ./patches/snajpagent-display-selection.patch ];
+  # Only the passive reader walks the entire journal for a display page.
+  patches = [
+    ./patches/snajpagent-display-selection.patch
+    ./patches/snajpagent-display-scan.patch
+  ];
+  buildInputs = development.buildInputs ++ [ pkgs.nettle ];
+  NIX_LDFLAGS = "-lnettle";
+  postBuild = ''
+    $CC -Isrc -ffunction-sections -finstrument-functions -c src/base.c -o scan-base.o
+    $CC -Isrc -Wl,--gc-sections ${./tests/snajpagent-display-scan.c} scan-base.o -o scan-test
+    ./scan-test
+  '';
 } // pkgs.lib.optionalAttrs (revision == "8ac06ab1b4c867e4dbd4455118727f95ed6c833b") {
   patches = [ ./patches/snajpagent-team-provider.patch ];
 })

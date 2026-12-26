@@ -109,14 +109,21 @@ let
   };
   # Keep the original reader available for existing recovery pairs.
   selectionReader = "/nix/store/0h8ssdalifswlvazhrmysqd480w2lx5j-snajpagent-0.99.9-ad9f7708";
-  providerReader = "/nix/store/5a10dim5wy16v0a6zm53i6inp3wbagni-snajpagent-0.99.9-ad9f7708";
-  readsProviders = ordinaryPrimaryViewer && ordinaryPredecessors != [ ]
-    && primaryServingReader != null && toString primaryServingReader.package == providerReader;
+  providerReaders = {
+    "/nix/store/5a10dim5wy16v0a6zm53i6inp3wbagni-snajpagent-0.99.9-ad9f7708" =
+      "d203a618d7618cadfe424755cda3e35db9356664bfd66ff3aa3475cdf1395619";
+    "/nix/store/gfqim1ham2l8ivqgcmhp38whmgqyr5f5-snajpagent-0.99.9-ad9f7708" =
+      "80dee49f4a34ca8702e7cc7f62a5c921b0dba30777bd0d21074c5f52d9d6515c";
+  };
+  providerDigest = if ordinaryPrimaryViewer && ordinaryPredecessors != [ ] && primaryServingReader != null
+    then providerReaders.${builtins.unsafeDiscardStringContext (toString primaryServingReader.package)} or null
+    else null;
+  readsProviders = providerDigest != null;
   readsSelections = ordinaryPrimaryViewer && ordinaryPredecessors != [ ]
     && primaryServingReader != null && toString primaryServingReader.package == selectionReader;
   ordinaryViewerReaderProof = {
     revision = "ad9f7708577e7394db2a16f4f55287a0d11aa9de";
-    sha256 = if readsProviders then "d203a618d7618cadfe424755cda3e35db9356664bfd66ff3aa3475cdf1395619"
+    sha256 = if readsProviders then providerDigest
       else if readsSelections then "1c1cb9d137f2647e05a16064b1513f99e84e2b368ceb9d684d0c95fa48812162"
       else "9d930e4338d0cf152536a18f9b418ccf19ab58ed9ddbe88afcc06b013e289f1d";
   };
