@@ -87,7 +87,7 @@ func TestSnajpagentFixedProviderProjectsOriginalEffortThroughHandler(t *testing.
 				t.Fatalf("fallback mapping failed: %v", err)
 			}
 
-			primary := snajpagentFixedProfileMenu(tc.menu).Profiles[0]
+			primary := teamPrimaryMenu(tc.menu, false).Profiles[0]
 			current := tc.menu.Initial.Model
 			if tc.menu.Initial.Profile == providerconfig.Gateway {
 				current = providerconfig.Model{ID: state.Model, Effort: state.Effort}

@@ -89,7 +89,7 @@ func TestSnajpagentFixedPrimarySelectionKeepsOriginalRoute(t *testing.T) {
 		t.Run(string(profile), func(t *testing.T) {
 			original := menu.Clone()
 			original.Initial.Profile = profile
-			projected := snajpagentFixedProfileMenu(original)
+			projected := teamPrimaryMenu(original, false)
 			if len(projected.Profiles) != 1 || projected.Profiles[0].Native != profile ||
 				len(original.Profiles[1].Models[0].Efforts) != 2 {
 				t.Fatal("fixed settings changed the original menu or offered another profile")
@@ -188,5 +188,60 @@ func TestSnajpagentProviderPOSTUsesRequestLocalPublisher(t *testing.T) {
 	}
 	if f.server.snajpagentHistory.provider == nil {
 		t.Fatal("request-local provider handler was not installed")
+	}
+}
+
+func TestSnajpagentTeamProviderFollowsCommittedSelection(t *testing.T) {
+	menu := testSnajpagentSelectionMenu()
+	menu.Profiles[0].Models = append(menu.Profiles[0].Models, providerconfig.LaunchModel{
+		ID: "subscription-model", Efforts: []string{"high"},
+	})
+	prepared, err := providerconfig.PrepareSelectable(selectableProviderConfig(menu), menu)
+	if err != nil {
+		t.Fatal(err)
+	}
+	projected := teamPrimaryMenu(menu, true)
+	if len(projected.Profiles) != 2 || len(projected.Profiles[1].Models[0].Efforts) != 1 ||
+		projected.Profiles[1].Models[0].Efforts[0] != "high" || len(menu.Profiles[1].Models[0].Efforts) != 2 {
+		t.Fatal("subscription projection must keep only common efforts without modifying the launch")
+	}
+	launch := &primaryselection.SelectionLaunch{Catalog: selectionCatalog(projected, ownerlaunch.Owner{}, prepared.INI)}
+	for _, direct := range []bool{false, true} {
+		worker := supervisor.WorkerRequest{Member: "lead", FixedPrimarySelection: true,
+			NativeDirect: direct, PrimaryDaybreak: direct, NativeTeamFallback: !direct, ConfigDigest: launch.Catalog.Revision}
+		lead := &snajpagentHistoryLead{selectionLaunch: launch, publicLaunchConfig: prepared.INI,
+			selection: snajpagentFrontierSelection{ConfigDigest: worker.ConfigDigest, NativeDirect: direct, PrimaryDaybreak: direct}}
+		lead.custody.Spec.Worker = worker
+		lead.receipt.Request.Profile = providerconfig.Gateway
+		lead.receipt.Request.HostProvider = menu.Profiles[0].HostProvider
+		state := sessionview.State{ManagedNewOffV1: true, SettingsRevision: strings.Repeat("c", 64),
+			Provider: string(providerconfig.Subscription), Model: "subscription-model", Effort: "high"}
+		selected, err := currentSnajpagentSelection(lead, state)
+		if err != nil || !selected.NativeDirect || selected.PrimaryDaybreak != direct ||
+			selected.HostProvider != "openai" || !validSnajpagentFrontierSelection(selected) ||
+			!archiveProviderAt(state, worker, &projected, providerconfig.Model{}) {
+			t.Fatalf("subscription: %+v %v", selected, err)
+		}
+		if !direct {
+			saved := savedSnajpagentComposerSelection(selected)
+			if lead.publicSteerSelection(saved) || admittedTeamDirect(lead.custody, selected) {
+				t.Fatal("unmarked gateway exposed subscription")
+			}
+			lead.publicTeamProvider = true
+			if !lead.publicSteerSelection(saved) {
+				t.Fatal("lost verified subscription Steer")
+			}
+			saved.Effort = "low"
+			if lead.publicSteerSelection(saved) {
+				t.Fatal("accepted effort absent from gateway")
+			}
+		}
+		state.Provider, state.Model, state.Effort = string(providerconfig.Gateway), "gateway-model", "low"
+		selected, err = currentSnajpagentSelection(lead, state)
+		if err != nil || selected.NativeDirect || selected.PrimaryDaybreak ||
+			selected.HostProvider != menu.Profiles[0].HostProvider || !validSnajpagentFrontierSelection(selected) ||
+			!archiveProviderAt(state, worker, &projected, providerconfig.Model{}) {
+			t.Fatalf("gateway: %+v %v", selected, err)
+		}
 	}
 }

@@ -333,11 +333,26 @@ func selectionLaunch(live LiveLead, origin Origin) (*SelectionLaunch, error) {
 	if native.Environment != nil || !absolute(native.AuthDirectory) || !reflect.DeepEqual(native, expected) ||
 		launch.Catalog.Owner != origin.Owner || launch.Catalog.SettingsRevision != "" ||
 		!launch.Catalog.staticValid() || !validTuple(launch.Initial) ||
-		!request.AllowPrimarySelection && (!request.FixedPrimarySelection || len(launch.Catalog.Profiles) != 1) ||
+		!request.AllowPrimarySelection && !fixedTeamCatalog(origin.Package, request, launch.Catalog) ||
 		!launch.Catalog.permitsTuple(launch.Initial) {
 		return nil, errEvidence
 	}
 	return &launch, nil
+}
+
+func fixedTeamCatalog(app string, worker supervisor.WorkerRequest, catalog Catalog) bool {
+	if !worker.FixedPrimarySelection {
+		return false
+	}
+	if len(catalog.Profiles) == 1 {
+		return true
+	}
+	if len(catalog.Profiles) != 2 || worker.Member != "lead" || !worker.IRCControl ||
+		catalog.Profiles[0].Source.Provider != "codex-lb" || catalog.Profiles[1].Source.Provider != "codex" {
+		return false
+	}
+	qualified, err := supervisor.ReadTeamProviderMarker(app)
+	return err == nil && qualified
 }
 
 func cloneSelectionLaunch(launch SelectionLaunch) SelectionLaunch {

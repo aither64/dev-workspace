@@ -10,6 +10,7 @@ import (
 	"github.com/aither64/dev-workspace/portal/internal/snajpruntime/history"
 	"github.com/aither64/dev-workspace/portal/internal/snajpruntime/ownerlaunch"
 	"github.com/aither64/dev-workspace/portal/internal/snajpruntime/providerconfig"
+	"github.com/aither64/dev-workspace/portal/internal/snajpruntime/sessionlaunch"
 	"github.com/aither64/dev-workspace/portal/internal/snajpruntime/sessionview"
 	"github.com/aither64/dev-workspace/portal/internal/snajpruntime/supervisor"
 )
@@ -83,6 +84,20 @@ func validSnajpagentFrontierSelection(selection snajpagentFrontierSelection) boo
 	}
 	return selection.Provider == string(providerconfig.Gateway) && selection.HostProvider != "openai" &&
 		selection.AuthorityRevision == "" && selection.CatalogRevision == ""
+}
+
+func admittedTeamDirect(lead sessionlaunch.LeadCustody, selection snajpagentFrontierSelection) bool {
+	worker := lead.Spec.Worker
+	if validSnajpagentFixedDirectSelection(worker, selection) {
+		return true
+	}
+	if !worker.FixedPrimarySelection || !worker.NativeTeamFallback || worker.NativeDirect ||
+		worker.Member != "lead" || !selection.NativeDirect || selection.PrimaryDaybreak ||
+		worker.ConfigDigest != selection.ConfigDigest || !validSnajpagentFrontierSelection(selection) {
+		return false
+	}
+	qualified, err := supervisor.ReadTeamProviderMarker(lead.Spec.Descriptor.AppStorePath)
+	return err == nil && qualified
 }
 
 func validSnajpagentFixedDirectSelection(worker supervisor.WorkerRequest, selection snajpagentFrontierSelection) bool {

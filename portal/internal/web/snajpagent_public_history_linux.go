@@ -348,6 +348,12 @@ func readSnajpagentPublicLaunch(lead *snajpagentHistoryLead, executable, authDir
 	if err != nil || launch.Request != custody.Spec.Worker || launch.Native.ConfigDigest != lead.receipt.Snajpagent.ConfigDigest {
 		return supervisor.WorkerLaunchProjection{}, sessionlaunch.ErrHeld
 	}
+	if custody.Spec.Worker.FixedPrimarySelection && custody.Spec.Worker.NativeTeamFallback {
+		lead.publicTeamProvider, err = supervisor.ReadTeamProviderMarker(custody.Spec.Descriptor.AppStorePath)
+		if err != nil {
+			return supervisor.WorkerLaunchProjection{}, sessionlaunch.ErrHeld
+		}
+	}
 	lead.publicLaunchConfig = launch.Config
 	return launch, nil
 }
@@ -1112,6 +1118,23 @@ func snajpagentPublicSteerProof(proof inputdelivery.ManagedInputProof) bool {
 	return err == nil && bytes.Equal(encoded, proof.Detail)
 }
 
+func (lead *snajpagentHistoryLead) publicSteerSelection(recorded snajpagentSavedSelection) bool {
+	request, worker := lead.receipt.Request, lead.custody.Spec.Worker
+	if !recorded.valid() || recorded.PrimaryDaybreak || recorded.ConfigDigest != worker.ConfigDigest {
+		return false
+	}
+	if recorded.NativeDirect {
+		return lead.publicTeamProvider && worker.FixedPrimarySelection && worker.NativeTeamFallback &&
+			request.Profile == providerconfig.Gateway &&
+			providerconfig.LaunchPermits(lead.publicLaunchConfig, providerconfig.Subscription, recorded.Model, recorded.Effort) &&
+			providerconfig.LaunchPermits(lead.publicLaunchConfig, providerconfig.Gateway, recorded.Model, recorded.Effort)
+	}
+	return recorded.Provider == string(request.Profile) && recorded.HostProvider == request.HostProvider &&
+		(recorded.Model == request.Model && recorded.Effort == request.Effort ||
+			worker.FixedPrimarySelection && !recorded.Selectable &&
+				providerconfig.LaunchPermits(lead.publicLaunchConfig, request.Profile, recorded.Model, recorded.Effort))
+}
+
 func snajpagentPublicSteerIntent(lead *snajpagentHistoryLead, row inputdelivery.ManagedAttempt) (snajpagentPublicInput, snajpagentComposerDetail, error) {
 	var zero snajpagentPublicInput
 	ref, owner := lead.audience.handle.Conversation, lead.custody.Owner
@@ -1128,13 +1151,7 @@ func snajpagentPublicSteerIntent(lead *snajpagentHistoryLead, row inputdelivery.
 		detail.StopOperation != "" && !snajpagentNativeID.MatchString(detail.StopOperation) {
 		return zero, detail, sessionlaunch.ErrHeld
 	}
-	recorded, request := detail.Settings, lead.receipt.Request
-	if !recorded.valid() || recorded.NativeDirect || recorded.PrimaryDaybreak ||
-		recorded.ConfigDigest != lead.custody.Spec.Worker.ConfigDigest ||
-		recorded.Provider != string(request.Profile) || recorded.HostProvider != request.HostProvider ||
-		(recorded.Model != request.Model || recorded.Effort != request.Effort) &&
-			(!lead.custody.Spec.Worker.FixedPrimarySelection || recorded.Selectable ||
-				!providerconfig.LaunchPermits(lead.publicLaunchConfig, request.Profile, recorded.Model, recorded.Effort)) {
+	if !lead.publicSteerSelection(detail.Settings) {
 		return zero, detail, sessionlaunch.ErrHeld
 	}
 	canonical, err := json.Marshal(detail)

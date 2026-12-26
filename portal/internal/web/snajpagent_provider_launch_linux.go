@@ -82,9 +82,11 @@ func snajpagentCanSelectPrimary(worker supervisor.WorkerRequest) bool {
 	return worker.AllowPrimarySelection || worker.FixedPrimarySelection
 }
 
-func snajpagentFixedProfileMenu(menu providerconfig.LaunchMenu) providerconfig.LaunchMenu {
+// Both launch profiles authorize subscription models for a Team lead.
+// Older writers only understand changes inside the original profile.
+func teamPrimaryMenu(menu providerconfig.LaunchMenu, switching bool) providerconfig.LaunchMenu {
 	menu = menu.Clone()
-	if menu.Initial.Profile == providerconfig.Gateway {
+	if !switching && menu.Initial.Profile == providerconfig.Gateway {
 		menu.Profiles = menu.Profiles[:1]
 		return menu
 	}
@@ -98,7 +100,13 @@ func snajpagentFixedProfileMenu(menu providerconfig.LaunchMenu) providerconfig.L
 	primary.Models = slices.DeleteFunc(primary.Models, func(model providerconfig.LaunchModel) bool {
 		return len(model.Efforts) == 0
 	})
-	menu.Profiles = []providerconfig.LaunchProfile{primary}
+	if switching && len(primary.Models) != 0 {
+		menu.Profiles[1] = primary
+	} else if menu.Initial.Profile == providerconfig.Gateway {
+		menu.Profiles = menu.Profiles[:1]
+	} else {
+		menu.Profiles = []providerconfig.LaunchProfile{primary}
+	}
 	return menu
 }
 
@@ -187,12 +195,16 @@ func (s *Server) snajpagentFixedPrimaryMenu(ctx context.Context, lead sessionlau
 	if err != nil || !qualified {
 		return zero, nil, sessionlaunch.ErrHeld
 	}
+	switching, err := supervisor.ReadTeamProviderMarker(lead.Spec.Descriptor.AppStorePath)
+	if err != nil {
+		return zero, nil, sessionlaunch.ErrHeld
+	}
 	if worker.NativeDirect {
 		menu, ini, err := s.runningDirectLaunch(lead, receipt)
 		if err != nil {
 			return zero, nil, err
 		}
-		return snajpagentFixedProfileMenu(menu), ini, nil
+		return teamPrimaryMenu(menu, switching), ini, nil
 	}
 	config, err := s.installedSnajpagentSelection(receipt.Request)
 	if err != nil {
@@ -208,7 +220,7 @@ func (s *Server) snajpagentFixedPrimaryMenu(ctx context.Context, lead sessionlau
 		return zero, nil, err
 	}
 	menu.Initial = config.Primary
-	return snajpagentFixedProfileMenu(menu), ini, nil
+	return teamPrimaryMenu(menu, switching), ini, nil
 }
 
 func (s *Server) snajpagentSelectionLaunch(ctx context.Context, lead sessionlaunch.LeadCustody, receipt snajpagentCreationReceipt,
@@ -360,6 +372,10 @@ func observedSnajpagentSelection(lead *snajpagentHistoryLead, state sessionview.
 				func(option backend.ReasoningEffortOption) bool { return option.ReasoningEffort == state.Effort }) {
 				selection.HostProvider, selection.Provider = profile.Choice.ID, state.Provider
 				selection.Model, selection.Effort = state.Model, state.Effort
+				if lead.custody.Spec.Worker.FixedPrimarySelection {
+					selection.NativeDirect = state.Provider == string(providerconfig.Subscription)
+					selection.PrimaryDaybreak = selection.NativeDirect && lead.custody.Spec.Worker.PrimaryDaybreak
+				}
 				return selection, nil
 			}
 		}

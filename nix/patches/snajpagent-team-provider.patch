@@ -1,0 +1,241 @@
+--- a/src/app.c
++++ b/src/app.c
+@@ -108,6 +108,7 @@
+ static bool snapshot_ready_room(const struct app_state *);
+ static bool update_room_delivery_pending(const struct app_state *);
+ #endif
++static bool managed_direct_dispatch_current(void *, const struct snag_credential *);
+ static bool managed_direct_credential_current(const struct app_state *,
+     const struct snag_credential *, char *);
+ static bool managed_direct_selection_available(struct app_state *, const char *, const char *,
+@@ -8127,12 +8128,16 @@
+ {
+     struct app_state *app = opaque;
+     const char *gateway = app->config->provider;
+-    if (app->managed_fixed_primary_selection &&
+-        (!provider || !strcmp(provider, gateway))) {
+-        const struct snag_provider_config *primary = snag_config_provider(app->config, gateway);
+-        /* The chronological restore check binds model-only compaction to the current pair. */
+-        return model && (!provider || managed_fixed_primary_pair(app, primary, model, effort)) &&
+-            (scope ? managed_resume_scope(app, gateway, model, scope) : provider != NULL);
++    if (app->managed_fixed_primary_selection) {
++        const struct snag_provider_config *primary =
++            provider ? snag_config_provider(app->config, provider) : NULL;
++        struct snag_model_selection fallback = {0};
++        bool valid = managed_fixed_primary_pair(app, primary, model, effort);
++        /* Fallback responses are checked against the exact launch fallback. */
++        if (!valid && primary && model && effort && managed_fixed_fallback(app->config, &fallback))
++            valid = primary == fallback.provider && !strcmp(model, fallback.model) &&
++                !strcmp(effort, fallback.effort);
++        return valid && (!scope || managed_resume_scope(app, provider, model, scope));
+     }
+     if (app->managed_direct) {
+         const char *primary_effort = snag_app_resolve_effort(app->config->reasoning_effort);
+@@ -8186,10 +8191,15 @@
+         .startup = &app->recovery_startup};
+     bool interval = app->session.context_recovery_seq != 0u;
+     if (interval && (!recovery.proof || !chat_masks)) return false;
++    /* Seal and resume both replay from the launch route, even when the last
++     * committed selection sent the live owner to the other provider. */
++    bool direct = app->managed_fixed_primary_selection ?
++        !strcmp(app->config->provider, app->config->providers[1].name) : app->managed_direct;
++    bool mixed = app->managed_fixed_primary_selection ? !direct : app->managed_team_fallback;
+     if (snag_history_restore_protected_turns(&app->store, &app->session, &cut,
+         resume->initial_seq, resume->initial_request, app->ui.managed_peer_startup,
+         interval ? &recovery : NULL,
+-        app->managed_team_fallback, app->managed_direct, chat_masks, base_masks,
++        mixed, direct, chat_masks, base_masks,
+         app->ui.managed_peer_startup ? NULL : file_masks,
+         app->managed_fixed_primary_selection ? app->config : NULL, member_resume_scope,
+         app, restored) < 0) return false;
+@@ -12305,6 +12315,23 @@
+     return result->detail == NULL;
+ }
+
++#if SNAJPAGENT_VM
++/* The launch file stays immutable. The committed primary controls dispatch,
++ * credential checks and the protection mode for the next turn. */
++static void
++managed_team_primary(struct app_state *app)
++{
++    bool direct = !strcmp(app->session.default_provider, app->config->providers[1].name);
++    app->managed_direct = direct;
++    app->managed_team_fallback = !direct;
++    app->protected_turn.turn.mixed = !direct;
++    app->protected_turn.turn.direct_subscription = direct;
++    app->provider_transport.subscription_current = direct ? managed_direct_dispatch_current : NULL;
++    app->provider_transport.subscription_owner = direct ? app : NULL;
++    app->managed_direct_dispatch_revision[0] = '\0';
++}
++#endif
++
+ static void
+ primary_selection_commit(struct app_state *app, const char *provider_name, const char *model,
+     const char *effort, struct primary_selection_result *result)
+@@ -12331,6 +12358,9 @@
+ #endif
+             }
+         } else {
++#if SNAJPAGENT_VM
++            if (app->managed_fixed_primary_selection) managed_team_primary(app);
++#endif
+             result->accepted = true;
+         }
+     }
+@@ -12381,7 +12411,8 @@
+         result.detail = "stale primary settings observation";
+     } else if (primary_selection_admitted(app, provider_name, model, effort, &result)) {
+ #if SNAJPAGENT_VM
+-        if (app->managed_fixed_primary_selection && app->managed_direct &&
++        if (app->managed_fixed_primary_selection &&
++            !strcmp(provider_name, app->config->providers[1].name) &&
+             !model_selection_matches(session, provider_name, model, effort)) {
+             char enrollment[SNAG_AUTH_REVISION_MAX + 1u];
+             char current[SNAG_AUTH_REVISION_MAX + 1u];
+@@ -13929,13 +13960,15 @@
+     const char *model, const char *effort)
+ {
+     const struct snag_config *config = app->config;
+-    if (!provider || !model || !effort || strcmp(provider->name, config->provider) ||
++    if (!provider || !model || !effort ||
++        (provider != &config->providers[0] && provider != &config->providers[1]) ||
++        (provider == &config->providers[1] && !snag_provider_dispatch_guard_available()) ||
+         provider_model_is_alias(provider, model) ||
+         !snag_model_primary_allowed(NULL, config, provider,
+             snag_provider_catalog_protocol(provider), model, effort))
+         return false;
+ #if SNAJPAGENT_VM
+-    if (app->managed_direct) {
++    if (provider == &config->providers[1]) {
+         const struct snag_provider_config *gateway = &config->providers[0];
+         return !provider_model_is_alias(gateway, model) &&
+             snag_model_primary_allowed(NULL, config, gateway,
+@@ -15236,6 +15269,7 @@
+             app.automatic_work_held = true;
+ #if defined(__linux__) && SNAJPAGENT_VM
+             if (recovering) {
++                if (app.managed_fixed_primary_selection) managed_team_primary(&app);
+                 if (managed_context_start(&app, managed, error, sizeof(error)) < 0)
+                     goto invalid;
+                 app.managed_original_input_sequence = managed->resume->initial_seq;
+@@ -15265,6 +15299,7 @@
+                     invalid_message = error;
+                     goto invalid;
+                 }
++                if (app.managed_fixed_primary_selection) managed_team_primary(&app);
+                 if (app.managed_direct &&
+                     ((fork_rows || managed->update_operation) ? managed_fork_direct_start(&app) :
+                         managed_direct_start(&app, error, sizeof(error))) != 0)
+@@ -15445,8 +15480,10 @@
+         app.ui.context_recovery &&
+         (app.managed_fixed_primary_selection || app.ui.managed_peer_startup) &&
+         !managed->update_operation;
++    /* Reconnect eligibility belongs to the original room, independent of
++     * the provider selected for the lead's next inference. */
+     app.ui.room_reconnect_access = app.ui.native && app.managed_irc_v2 &&
+-        app.managed_team_fallback && !app.managed_direct && !managed->fork &&
++        config.fallback_model[0] && !managed->fork &&
+         (recovery_room || (!cli->resume && (app.managed_fixed_primary_selection || managed->peer)));
+     /* The released Full lead can prove a passive post-B cut for Send.
+      * Held and joining owners still refuse it, and gain no Update access. */
+--- a/src/app_irc_attention.c
++++ b/src/app_irc_attention.c
+@@ -427,7 +427,7 @@
+         !private_available(app, &sources[0].target, sources[0].endpoint))
+         return;
+ #if SNAJPAGENT_VM
+-    if (app->managed_team_fallback && strcmp(provider->name, app->config->provider)) return;
++    if (app->managed_team_fallback && provider != &app->config->providers[0]) return;
+ #endif
+     struct app_irc_job *job = calloc(1u, sizeof(*job));
+     if (!job) return;
+--- a/src/history_helper.c
++++ b/src/history_helper.c
+@@ -3799,6 +3799,7 @@
+     struct snag_history_recovery *recovery;
+     char provider[SNAG_CONFIG_PROVIDER_NAME_MAX + 1u], model[SNAG_MODEL_MAX_BYTES];
+     char effort[SNAG_EFFORT_MAX_BYTES];
++    const struct snag_config *profiles;
+     const char *fixed_provider;
+     char fixed_model[SNAG_MODEL_MAX_BYTES], fixed_effort[SNAG_EFFORT_MAX_BYTES];
+     bool completed, recovery_startup_verified;
+@@ -3840,19 +3841,27 @@
+ static bool
+ protected_restore_change_primary(struct protected_restore *restore, const json_t *data)
+ {
+-    const struct protected_pager *pager = restore->pager;
++    struct protected_pager *pager = restore->pager;
++    const char *name = snag_json_string(data, "new_provider");
++    const struct snag_provider_config *provider =
++        name ? snag_config_provider(restore->profiles, name) : NULL;
+     const char *model = snag_json_string(data, "new_model");
+     const char *effort = snag_json_string(data, "new_effort");
+-    return pager->count && !pager->turn_close && !pager->turn.start && !pager->turn.input &&
++    bool valid = provider &&
+         !pager->turn.compact[0] &&
+         string_is(data, "old_provider", restore->fixed_provider) &&
+-        string_is(data, "new_provider", restore->fixed_provider) &&
+         string_is(data, "old_model", restore->fixed_model) &&
+         string_is(data, "old_effort", restore->fixed_effort) && model && effort &&
+-        (strcmp(model, restore->fixed_model) || strcmp(effort, restore->fixed_effort)) &&
+-        restore->scope(restore->opaque, restore->fixed_provider, model, effort, NULL) &&
++        (strcmp(name, restore->fixed_provider) || strcmp(model, restore->fixed_model) ||
++            strcmp(effort, restore->fixed_effort)) &&
++        restore->scope(restore->opaque, name, model, effort, NULL) &&
+         snag_strcpy(restore->fixed_model, sizeof(restore->fixed_model), model) &&
+         snag_strcpy(restore->fixed_effort, sizeof(restore->fixed_effort), effort);
++    if (!valid) return false;
++    restore->fixed_provider = provider->name;
++    pager->turn.direct_subscription = provider->auth == SNAG_AUTH_CHATGPT;
++    pager->turn.mixed = !pager->turn.direct_subscription;
++    return true;
+ }
+
+ static int
+@@ -3879,10 +3888,14 @@
+                     creation ? "default_model" : "new_model");
+                 const char *effort = snag_json_string(data,
+                     creation ? "default_effort" : "new_effort");
+-                if (!provider || strcmp(provider, restore->fixed_provider) ||
+-                    !snag_strcpy(restore->fixed_model, sizeof(restore->fixed_model), model) ||
+-                    !snag_strcpy(restore->fixed_effort, sizeof(restore->fixed_effort), effort))
++                if (creation) {
++                    if (!provider || strcmp(provider, restore->fixed_provider) ||
++                        !snag_strcpy(restore->fixed_model, sizeof(restore->fixed_model), model) ||
++                        !snag_strcpy(restore->fixed_effort, sizeof(restore->fixed_effort), effort))
++                        return snag_errno(ENOTSUP);
++                } else if (!protected_restore_change_primary(restore, data)) {
+                     return snag_errno(ENOTSUP);
++                }
+             }
+             int rc = protected_interval_begin(pager, record, seq, before, after, type, data,
+                 startup);
+@@ -3905,7 +3918,9 @@
+         return snag_errno(ENOTSUP);
+     }
+     if (restore->fixed_provider && type && !strcmp(type, "model_selection_changed")) {
+-        if (!protected_restore_change_primary(restore, data)) return snag_errno(ENOTSUP);
++        if (!pager->count || pager->turn_close || pager->turn.start || pager->turn.input ||
++            !protected_restore_change_primary(restore, data))
++            return snag_errno(ENOTSUP);
+     } else if (type && !strcmp(type, "response_started")) {
+         if (!snag_strcpy(restore->provider, sizeof(restore->provider),
+                 snag_json_string(data, "provider")) ||
+@@ -3940,7 +3955,8 @@
+         const char *scope = snag_json_string(data, "continuation_scope");
+         if ((bound && !scope) ||
+             (restore->fixed_provider && (!model || strcmp(model, restore->fixed_model))) ||
+-            !restore->scope(restore->opaque, NULL, model, NULL, scope)) {
++            !restore->scope(restore->opaque, restore->fixed_provider, model,
++                restore->fixed_provider ? restore->fixed_effort : NULL, scope)) {
+             return snag_errno(ENOTSUP);
+         }
+     }
+@@ -4036,6 +4052,7 @@
+         .scope = scope, .opaque = opaque, .chat_masks = chat_masks, .recovery = recovery,
+     };
+     if (fixed_primary) {
++        restore.profiles = fixed_primary;
+         restore.fixed_provider = fixed_primary->provider;
+         if (!snag_strcpy(restore.fixed_model, sizeof(restore.fixed_model), fixed_primary->model) ||
+             !snag_strcpy(restore.fixed_effort, sizeof(restore.fixed_effort),

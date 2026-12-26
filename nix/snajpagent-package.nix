@@ -58,6 +58,7 @@ pkgs.stdenv.mkDerivation ({
     platforms = pkgs.lib.platforms.linux;
   };
 } // pkgs.lib.optionalAttrs (revision == "ad9f7708577e7394db2a16f4f55287a0d11aa9de") {
-  # Only the passive reader needs this backport. Keep writer derivations intact.
   patches = [ ./patches/snajpagent-display-selection.patch ];
+} // pkgs.lib.optionalAttrs (revision == "8ac06ab1b4c867e4dbd4455118727f95ed6c833b") {
+  patches = [ ./patches/snajpagent-team-provider.patch ];
 })

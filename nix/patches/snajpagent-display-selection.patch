@@ -10,76 +10,108 @@
  #include "secret.h"
  #include "secret_source.h"
  #include "session_view.h"
-@@ -4571,6 +4573,7 @@
+@@ -4571,6 +4573,8 @@
 
  struct display_page {
      const struct display_source *source;
++    const struct snag_provider_config *provider;
 +    char model[SNAG_MODEL_MAX_BYTES], effort[SNAG_EFFORT_MAX_BYTES];
      struct forward_history response;
      struct snag_secret_set masks;
      struct display_window private_window, managed_window;
-@@ -4846,7 +4849,7 @@
- display_gateway_scope(const struct display_page *page, const json_t *data, const char *model)
+@@ -4843,12 +4847,14 @@
+ }
+
+ static bool
+-display_gateway_scope(const struct display_page *page, const json_t *data, const char *model)
++display_primary_scope(const struct display_page *page, const json_t *data, const char *model)
  {
      char scope[SNAG_SHA256_HEX_LEN + 1u];
 -    return model && !strcmp(model, page->source->config.model) &&
+-        snag_context_continuation_scope(&page->source->config.providers[0], model,
+-            &page->source->gateway, scope) == 0 && string_is(data, "continuation_scope", scope);
++    const struct snag_credential *credential = page->provider->auth == SNAG_AUTH_CHATGPT ?
++        &page->source->login.credential : &page->source->gateway;
 +    return model && !strcmp(model, page->model) &&
-         snag_context_continuation_scope(&page->source->config.providers[0], model,
-             &page->source->gateway, scope) == 0 && string_is(data, "continuation_scope", scope);
++        snag_context_continuation_scope(page->provider, model, credential, scope) == 0 &&
++        string_is(data, "continuation_scope", scope);
  }
-@@ -4865,9 +4868,8 @@
+
+ static int
+@@ -4865,9 +4871,8 @@
  display_terminal(struct display_page *page, uint64_t seq, uint64_t milliseconds, const json_t *data)
  {
      struct forward_history *response = &page->response;
 -    const struct snag_config *config = &page->source->config;
      if (!forward_same_response(response, data) ||
 -        !display_gateway_scope(page, data, config->model))
-+        !display_gateway_scope(page, data, page->model))
++        !display_primary_scope(page, data, page->model))
          return snag_errno(ENOTSUP);
      page->gateway_proved = true;
      page->final_item[0] = '\0';
-@@ -5232,7 +5234,7 @@
+@@ -5231,8 +5236,8 @@
+         const char *source = snag_json_string(data, "source_sha256");
          const char *scope = snag_json_string(data, "continuation_scope");
          if (page->compact[0] || !display_summary_is(page, data, "predecessor_compact_id") ||
-             !display_gateway_scope(page, data, snag_json_string(data, "compaction_model")) ||
+-            !display_gateway_scope(page, data, snag_json_string(data, "compaction_model")) ||
 -            !string_is(data, "model", page->source->config.model) ||
++            !display_primary_scope(page, data, snag_json_string(data, "compaction_model")) ||
 +            !string_is(data, "model", page->model) ||
              !source || !snag_hex_is_lower(source, SNAG_SHA256_HEX_LEN) ||
              snag_json_integer_u64(data, "source_seq", &source_seq) < 0 ||
              !source_seq || source_seq >= seq ||
-@@ -5643,6 +5645,31 @@
-     json_decref(payload);
-     failure->receipt_matched = exact;
+@@ -5645,6 +5650,42 @@
      return exact ? 0 : snag_errno(EBADMSG);
+ }
+
++/* Replay each lead selection from the immutable launch profiles. */
++static bool
++display_primary_allowed(const struct snag_config *config,
++    const struct snag_provider_config *provider, const char *model, const char *effort)
++{
++    for (size_t i = 0u; i < provider->model_count; ++i)
++        if (!strcmp(provider->models[i].name, model)) return false;
++    return snag_model_primary_allowed(NULL, config, provider,
++        snag_provider_catalog_protocol(provider), model, effort);
 +}
 +
-+/* A fixed gateway can select another launch-approved primary between turns.
-+ * Replay from the original profile on each scan, including older pages. */
 +static bool
 +display_change_primary(struct display_page *page, const json_t *data)
 +{
 +    const struct snag_config *config = &page->source->config;
-+    const struct snag_provider_config *gateway = &config->providers[0];
++    const char *name = snag_json_string(data, "new_provider");
++    const struct snag_provider_config *provider = name ? snag_config_provider(config, name) : NULL;
 +    const char *model = snag_json_string(data, "new_model");
 +    const char *effort = snag_json_string(data, "new_effort");
 +    if (page->source->startup || page->snapshot || page->failed_direct.input ||
 +        !page->input_seen || page->input || page->turn[0] || page->compact[0] ||
 +        page->response.response_id[0] || (page->timers && page->timers->pending_input) ||
-+        !string_is(data, "old_provider", config->provider) ||
-+        !string_is(data, "new_provider", config->provider) ||
++        !string_is(data, "old_provider", page->provider->name) ||
 +        !string_is(data, "old_model", page->model) || !string_is(data, "old_effort", page->effort) ||
-+        !model || !effort || (!strcmp(model, page->model) && !strcmp(effort, page->effort)))
++        !provider || !model || !effort || (provider == page->provider &&
++            !strcmp(model, page->model) && !strcmp(effort, page->effort)) ||
++        !display_primary_allowed(config, &config->providers[0], model, effort) ||
++        (provider != &config->providers[0] &&
++            !display_primary_allowed(config, provider, model, effort)) ||
++        !snag_strcpy(page->model, sizeof(page->model), model) ||
++        !snag_strcpy(page->effort, sizeof(page->effort), effort))
 +        return false;
-+    for (size_t i = 0u; i < gateway->model_count; ++i)
-+        if (!strcmp(gateway->models[i].name, model)) return false;
-+    return snag_model_primary_allowed(NULL, config, gateway,
-+               snag_provider_catalog_protocol(gateway), model, effort) &&
-+        snag_strcpy(page->model, sizeof(page->model), model) &&
-+        snag_strcpy(page->effort, sizeof(page->effort), effort);
- }
-
++    page->provider = provider;
++    return true;
++}
++
  static int
-@@ -5730,9 +5757,10 @@
+ display_record(void *opaque, const struct snag_binary_record *record, uint64_t seq,
+     const struct snag_binary_cursor *before, const struct snag_binary_cursor *after,
+@@ -5720,7 +5761,6 @@
+         if (snag_protected_turn_event(&page->irc, seq, type, data) < 0) return -1;
+     } else if (!strcmp(type, "turn_started")) {
+         const char *turn = protected_id(data, "turn_id");
+-        const struct snag_config *config = &page->source->config;
+         const json_t *selection = json_object_get(data, "config");
+         if (!turn || page->turn[0] || page->compact[0] || failure->turn[0] ||
+             !(wake ? display_timer_turn(record, data, wake) :
+@@ -5730,9 +5770,10 @@
                  !page->irc.input || json_object_get(data, "content") ||
                  json_object_get(data, "voice") || json_object_get(data, "origin") ||
                  json_is_true(json_object_get(data, "read_only")))) ||
@@ -87,26 +119,30 @@
 -                !string_is(selection, "model", config->model) ||
 -                !string_is(selection, "effort", config->reasoning_effort))) ||
 +            ((peer_transfer || !page->source->startup) &&
-+                (!string_is(selection, "provider", config->provider) ||
++                (!string_is(selection, "provider", page->provider->name) ||
 +                    !string_is(selection, "model", page->model) ||
 +                    !string_is(selection, "effort", page->effort))) ||
              (page->irc.input &&
                  !string_is(data, "text", snag_json_string(page->irc.input, "text"))))
              return snag_errno(ENOTSUP);
-@@ -5775,9 +5803,9 @@
-         const struct snag_config *config = &page->source->config;
+@@ -5772,12 +5813,11 @@
+                    "compaction_started compaction_interrupted compaction_completed")) {
+         if (display_compaction(page, seq, type, data) < 0) return -1;
+     } else if (!strcmp(type, "response_started")) {
+-        const struct snag_config *config = &page->source->config;
          if (!page->turn[0] || page->compact[0] || !string_is(data, "turn_id", page->turn) ||
-             !string_is(data, "provider", config->provider) ||
+-            !string_is(data, "provider", config->provider) ||
 -            !string_is(data, "model", config->model) ||
 -            (peer_transfer && (!string_is(data, "effort", config->reasoning_effort) ||
 -                !number_is(data, "cycle", response->cycle + 1u))) ||
++            !string_is(data, "provider", page->provider->name) ||
 +            !string_is(data, "model", page->model) ||
 +            ((peer_transfer || !page->source->startup) && !string_is(data, "effort", page->effort)) ||
 +            (peer_transfer && !number_is(data, "cycle", response->cycle + 1u)) ||
              !display_summary_is(page, data, "compact_id") ||
              !display_response_source(page, seq, data) ||
              forward_start(response, data) < 0)
-@@ -5835,8 +5863,10 @@
+@@ -5835,8 +5875,10 @@
          if (snag_json_integer_u64(data, "control", &control) < 0 ||
              (control & (SNAG_CONTROL_CONFIG | SNAG_CONTROL_RELOAD)))
              return snag_errno(ENOTSUP);
@@ -119,10 +155,11 @@
          return snag_errno(ENOTSUP);
      }
      if (page->snapshot) return 0;
-@@ -6365,6 +6395,9 @@
+@@ -6365,6 +6407,10 @@
          goto advance;
      }
      page->source = source;
++    page->provider = &source->config.providers[0];
 +    if (!snag_strcpy(page->model, sizeof(page->model), source->config.model) ||
 +        !snag_strcpy(page->effort, sizeof(page->effort), source->config.reasoning_effort))
 +        goto done;

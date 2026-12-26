@@ -90,17 +90,18 @@ reasoning dialog keeps its separate **Save** action.
 
 ## Managed lead settings
 
-Use the pencil beside the message box to open Snajpagent settings. Eligible
-Solo sessions can change the next turn’s provider, model and reasoning effort.
-Fixed sessions show their saved model and reasoning effort. To change
-automatic goals, use **Settings → Automation**.
+When the Snajpagent lead is idle, select the pencil beside the message
+box to open **Settings**. In supported Solo and Full sessions, you can
+change the provider, model and reasoning effort for the next turn. The
+other team members keep their own settings. To change automatic goals,
+use **Settings → Automation**.
 
-Eligible new Full sessions support changes within their original provider.
-When the lead is idle, open **Settings** beside the composer to change its
-model and reasoning effort. The choices depend on the session's provider and
-access settings. Each worker keeps the choices it started with.
-Changing the workspace model list affects new sessions. The command
-copied from **New** uses the same provider choices.
+Each worker keeps the choices it started with. Older Full workers can
+change the model and effort only on their original provider. For the
+Codex subscription, a Full lead needs a model and effort that the
+gateway also supports for private IRC replies. Changing the workspace
+model list affects new sessions. The command copied from **New** uses
+the same provider choices.
 
 **Next turn** shows the writer's confirmed primary selection. **Fallback** describes the
 frozen launch configuration. **Local readiness** describes the gateway key
@@ -2758,8 +2759,9 @@ clear it before you select **Create**. See
 the Goals dialog and settings.
 
 When the workspace offers it, choose **Codex subscription** in **New session**
-to start on your subscription. The primary provider stays fixed for the
-session. You can enable Daybreak for the lead and starting team. Private IRC
+to start on your subscription. You can enable Daybreak for the lead and
+starting team. See [Managed lead settings](#managed-lead-settings) to
+change the provider for a later turn. Private IRC
 replies use the gateway. The gateway remains the default. If you start on
 `codex-lb`, native fallback to the subscription applies where configured.
 

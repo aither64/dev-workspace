@@ -121,7 +121,7 @@ func snajpagentHistoryServices(config Config) *SnajpagentHistoryServices {
 				return nil
 			}
 			return func(ctx context.Context, _ SnajpagentReceiptScope, lead sessionlaunch.LeadCustody, selection snajpagentFrontierSelection) error {
-				if !validSnajpagentFixedDirectSelection(lead.Spec.Worker, selection) &&
+				if !admittedTeamDirect(lead, selection) &&
 					(selection.HostProvider != gateway || selection.Provider != string(providerconfig.Gateway)) {
 					return sessionlaunch.ErrHeld
 				}
@@ -148,7 +148,7 @@ func snajpagentHistoryServices(config Config) *SnajpagentHistoryServices {
 			}
 			protected.admitSend = func(ctx context.Context, _ SnajpagentReceiptScope, lead sessionlaunch.LeadCustody, selection snajpagentFrontierSelection) error {
 				selectable := installed.selectableSubscription(lead.Spec.Worker, selection)
-				if !selectable && !validSnajpagentFixedDirectSelection(lead.Spec.Worker, selection) && (selection.HostProvider != gateway || selection.Provider != string(providerconfig.Gateway)) {
+				if !selectable && !admittedTeamDirect(lead, selection) && (selection.HostProvider != gateway || selection.Provider != string(providerconfig.Gateway)) {
 					return sessionlaunch.ErrHeld
 				}
 				return check(ctx)
@@ -2600,6 +2600,7 @@ type snajpagentHistoryLead struct {
 	selection            snajpagentFrontierSelection
 	selectionLaunch      *primaryselection.SelectionLaunch
 	publicLaunchConfig   []byte
+	publicTeamProvider   bool
 	fork                 *history.ForkPageOrigin
 	automaticGoal        bool
 	runtimeLock          *os.File

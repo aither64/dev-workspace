@@ -109,11 +109,15 @@ let
   };
   # Keep the original reader available for existing recovery pairs.
   selectionReader = "/nix/store/0h8ssdalifswlvazhrmysqd480w2lx5j-snajpagent-0.99.9-ad9f7708";
+  providerReader = "/nix/store/5a10dim5wy16v0a6zm53i6inp3wbagni-snajpagent-0.99.9-ad9f7708";
+  readsProviders = ordinaryPrimaryViewer && ordinaryPredecessors != [ ]
+    && primaryServingReader != null && toString primaryServingReader.package == providerReader;
   readsSelections = ordinaryPrimaryViewer && ordinaryPredecessors != [ ]
     && primaryServingReader != null && toString primaryServingReader.package == selectionReader;
   ordinaryViewerReaderProof = {
     revision = "ad9f7708577e7394db2a16f4f55287a0d11aa9de";
-    sha256 = if readsSelections then "1c1cb9d137f2647e05a16064b1513f99e84e2b368ceb9d684d0c95fa48812162"
+    sha256 = if readsProviders then "d203a618d7618cadfe424755cda3e35db9356664bfd66ff3aa3475cdf1395619"
+      else if readsSelections then "1c1cb9d137f2647e05a16064b1513f99e84e2b368ceb9d684d0c95fa48812162"
       else "9d930e4338d0cf152536a18f9b418ccf19ab58ed9ddbe88afcc06b013e289f1d";
   };
   newPrimaryOwnWriter = (portalServing.useOwnWriter or false)
@@ -141,7 +145,17 @@ let
       else (lib.last ordinaryPredecessors).package.ordinaryNewSavedR or null
     else if ordinaryPrimaryViewer then primaryPackage.ordinaryNewSavedR or null
     else null;
-  ordinaryWriterProof = nativeProofs.${ordinarySelectionRevision} or { };
+  # This predecessor uses the unpatched build of the same upstream source.
+  ordinaryProof = package: revision:
+    let proof = nativeProofs.${revision} or { };
+    in if package != null && (proof.teamProvider or false) &&
+      toString package == "/nix/store/lrsi85bfz9ry2669cpfw73l18rz0g73h-dev-workspace-0.2.0"
+    then proof // {
+      sha256 = "7a6c29be7b697becbc4412479033d33997b41c434b6849d71216cdc80f309a7e";
+      testStoreSHA256 = "1045089d83a4adf434537c293dcb070d5cb1304e373e96fefec51ffd0b567e38";
+      teamProvider = false;
+    } else proof;
+  ordinaryWriterProof = ordinaryProof primaryPackage ordinarySelectionRevision;
   validOrdinaryPredecessor = pin:
     builtins.isAttrs pin && builtins.attrNames pin == [ "package" "writerRevision" ]
     && lib.isDerivation pin.package
@@ -151,7 +165,7 @@ let
   ordinaryPredecessorPins = if ordinaryPredecessors == [ ] then null else
     writeText "portal-serving-ordinary-predecessors.json" (builtins.toJSON (map (pin: {
       app = toString pin.package;
-      writerSHA256 = nativeProofs.${pin.writerRevision}.sha256;
+      writerSHA256 = (ordinaryProof pin.package pin.writerRevision).sha256;
       boundFailedDirect = nativeProofs.${pin.writerRevision}.boundFailedDirect or false;
     }) ordinaryPredecessors));
   ordinaryWriterQualified =
@@ -269,7 +283,8 @@ let
         && (!ordinaryPrimaryOwnWriter || toString previousPrimary == toString (builtins.head ordinaryPredecessors).package)
         && (!ordinaryPrimaryOwnWriter || toString reader.package == ordinaryWriterProof.ordinaryReaders.own)
         && (!ordinaryPrimaryViewer || (
-          (readsSelections || toString primaryServingReader.package == ordinaryWriterProof.ordinaryReaders.viewer)
+          (if ordinaryWriterProof.teamProvider or false then readsProviders
+           else readsProviders || readsSelections || toString primaryServingReader.package == ordinaryWriterProof.ordinaryReaders.viewer)
           && (primaryServingReader.readSteps or false) && (primaryServingReader.sessionTiming or false)
         ))
       ))
@@ -600,8 +615,9 @@ let
       };
     };
     "8ac06ab1b4c867e4dbd4455118727f95ed6c833b" = {
-      sha256 = "7a6c29be7b697becbc4412479033d33997b41c434b6849d71216cdc80f309a7e";
-      testStoreSHA256 = "1045089d83a4adf434537c293dcb070d5cb1304e373e96fefec51ffd0b567e38";
+      sha256 = "ebbdf0ef1a801c06e87adb561c2ffa05babb9a3991b21342d726dbfcc78f86b2";
+      testStoreSHA256 = "4223eeed98f5bd4de08792628c6b8fff7cf6e07b1d43118de2479e136b059e42";
+      teamProvider = true;
       teamFallback = true;
       fixedPrimarySelection = true;
       directSubscription = true;
@@ -1673,6 +1689,11 @@ buildGoModule ({
         selection_marker="$out/share/dev-workspace/snajpagent-native-team-primary-selection.json"
         printf '%s\n' '{"schema":1,"native_team_primary_selection_contract":1}' >"$selection_marker"
         chmod 0444 "$selection_marker"
+        ${lib.optionalString (nativeProof.teamProvider or false) ''
+          provider_marker="$out/share/dev-workspace/snajpagent-native-team-provider.json"
+          printf '%s\n' '{"schema":1,"native_team_provider_contract":1}' >"$provider_marker"
+          chmod 0444 "$provider_marker"
+        ''}
       )
     ''}${lib.optionalString nativeWholeForkQualified ''
       (

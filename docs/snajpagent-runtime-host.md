@@ -555,6 +555,23 @@ unavailable or cannot be verified and saved, the existing passive
 receipt lookup handles the saved attempt. Neither path resubmits the
 message. A waiting follower still needs its own admission.
 
+A Full lead can switch between the two providers in its launch file
+when its own package carries `snajpagent-native-team-provider.json`.
+The original Team selection marker alone permits changes within the
+launch provider. The portal uses the same Settings operation and
+checks the target against the saved configuration. The native worker
+checks the subscription catalog and enrollment before committing a
+subscription choice. Private IRC replies still use the gateway.
+After a restart or cold recovery, the lead uses the last saved provider
+for its next turn. Switching providers leaves the team's original Room
+reconnect permissions in place.
+
+Deploy the matching writer and History reader together. Both replay
+provider changes in journal order, starting with the launch provider.
+An older reader can refuse a journal after the first switch. Keep the
+compatible pair available for those sessions through recovery. Replacing
+the viewer leaves running workers on their original executable.
+
 When tabs open the same lead conversation, each new page waits for
 the active scan to finish or for its continuation to expire. Up to eight
 page starts can share the wait. The portal takes session locks and checks
