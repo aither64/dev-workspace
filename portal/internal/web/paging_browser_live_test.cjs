@@ -10791,13 +10791,18 @@ async function checkReadOnlyDelivery(page, baseURL, slug, attempt) {
         assert(Math.abs(shift) < 8, `protected paging shifted the visible row by ${shift}px`);
       };
       await openTall();
+      await expect(load).not.toBeInViewport();
       await rememberAnchor(520);
-      await load.click();
+      await expect(load).not.toBeInViewport();
+      // A late prepend must also preserve the reader's mid-page position.
+      await load.dispatchEvent("click");
       await expect(messages).toHaveCount(64);
       await verifyAnchor();
 
       repairing = true;
       await openTall();
+      await log.evaluate(node => { node.scrollTop = 0; });
+      await expect(load).toBeInViewport();
       await load.click();
       await expect(repair).toBeVisible();
       await expect(messages).toHaveCount(70);

@@ -79,8 +79,11 @@
         </div>
         {{end}}
         <div class="transcript-history">
-          {{if or .ProtectedPaging .ProtectedTeam}}<div id="history-controls" class="history-controls" hidden><button id="load-older" type="button" class="quiet" hidden>Load older</button><button id="repair-history" type="button" class="quiet" hidden>Retry history</button></div>{{end}}
-          <div id="transcript" class="transcript"><div id="transcript-entries" role="log" aria-label="Conversation"><p class="empty">Loading conversation…</p></div></div>
+          {{if or .ProtectedPaging .ProtectedTeam}}<div id="history-controls" class="history-controls" hidden><button id="repair-history" type="button" class="quiet" hidden>Retry history</button></div>{{end}}
+          <div id="transcript" class="transcript">
+            {{if or .ProtectedPaging .ProtectedTeam}}<div class="history-controls" id="older-controls" hidden><button id="load-older" type="button" class="quiet" hidden>Load older</button></div>{{end}}
+            <div id="transcript-entries" role="log" aria-label="Conversation"><p class="empty">Loading conversation…</p></div>
+          </div>
         </div>
         {{template "session-composer-context" .}}
         {{if or .ProtectedStop .ProtectedDirectKey .ProtectedRecoveredDeliveryKey}}{{template "session-composer" .}}{{end}}
@@ -324,7 +327,7 @@
   {{if .ProtectedLead}}{{template "session-fork-dialog" .}}{{end}}
   {{if or (not .ProtectedLead) .ProtectedLifecycle}}{{template "session-lifecycle-dialogs" .}}{{end}}
   {{if .HasTasks}}<script src="/static/tasks.js?v=6" defer></script>{{end}}
-  <script src="/static/app.js?v=1760" defer></script>
+  <script src="/static/app.js?v=1761" defer></script>
   {{if not .ProtectedLead}}
   <script src="/static/session-attention-store.js?v=4" defer></script>
   <script src="/static/browser-notifications.js?v=6" defer></script>

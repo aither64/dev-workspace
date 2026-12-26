@@ -6930,7 +6930,9 @@
       const historyPagingHeld = Boolean(earlierHistory && !earlierHistory.bound || historyRead || pendingEarlier);
       older.disabled = historyStale || (filter === "team" ? Boolean(roomRead || capableRoom && !roomBound()) : historyPagingHeld);
       repair.disabled = historyStale || historyPagingHeld;
-      controls.hidden = older.hidden && repair.hidden;
+      const pagingControls = page.getElementById("older-controls");
+      if (pagingControls) pagingControls.hidden = older.hidden;
+      controls.hidden = repair.hidden && (Boolean(pagingControls) || older.hidden);
     };
     const pauseHistoryReads = (passiveDelivery = false, keepRoom = false) => {
       if (!passiveDelivery) deliveryRefresh = null;
