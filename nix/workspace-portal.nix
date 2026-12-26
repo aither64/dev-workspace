@@ -155,7 +155,7 @@ let
       else (lib.last ordinaryPredecessors).package.ordinaryNewSavedR or null
     else if ordinaryPrimaryViewer then primaryPackage.ordinaryNewSavedR or null
     else null;
-  # This predecessor uses the unpatched build of the same upstream source.
+  # Qualify each saved build separately when it shares an upstream revision.
   ordinaryProof = package: revision:
     let proof = nativeProofs.${revision} or { };
     in if package != null && (proof.teamProvider or false) &&
@@ -171,6 +171,11 @@ let
       sha256 = "ebbdf0ef1a801c06e87adb561c2ffa05babb9a3991b21342d726dbfcc78f86b2";
       testStoreSHA256 = "4223eeed98f5bd4de08792628c6b8fff7cf6e07b1d43118de2479e136b059e42";
       peerSelection = false;
+    } else if package != null && (proof.peerSelection or false) &&
+      toString package == "/nix/store/yg9k2r4qhrx0d3vmyclwkyv07k8w27jg-dev-workspace-0.2.0"
+    then proof // {
+      sha256 = "424427bdd6c08b36a8a5c0687c0ae6ecf0f7ae48b327bcf34c138e454cdf5935";
+      testStoreSHA256 = "9428268f883702c0c3356c5371026c65c200a4ef7245010e99bf980cfa9db4d0";
     } else proof;
   ordinaryWriterProof = ordinaryProof primaryPackage ordinarySelectionRevision;
   validOrdinaryPredecessor = pin:
@@ -633,8 +638,8 @@ let
       };
     };
     "8ac06ab1b4c867e4dbd4455118727f95ed6c833b" = {
-      sha256 = "424427bdd6c08b36a8a5c0687c0ae6ecf0f7ae48b327bcf34c138e454cdf5935";
-      testStoreSHA256 = "9428268f883702c0c3356c5371026c65c200a4ef7245010e99bf980cfa9db4d0";
+      sha256 = "62eb97d31c57a14cfeddd0bfe0873673fc801ca8a0b697bc2c7790a6338a4fdc";
+      testStoreSHA256 = "8c57616b59613a7d78f7a7b5e8dcb2b946a48356a0e7be766f8b7cfa59d79366";
       peerSelection = true;
       teamProvider = true;
       teamFallback = true;
@@ -1975,6 +1980,10 @@ buildGoModule ({
     };
   } // lib.optionalAttrs (recoveryOwner != null) { roomRecovery = recoveryOwner; }
     // lib.optionalAttrs ordinaryPrimaryOwnWriter {
+      ordinaryNewReplay = {
+        writer = managedSessionPackage;
+        decoder = nativeTeamTestStore;
+      };
       ordinaryNewSavedR = savedRPackage;
       ordinaryNewWriterRevision = ordinarySelectionRevision;
       ordinaryNewPredecessors = ordinaryPredecessors;

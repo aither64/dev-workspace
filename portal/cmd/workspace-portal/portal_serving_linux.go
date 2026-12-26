@@ -1009,7 +1009,7 @@ func (s *portalServingSelection) pairedWriterAllowsFreshDurableComposer(app, dig
 	if app == s.updatePackage {
 		return len(s.updateSources) != 0 && s.updateWriter != "" && s.updateWriter == s.primaryWriter &&
 			s.updateReader != "" && s.updateReader == s.primaryReader && ordinaryBoundDirectProof() &&
-			digest == portalServingOrdinaryWriterSHA256 && digest == "424427bdd6c08b36a8a5c0687c0ae6ecf0f7ae48b327bcf34c138e454cdf5935"
+			digest == portalServingOrdinaryWriterSHA256 && digest == "62eb97d31c57a14cfeddd0bfe0873673fc801ca8a0b697bc2c7790a6338a4fdc"
 	}
 	ordinaryPrimary := s.hasSeparatePrimary() && s.savedR != "" && app == s.primaryPackage()
 	// Only qualified writers with their exact predecessor chain may use

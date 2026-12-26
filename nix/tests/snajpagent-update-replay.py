@@ -1,0 +1,143 @@
+"""Run with the packaged writer and the pinned native test suite on PYTHONPATH."""
+
+from contextlib import closing
+import hashlib
+import json
+import os
+from pathlib import Path
+import select
+import signal
+import subprocess
+import sys
+import unittest
+from unittest.mock import patch
+
+import test_managed_team_fallback as native
+
+
+class TeamUpdate(native.ManagedTeamFallback):
+    def managed_new_frontend(self, root, args, **kwargs):
+        binary = native.BINARY
+        if "--resume" not in args and "UPGRADE_SOURCE" in os.environ:
+            binary = Path(os.environ["UPGRADE_SOURCE"]).resolve()
+        return super().managed_new_frontend(root, args, binary=binary, **kwargs)
+
+    def start_fixed_primary(self, direct):
+        lead, peer, initial, state = super().start_fixed_primary(direct, peer_recovery=True)
+        self.original_peer = peer
+        self.peer_journal = peer[1]
+        calls = len(self.server.calls)
+
+        def gateway(handler, _packet, count):
+            if count == calls + 1:
+                return handler.reply(native.response(partial=True))
+            if count == calls + 2:
+                handler.close_connection = True
+                return
+            return handler.reply(native.response(text="Completed after the earlier gap"))
+
+        self.server.gateway_handler = gateway
+        for outcome in ("turn_failed", "turn_completed"):
+            before = native.read_boundary(peer[1])
+            self.send_room(lead, "@peer synthetic assignment", self.joined_room(lead))
+            _, events = self.gateway_closed(peer, before["seq"] + 1)
+            self.assertIn(outcome, [row["type"] for row in events])
+        self.assertFalse(list(self.turn_receipts(peer[1])))
+        self.server.gateway_handler = None
+        with closing(native.View(lead[1].parent)) as observer:
+            state = observer.until("state")["state"]
+        return lead, peer, initial, state
+
+    def assert_snapshot_ready(self, owner, status="ok", **kwargs):
+        if owner is self.original_peer and status == "ok":
+            status = "unavailable"
+            self.check_live_replay(owner)
+        return super().assert_snapshot_ready(owner, status, **kwargs)
+
+    def check_live_replay(self, peer, direct=None):
+        view, journal, *_ = peer
+        witness = self.cold_owner_witness(peer)
+        config = journal.parents[3] / "frozen.ini"
+        launch = dict(prior=[], direct={}, config=str(config), auth=str(self.auth), goals=False,
+                      digest=hashlib.sha256(config.read_bytes()).hexdigest(),
+                      startup=view.states[-1]["startup"])
+        request = dict(operation="live_update", instance_id=witness["instance"], launch=launch)
+        for key in ("directory", "lock", "journal"):
+            request[key] = dict(device=int(witness[key]["dev"]), inode=int(witness[key]["ino"]))
+
+        def probe():
+            result = subprocess.run([native.BINARY, "--internal-stop-evidence-v1",
+                                     journal.parents[2], journal.parent.name],
+                                    input=json.dumps(request).encode(), capture_output=True,
+                                    env=self.environment, timeout=16)
+            return json.loads(result.stdout)
+
+        before = journal.read_bytes()
+        if direct:
+            self.assertEqual(probe()["type"], "error")
+            entry = dict(request=direct["id"], instance=witness["instance"])
+            launch["direct"][direct["seq"]] = entry
+            entry["instance"] = "0" * 32
+            self.assertEqual(probe()["type"], "error")
+            entry["instance"] = witness["instance"]
+            launch["prior"] = [dict(instance="0" * 32, through=native.read_boundary(journal))]
+            self.assertEqual(probe()["type"], "error")
+            launch["prior"] = []
+        reply = probe()
+        self.assertEqual(reply["type"], "live_update", reply)
+        self.assertEqual(reply["through"], native.read_boundary(journal))
+        request["operation"] = "team_update"
+        self.assertEqual(probe()["type"], "error")
+        request["operation"] = "live_update"
+        launch["startup"] = dict(launch["startup"], sha256="0" * 64)
+        self.assertEqual(probe()["type"], "error")
+        self.assertEqual(journal.read_bytes(), before)
+
+    def assert_snapshot_coverage_and_room(self, lead, peers):
+        peer = peers[0]
+        self.assertEqual(peer[1], self.peer_journal)
+        before = native.read_boundary(peer[1])
+        self.send_room(lead, "@peer assignment after update", self.joined_room(lead))
+        _, events = self.gateway_closed(peer, before["seq"] + 1)
+        self.assertIn("turn_completed", [row["type"] for row in events])
+        self.assert_snapshot_ready(peer)
+        self.assertEqual(len(list(self.turn_receipts(peer[1]))), 1)
+        self.assertEqual(self.protected(peer, native.read_boundary(peer[1]),
+                                       {"startup": peer[0].states[-1]["startup"]})["type"],
+                         "coverage_hold")
+
+        view = peer[0]
+        send = view.direct_request("Independent operator request", native.read_boundary(peer[1]))
+        view.send(**send)
+        receipt = view.result(send["id"])
+        self.assertEqual(receipt["status"], "committed")
+        self.idle_after_terminal(view, peer[1], receipt)
+        self.check_live_replay(peer, dict(id=send["id"], seq=receipt["seq"]))
+
+        # Later host recovery launches the adopted binary without an Update ID.
+        journal = peer[1]
+        startup = peer[0].states[-1]["startup"]
+        proof = self.cold_owner_witness(peer)
+        files = [proof[name][key] for name in ("directory", "lock", "journal")
+                 for key in ("dev", "ino")]
+        before = journal.read_bytes()
+        cut = (":".join(files) + ":{seq}:{end}:{sha256}".format(**native.read_boundary(journal))
+               + ":peer:{end}:{sha256}:{context_sha256}".format(**startup)
+               + ":" + proof["auth_revision"])
+        signal.pidfd_send_signal(peer[0].fixture_pidfd, signal.SIGKILL)
+        self.assertTrue(select.select([peer[0].fixture_pidfd], [], [], 5)[0])
+        cold = self.launch("peer", root=journal.parents[3], auth_dir=self.auth,
+                           environment=self.environment, fixed_primary=True,
+                           resume=(journal.parent.name, cut))
+        self.assertEqual(cold[1], journal)
+        self.assertEqual(cold[0].states[-1]["startup"], startup)
+        self.assertTrue(journal.read_bytes().startswith(before))
+
+    def test_partial_projections(self):
+        endpoint = b"team/0123456789abcdef0123456789abcdef".ljust(256, b"\0")
+        with patch("test_managed_team_irc.ENDPOINT", endpoint):
+            self.check_cold_owner_enrollment(update=True, snapshot=True)
+
+
+if __name__ == "__main__":
+    unittest.main(argv=[sys.argv[0], "TeamUpdate.test_partial_projections"])

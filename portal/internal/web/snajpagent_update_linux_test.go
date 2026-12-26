@@ -442,7 +442,7 @@ func TestSnajpagentRestartOutgoingSnapshotProof(t *testing.T) {
 	for _, tt := range []struct {
 		name                               string
 		readiness, missing, active, expiry bool
-		armed, moved                       bool
+		armed, moved, teamReplay           bool
 		status                             string
 		peer, want                         error
 	}{
@@ -457,6 +457,11 @@ func TestSnajpagentRestartOutgoingSnapshotProof(t *testing.T) {
 		{name: "idle writer with unresolved Room delivery", readiness: true, status: "busy", want: sessionview.ErrSnapshotBusy},
 		{name: "wrong peer with active state", readiness: true, active: true, peer: sessionview.ErrIdentity, want: sessionview.ErrIdentity},
 		{name: "wrong peer with absent capability", missing: true, peer: sessionview.ErrIdentity, want: sessionview.ErrIdentity},
+		{name: "team defers a missing projection to native replay", readiness: true, teamReplay: true, status: "unavailable"},
+		{name: "team still refuses pending work", readiness: true, teamReplay: true, status: "busy", want: sessionview.ErrSnapshotBusy},
+		{name: "team still refuses invalid frontier", readiness: true, teamReplay: true, status: "invalid", want: sessionview.ErrSnapshotInvalid},
+		{name: "team still refuses crossed peer", readiness: true, teamReplay: true, status: "unavailable", peer: sessionview.ErrIdentity, want: sessionview.ErrIdentity},
+		{name: "team still refuses changed cut", readiness: true, teamReplay: true, status: "conflict", want: sessionview.ErrSnapshotConflict},
 		{name: "uncovered", readiness: true, status: "unavailable", want: sessionview.ErrSnapshotUnavailable},
 	} {
 		t.Run(tt.name, func(t *testing.T) {
@@ -495,7 +500,7 @@ func TestSnajpagentRestartOutgoingSnapshotProof(t *testing.T) {
 			}
 			checks := 0
 			observe := func(ctx context.Context) error {
-				return observeSnajpagentRestartView(ctx, client, func(context.Context) error { checks++; return tt.peer }, tt.readiness, nil)
+				return observeSnajpagentRestartView(ctx, client, func(context.Context) error { checks++; return tt.peer }, tt.readiness, tt.teamReplay, nil)
 			}
 			now := time.Now()
 			deadline := now.Add(time.Second)

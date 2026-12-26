@@ -1,0 +1,549 @@
+--- a/src/app.c
++++ b/src/app.c
+@@ -7491,6 +7491,8 @@
+ struct managed_resume {
+     struct snag_managed_resume_cut cut;
+     const char *released_instance;
++    bool team_update;
++    const json_t *admission;
+     uint64_t initial_seq;
+     char initial_request[SNAG_ID_HEX_LEN + 1u];
+     char auth_revision[SNAG_AUTH_REVISION_MAX + 1u];
+@@ -8202,7 +8204,8 @@
+         mixed, direct, chat_masks, base_masks,
+         app->ui.managed_peer_startup ? NULL : file_masks,
+         app->managed_fixed_primary_selection ? app->config : NULL, member_resume_scope,
+-        app, restored) < 0) return false;
++        app, restored, resume->team_update && !fork && !interval && app->managed_fixed_primary_selection ?
++            &app->recovery_turn_base : NULL, resume->admission) < 0) return false;
+     if (resume->released_instance) app->recovery_turn_base = recovery.turn_base;
+     return !interval || app->recovery_turn_base == recovery.turn_base;
+ }
+@@ -13077,6 +13080,12 @@
+             app->ui.context_recovery_joining = true;
+         }
+     } else {
++        /* Publish the verified membership to the operator's route catalog
++         * without admitting input or replaying chat while the cohort is held. */
++        if (snag_app_sync_destinations(app) < 0 ||
++            snag_ui_send(&app->ui, (struct snag_ui_command){
++                .kind = SNAG_UI_CONVERSATION, .data.irc = &passive}) < 0)
++            goto refuse;
+         app->ui.update_resume.joining = true;
+     }
+     return snag_app_publish_view_state(app);
+@@ -13107,6 +13116,8 @@
+             snag_irc_custody_live(app->irc_custody, app->irc);
+
+     struct managed_resume resume = {
++        /* Recheck the same native prefix plus the verified join suffix. */
++        .team_update = app->ui.update_resume.operation && app->managed_fixed_primary_selection,
+         .cut = {.seq = session->next_seq - 1u, .end = (uint64_t)session->log_end},
+         .initial_seq = app->managed_original_input_sequence,
+     };
+@@ -14406,6 +14417,68 @@
+ }
+
+ #ifdef __linux__
++/* The passive evidence helper runs in a short-lived process. Borrow its
++ * read-only store and session. No owner, socket or provider is started. */
++bool
++snag_app_check_team_update(struct snag_store *store, struct snag_session *session,
++    const char *dotdir, const char *revision, const json_t *launch)
++{
++    const char *path = snag_json_string(launch, "config");
++    const char *digest = snag_json_string(launch, "digest");
++    const char *auth = snag_json_string(launch, "auth");
++    const char *request = snag_json_string(launch, "request");
++    const json_t *startup = json_object_get(launch, "startup");
++    struct managed_resume resume = {.team_update = true, .admission = launch};
++    if (!path || !digest || !snag_hex_is_lower(digest, SNAG_SHA256_HEX_LEN) ||
++        !auth || !revision || session->fork || session->pending_queue_count ||
++        !session->snapshot_read_only || snag_cwd_probe(session->cwd) != 0 ||
++        session->goal_work_enabled != json_is_true(json_object_get(launch, "goals")))
++        return false;
++    if (startup) {
++        if (request || !json_is_object(startup)) return false;
++    } else if (!request || !snag_hex_is_lower(request, SNAG_ID_HEX_LEN) ||
++        !snag_strcpy(resume.initial_request, sizeof(resume.initial_request), request) ||
++        snag_json_integer_u64(launch, "initial", &resume.initial_seq) < 0 || !resume.initial_seq)
++        return false;
++    resume.cut.seq = session->next_seq - 1u;
++    resume.cut.end = (uint64_t)session->log_end;
++    memcpy(resume.cut.sha256, session->prev_sha256, sizeof(resume.cut.sha256));
++    struct snag_config config;
++    snag_config_init(&config);
++    struct snag_cli cli;
++    snag_cli_init(&cli);
++    cli.auth_dir = auth;
++    struct app_state app = {.config = &config, .cli = &cli, .session = *session,
++        .store = *store, .managed_owner = true, .managed_resume = true,
++        .managed_config_sha256 = digest, .managed_irc_v2 = true, .irc_supervised = true,
++        .managed_fixed_primary_selection = true, .managed_subscription_primary = true};
++    app.ui.managed_peer_startup = (json_t *)startup;
++    app.auth_directory.fd = snag_auth_directory_open(auth, NULL, 0u);
++    bool ok = false;
++    if (app.auth_directory.fd < 0 ||
++        snag_config_load_snapshot(&config, path, dotdir, digest, NULL, 0u) < 0)
++        goto done;
++    bool subscription = false;
++    app.managed_direct = managed_direct_config(&config, true);
++    app.managed_team_fallback = !app.managed_direct && config.fallback_model[0] &&
++        managed_selection_config(&config, &subscription) && subscription;
++    if (!snag_app_typed_subscription(&app) ||
++        snag_auth_config_open(store->root_fd, &app.auth_directory, &config, NULL, 0u) < 0 ||
++        managed_subscription_protection_open(&app, NULL, 0u) < 0 ||
++        strcmp(app.managed_subscription_auth_revision, revision) ||
++        session->fallback_model[0] ||
++        !managed_fixed_primary_pair(&app, snag_config_provider(&config, session->default_provider),
++            session->default_model, snag_app_resolve_effort(session->default_effort)))
++        goto done;
++    ok = member_resume_restore(&app, &resume, false);
++done:
++    snag_secret_set_free(&app.managed_subscription_secrets);
++    snag_auth_config_close(&config);
++    snag_config_free(&config);
++    if (app.auth_directory.fd >= 0) (void)close(app.auth_directory.fd);
++    return ok;
++}
++
+ static bool
+ managed_cold_identity(int fd, const snag_file_info *named, bool directory, snag_file_info *info)
+ {
+@@ -16313,6 +16386,10 @@
+         !strcmp(argv[8], "--resume") &&
+         !strcmp(argv[12], "--resume-cut") && snag_hex_is_lower(argv[9], SNAG_ID_HEX_LEN) &&
+         managed_resume_parse(argv[13], &resume);
++    /* A later same-writer cold resume has no Update operation ID. The host
++     * checks adoption separately before selecting this replay path. */
++    resume.team_update = resuming && !resume.released_instance && irc_v2 &&
++        (fixed_selection || resume.peer_end);
+     bool recovering = recovery_operation && (argc == selection_index || fixed_selection) &&
+         snag_hex_is_lower(argv[9], SNAG_ID_HEX_LEN) && managed_resume_parse(argv[13], &resume);
+     bool creating = (argc == 14 || selection || fixed_selection) && !strcmp(argv[8], "--name") &&
+--- a/src/app.h
++++ b/src/app.h
+@@ -12,6 +12,11 @@
+ int snag_app_owner_main(int argc, char **argv);
+ #ifdef __linux__
+ int snag_app_managed_new_main(int argc, char **argv);
++struct snag_store;
++struct snag_session;
++struct json_t;
++bool snag_app_check_team_update(struct snag_store *, struct snag_session *, const char *,
++    const char *, const struct json_t *);
+ #endif
+
+ struct snag_app_direct;
+--- a/src/history_helper.c
++++ b/src/history_helper.c
+@@ -2224,6 +2224,10 @@
+     const struct snag_secret_set *base_masks;
+     struct snag_secret_set *file_masks;
+     uint64_t turn_close, interval_before;
++    const json_t *admission;
++    const char *admitted_owner;
++    size_t admitted_interval;
++    uint64_t admitted_floor;
+     json_t *interval;
+     const json_t *interval_prior;
+     size_t interval_cut;
+@@ -2573,6 +2577,26 @@
+     return string_is(input, "source", turn->input_irc ? "irc" : "terminal");
+ }
+
++/* Portal custody and Direct receipts are independent of native history.
++ * Check each present projection against its original writer interval.
++ * A missing projection never creates a new receipt or public row. */
++static bool
++admitted_projection(const struct protected_pager *pager, const char *instance,
++    const json_t *input, uint64_t start)
++{
++    if (!pager->admission) return true;
++    if (!instance || !pager->admitted_owner || strcmp(pager->admitted_owner, instance) ||
++        start <= pager->admitted_floor)
++        return false;
++    if (!pager->startup || !string_is(input, "source", "submit")) return true;
++    char key[32];
++    (void)snprintf(key, sizeof(key), "%llu", (unsigned long long)start);
++    const json_t *entry = json_object_get(json_object_get(pager->admission, "direct"), key);
++    const char *request = protected_id(input, "request");
++    return request && !json_object_get(input, "private_input_sha256") &&
++        string_is(entry, "request", request) && string_is(entry, "instance", instance);
++}
++
+ static bool
+ turn_instance_matches(struct protected_pager *pager, const char *instance,
+     uint64_t start, uint64_t sequence, const struct snag_binary_anchor *after)
+@@ -2747,6 +2771,7 @@
+         turn_input_matches(pager, input, turn->kind, turn->start) &&
+         snag_protected_turn_rows_match(turn, rows,
+             json_object_get(input, "private_input_sha256") != NULL) &&
++        admitted_projection(pager, instance, input, turn->start) &&
+         turn_instance_matches(pager, instance, turn->start, sequence, after) &&
+         restore_file_rows(pager, input, rows);
+     const char *response;
+@@ -3803,7 +3828,7 @@
+     const struct snag_config *profiles;
+     const char *fixed_provider;
+     char fixed_model[SNAG_MODEL_MAX_BYTES], fixed_effort[SNAG_EFFORT_MAX_BYTES];
+-    bool completed, recovery_startup_verified;
++    bool completed, recovery_startup_verified, update, private_tail, missing;
+ };
+
+ static bool
+@@ -3872,6 +3897,24 @@
+ {
+     struct protected_restore *restore = opaque;
+     struct protected_pager *pager = restore->pager;
++    if (pager->admission) {
++        const json_t *prior = json_object_get(pager->admission, "prior");
++        const json_t *seal;
++        while ((seal = json_array_get(prior, pager->admitted_interval))) {
++            const json_t *cut = json_object_get(seal, "through");
++            uint64_t end;
++            if (snag_json_integer_u64(cut, "seq", &end) < 0 || !end)
++                return snag_errno(EBADMSG);
++            if (end >= seq) break;
++            json_t *actual = protection_bound(&before->before);
++            bool matches = actual && json_equal(cut, actual);
++            json_decref(actual);
++            if (!matches) return snag_errno(EBADMSG);
++            pager->admitted_floor = end;
++            ++pager->admitted_interval;
++        }
++        pager->admitted_owner = protected_id(seal ? seal : pager->admission, "instance");
++    }
+     if (restore->recovery) {
+         const struct snag_journal_cursor *startup = restore->recovery->startup;
+         if (seq + 1u == startup->next_seq) {
+@@ -3913,6 +3956,15 @@
+     }
+     if (restore->fork && seq == 2u && !json_equal(restore->fork, data))
+         return snag_errno(ENOTSUP);
++    /* Detect a missing optional projection before the next record,
++     * which can itself be a model change. Keep the original Submit or
++     * peer startup proof and never reinterpret a bad public receipt. */
++    if (restore->update && type && pager->turn_close &&
++        (pager->startup_verified || pager->count)) {
++        restore->missing = true;
++        snag_protected_turn_advance(&pager->turn);
++        pager->turn_close = 0u;
++    }
+     bool bound = restore->pager->turn.mixed || restore->pager->turn.direct_subscription;
+     if (restore->chat_masks && snag_string_in(type, "irc_event irc_event_v2") &&
+         !protected_chat_record(restore, type, data)) {
+@@ -3920,7 +3972,7 @@
+     }
+     if (restore->fixed_provider && type && !strcmp(type, "model_selection_changed")) {
+         if (record->kind != SNAG_BINARY_MODEL_SELECTED ||
+-            (!pager->count && !(pager->startup_verified && pager->startup_passive)) ||
++            (!restore->missing && !pager->count && !(pager->startup_verified && pager->startup_passive)) ||
+             pager->turn_close || pager->turn.start || pager->turn.input ||
+             !protected_restore_change_primary(restore, data))
+             return snag_errno(ENOTSUP);
+@@ -3963,14 +4015,38 @@
+             return snag_errno(ENOTSUP);
+         }
+     }
+-    int rc = protected_pair_record(pager, record, seq, before, after, type, data);
+-    return !rc && restore->recovery && pager->turn.unsettled_process ? snag_errno(ENOTSUP) : rc;
+-}
+-
+-static bool
+-writer_at_cut(const struct snag_session *writer, const struct snag_journal_cursor *cut)
+-{
+-    return writer->lock_fd >= 0 && !writer->snapshot_read_only &&
++    /* A public projection is optional in the native journal. Once a
++     * producer stops projecting, keep checking every provider, model and
++     * continuation against the retained configuration above. Never treat
++     * the unprojected interval as public, or skip a malformed receipt. */
++    if (!restore->private_tail) {
++        int rc = protected_pair_record(pager, record, seq, before, after, type, data);
++        if (!rc || !restore->update || !type || errno != ENOTSUP ||
++            !(pager->startup_verified || pager->count) ||
++            snag_string_in(type, "context_recovery_boundary"))
++            return !rc && restore->recovery && pager->turn.unsettled_process ? snag_errno(ENOTSUP) : rc;
++        restore->missing = restore->private_tail = true;
++        bool mixed = pager->turn.mixed, direct = pager->turn.direct_subscription;
++        snag_protected_turn_close(&pager->turn);
++        pager->turn = (struct snag_protected_turn){.mixed = mixed, .direct_subscription = direct};
++        pager->turn_close = 0u;
++    }
++    if (!type || snag_string_in(type, "context_recovery_boundary")) return snag_errno(ENOTSUP);
++    if (snag_string_in(type, "turn_completed turn_completed_silent turn_failed turn_interrupted")) {
++        restore->private_tail = false;
++        pager->turn_possible = true;
++        pager->turn.last_close = seq;
++    }
++    return 0;
++}
++
++/* The probe holds a read-only descriptor while the owner retains the
++ * writer lock. It has no authority to adopt a session. */
++static bool
++at_restore_cut(const struct snag_session *writer, const struct snag_journal_cursor *cut,
++    bool update)
++{
++    return writer->lock_fd >= 0 && (update || !writer->snapshot_read_only) &&
+         !writer->append_rollback_pending &&
+         !writer->active_turn && !writer->pending_input &&
+         writer->next_seq == cut->next_seq && writer->log_end == cut->offset &&
+@@ -3985,12 +4061,17 @@
+     bool direct_subscription,
+     const struct snag_wire_secrets *chat_masks, const struct snag_secret_set *base_masks,
+     struct snag_secret_set *restored_masks, const struct snag_config *fixed_primary,
+-    snag_protected_scope_fn scope, void *opaque, struct snag_protected_turn *restored)
++    snag_protected_scope_fn scope, void *opaque, struct snag_protected_turn *restored,
++    uint64_t *update_base, const json_t *admission)
+ {
+     snag_file_info directory, journal;
+     const json_t *event = writer->fork;
+     bool fork_rows = number_is(event, "version", 3u);
+-    if (!writer_at_cut(writer, cut) || !scope || (startup && !startup_valid(startup, cut)) ||
++    bool update = update_base != NULL;
++    if (update && (event || recovery || !fixed_primary || (!mixed && !direct_subscription) ||
++            !snag_session_update_cut_eligible(writer) || writer->pending_queue_count))
++        return snag_errno(ENOTSUP);
++    if (!at_restore_cut(writer, cut, update) || !scope || (startup && !startup_valid(startup, cut)) ||
+         (restored_masks && (!base_masks || !base_masks->checked_config || startup)) ||
+         snag_fstat(writer->dir_fd, &directory) < 0 ||
+         snag_fstat(writer->log_fd, &journal) < 0 || journal.st_size != cut->offset)
+@@ -4030,7 +4111,7 @@
+     pager->read.restoring = true;
+     pager->base_masks = base_masks;
+     pager->file_masks = restored_masks;
+-    pager->read.deadline = snag_monotonic_ms() + 5000u;
++    pager->read.deadline = snag_monotonic_ms() + (update ? 12000u : 5000u);
+     pager->read.last = cut->next_seq - 1u;
+     if (recovery) {
+         pager->interval = json_incref((json_t *)recovery->proof);
+@@ -4050,8 +4131,10 @@
+             return -1;
+         }
+     }
++    pager->admission = admission;
++    if (update) snag_history_scan_compare_index(pager->scan);
+     struct protected_restore restore = {
+-        .pager = pager, .fork = fork_rows ? event : NULL,
++        .pager = pager, .fork = fork_rows ? event : NULL, .update = update,
+         .scope = scope, .opaque = opaque, .chat_masks = chat_masks, .recovery = recovery,
+     };
+     if (fixed_primary) {
+@@ -4085,18 +4168,39 @@
+             json_object_size(pager->turn.queue) || json_object_size(pager->turn.steers))
+             rc = -1;
+     }
+-    bool closed = rc == 0 && (empty || ((bound || restore.completed) && pager->count)) &&
++    if (update && (!snag_history_scan_index_verified(pager->scan) ||
++            snag_history_scan_recheck(pager->scan, cut) < 0))
++        rc = -1;
++    if (admission) {
++        const json_t *prior = json_object_get(admission, "prior");
++        for (size_t i = pager->admitted_interval; i < json_array_size(prior); ++i) {
++            const json_t *seal = json_object_get(json_array_get(prior, i), "through");
++            if (!number_is(seal, "seq", cut->next_seq - 1u) ||
++                !number_is(seal, "end", (uint64_t)cut->offset) ||
++                !string_is(seal, "sha256", cut->prev_sha256))
++                rc = -1;
++        }
++    }
++    bool projected = (empty || ((bound || restore.completed) && pager->count)) &&
+         (!fork_rows || (pager->fork_seen && (!startup || pager->startup_verified))) &&
+         pager->turn_possible && !pager->turn_close &&
+         !pager->turn.start && !pager->turn.input && !pager->turn.compact[0] &&
+         turn_base <= writer->turn_count &&
+-        pager->count == writer->turn_count - turn_base + fork_rows &&
+-        checked == cut->next_seq - 1u &&
+-        writer_at_cut(writer, cut) && protected_pager_source(pager, &input, cut) &&
++        pager->count == writer->turn_count - turn_base + fork_rows;
++    bool gap = update && (restore.missing || pager->turn_close) &&
++        (pager->startup_verified || pager->count) && pager->count < writer->turn_count;
++    bool closed = !rc && (projected || gap) && checked == cut->next_seq - 1u &&
++        at_restore_cut(writer, cut, update) && protected_pager_source(pager, &input, cut) &&
+         (!restore.fixed_provider || (!strcmp(restore.fixed_provider, writer->default_provider) &&
+             !strcmp(restore.fixed_model, writer->default_model) &&
+             !strcmp(restore.fixed_effort, writer->default_effort)));
+-    if (closed) {
++    if (closed && gap) {
++        /* Start a fresh protected interval. No old rows are republished. */
++        *update_base = writer->turn_count;
++        *restored = (struct snag_protected_turn){.mixed = pager->turn.mixed,
++            .direct_subscription = pager->turn.direct_subscription,
++            .last_close = cut->next_seq - 1u};
++    } else if (closed) {
+         *restored = pager->turn;
+         pager->turn = (struct snag_protected_turn){0};
+     }
+--- a/src/history_helper.h
++++ b/src/history_helper.h
+@@ -30,7 +30,7 @@
+     const json_t *startup, struct snag_history_recovery *, bool mixed, bool direct_subscription,
+     const struct snag_wire_secrets *chat_masks, const struct snag_secret_set *base_masks,
+     struct snag_secret_set *restored_masks, const struct snag_config *fixed_primary,
+-    snag_protected_scope_fn, void *, struct snag_protected_turn *);
++    snag_protected_scope_fn, void *, struct snag_protected_turn *, uint64_t *update_base, const json_t *admission);
+ json_t *snag_history_startup(uint64_t end, const char *sha256, const char *context_sha256);
+
+ int snag_history_helper_main(int argc, char **argv);
+--- a/src/stop_evidence.c
++++ b/src/stop_evidence.c
+@@ -3,6 +3,7 @@
+
+ #ifndef _WIN32
+ #include "auth.h"
++#include "app.h"
+ #include "base.h"
+ #include "fs.h"
+ #include "irc.h"
+@@ -74,7 +75,9 @@
+ static json_t *
+ read_request(const struct stop_scan *scan, const char **error)
+ {
+-    char bytes[SNAG_STOP_FRAME_BYTES + 1u];
++    /* One bounded request per helper. Only team replay carries the retained
++     * writer chain and the per-member list of admitted Direct messages. */
++    static char bytes[2u * 1024u * 1024u + 1u];
+     size_t used = 0u;
+     *error = "unsupported";
+     for (;;) {
+@@ -88,9 +91,16 @@
+         ssize_t got = read(STDIN_FILENO, bytes + used, sizeof(bytes) - used);
+         if (got < 0 && errno == EINTR) continue;
+         if (got < 0) return NULL;
+-        if (!got) return json_loadb(bytes, used, JSON_REJECT_DUPLICATES, NULL);
++        if (!got) {
++            json_t *request = json_loadb(bytes, used, JSON_REJECT_DUPLICATES, NULL);
++            const char *op = snag_json_string(request, "operation");
++            if (used <= SNAG_STOP_FRAME_BYTES || (op && snag_string_in(op, "live_update team_update")))
++                return request;
++            json_decref(request);
++            break;
++        }
+         used += (size_t)got;
+-        if (used > SNAG_STOP_FRAME_BYTES) break;
++        if (used == sizeof(bytes)) break;
+     }
+     *error = "limit";
+     return NULL;
+@@ -747,13 +757,19 @@
+
+ static const char *
+ settled_eof(const char *dotdir, const char *id, const json_t *request, struct stop_scan *scan,
+-    bool update, json_t **reply)
+-{
++    const char *operation, json_t **reply)
++{
++    bool live = !strcmp(operation, "live_update");
++    bool team = live || !strcmp(operation, "team_update");
++    bool update = team || !strcmp(operation, "update_eof");
++    if (team) scan->deadline += 10000u;
+     static const char *const names[] = {"directory", "lock", "journal"};
+     struct file_identity files[3];
+     const char *instance = snag_json_bounded_string(
+         json_object_get(request, "instance_id"), SNAG_ID_HEX_LEN);
+-    if (!snag_json_exact_keys(request, "operation instance_id directory lock journal") ||
++    if (!snag_json_exact_keys(request, team ?
++            "operation instance_id directory lock journal launch" :
++            "operation instance_id directory lock journal") ||
+         !instance || !snag_hex_is_lower(instance, SNAG_ID_HEX_LEN)) return "unsupported";
+     for (size_t i = 0u; i < 3u; ++i)
+         if (!read_identity(json_object_get(request, names[i]), &files[i])) return "unsupported";
+@@ -781,7 +797,8 @@
+     bool recovery;
+     if (!private_stamp(session.lock_fd, false, &stamps[1]) ||
+         !matches_identity(&stamps[1], &files[1]) ||
+-        fcntl(session.lock_fd, F_SETLK, &lock) < 0 ||
++        (live ? (fcntl(session.lock_fd, F_GETLK, &lock) < 0 || lock.l_type != F_WRLCK) :
++            fcntl(session.lock_fd, F_SETLK, &lock) < 0) ||
+         !stopped_lock_names(session.dir_fd, &stamps[1], &recovery)) goto done;
+     if (update && recovery) {
+         failure = "unsupported";
+@@ -826,6 +843,14 @@
+         goto done;
+     }
+
++    json_t *launch = json_object_get(request, "launch");
++    if (team && (!json_is_array(json_object_get(launch, "prior")) ||
++            !json_is_object(json_object_get(launch, "direct")) ||
++            json_object_set(launch, "instance", json_object_get(request, "instance_id")) < 0 ||
++            !snag_app_check_team_update(&store, &session, dotdir, revision, launch))) {
++        failure = "unsupported";
++        goto done;
++    }
+     snag_file_info dir;
+     bool still_recovery;
+     failure = "custody";
+@@ -836,7 +861,7 @@
+         !named_stamp(session.dir_fd, witness_name, &witness_stamp)) goto done;
+
+     *reply = json_pack("{s:s,s:s,s:s,s:O,s:O,s:O,s:{s:I,s:I,s:s}}",
+-        "type", update ? "update_eof" : "settled_eof", "session_id", id, "instance_id", instance,
++        "type", operation, "session_id", id, "instance_id", instance,
+         "directory", json_object_get(request, "directory"),
+         "lock", json_object_get(request, "lock"), "journal", json_object_get(request, "journal"),
+         "through", "seq", (json_int_t)(state->next_seq - 1u),
+@@ -865,9 +890,9 @@
+         value = read_request(&scan, &failure);
+         const char *operation = snag_json_bounded_string(
+             json_object_get(value, "operation"), sizeof("settled_eof") - 1u);
+-        if (snag_string_in(operation, "settled_eof update_eof")) {
++        if (snag_string_in(operation, "settled_eof update_eof live_update team_update")) {
+             failure = settled_eof(
+-                argv[0], argv[1], value, &scan, !strcmp(operation, "update_eof"), &reply);
++                argv[0], argv[1], value, &scan, operation, &reply);
+         } else {
+             struct stop_request request = {0};
+             bool room_close = operation && !strcmp(operation, "room_close");
+--- a/src/ui.c
++++ b/src/ui.c
+@@ -4002,8 +4002,13 @@
+
+ static json_t *
+ view_conversations(const struct snag_session *session, enum snag_irc_conversation_kind wanted,
+-    uint64_t retired_through)
+-{
++    const struct snag_ui *ui)
++{
++    uint64_t retired_through = ui->context_recovery_retired_through;
++    /* Retain the old conversations for history, but only the successor's
++     * verified join can provide a writable route after an update. */
++    bool update = ui->update_resume.operation && ui->update_resume.cut.next_seq;
++    if (update) retired_through = ui->update_resume.cut.next_seq - 1u;
+     json_t *queries = json_array();
+     if (!queries) return NULL;
+     const char *connection;
+@@ -4068,6 +4073,11 @@
+                     : NULL;
+             json_decref(activity);
+             json_decref(route);
++            if (query && retired && update && json_object_set_new(query, "connected",
++                    json_pack("{s:b,s:b}", "agent", 0, "operator", 0)) < 0) {
++                json_decref(query);
++                query = NULL;
++            }
+             if (!query || json_array_append_new(queries, query) < 0) {
+                 json_decref(queries);
+                 return NULL;
+@@ -4257,18 +4267,17 @@
+         json_decref(state);
+         return -1;
+     }
+-    uint64_t retired_through = ui->context_recovery_retired_through;
+-    json_t *queries = view_conversations(session, SNAG_IRC_QUERY, retired_through);
++    json_t *queries = view_conversations(session, SNAG_IRC_QUERY, ui);
+     if (!queries || json_object_set_new(state, "queries", queries) < 0) {
+         json_decref(state);
+         return -1;
+     }
+-    json_t *channels = view_conversations(session, SNAG_IRC_CHANNEL, retired_through);
++    json_t *channels = view_conversations(session, SNAG_IRC_CHANNEL, ui);
+     if (!channels || json_object_set_new(state, "channels", channels) < 0) {
+         json_decref(state);
+         return -1;
+     }
+-    json_t *connections = view_conversations(session, SNAG_IRC_CONNECTION_EVENTS, retired_through);
++    json_t *connections = view_conversations(session, SNAG_IRC_CONNECTION_EVENTS, ui);
+     if (!connections || json_object_set_new(state, "connections", connections) < 0) {
+         json_decref(state);
+         return -1;

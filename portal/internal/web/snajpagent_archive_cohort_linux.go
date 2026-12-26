@@ -555,12 +555,13 @@ func sampleSnajpagentArchiveMembers(ctx context.Context, services snajpagentArch
 			ref: ref, initial: ready.FirstInput, startup: startup, last: last, worker: worker.Request, fork: forkPage,
 			menu: services.memberMenu, directModel: providerconfig.Model{ID: m.Selection.Model, Effort: m.Selection.Effort},
 			emptyQueue: true, queueCut: queueCut, continuity: continuity}
-		if forkPage != nil {
+		if forkPage != nil || services.restartVerifier != "" {
 			admission := SnajpagentReceiptAdmission{ExpectedReceiptID: leadSample.ReceiptID, ExpectedReceiptSHA256: leadSample.ReceiptSHA256}
 			writer.memberDirect = func(ctx context.Context, through uint64) (*history.MemberDirectInputs, error) {
 				return readSnajpagentMemberDirectInputs(ctx, store, ref, continuity, through, admission)
 			}
 		}
+		services.restartLaunch = worker.Native
 		cut, err := verifySnajpagentArchiveWriterIdle(ctx, services, writer, verifyHost, check, reopen, verifyLocal)
 		if err != nil {
 			return SnajpagentArchiveCohort{}, zeroPlan, err

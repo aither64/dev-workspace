@@ -44,7 +44,22 @@ func TestSettledEOFReplyRequiresExactOwnerFilesAndFrame(t *testing.T) {
 	if err := decode(t, frame, true); err == nil {
 		t.Fatal("Update accepted Cold proof")
 	}
+	for _, op := range []string{"team_update", "live_update"} {
+		request.Operation = op
+		if err := decode(t, frame, true); err == nil {
+			t.Fatal("crossed replay mode accepted")
+		}
+		frame["type"] = op
+		if err := decode(t, frame, true); err != nil {
+			t.Fatal(err)
+		}
+	}
+	request.Operation = "team_update"
+	if err := decode(t, frame, true); err == nil {
+		t.Fatal("live replay substituted for stopped custody")
+	}
 	request.Operation = "settled_eof"
+	frame["type"] = "settled_eof"
 	if err := decode(t, frame, false); err == nil {
 		t.Fatal("missing final newline accepted")
 	}

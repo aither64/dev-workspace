@@ -113,7 +113,7 @@ func reserveSnajpagentRestartCohort(ctx context.Context, seats []snajpagentResta
 			return err
 		}
 		clients[i], drain[i].checkPeer = client, peer
-		return observeSnajpagentRestartView(ctx, client, peer, false, func(state sessionview.State) error {
+		return observeSnajpagentRestartView(ctx, client, peer, false, false, func(state sessionview.State) error {
 			if checkState == nil {
 				return nil
 			}

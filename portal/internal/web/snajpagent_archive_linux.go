@@ -89,6 +89,8 @@ type snajpagentArchiveServices struct {
 	authDirectory       string
 	storeVersion        int
 	turns, restart      bool
+	restartVerifier     string
+	restartLaunch       ownerlaunch.Request
 	restartPolicy       func(context.Context, sessionview.State) error
 	restartInitialFiles func(context.Context, snajpagentCreationReceipt, agentbackend.ConversationRef, *snajpagentArchiveFiles) error
 	detached            func(context.Context, string, string, ownerlaunch.Owner) error
@@ -339,6 +341,7 @@ func (s *Server) preflightSnajpagentArchive(ctx context.Context, request session
 		queueCut = &cut
 	}
 	if services.restart {
+		services.restartLaunch = projection.Native
 		services.restartPolicy = func(ctx context.Context, state sessionview.State) error {
 			return s.checkSnajpagentLeadGoalPolicy(ctx, retained.receipt, lead, false, state)
 		}
@@ -822,12 +825,17 @@ func verifySnajpagentArchiveWriterIdle(ctx context.Context, services snajpagentA
 			return zero, err
 		}
 	}
+	replay := services.restart && services.restartVerifier != ""
+	memberDirect := writer.memberDirect
+	if replay {
+		memberDirect = nil
+	} // Read once at the exact replay cut below.
 	pool := history.NewHelperPool()
 	defer pool.Close()
 	pin, err := services.open(ctx, pool, snajpagentProtectedSourceRequest{
 		dotdir: dotdir, executable: executable, cgroup: group, owner: writer.owner, ref: writer.ref,
 		policyRevision: "protected-pairs-v1", initialID: writer.initial.RequestID, initialSequence: writer.initial.Sequence, paging: true, turns: services.turns,
-		fork: writer.fork, startup: writer.startup, continuity: continuity, memberDirect: writer.memberDirect,
+		fork: writer.fork, startup: writer.startup, continuity: continuity, memberDirect: memberDirect,
 	})
 	if pin.close != nil {
 		defer pin.close()
@@ -883,7 +891,13 @@ func verifySnajpagentArchiveWriterIdle(ctx context.Context, services snajpagentA
 		services.queueEmpty(ctx, pin.snapshot, group, check) != nil {
 		return zero, sessionlaunch.ErrHeld
 	}
-	if !writer.continuity.ForkOrigin.Role.IsZero() {
+	if replay {
+		// A Full Update restores the native journal. Use the same frozen
+		// launch and cursor as the successor, without reading public rows.
+		if writer.fork != nil || !writer.continuity.ForkOrigin.Role.IsZero() || !services.turns {
+			return zero, sessionlaunch.ErrHeld
+		}
+	} else if !writer.continuity.ForkOrigin.Role.IsZero() {
 		if writer.fork == nil || proveWholeForkArchiveIdle(ctx, writer, pin) != nil {
 			return zero, sessionlaunch.ErrHeld
 		}
@@ -923,7 +937,7 @@ func verifySnajpagentArchiveWriterIdle(ctx context.Context, services snajpagentA
 		if services.restartPolicy != nil && services.restartPolicy(ctx, final) != nil {
 			return zero, sessionlaunch.ErrHeld
 		}
-		if err := verifySnajpagentRestartBoundary(ctx, pin.snapshot, group, check); err != nil {
+		if err := verifySnajpagentRestartBoundary(ctx, pin.snapshot, group, check, replay); err != nil {
 			return zero, err
 		}
 	}
@@ -933,6 +947,26 @@ func verifySnajpagentArchiveWriterIdle(ctx context.Context, services snajpagentA
 	stopped, err := services.snapshot(ctx, pin.snapshot, group)
 	if err != nil || check(ctx) != nil || !local(ctx) || writer.queueCut != nil && stopped != *writer.queueCut {
 		return zero, sessionlaunch.ErrHeld
+	}
+	if replay {
+		var inputs *history.MemberDirectInputs
+		if writer.memberDirect != nil {
+			inputs, err = writer.memberDirect(ctx, stopped.Sequence)
+			if err != nil {
+				return zero, err
+			}
+		}
+		admission, err := snajpagentTeamReplayAdmission(writer.continuity, stopped, inputs)
+		if err != nil {
+			return zero, err
+		}
+		through, revision, err := stop.ReadTeamUpdateEOF(ctx, stopped, services.restartVerifier, services.restartLaunch, writer.initial.Sequence, writer.initial.RequestID, writer.startup, true, admission)
+		if err != nil || revision == "" || through != (sessionview.DirectWatermark{Sequence: stopped.Sequence, End: stopped.End, SHA256: stopped.SHA256}) {
+			return zero, errSnajpagentUpdateReplay
+		}
+		if check(ctx) != nil || !local(ctx) || pin.recheck(ctx) != nil {
+			return zero, sessionlaunch.ErrHeld
+		}
 	}
 	if writer.continuity.Incoming != nil {
 		if _, err := writer.continuity.Seal(stopped); err != nil {

@@ -3,6 +3,10 @@
 {
   lib,
   writeText,
+  writeShellApplication,
+  coreutils,
+  python3,
+  openssl,
   application,
   primary,
   reader,
@@ -23,6 +27,29 @@ assert lib.assertMsg (
   && lib.all (root: builtins.elem root predecessors) roots
 ) "Snajpagent Update needs distinct ordinary predecessors";
 application.overrideAttrs (old: {
+  # Native auth revisions require real user xattrs outside the Nix sandbox.
+  # Run this check on the host before enabling a new target.
+  passthru = old.passthru // {
+    teamUpdateCheck = writeShellApplication {
+      name = "check-snajpagent-team-update";
+      runtimeInputs = [ coreutils openssl python3 ];
+      text = ''
+        tmp=$(mktemp -d)
+        trap 'rm -rf -- "$tmp"' EXIT
+        cd "$tmp"
+        export HOME="$tmp" TMPDIR="$tmp"
+        cp -R ${primary.ordinaryNewReplay.writer.src}/tests tests
+        chmod -R u+w tests
+        ln -s ${primary.ordinaryNewReplay.decoder} tests/test_store
+        export PYTHONPATH="$PWD/tests"
+        for source in ${lib.escapeShellArgs roots}; do
+          UPGRADE_SOURCE="$source/bin/snajpagent" \
+            python3 ${./tests/snajpagent-update-replay.py} \
+              ${primary.ordinaryNewReplay.writer}/bin/snajpagent
+        done
+      '';
+    };
+  };
   postFixup = old.postFixup + ''
     share="$out/share/dev-workspace"
     test "$(readlink -f "$out/bin/snajpagent")" = "$(readlink -f "${primary}/bin/snajpagent")"

@@ -335,9 +335,25 @@ the restart progress and warn that commands may already have taken effect.
 Retry and recovery can finish a restart but cannot resume a goal. Other
 paused goals need an explicit Resume.
 
-Before Stop, every agent must independently prove a protected boundary
-between turns on its current writer, with an empty disarmed Queue and no
-active goals. The scheduling reservation itself leaves policy, goals and
+Before Stop, every agent must be between turns with an empty disarmed
+Queue and no active goals. For a Full team the target Snajpagent build
+checks each native journal while the current workers still hold their
+locks. It verifies the original lead input or peer startup, saved model
+and provider changes, credentials, history index and exact end of the
+journal. A failed check leaves the team running. This check runs only
+during an explicit update. Opening the menu checks capabilities.
+
+A completed turn can lack a public display record even though its private
+history is intact. The successor can restore this history and start a
+new protected interval for future turns. It never fills gaps in public
+history. A damaged journal, mismatched public receipt or unresolved
+work still blocks the update. Solo sessions still require full display
+coverage. When a host restarts later, the portal verifies that the team
+adopted this exact update and checks the same private history. It matches
+each available projection against the writer that issued it and each
+projected member Direct input against its saved delivery receipt.
+
+The scheduling reservation itself leaves policy, goals and
 Queue state intact. The current Full lead can send a Report to Codex
 during grace from its active turn using an approval recorded before the
 update began. A saved Report can finish dispatch after that turn ends.
@@ -353,8 +369,10 @@ readiness requirements. A reader upgrade cannot add that
 method to a running writer. An open turn at the end of the window or
 missing evidence keeps the session running. If the boundary changes
 during shutdown, recovery checks the final cut and holds when it cannot
-prove that cut. The stopped EOF check and the protected history check
-must both pass before recovery can start.
+prove that cut. After Stop the target repeats the replay under the stopped lock.
+Only the verified Room shutdown records may follow the admitted cut.
+Before releasing the new owners it verifies the Room join and saved
+history again.
 
 The restart operation writes Stop intent and its exact cut at the
 conditional issue boundary, after a fresh host inspection and final
@@ -423,6 +441,11 @@ verbs, with a compatible managed caller.
 ### Changing the application of a drained instance
 
 Build a separate application with `nix/snajpagent-update-target.nix`.
+Build the target’s `teamUpdateCheck` and run its
+`bin/check-snajpagent-team-update` on a host with user extended attributes
+before rollout. The Nix build sandbox cannot store the test auth revision.
+It checks each selected source through an update, new work in the Room,
+a Direct request and a second restart using the same build.
 Supply the new supervisor application, the current primary, its qualified
 passive reader and the exact source applications that passed the drain
 and resume tests. The supervisor uses the primary's native executable

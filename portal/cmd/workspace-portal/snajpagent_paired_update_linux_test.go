@@ -116,7 +116,7 @@ func TestPortalServingUpdateTargetsCurrentPrimary(t *testing.T) {
 }
 
 func TestPortalServingUpdateKeepsDurableComposer(t *testing.T) {
-	const digest = "424427bdd6c08b36a8a5c0687c0ae6ecf0f7ae48b327bcf34c138e454cdf5935"
+	const digest = "62eb97d31c57a14cfeddd0bfe0873673fc801ca8a0b697bc2c7790a6338a4fdc"
 	oldW, oldR := portalServingOrdinaryWriterSHA256, portalServingOrdinaryViewerReaderSHA256
 	oldBoundW, oldBoundR := portalServingBoundFailedDirectWriterSHA256, portalServingBoundFailedDirectReaderSHA256
 	t.Cleanup(func() {

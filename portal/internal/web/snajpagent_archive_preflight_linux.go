@@ -313,6 +313,12 @@ func preflightSnajpagentArchiveCommand(ctx context.Context, options SnajpagentAr
 		authDirectory: installed.AuthDirectory, storeVersion: installed.deliveryStoreVersion(), turns: installed.ManagedSessionV1,
 		restart: options.Operation == snajpagentRestartOperation, restartInitialFiles: options.restartInitialFiles}
 	var teamCheck func(context.Context) error
+	if services.restart && team != nil && len(installed.UpdateSources) != 0 {
+		if installed.UpdateWriter == nil || !snajpagentUpdatePackageRoot(installed.UpdateWriter.PackageRoot) {
+			return zero, sessionlaunch.ErrHeld
+		}
+		services.restartVerifier = filepath.Join(installed.UpdateWriter.PackageRoot, "bin", "snajpagent")
+	}
 	if team != nil {
 		teamCheck = func(ctx context.Context) error {
 			if check(ctx) != nil || installed.CheckTeam(ctx) != nil || !server.archiveLocksCurrent(scope.Slug, locks) {
