@@ -90,6 +90,7 @@ type snajpagentArchiveServices struct {
 	storeVersion        int
 	turns, restart      bool
 	restartVerifier     string
+	restartRelay        snajpagentRestartRelay
 	restartLaunch       ownerlaunch.Request
 	restartPolicy       func(context.Context, sessionview.State) error
 	restartInitialFiles func(context.Context, snajpagentCreationReceipt, agentbackend.ConversationRef, *snajpagentArchiveFiles) error
@@ -937,7 +938,7 @@ func verifySnajpagentArchiveWriterIdle(ctx context.Context, services snajpagentA
 		if services.restartPolicy != nil && services.restartPolicy(ctx, final) != nil {
 			return zero, sessionlaunch.ErrHeld
 		}
-		if err := verifySnajpagentRestartBoundary(ctx, pin.snapshot, group, check, replay); err != nil {
+		if err := verifySnajpagentRestartBoundary(ctx, pin.snapshot, group, check, replay, services.restartRelay); err != nil {
 			return zero, err
 		}
 	}

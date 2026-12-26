@@ -557,6 +557,8 @@ func (s *Server) runRestartUpdateJob(started lifecycleOperation, allowInterrupt,
 		} else if errors.Is(workerErr, context.DeadlineExceeded) && current.Phase == "starting" &&
 			ctx.Err() == nil && restartUpdateDeadlineReached(current, time.Now()) {
 			current.Error = restartUpdateExpired
+		} else if errors.Is(workerErr, errSnajpagentRoomRelay) {
+			current.Error = errSnajpagentRoomRelay.Error()
 		} else if errors.Is(workerErr, errSnajpagentUpdateReplay) {
 			current.Error = errSnajpagentUpdateReplay.Error()
 		} else if errors.Is(workerErr, errSnajpagentRestartDrain) {

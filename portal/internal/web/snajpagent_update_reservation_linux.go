@@ -13,6 +13,7 @@ import (
 	"github.com/aither64/dev-workspace/portal/internal/snajpruntime/ownerlaunch"
 	"github.com/aither64/dev-workspace/portal/internal/snajpruntime/sessionlaunch"
 	"github.com/aither64/dev-workspace/portal/internal/snajpruntime/sessionview"
+	"github.com/aither64/dev-workspace/portal/internal/snajpruntime/stop"
 	"github.com/aither64/dev-workspace/portal/internal/snajpruntime/supervisor"
 )
 
@@ -22,6 +23,7 @@ type snajpagentRestartCohort struct {
 	lead  sessionlaunch.LeadCustody
 	seats []snajpagentRestartSeat
 	drain []snajpagentRestartDrainSeat
+	relay snajpagentRestartRelay
 }
 
 type snajpagentRestartDrainSeat struct {
@@ -71,13 +73,31 @@ func (s *Server) captureSnajpagentRestartCohort(ctx context.Context, op lifecycl
 			defer closeEnrollment()
 			nativeID := (supervisor.ManagedResumeProjection{UpdateOperationID: op.Options.JournalID}).NativeUpdateOperationID()
 			executable := filepath.Join(source, "bin", "snajpagent")
-			drain, err := reserveSnajpagentRestartCohort(ctx, seats, nativeID, checkState, func(ctx context.Context, seat snajpagentRestartSeat) (*sessionview.Client, func(context.Context) error, error) {
+			// Only an idle Full peer on this qualified pair can use the
+			// Room relay proof. Each observation owns one array slot.
+			before := make([]sessionview.DirectWatermark, len(seats))
+			capture := func(ctx context.Context, i int, client *sessionview.Client, state sessionview.State, route *stop.RoomCloseRoute) error {
+				if err := checkState(ctx, i, client, state, route); err != nil {
+					return err
+				}
+				if i > 0 && a.roster != nil && len(s.config.SnajpagentNew.UpdateSources) != 0 &&
+					snajpagentRestartSnapshotResult(proveSnajpagentRestartQuiescence(ctx, client, state), true) == nil {
+					before[i] = sessionview.DirectWatermark(snajpagentStopBound(state))
+				}
+				return ctx.Err()
+			}
+			drain, err := reserveSnajpagentRestartCohort(ctx, seats, nativeID, capture, func(ctx context.Context, seat snajpagentRestartSeat) (*sessionview.Client, func(context.Context) error, error) {
 				return ownerlaunch.ConnectView(ctx, seat.dotdir, executable, seat.Owner, lead.Supervisor.ControlGroup)
 			})
 			if err != nil {
 				return err
 			}
-			captured := snajpagentRestartCohort{lead: lead, seats: seats, drain: drain}
+			captured := snajpagentRestartCohort{lead: lead, seats: seats, drain: drain, relay: make(snajpagentRestartRelay)}
+			for i, cut := range before {
+				if i > 0 && cut.Sequence != 0 {
+					captured.relay[seats[i].Owner] = &snajpagentRelayPeer{address: a.roster.Members[i-1].Selection.Address, idle: cut}
+				}
+			}
 			if err := a.check(ctx); err != nil {
 				captured.close()
 				if len(drain) != 0 {
@@ -113,7 +133,7 @@ func reserveSnajpagentRestartCohort(ctx context.Context, seats []snajpagentResta
 			return err
 		}
 		clients[i], drain[i].checkPeer = client, peer
-		return observeSnajpagentRestartView(ctx, client, peer, false, false, func(state sessionview.State) error {
+		return observeSnajpagentRestartView(ctx, client, peer, false, false, nil, func(state sessionview.State) error {
 			if checkState == nil {
 				return nil
 			}

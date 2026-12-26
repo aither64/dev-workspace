@@ -353,6 +353,19 @@ adopted this exact update and checks the same private history. It matches
 each available projection against the writer that issued it and each
 projected member Direct input against its saved delivery receipt.
 
+Some older peers record a Room send as written and never receive a
+server acknowledgement. They can report busy throughout an update even
+when the lead received every message. The portal checks that the peer
+was idle before the reservation and is still at the same journal position.
+The Room verifier then matches the peer’s completed writes in order
+against the lead’s received messages. It compares the sender, Room,
+action and text. A pending send or mismatch keeps the team running.
+The older workers cannot prove when a pinned command or background
+Room summary finished. If a peer needs this check and has ever configured
+one, the update leaves the team running. It also requires a record of
+admission for every incoming Room input. This check never resends a
+message or changes a delivery receipt.
+
 The scheduling reservation itself leaves policy, goals and
 Queue state intact. The current Full lead can send a Report to Codex
 during grace from its active turn using an approval recorded before the
@@ -454,7 +467,13 @@ portal socket to locate the viewer that serves their updated session.
 The viewer checks both the original and current packages for worktree
 commands.
 Use a viewer with `updatePackage`, `updateHost` and, for teams, a qualified
-`updateRoomVerifier`. The viewer routes History by the application path
+`updateRoomVerifier`. Build the passive verifier with
+`import ./nix/snajpagent-room-verifier.nix { inherit writer; }` using the
+qualified writer. Supply that package and the measured SHA-256 of its
+`bin/snajpagent` in the viewer. An older verifier cannot confirm these
+peer writes, so the portal leaves the team running.
+
+The viewer routes History by the application path
 in the receipt. Update, status and Retry use its portal socket. Attach
 uses the viewer command and New keeps using the primary command.
 

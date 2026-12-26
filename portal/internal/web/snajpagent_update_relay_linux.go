@@ -1,0 +1,88 @@
+package web
+
+import (
+	"context"
+	"errors"
+	"sync/atomic"
+
+	"github.com/aither64/dev-workspace/portal/internal/snajpruntime/ownerlaunch"
+	"github.com/aither64/dev-workspace/portal/internal/snajpruntime/sessionview"
+	"github.com/aither64/dev-workspace/portal/internal/snajpruntime/stop"
+)
+
+// Legacy peers can retain a permanent Room send warning only while
+// reserved. Record a positive idle observation BEFORE reserving, never
+// from a busy owner. The old writer can independently lack projections.
+// Scope all of this evidence to one live cohort and its drain sockets.
+type snajpagentRestartRelay map[ownerlaunch.Owner]*snajpagentRelayPeer
+
+type snajpagentRelayPeer struct {
+	address  string
+	idle     sessionview.DirectWatermark
+	required atomic.Bool
+}
+
+var errSnajpagentRoomRelay = errors.New("The portal could not match a worker’s Room messages with the lead’s history. The team is still running.")
+
+func (p *snajpagentRelayPeer) observe(err error, state sessionview.State) error {
+	if p != nil && err == sessionview.ErrSnapshotBusy && !state.Active && state.ActiveTurnID == "" && state.ActiveGoals.ActiveGoalCount == 0 &&
+		p.idle.Sequence != 0 && p.idle == sessionview.DirectWatermark(snajpagentStopBound(state)) {
+		p.required.Store(true)
+		return nil
+	}
+	return err
+}
+
+type snajpagentRelayRead func(context.Context, ownerlaunch.StoppedJournalSnapshot, string, string, []string, bool) ([]string, error)
+
+// Each peer must have a nonempty ordered stream of completed writes,
+// all present as received messages on the exact same Room's lead. The
+// final check may use only proved peers, never a new busy observation.
+func (relay snajpagentRestartRelay) prove(ctx context.Context, cuts []ownerlaunch.StoppedJournalSnapshot, verifier, endpoint string, read snajpagentRelayRead) (snajpagentRestartRelay, error) {
+	var peers []ownerlaunch.StoppedJournalSnapshot
+	var names []string
+	proved := make(snajpagentRestartRelay)
+	for i, cut := range cuts {
+		p := relay[cut.Owner]
+		if p == nil || !p.required.Load() {
+			continue
+		}
+		if i == 0 || p.address == "" || p.idle != (sessionview.DirectWatermark{Sequence: cut.Sequence, End: cut.End, SHA256: cut.SHA256}) {
+			return nil, errSnajpagentRoomRelay
+		}
+		peers = append(peers, cut)
+		names = append(names, p.address)
+		proved[cut.Owner] = p
+	}
+	for owner, p := range relay {
+		if p.required.Load() && proved[owner] == nil {
+			return nil, errSnajpagentRoomRelay
+		}
+	}
+	for len(peers) > 0 {
+		n := min(8, len(peers))
+		received, err := read(ctx, cuts[0], verifier, endpoint, names[:n], false)
+		if err != nil || len(received) != n {
+			return nil, errors.Join(errSnajpagentRoomRelay, err)
+		}
+		for i, peer := range peers[:n] {
+			written, err := read(ctx, peer, verifier, endpoint, names[i:i+1], true)
+			if err != nil || len(written) != 1 || written[0] == "" || written[0] != received[i] {
+				return nil, errors.Join(errSnajpagentRoomRelay, err)
+			}
+		}
+		names, peers = names[n:], peers[n:]
+	}
+	return proved, ctx.Err()
+}
+
+func (s *Server) proveSnajpagentRoomRelay(ctx context.Context, relay snajpagentRestartRelay, cuts []ownerlaunch.StoppedJournalSnapshot, source, target, endpoint string) (snajpagentRestartRelay, error) {
+	if len(relay) == 0 {
+		return nil, nil
+	}
+	verifier, err := s.openSnajpagentUpdateRoomVerifier(ctx, source, target)
+	if err != nil {
+		return nil, err
+	}
+	return relay.prove(ctx, cuts, verifier, endpoint, stop.ReadRoomRelay)
+}

@@ -43,7 +43,15 @@ type teamReplay struct {
 	Startup *sessionview.StartupAnchor `json:"startup,omitempty"`
 }
 
+type roomRelay struct {
+	Endpoint string   `json:"endpoint"`
+	Peers    []string `json:"peers"`
+	Outgoing bool     `json:"outgoing"`
+	results  []string
+}
+
 type settledEOFRequest struct {
+	*roomRelay
 	Launch     *teamReplay      `json:"launch,omitempty"`
 	Operation  string           `json:"operation"`
 	InstanceID string           `json:"instance_id"`
@@ -95,20 +103,45 @@ func ReadTeamUpdateEOF(ctx context.Context, source ownerlaunch.StoppedJournalSna
 	return readNativeEOF(ctx, source, verifier, operation, launch)
 }
 
+// ReadRoomRelay returns one ordered digest per requested sender. Only a
+// complete native scan at the already admitted live cut is usable. No
+// message or digest becomes a delivery receipt or a persistent record.
+func ReadRoomRelay(ctx context.Context, source ownerlaunch.StoppedJournalSnapshot, verifier, endpoint string, peers []string, outgoing bool) ([]string, error) {
+	if len(peers) == 0 || len(peers) > 8 || outgoing && len(peers) != 1 {
+		return nil, ErrConflict
+	}
+	relay := &roomRelay{Endpoint: endpoint, Peers: peers, Outgoing: outgoing}
+	bound, revision, err := runNativeEOF(ctx, source, verifier, "room_relay", nil, relay)
+	if err != nil {
+		return nil, err
+	}
+	if revision == "" || bound != (sessionview.DirectWatermark{Sequence: source.Sequence, End: source.End, SHA256: source.SHA256}) {
+		return nil, ErrConflict
+	}
+	return relay.results, nil
+}
+
 func readNativeEOF(ctx context.Context, source ownerlaunch.StoppedJournalSnapshot, verifier, operation string, launch *teamReplay) (sessionview.DirectWatermark, string, error) {
+	return runNativeEOF(ctx, source, verifier, operation, launch, nil)
+}
+
+func runNativeEOF(ctx context.Context, source ownerlaunch.StoppedJournalSnapshot, verifier, operation string, launch *teamReplay, relay *roomRelay) (sessionview.DirectWatermark, string, error) {
 	var zero sessionview.DirectWatermark
 	if !absoluteEvidencePath(source.Executable) || !absoluteEvidencePath(source.Dotdir) || !absoluteEvidencePath(verifier) ||
 		!lowerHex(source.Owner.SessionID, 32) || !lowerHex(source.Owner.InstanceID, 32) {
 		return zero, "", ErrConflict
 	}
-	req := settledEOFRequest{Launch: launch, Operation: operation, InstanceID: source.Owner.InstanceID,
+	req := settledEOFRequest{roomRelay: relay, Launch: launch, Operation: operation, InstanceID: source.Owner.InstanceID,
 		Directory: evidenceIdentity(source.Directory), Lock: evidenceIdentity(source.Lock), Journal: evidenceIdentity(source.Journal)}
 	input, err := json.Marshal(req)
 	if err != nil {
 		return zero, "", err
 	}
 	timeout := evidenceTimeout
-	if launch != nil {
+	if relay != nil && len(input) > evidenceFrameLimit {
+		return zero, "", ErrConflict
+	}
+	if launch != nil || relay != nil {
 		if len(input) > 2<<20 {
 			return zero, "", ErrConflict
 		}
@@ -136,7 +169,18 @@ func decodeSettledEOF(frame []byte, sessionID string, req settledEOFRequest) (se
 	if !utf8.Valid(frame) || len(frame) == 0 || frame[len(frame)-1] != '\n' || bytes.ContainsAny(frame[:len(frame)-1], "\r\n") {
 		return zero, "", ErrConflict
 	}
-	fields := evidenceObject(frame)
+	fields := evidenceObjectLimit(frame, 9)
+	if req.roomRelay != nil {
+		if req.Operation != "room_relay" || len(fields) != 9 || json.Unmarshal(fields["relay"], &req.results) != nil || len(req.results) != len(req.Peers) {
+			return zero, "", ErrConflict
+		}
+		for _, digest := range req.results {
+			if !lowerHex(digest, 64) {
+				return zero, "", ErrConflict
+			}
+		}
+		delete(fields, "relay")
+	}
 	if evidenceValue[string](fields["type"]) != req.Operation || evidenceValue[string](fields["session_id"]) != sessionID ||
 		evidenceValue[string](fields["instance_id"]) != req.InstanceID || !sameEvidenceIdentity(fields["directory"], req.Directory) ||
 		!sameEvidenceIdentity(fields["lock"], req.Lock) || !sameEvidenceIdentity(fields["journal"], req.Journal) {

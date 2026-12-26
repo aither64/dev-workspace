@@ -67,6 +67,30 @@ func TestSettledEOFReplyRequiresExactOwnerFilesAndFrame(t *testing.T) {
 	if err := decode(t, frame, true); err != nil {
 		t.Fatalf("valid private revision refused: %v", err)
 	}
+	request.Operation = "room_relay"
+	frame["type"] = request.Operation
+	frame["relay"] = []string{bound.SHA256}
+	if decode(t, frame, true) == nil {
+		t.Fatal("accepted unsolicited Room evidence")
+	}
+	request.roomRelay = &roomRelay{Endpoint: "room", Peers: []string{"peer"}, Outgoing: true}
+	wire, err := json.Marshal(request)
+	if err != nil || len(evidenceObjectLimit(wire, 8)) != 8 {
+		t.Fatal("missing relay request fields")
+	}
+	if err := decode(t, frame, true); err != nil || len(request.results) != 1 || request.results[0] != bound.SHA256 {
+		t.Fatalf("relay reply: %v", err)
+	}
+	for _, bad := range []any{nil, []string{"short"}, []string{bound.SHA256, bound.SHA256}} {
+		frame["relay"] = bad
+		if decode(t, frame, true) == nil {
+			t.Fatal("accepted malformed relay reply")
+		}
+	}
+	request.roomRelay = nil
+	delete(frame, "relay")
+	request.Operation = "settled_eof"
+	frame["type"] = request.Operation
 	frame["auth_revision"] = "wrong:" + frame["auth_revision"].(string)
 	if err := decode(t, frame, true); err == nil {
 		t.Fatal("invalid private revision accepted")

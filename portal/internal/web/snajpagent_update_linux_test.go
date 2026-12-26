@@ -500,7 +500,7 @@ func TestSnajpagentRestartOutgoingSnapshotProof(t *testing.T) {
 			}
 			checks := 0
 			observe := func(ctx context.Context) error {
-				return observeSnajpagentRestartView(ctx, client, func(context.Context) error { checks++; return tt.peer }, tt.readiness, tt.teamReplay, nil)
+				return observeSnajpagentRestartView(ctx, client, func(context.Context) error { checks++; return tt.peer }, tt.readiness, tt.teamReplay, nil, nil)
 			}
 			now := time.Now()
 			deadline := now.Add(time.Second)
@@ -1321,5 +1321,70 @@ func TestSnajpagentRestartGoalLostReplyOnlyLooksUpOriginalID(t *testing.T) {
 				checkStatus("complete", "complete")
 			}
 		})
+	}
+}
+
+func TestRestartPeerRequiresExactIdleAndReceivedRoomWrites(t *testing.T) {
+	busy := sessionview.ErrSnapshotBusy
+	state := sessionview.State{Sequence: 5, End: 15, SHA256: strings.Repeat("a", 64)}
+	idle := sessionview.DirectWatermark(snajpagentStopBound(state))
+	p := &snajpagentRelayPeer{address: "worker", idle: idle}
+	changed := state
+	changed.Sequence++
+	active := state
+	active.Active = true
+	if (*snajpagentRelayPeer)(nil).observe(busy, state) != busy || p.observe(busy, active) != busy ||
+		p.observe(busy, changed) != busy || p.observe(sessionview.ErrSnapshotConflict, state) == nil ||
+		p.observe(errors.Join(busy, context.Canceled), state) == nil || p.required.Load() {
+		t.Fatal("deferred an unrelated refusal")
+	}
+	lead := ownerlaunch.Owner{PID: 1}
+	owner := ownerlaunch.Owner{PID: 2}
+	cuts := []ownerlaunch.StoppedJournalSnapshot{
+		{JournalSnapshot: ownerlaunch.JournalSnapshot{Owner: lead}},
+		{JournalSnapshot: ownerlaunch.JournalSnapshot{Owner: owner, Sequence: idle.Sequence, End: idle.End, SHA256: idle.SHA256}},
+	}
+	relay := snajpagentRestartRelay{owner: p}
+	reads := 0
+	sent := "original"
+	read := func(_ context.Context, cut ownerlaunch.StoppedJournalSnapshot, program, endpoint string, names []string, outgoing bool) ([]string, error) {
+		reads++
+		if program != "proof" || endpoint != "room" || !slices.Equal(names, []string{"worker"}) {
+			t.Fatal("crossed Room")
+		}
+		if outgoing && cut == cuts[1] {
+			return []string{sent}, nil
+		}
+		if !outgoing && cut == cuts[0] {
+			return []string{"original"}, nil
+		}
+		t.Fatal("wrong owner")
+		return nil, nil
+	}
+	prove := func() (snajpagentRestartRelay, error) { return relay.prove(t.Context(), cuts, "proof", "room", read) }
+	if verified, err := prove(); err != nil || len(verified) > 0 || reads != 0 {
+		t.Fatal("read an ordinary idle peer")
+	}
+	if p.observe(busy, state) != nil || !p.required.Load() {
+		t.Fatal("missed exact idle candidate")
+	}
+	if verified, err := prove(); err != nil || verified[owner] != p || reads != 2 {
+		t.Fatal("expected one scan per owner")
+	}
+	sent = "changed"
+	if _, err := prove(); !errors.Is(err, errSnajpagentRoomRelay) {
+		t.Fatal("accepted a different received stream")
+	}
+	cuts[1].End++
+	if _, err := prove(); !errors.Is(err, errSnajpagentRoomRelay) || reads != 4 {
+		t.Fatal("accepted or rescanned a different cut")
+	}
+	cuts = cuts[:1]
+	if _, err := prove(); !errors.Is(err, errSnajpagentRoomRelay) {
+		t.Fatal("accepted a missing peer")
+	}
+	relay = snajpagentRestartRelay{lead: p}
+	if _, err := prove(); !errors.Is(err, errSnajpagentRoomRelay) {
+		t.Fatal("accepted the lead as a peer")
 	}
 }

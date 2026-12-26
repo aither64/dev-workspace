@@ -26,7 +26,7 @@ var errSnajpagentUpdateReplay = errors.New("The new Snajpagent build could not r
 
 // On a drained Full team the native snapshot operation also requires
 // every public projection. Defer that refusal alone to the target's
-// private replay. A busy or ambiguous response still vetoes Stop.
+// private replay. Historical peer sends have a separate, two-sided proof.
 func snajpagentRestartSnapshotResult(err error, teamReplay bool) error {
 	if teamReplay && err == sessionview.ErrSnapshotUnavailable {
 		return nil
@@ -222,7 +222,7 @@ func (s *Server) waitSnajpagentRestartGrace(ctx context.Context, op lifecycleOpe
 			return false, nil
 		}
 		defer runtime.Close()
-		_, _, err = s.observeSnajpagentRestartSeats(ctx, cohort.lead, cohort.seats, true, nil)
+		_, _, err = s.observeSnajpagentRestartSeats(ctx, cohort.lead, cohort.seats, true, nil, cohort.relay)
 		if snajpagentRestartRefused(err) || snajpagentRestartIntakeVeto(err) {
 			return false, err
 		}
@@ -302,7 +302,7 @@ func readSnajpagentRestartSeats(ctx context.Context, a *snajpagentColdAdmission,
 }
 
 func (s *Server) observeSnajpagentRestartSeats(ctx context.Context, lead sessionlaunch.LeadCustody,
-	seats []snajpagentRestartSeat, readiness bool, checkState snajpagentRestartStateCheck,
+	seats []snajpagentRestartSeat, readiness bool, checkState snajpagentRestartStateCheck, relay snajpagentRestartRelay,
 ) (bool, bool, error) {
 	type observation struct {
 		canInterrupt, goalPause bool
@@ -320,7 +320,7 @@ func (s *Server) observeSnajpagentRestartSeats(ctx context.Context, lead session
 			}
 			defer client.Close()
 			capable := client.Supports(sessionview.UpdateDrainCapability) && client.Supports(sessionview.UpdateInterruptCapability)
-			err = observeSnajpagentRestartView(ctx, client, peer, readiness, teamReplay, func(state sessionview.State) error {
+			err = observeSnajpagentRestartView(ctx, client, peer, readiness, teamReplay, relay[seat.Owner], func(state sessionview.State) error {
 				if checkState == nil {
 					return nil
 				}
@@ -357,7 +357,7 @@ func (s *Server) observeSnajpagentRestartSeats(ctx context.Context, lead session
 	return canInterrupt, canInterrupt && goalPause, busy
 }
 
-func observeSnajpagentRestartView(ctx context.Context, client *sessionview.Client, checkPeer func(context.Context) error, readiness, teamReplay bool, checkState func(sessionview.State) error) error {
+func observeSnajpagentRestartView(ctx context.Context, client *sessionview.Client, checkPeer func(context.Context) error, readiness, teamReplay bool, relay *snajpagentRelayPeer, checkState func(sessionview.State) error) error {
 	var observed error
 	if !client.Supports(sessionview.SnapshotReadyCapability) || !client.Supports(sessionview.UpdateDrainCapability) {
 		observed = errSnajpagentRestartUnsupportedSeat
@@ -371,7 +371,7 @@ func observeSnajpagentRestartView(ctx context.Context, client *sessionview.Clien
 			observed = verifySnajpagentRestartQueue(ctx, client, sessionview.DirectWatermark(snajpagentStopBound(state)))
 		}
 		if observed == nil && readiness {
-			observed = snajpagentRestartSnapshotResult(proveSnajpagentRestartQuiescence(ctx, client, state), teamReplay)
+			observed = relay.observe(snajpagentRestartSnapshotResult(proveSnajpagentRestartQuiescence(ctx, client, state), teamReplay), state)
 		}
 	}
 	if err := checkPeer(ctx); err != nil {

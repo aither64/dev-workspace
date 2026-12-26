@@ -1,0 +1,46 @@
+/* Exercise the compiled verifier callback without a live user session. */
+#include "stop_evidence.c"
+#include <assert.h>
+
+static struct snag_irc_event next;
+
+int
+snag_irc_event_record_read(const char *type, const json_t *data, struct snag_irc_event *event)
+{
+    (void)type;
+    (void)data;
+    *event = next;
+    return 0;
+}
+
+int
+main(void)
+{
+    struct relay_scan scan = {.outgoing = true, .endpoint = "team/test", .count = 1u,
+        .peers = {{.nick = "peer"}}, .pending = json_object()};
+    assert(scan.pending);
+    snag_sha256_init(&scan.peers[0].hash);
+    next = (struct snag_irc_event){.routed = true, .kind = SNAG_IRC_MESSAGE,
+        .endpoint = "team/test", .nick = "peer", .room = "#team", .text = "message",
+        .route = {.kind = SNAG_IRC_CHANNEL, .identity = SNAG_IRC_AGENT,
+            .direction = SNAG_IRC_OUTGOING, .send = "send", .delivery = SNAG_IRC_PENDING}};
+    assert(!relay_event(&scan, NULL, 1, "irc_event_v2", NULL, NULL, 0));
+    assert(json_object_size(scan.pending) == 1u);
+    next.route.delivery = SNAG_IRC_WRITTEN;
+    assert(!relay_event(&scan, NULL, 2, "irc_event_v2", NULL, NULL, 0));
+    assert(scan.peers[0].seen && !json_object_size(scan.pending));
+
+    /* A matched prior write is insufficient when a child could be live. */
+    assert(relay_event(&scan, NULL, 3, "pinned_commands_updated", NULL, NULL, 0) < 0);
+    assert(relay_event(&scan, NULL, 3, "irc_compact_configured", NULL, NULL, 0) < 0);
+    next.route.direction = SNAG_IRC_INCOMING;
+    next.input = true;
+    assert(!relay_event(&scan, NULL, 4, "irc_event_v2", NULL, NULL, 0));
+    assert(json_object_size(scan.pending) == 1u);
+    json_t *admit = json_pack("{s:[i]}", "sequences", 4);
+    assert(!relay_event(&scan, NULL, 5, "irc_admitted", admit, NULL, 0));
+    assert(!json_object_size(scan.pending));
+    json_decref(admit);
+    json_decref(scan.pending);
+    return 0;
+}

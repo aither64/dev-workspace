@@ -153,7 +153,7 @@ func (s *Server) snajpagentUpdateOffer(ctx context.Context, slug string) (snajpa
 			if err == nil {
 				defer closeEnrollment()
 				var goalPause bool
-				offer.InterruptAvailable, goalPause, err = s.observeSnajpagentRestartSeats(ctx, lead, seats, false, checkState)
+				offer.InterruptAvailable, goalPause, err = s.observeSnajpagentRestartSeats(ctx, lead, seats, false, checkState, nil)
 				offer.GoalResumeAvailable = err == nil && goalPause && s.restartUpdateOperator(ctx) &&
 					s.checkSnajpagentUpdateGoalAuthority(ctx, a, lead.Spec.Worker) == nil
 			}
@@ -417,13 +417,14 @@ func (s *Server) continueSnajpagentUpdate(ctx, teardown context.Context, a *snaj
 		}
 		checkGrace := func(failure error) error {
 			return recheckSnajpagentRestartGrace(ctx, deadline, time.Now, func(ctx context.Context) error {
-				_, _, err := s.observeSnajpagentRestartSeats(ctx, prior, seats, true, checkState)
+				_, _, err := s.observeSnajpagentRestartSeats(ctx, prior, seats, true, checkState, cohort.relay)
 				return err
 			}, checkCurrent, failure)
 		}
 		if err := checkGrace(nil); err != nil {
 			return err
 		}
+		options.restartRelay = cohort.relay
 		admitted, err := s.preflightSnajpagentUpdate(ctx, a, options, host, prior, target)
 		if err != nil {
 			return checkGrace(err)
@@ -437,11 +438,16 @@ func (s *Server) continueSnajpagentUpdate(ctx, teardown context.Context, a *snaj
 		cut := snajpagentUpdateAdmissionSHA256(targetID, options.OperationID, prior.Running.InvocationRef, admitted)
 		cutSHA256 = cut
 		var record snajpagentUpdateAdmissionRecord
+		var proved snajpagentRestartRelay
 		if roster != nil {
+			proved, err = s.proveSnajpagentRoomRelay(ctx, cohort.relay, admitted, sourceApp, target, roster.RoomIRC.Endpoint)
+			if err != nil {
+				return err
+			}
 			record = snajpagentUpdateAdmissionRecord{Cuts: admitted, Routes: make([]stop.RoomCloseRoute, len(admitted))}
 		}
 		admitStop = func(ctx context.Context) error {
-			if err := s.recheckSnajpagentUpdateAdmission(ctx, admitted, prior.Supervisor.ControlGroup, checkCurrent, checkState, record.Routes); err != nil {
+			if err := s.recheckSnajpagentUpdateAdmission(ctx, admitted, prior.Supervisor.ControlGroup, checkCurrent, checkState, record.Routes, proved); err != nil {
 				return checkGrace(err)
 			}
 			if record.Routes != nil {
@@ -660,13 +666,13 @@ func snajpagentUpdateSourceAdmissionSHA256(source snajpagentColdSource) string {
 
 // Recheck the same owner and exact replayed cut at final admission.
 func verifySnajpagentRestartBoundary(ctx context.Context, snapshot ownerlaunch.JournalSnapshot, group string,
-	check func(context.Context) error, teamReplay bool,
+	check func(context.Context) error, teamReplay bool, relay snajpagentRestartRelay,
 ) error {
-	return verifySnajpagentRestartOwnerCut(ctx, snapshot, group, check, teamReplay, nil)
+	return verifySnajpagentRestartOwnerCut(ctx, snapshot, group, check, teamReplay, relay, nil)
 }
 
 func verifySnajpagentRestartOwnerCut(ctx context.Context, snapshot ownerlaunch.JournalSnapshot, group string,
-	check func(context.Context) error, teamReplay bool, checkState func(*sessionview.Client, sessionview.State) error,
+	check func(context.Context) error, teamReplay bool, relay snajpagentRestartRelay, checkState func(*sessionview.Client, sessionview.State) error,
 ) (result error) {
 	client, peer, err := ownerlaunch.ConnectView(ctx, snapshot.Dotdir, snapshot.Executable, snapshot.Owner, group)
 	if err != nil {
@@ -702,7 +708,7 @@ func verifySnajpagentRestartOwnerCut(ctx context.Context, snapshot ownerlaunch.J
 	if err := errors.Join(peer(ctx), check(ctx)); err != nil {
 		return err
 	}
-	return snajpagentRestartSnapshotResult(proofErr, teamReplay)
+	return relay[snapshot.Owner].observe(snajpagentRestartSnapshotResult(proofErr, teamReplay), state)
 }
 
 func snajpagentRestartPreflightRace(err error) bool {
@@ -710,7 +716,7 @@ func snajpagentRestartPreflightRace(err error) bool {
 }
 
 func (s *Server) recheckSnajpagentUpdateAdmission(ctx context.Context, cuts []ownerlaunch.StoppedJournalSnapshot, group string,
-	check func(context.Context) error, checkState snajpagentRestartStateCheck, routes []stop.RoomCloseRoute,
+	check func(context.Context) error, checkState snajpagentRestartStateCheck, routes []stop.RoomCloseRoute, relay snajpagentRestartRelay,
 ) error {
 	if len(cuts) == 0 || check(ctx) != nil {
 		return sessionlaunch.ErrHeld
@@ -730,7 +736,7 @@ func (s *Server) recheckSnajpagentUpdateAdmission(ctx context.Context, cuts []ow
 			}
 			return sessionlaunch.ErrHeld
 		}
-		if err := verifySnajpagentRestartOwnerCut(ctx, cut.JournalSnapshot, group, check, routes != nil && len(s.config.SnajpagentNew.UpdateSources) != 0, func(client *sessionview.Client, state sessionview.State) error {
+		if err := verifySnajpagentRestartOwnerCut(ctx, cut.JournalSnapshot, group, check, routes != nil && len(s.config.SnajpagentNew.UpdateSources) != 0, relay, func(client *sessionview.Client, state sessionview.State) error {
 			var route *stop.RoomCloseRoute
 			if routes != nil {
 				route = &routes[i]

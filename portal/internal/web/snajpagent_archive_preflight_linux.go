@@ -48,6 +48,7 @@ type SnajpagentArchivePreflightOptions struct {
 	ExpectedRecord        *SnajpagentArchiveRecord
 	ReadArchivedNative    func(app string) (string, error)
 	Check                 func(context.Context) error
+	restartRelay          snajpagentRestartRelay
 	restartInitialFiles   func(context.Context, snajpagentCreationReceipt, agentbackend.ConversationRef, *snajpagentArchiveFiles) error
 }
 
@@ -317,6 +318,7 @@ func preflightSnajpagentArchiveCommand(ctx context.Context, options SnajpagentAr
 		if installed.UpdateWriter == nil || !snajpagentUpdatePackageRoot(installed.UpdateWriter.PackageRoot) {
 			return zero, sessionlaunch.ErrHeld
 		}
+		services.restartRelay = options.restartRelay
 		services.restartVerifier = filepath.Join(installed.UpdateWriter.PackageRoot, "bin", "snajpagent")
 	}
 	if team != nil {
