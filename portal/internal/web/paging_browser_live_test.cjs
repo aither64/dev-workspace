@@ -8573,6 +8573,7 @@ async function checkProtectedPeerStatus(page, baseURL, slug) {
   const errors = [];
   const idleSinceByThread = new Map();
   let leadState = "idle", peerState = "working", heldLead = null, heldActivity = null, peerReads = 0;
+  let workerSettings = {provider: "codex-lb", model: "gpt-6.2-sol", reasoningEffort: "xhigh", settingsRevision: "f".repeat(64)};
   let activityReads = 0, failActivity = false, releaseLeadHistory = null;
   page.on("pageerror", error => errors.push(error.message));
   await page.clock.install();
@@ -8623,7 +8624,7 @@ async function checkProtectedPeerStatus(page, baseURL, slug) {
       assert.deepEqual([...params.keys()], ["roster"]);
       assert.equal(route.request().headers()["x-workspace-conversation-scope"], undefined);
       return route.fulfill({json: {teamScope, roster: "6", members: [
-        {address: "lead", state: "ready"}, {address: "implementer0", state: "ready"}, {address: "implementer1", state: "ready"},
+        {address: "lead", state: "ready"}, {address: "implementer0", state: "ready", settings: workerSettings}, {address: "implementer1", state: "ready"},
       ]}});
     }
     assert.ok(["lead", "implementer0"].includes(focused));
@@ -8726,7 +8727,9 @@ async function checkProtectedPeerStatus(page, baseURL, slug) {
   heldActivity = resumed;
   await setHidden(false);
   await resumed.started.promise;
-  await expect(badge).toHaveText("Idle");
+  // A ten-minute-old sample is stale while the new Activity read is held.
+  await expect(badge).toHaveText("Activity unavailable");
+  await expect(badge).toHaveAttribute("title", /Last observed: Idle/);
   await expect.poll(visibleSeconds).toBeGreaterThanOrEqual(beforeHidden + 599);
   const resumedActivityReads = activityReads;
   await expectClockAdvanced(4);
@@ -8769,6 +8772,38 @@ async function checkProtectedPeerStatus(page, baseURL, slug) {
   await expect(stop).toBeEnabled();
   slow.release.resolve();
   await slow.finished.promise;
+  const dialog = page.locator("#team-settings-dialog");
+  let saves = 0;
+  await page.route("**/team", route => {
+    const body = route.request().postDataJSON();
+    if (body.action !== "configure") return route.fallback();
+    assert.equal(route.request().headers()["x-workspace-team-scope"], teamScope);
+    assert.deepEqual(body, {action: "configure", address: "implementer0", memberScope,
+      model: saves ? "gpt-6.2-sol" : "gpt-6.1-sol", reasoningEffort: "xhigh", settingsRevision: workerSettings.settingsRevision});
+    workerSettings = {...workerSettings, model: body.model, settingsRevision: (saves ? "d" : "e").repeat(64)};
+    if (++saves === 2) return route.abort();
+    return route.fulfill({json: {address: body.address, settings: workerSettings}});
+  });
+  await page.locator("#session-tab-team").click();
+  const summary = page.locator('[data-team-settings-summary="implementer0"]');
+  await expect(summary).toHaveText("gpt-6.2-sol · xhigh");
+  await page.locator('[data-team-settings="implementer0"]').click();
+  await expect(dialog).toBeVisible();
+  await expect(page.locator("#team-model")).toBeEnabled();
+  await expect(page.locator("#team-settings-save")).toBeDisabled();
+  await page.locator("#team-model").selectOption("gpt-6.1-sol");
+  await expect(page.locator("#team-effort option")).toHaveText(["low", "xhigh"]);
+  await page.locator("#team-settings-save").click();
+  await expect(dialog).not.toBeVisible();
+  await expect(summary).toHaveText("gpt-6.1-sol · xhigh");
+  // Lost reply after commit. Reconcile from the actual worker without a second write.
+  await page.locator('[data-team-settings="implementer0"]').click();
+  await expect(page.locator("#team-model")).toBeEnabled();
+  await page.locator("#team-model").selectOption("gpt-6.2-sol");
+  await page.locator("#team-settings-save").click();
+  await expect(dialog).not.toBeVisible();
+  await expect(summary).toHaveText("gpt-6.2-sol · xhigh");
+  assert.equal(saves, 2);
   assert.deepEqual(errors, []);
 }
 

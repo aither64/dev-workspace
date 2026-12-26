@@ -1486,6 +1486,7 @@ func teamCommand(args []string) error {
 	}
 	binding, bindingErr := (session.BackendBindingStore{Root: *stateRoot, Workspace: *workspace}).LoadRetained(*slug)
 	if bindingErr == nil && (binding.Backend == agentbackend.Pi || binding.Backend == "snajpagent") {
+		configure := binding.Backend == "snajpagent" && command == "configure"
 		managedIRC := binding.Backend == "snajpagent" && (command == "irc-enable" || command == "irc-disable")
 		unsupported := false
 		flags.Visit(func(value *flag.Flag) {
@@ -1496,9 +1497,11 @@ func teamCommand(args []string) error {
 			case "confirm-irc":
 				unsupported = unsupported || !managedIRC || command != "irc-enable"
 			case "address":
-				unsupported = unsupported || (command != "remove" && !managedIRC)
-			case "role", "model", "effort":
+				unsupported = unsupported || (command != "remove" && !managedIRC && !configure)
+			case "role":
 				unsupported = unsupported || command != "add"
+			case "model", "effort":
+				unsupported = unsupported || command != "add" && !configure
 			case "to", "message", "input-file":
 				unsupported = unsupported || command != "assign"
 			default:
@@ -1508,7 +1511,7 @@ func teamCommand(args []string) error {
 		if unsupported || (managedIRC && command == "irc-enable" && !*confirmIRC) {
 			return piruntime.ErrScope
 		}
-		if *rootThread != "" || *expectedMemberThread != "" || (command != "add" && (*model != "" || *effort != "")) {
+		if *rootThread != "" || *expectedMemberThread != "" || (!configure && command != "add" && (*model != "" || *effort != "")) {
 			return piruntime.ErrScope
 		}
 		if *inputFile != "" {

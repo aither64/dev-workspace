@@ -76,12 +76,13 @@ func snajpagentMemberDirectRef(proof teamruntime.SnajpagentReadyMember) agentbac
 		Member: proof.Caller.Member, Incarnation: proof.Caller.Incarnation, NativeID: proof.Worker.Owner.SessionID}
 }
 
-func snajpagentMemberDirectIdle(proof teamruntime.SnajpagentReadyMember, selected teamruntime.MemberSpec,
+func snajpagentMemberDirectIdle(proof teamruntime.SnajpagentReadyMember, member teamruntime.SnajpagentRosterMember,
 	state sessionview.State, frontier sessionview.DirectWatermark, owner sessionview.Identity) bool {
 	return proof.Startup != nil && state.Startup == *proof.Startup && state.Startup.Matches(frontier) &&
 		!state.Active && state.ActiveTurnID == "" && state.ProtectedDirectRevision == "" &&
 		(state.ActiveGoals.Owner == (sessionview.Identity{}) || state.ActiveGoals.Owner == owner && state.ActiveGoals.ActiveGoalCount == 0) &&
-		state.Provider == string(providerconfig.Gateway) && state.Model == selected.Model && state.Effort == selected.Effort &&
+		state.Provider == string(providerconfig.Gateway) && (state.Model == member.Selection.Model && state.Effort == member.Selection.Effort ||
+		peerSelectionSupported(member.PackageRoot) && messageDigestPattern.MatchString(state.SettingsRevision)) &&
 		(sessionview.DirectWatermark{Sequence: state.Sequence, End: state.End, SHA256: state.SHA256}) == frontier
 }
 
@@ -195,7 +196,7 @@ func (s *Server) snajpagentMemberDirectOffer(ctx context.Context, host snajpagen
 	if !s.snajpagentProtectedDirect() || s.snajpagentGatewayTurns() != GatewayTurnsWrite || !exists || op.Roster == nil ||
 		s.config.SnajpagentNew.isRetainedPairedWriter(op.Custody.Spec.Descriptor.AppStorePath) ||
 		!client.Supports(sessionview.DirectSubmitCapability) || !client.Supports("receipts") ||
-		!snajpagentMemberDirectIdle(proof, member.Selection, state, bound, client.Identity()) ||
+		!snajpagentMemberDirectIdle(proof, member, state, bound, client.Identity()) ||
 		snajpagentMemberDirectRoom(op, proof) == nil {
 		return "", false
 	}
@@ -255,7 +256,9 @@ func (s *Server) proveSnajpagentMemberDirectGateway(lead supervisor.WorkerReques
 	selected, addID, found := receipt.Request.Team.member(member.Selection.Address)
 	menu := installed.receiptMenu(receipt)
 	if !found || member.Selection != selected || member.AddID != addID ||
-		state.Provider != string(providerconfig.Gateway) || state.Model != selected.Model || state.Effort != selected.Effort ||
+		state.Provider != string(providerconfig.Gateway) ||
+		(state.Model != selected.Model || state.Effort != selected.Effort) &&
+			(!teamWorkerSelectable(member.PackageRoot, lead, member) || !teamWorkerAllows(teamWorkerModels(menu, state.Provider), state.Model, state.Effort)) ||
 		proveSnajpagentFixedFallbackProvider(lead, receipt, menu) != nil {
 		return false, sessionlaunch.ErrHeld
 	}
@@ -491,7 +494,7 @@ func (op *snajpagentMemberDirect) deliver(ctx context.Context, request backend.S
 	delivery.intent.Frontier = sessionview.DirectWatermark{Sequence: pin.snapshot.Sequence, End: pin.snapshot.End, SHA256: pin.snapshot.SHA256}
 	id := proof.Caller.Owner
 	idle := func(state sessionview.State, frontier sessionview.DirectWatermark, owner sessionview.Identity) bool {
-		return snajpagentMemberDirectIdle(proof, op.member.Selection, state, frontier, owner) &&
+		return snajpagentMemberDirectIdle(proof, op.member, state, frontier, owner) &&
 			hmac.Equal([]byte(op.request.selection), []byte(op.server.snajpagentMemberDirectSelection(team, proof, op.request.scope, state)))
 	}
 	if !idle(pin.initial, delivery.intent.Frontier, id) {

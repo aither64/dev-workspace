@@ -22,6 +22,7 @@ import (
 )
 
 type snajpagentResumeTeamPlan struct {
+	models   []teamWorkerModel
 	roster   teamruntime.SnajpagentRoster
 	launches []supervisor.WorkerLaunchProjection
 	cuts     []string
@@ -76,6 +77,9 @@ func (s *Server) readSnajpagentResumeTeam(ctx context.Context, scope SnajpagentR
 		}
 	}
 	plan := snajpagentResumeTeamPlan{roster: roster}
+	if origin.Snajpagent.NativeDirect && peerSelectionSupported(originalApp) {
+		plan.models = teamWorkerModels(installed.receiptMenu(origin), string(providerconfig.Subscription))
+	}
 	for i, m := range roster.Members {
 		seal := c.Members[i]
 		var launch supervisor.WorkerLaunchProjection
@@ -337,8 +341,9 @@ func (p *snajpagentResumeTeamPins) verifyReady(ctx context.Context, member sessi
 		if err != nil || current != want.JournalSnapshot || state.Active || state.ActiveTurnID != "" ||
 			!state.ManagedNewOffV1 || state.Startup != prior.Startup || state.ManagedNewSelectV1 ||
 			p.record.nativeDirect() && (p.enrollment == nil || !p.enrollment.matches(state) ||
-				state.Provider != string(providerconfig.Subscription) || state.Model != p.plan.roster.Members[i].Selection.Model ||
-				state.Effort != p.plan.roster.Members[i].Selection.Effort) ||
+				state.Provider != string(providerconfig.Subscription) ||
+				(state.Model != p.plan.roster.Members[i].Selection.Model || state.Effort != p.plan.roster.Members[i].Selection.Effort) &&
+					!teamWorkerAllows(p.plan.models, state.Model, state.Effort)) ||
 			ownerlaunch.VerifyDetached(ctx, want.Dotdir, p.executable, want.Owner) != nil {
 			return sessionlaunch.ErrHeld
 		}

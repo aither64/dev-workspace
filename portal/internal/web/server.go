@@ -3202,21 +3202,23 @@ func (s *Server) sessionAPIForSummary(
 }
 
 type teamRequestBody struct {
-	Action         string          `json:"action"`
-	Preset         string          `json:"preset"`
-	Role           string          `json:"role"`
-	Address        string          `json:"address"`
-	From           string          `json:"from"`
-	To             string          `json:"to"`
-	Message        string          `json:"message"`
-	MessageID      string          `json:"messageId"`
-	Model          string          `json:"model"`
-	Effort         string          `json:"reasoningEffort"`
-	IRC            *teamIRCRequest `json:"irc,omitempty"`
-	ConfirmIRC     bool            `json:"confirmIRC,omitempty"`
-	modelProvided  bool
-	effortProvided bool
-	settingsNull   bool
+	MemberScope      string          `json:"memberScope,omitempty"`
+	SettingsRevision string          `json:"settingsRevision,omitempty"`
+	Action           string          `json:"action"`
+	Preset           string          `json:"preset"`
+	Role             string          `json:"role"`
+	Address          string          `json:"address"`
+	From             string          `json:"from"`
+	To               string          `json:"to"`
+	Message          string          `json:"message"`
+	MessageID        string          `json:"messageId"`
+	Model            string          `json:"model"`
+	Effort           string          `json:"reasoningEffort"`
+	IRC              *teamIRCRequest `json:"irc,omitempty"`
+	ConfirmIRC       bool            `json:"confirmIRC,omitempty"`
+	modelProvided    bool
+	effortProvided   bool
+	settingsNull     bool
 }
 
 type teamIRCRequest struct {
@@ -3309,6 +3311,10 @@ func (s *Server) teamAPI(w http.ResponseWriter, r *http.Request, summary *sessio
 	if s.snajpagentTeamAPI(w, r, summary) {
 		return
 	}
+	if managedTeamRosterPeer(r.Context()) != nil || teamConfigureOperator(r.Context()) != nil {
+		http.NotFound(w, r)
+		return
+	}
 	kind, binding, err := s.workflowPageBackend(summary)
 	if err != nil {
 		s.writeJSON(w, http.StatusConflict, map[string]string{"error": "Team roster is unavailable."})
@@ -3383,7 +3389,7 @@ func (s *Server) teamAPI(w http.ResponseWriter, r *http.Request, summary *sessio
 		return
 	}
 	request.Action, request.Address, request.Role = strings.TrimSpace(request.Action), strings.TrimSpace(request.Address), strings.TrimSpace(request.Role)
-	if request.IRC != nil || request.ConfirmIRC {
+	if request.IRC != nil || request.ConfirmIRC || request.MemberScope != "" || request.SettingsRevision != "" {
 		s.writeJSON(w, http.StatusBadRequest, map[string]string{"error": "unsupported team operation"})
 		return
 	}

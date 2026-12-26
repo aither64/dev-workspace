@@ -370,6 +370,8 @@ func testProtectedComposerBrowser(t *testing.T, scenario string) {
 			}
 			if scenario == "peer-status" {
 				team.RosterRevision = 6
+				team.Rows[1].Stats, team.Rows[1].CanSettings = true, true
+				team.WorkerModels = []teamWorkerModel{{"gpt-6.2-sol", []string{"high", "xhigh"}}, {"gpt-6.1-sol", []string{"low", "xhigh"}}}
 			}
 			wholeFork := scenario == "whole-fork"
 			data := pageData{

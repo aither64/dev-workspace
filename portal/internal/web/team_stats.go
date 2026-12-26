@@ -16,7 +16,20 @@ import (
 	"github.com/aither64/dev-workspace/portal/internal/teamruntime"
 )
 
+type teamWorkerModel struct {
+	Model   string   `json:"model"`
+	Efforts []string `json:"efforts"`
+}
+
+type teamWorkerSettings struct {
+	Provider string `json:"provider,omitempty"`
+	Model    string `json:"model,omitempty"`
+	Effort   string `json:"reasoningEffort,omitempty"`
+	Revision string `json:"settingsRevision,omitempty"`
+}
+
 type teamActivity struct {
+	Settings *teamWorkerSettings       `json:"settings,omitempty"`
 	Address  string                    `json:"address"`
 	State    string                    `json:"state"`
 	Role     string                    `json:"role,omitempty"`

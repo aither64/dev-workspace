@@ -75,7 +75,7 @@ func communicationLeadPeer(ctx context.Context) communicationLeadProof {
 type managedTeamRosterPeerKey struct{}
 
 // WithManagedTeamRosterPeer binds proof from the selected runtime helper.
-// Only the saved roster GET can use it.
+// Only the saved roster and same-team worker settings can use it.
 func WithManagedTeamRosterPeer(ctx context.Context, verify func(context.Context, CommunicationLeadOrigin) error) context.Context {
 	return context.WithValue(ctx, managedTeamRosterPeerKey{}, communicationLeadProof(verify))
 }
@@ -94,4 +94,16 @@ func WithCommunicationSettings(ctx context.Context) context.Context {
 func communicationSettings(ctx context.Context) bool {
 	settings, _ := ctx.Value(communicationSettingsKey{}).(bool)
 	return settings
+}
+
+// The primary helper has no general operator privileges on a paired viewer.
+type teamConfigureOperatorKey struct{}
+
+func WithTeamConfigureOperator(ctx context.Context, verify func(context.Context) error) context.Context {
+	return context.WithValue(ctx, teamConfigureOperatorKey{}, verify)
+}
+
+func teamConfigureOperator(ctx context.Context) func(context.Context) error {
+	verify, _ := ctx.Value(teamConfigureOperatorKey{}).(func(context.Context) error)
+	return verify
 }

@@ -149,6 +149,13 @@ func installedPortalOperatorConnection(options serveOptions) func(context.Contex
 	if selection != nil {
 		rosterPeer = communicationLeadConnection(executable, uint32(os.Geteuid()), selection.check)
 	}
+	var primaryOperator func(operatorPeer) bool
+	var primaryLead func(net.Conn) func(context.Context, portalweb.CommunicationLeadOrigin) error
+	if selection != nil && selection.freshManagedNew && selection.declaredPrimary != "" {
+		primary := filepath.Join(selection.primaryPackage(), "bin", "workspace-portal")
+		primaryLead = communicationLeadConnection(primary, uint32(os.Geteuid()), selection.check)
+		primaryOperator = portalOperatorPolicy(serving, primary, "", uint32(os.Geteuid()))
+	}
 	var own func(operatorPeer) bool
 	var reportPeer func(net.Conn) func(context.Context, portalweb.CommunicationLeadOrigin) error
 	if selection != nil && selection.hasSeparatePrimary() && selection.freshManagedNew {
@@ -165,6 +172,18 @@ func installedPortalOperatorConnection(options serveOptions) func(context.Contex
 				ctx = portalweb.WithCommunicationSettings(ctx)
 			}
 			return ctx
+		}
+		if primaryLead != nil {
+			if verify := primaryLead(conn); verify != nil {
+				return portalweb.WithManagedTeamRosterPeer(ctx, verify)
+			}
+		}
+		if primaryOperator != nil {
+			if verify := operatorConnectionProof(conn, func(peer operatorPeer) bool {
+				return selection.check() == nil && primaryOperator(peer)
+			}); verify != nil {
+				return portalweb.WithTeamConfigureOperator(ctx, verify)
+			}
 		}
 		if own != nil {
 			if verify := operatorConnectionProof(conn, func(peer operatorPeer) bool {

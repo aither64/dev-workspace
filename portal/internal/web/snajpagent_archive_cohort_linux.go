@@ -553,8 +553,8 @@ func sampleSnajpagentArchiveMembers(ctx context.Context, services snajpagentArch
 		}
 		writer := snajpagentArchiveWriterIdle{dotdir: worker.Native.Dotdir, executable: executable, owner: ready.Worker.Owner,
 			ref: ref, initial: ready.FirstInput, startup: startup, last: last, worker: worker.Request, fork: forkPage,
-			directModel: providerconfig.Model{ID: m.Selection.Model, Effort: m.Selection.Effort},
-			emptyQueue:  true, queueCut: queueCut, continuity: continuity}
+			menu: services.memberMenu, directModel: providerconfig.Model{ID: m.Selection.Model, Effort: m.Selection.Effort},
+			emptyQueue: true, queueCut: queueCut, continuity: continuity}
 		if forkPage != nil {
 			admission := SnajpagentReceiptAdmission{ExpectedReceiptID: leadSample.ReceiptID, ExpectedReceiptSHA256: leadSample.ReceiptSHA256}
 			writer.memberDirect = func(ctx context.Context, through uint64) (*history.MemberDirectInputs, error) {

@@ -111,6 +111,27 @@ class DevSessionTest < Minitest::Test
     assert_equal(1, recorder.calls.length)
   end
 
+  def test_snajpagent_configure_uses_the_matching_client_and_requires_a_pair
+    with_workspace do |workspace|
+      capture = RecordingCapture.new
+      runner = DevSession::Runner.new(
+        workspace:, tmux: Object.new, command_runner: capture, portal_command: ['/old/bin/workspace-portal'],
+        codex_socket: File.join(workspace, 'app-server.sock'), authority_dir: File.join(workspace, 'authority'),
+        portal_url: 'https://workspace.example', env: { 'XDG_STATE_HOME' => File.join(workspace, '.xdg-state') }
+      )
+      runner.define_singleton_method(:load_portal_manifest) { |*, **| { 'backend' => { 'kind' => 'snajpagent' } } }
+      options = { action: 'configure', address: 'implementer0', model: 'gpt-6.1-sol' }
+      assert_raises(DevSession::Error) { runner.team('2026-12-13-team', **options) }
+      runner.team('2026-12-13-team', **options, effort: 'xhigh')
+      assert_equal(1, capture.calls.length)
+      command, input = capture.calls.first
+      assert_nil(input)
+      refute_equal('/old/bin/workspace-portal', command.first)
+      assert_equal(%w[team configure], command[1, 2])
+      assert_equal(%w[--address implementer0 --model gpt-6.1-sol --effort xhigh], command.last(6))
+    end
+  end
+
   def test_paired_cli_only_explains_the_exact_full_assignment_refusal
     with_workspace do |workspace|
       original = File.join(workspace, 'original', 'bin', 'workspace-portal')

@@ -2918,12 +2918,13 @@ module DevSession
       manifest = load_portal_manifest(tracking, required: true, expected_slug: slug, passive_snajpagent: true)
       kind = manifest.dig('backend', 'kind')
       if %w[pi snajpagent].include?(kind)
-        allowed = kind == 'pi' ? %w[list assign add remove] : %w[list assign add irc-enable irc-disable]
+        allowed = kind == 'pi' ? %w[list assign add remove] : %w[list assign add configure irc-enable irc-disable]
         raise Error, 'unsupported team operation' unless allowed.include?(action)
         raise Error, 'Team controls require the operator' if kind == 'snajpagent' && @env[ENV_MEMBER_ADDRESS].to_s != ''
         unsupported = [preset, access, source_slug, source_root_thread]
-        unsupported << address unless %w[remove irc-enable irc-disable].include?(action)
-        unsupported += [role, model, effort] unless action == 'add'
+        unsupported << address unless %w[remove configure irc-enable irc-disable].include?(action)
+        unsupported << role unless action == 'add'
+        unsupported += [model, effort] unless %w[add configure].include?(action)
         if unsupported.any? { |value| !value.nil? }
           raise Error, 'unsupported team operation'
         end
@@ -2937,6 +2938,12 @@ module DevSession
                    '--portal-origin', @portal_url, '--from', from]
         if action == 'assign'
           command.concat(['--to', to.to_s, '--message-id', message_id.to_s, '--input-file', '/dev/stdin'])
+        end
+        if action == 'configure'
+          # The paired profile helper predates Team configure. Its selected
+          # command package carries the matching private portal client.
+          command[0, @portal_command.length] = [File.expand_path('../../bin/workspace-portal', __dir__)]
+          command.concat(['--address', address.to_s, '--model', model, '--effort', effort])
         end
         command.concat(['--address', address.to_s]) if action == 'remove'
         if %w[irc-enable irc-disable].include?(action)
@@ -15075,7 +15082,7 @@ module DevSession
         raise Error, 'Invalid team members.' unless members.is_a?(Array) && members.all?(Hash)
         view['roster']['members'] = members.map do |member|
           member.slice('address', 'role', 'purpose', 'behavior', 'access', 'state',
-                       'model', 'reasoningEffort', 'retireIntent', 'removedAt')
+                       'provider', 'model', 'reasoningEffort', 'retireIntent', 'removedAt')
         end
       elsif data['derivedSolo']
         view['derivedSolo'] = data['derivedSolo'].slice('leadModel', 'leadEffort', 'members')

@@ -37,6 +37,11 @@ func runInstalledTeamCommand(ctx context.Context, binding session.BackendBinding
 	case "list":
 		method = http.MethodGet
 		fields = nil
+	case "configure":
+		if options.Address == "" || options.Address == "lead" || options.Model == "" || options.Effort == "" {
+			return errors.New("Choose a team member, model and reasoning effort.")
+		}
+		fields = map[string]any{"action": "configure", "address": options.Address, "model": options.Model, "reasoningEffort": options.Effort}
 	case "assign":
 		fields["to"], fields["message"] = options.To, options.Message
 	case "add":
@@ -77,10 +82,20 @@ func runInstalledTeamCommand(ctx context.Context, binding session.BackendBinding
 	}
 	response, err := client.Do(request)
 	if err != nil {
+		if options.Command == "configure" {
+			return errors.New("Change unconfirmed. Check the member with dev-session team list.")
+		}
 		return errors.New("Team request is unconfirmed. Keep the same message ID.")
 	}
 	defer response.Body.Close()
 	if response.StatusCode != http.StatusOK {
+		if options.Command == "configure" {
+			var failure struct{ Error string }
+			if json.NewDecoder(io.LimitReader(response.Body, 4096)).Decode(&failure) == nil && failure.Error != "" {
+				return errors.New(failure.Error)
+			}
+			return fmt.Errorf("Change unconfirmed (HTTP %d). Check the member with dev-session team list.", response.StatusCode)
+		}
 		return fmt.Errorf("Team request returned HTTP %d. Keep the same message ID.", response.StatusCode)
 	}
 	data, err := io.ReadAll(io.LimitReader(response.Body, (1<<20)+1))

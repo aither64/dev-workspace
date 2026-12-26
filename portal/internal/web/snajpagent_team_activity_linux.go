@@ -53,6 +53,10 @@ func (s *Server) snajpagentTeamActivity(ctx context.Context, w http.ResponseWrit
 		if seat.snapshot.ObservedAtMS == 0 {
 			continue
 		}
+		if seat.ready != nil && seat.ready.Startup != nil && seat.state.Startup == *seat.ready.Startup &&
+			seat.state.Provider == teamWorkerProvider(op.Custody.Spec.Worker) {
+			rows[index].Settings = &teamWorkerSettings{Provider: seat.state.Provider, Model: seat.state.Model, Effort: seat.state.Effort, Revision: seat.state.SettingsRevision}
+		}
 		var timing *snajpagentHistoryTiming
 		var allowSampled bool
 		var checkSource func() bool

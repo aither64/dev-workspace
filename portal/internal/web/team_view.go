@@ -9,6 +9,7 @@ type teamMemberView struct {
 	Stats, CanSettings, CanRemove, CanRetry, DeferredModel, ProtectedHistory                                        bool
 }
 type teamManagementView struct {
+	WorkerModels              []teamWorkerModel
 	Rows, Removed             []teamMemberView
 	CanAdd, CanCreate         bool
 	Description, SettingsHelp string

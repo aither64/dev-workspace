@@ -33,6 +33,8 @@ func TestInstalledSnajpagentTeamCLI(t *testing.T) {
 		status                         int
 	}{
 		{"list", "list", roster, "", http.StatusOK},
+		{"configure", "configure", `{"address":"implementer0","settings":{"model":"gpt-6.1-sol","reasoningEffort":"xhigh","provider":"codex-lb"}}`, "", http.StatusOK},
+		{"busy", "configure", `{"error":"Worker busy."}`, "Worker busy.", http.StatusConflict},
 		{"classic assignment", "assign", `{"code":"team_native_irc_required"}`, "Team request returned HTTP 422. Keep the same message ID.", http.StatusUnprocessableEntity},
 		{"held list", "list", conflict, unknown, http.StatusConflict},
 		{"held assignment", "assign", conflict, unknown, http.StatusConflict},
@@ -54,6 +56,10 @@ func TestInstalledSnajpagentTeamCLI(t *testing.T) {
 			}
 			options := piTeamCommandOptions{Slug: binding.Slug, Socket: socket, Origin: "https://workspace.example",
 				Command: test.command, To: "implementer0", Address: "implementer0", Message: "Private test task", MessageID: "original-id"}
+			if test.command == "configure" {
+				options.Model = "gpt-6.1-sol"
+				options.Effort = "xhigh"
+			}
 			received := make(chan error, 1)
 			server := &http.Server{Handler: http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 				var err error
@@ -65,6 +71,12 @@ func TestInstalledSnajpagentTeamCLI(t *testing.T) {
 					if r.Method != http.MethodGet || r.URL.RawQuery != "" || r.ContentLength != 0 ||
 						len(r.TransferEncoding) != 0 || r.Body != http.NoBody {
 						err = errors.New("list did not use the original bodyless GET")
+					}
+				case test.command == "configure":
+					var body map[string]any
+					if r.Method != http.MethodPost || json.NewDecoder(r.Body).Decode(&body) != nil || len(body) != 4 ||
+						body["action"] != "configure" || body["address"] != options.Address || body["model"] != options.Model || body["reasoningEffort"] != options.Effort {
+						err = errors.New("worker change lost the exact pair or target")
 					}
 				default:
 					var body map[string]any
@@ -82,7 +94,7 @@ func TestInstalledSnajpagentTeamCLI(t *testing.T) {
 			var output bytes.Buffer
 			err = runInstalledTeamCommand(t.Context(), binding, options, &output)
 			if test.wantError == "" {
-				if err != nil || output.String() != roster {
+				if err != nil || output.String() != test.body {
 					t.Fatalf("list output = %q, error = %v", output.String(), err)
 				}
 			} else if err == nil || err.Error() != test.wantError || output.Len() != 0 ||

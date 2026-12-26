@@ -91,6 +91,7 @@
       {{if .ProtectedTeam}}
       <section id="team" class="tab-panel" role="tabpanel" aria-labelledby="session-tab-team" data-protected-team="{{.TeamOperatorScope}}" data-protected-roster="{{.TeamManagement.RosterRevision}}"{{if and .TeamIRCAutomatic .TeamIRCGeneration}} data-team-irc="{{.TeamIRCGeneration}}" data-team-irc-automatic{{end}}{{if .TeamIRCClosing}} data-team-irc-closing{{end}}{{with .RoomLanding}} data-room-continuity="{{.Continuity}}" data-room-epoch="{{.Epoch}}" data-room-generation="{{.Generation}}"{{if .PreviousGeneration}} data-room-previous-generation="{{.PreviousGeneration}}"{{end}} data-room-phase="{{.Phase}}"{{end}}>
         <div id="team-member-status">{{template "member-status" .}}</div>
+        {{if .TeamManagement.WorkerModels}}{{template "team-settings-dialog" .}}{{end}}
       </section>
       {{end}}
       {{if .ProtectedResources}}
@@ -282,22 +283,7 @@
         </div>
         <p id="team-daybreak-result" class="operation-progress" role="status" hidden></p>
         {{end}}
-        {{if not .Session.Archived}}<dialog id="team-settings-dialog" aria-labelledby="team-settings-title">
-          <div class="section-heading"><h2 id="team-settings-title">Member settings</h2><button id="team-settings-close" type="button" class="quiet">Close</button></div>
-          <div id="team-worker-provider" hidden>
-            <label>Provider<select id="team-provider" disabled></select></label>
-            <p id="team-provider-confirmed" class="muted"></p>
-            <div id="team-provider-status" class="lane-status" role="status" aria-live="polite"></div>
-            <button id="team-provider-save" type="button" disabled>Change provider</button>
-          </div>
-          <label>Model<select id="team-model" data-model-select required><option value="">Loading models…</option></select></label>
-          <label>Reasoning<select id="team-effort" data-effort-select required><option value="">Loading efforts…</option></select></label>
-          <p class="muted">{{.TeamManagement.SettingsHelp}}</p>
-          <button type="button" class="quiet" id="team-daybreak" aria-describedby="team-daybreak-help" hidden disabled>Enable Daybreak</button>
-          <p class="muted" id="team-daybreak-help" hidden></p>
-          <p id="team-settings-status" class="lane-status" role="status" aria-live="polite"></p>
-          <button id="team-settings-save" type="button" disabled>Save model and reasoning</button>
-        </dialog>{{end}}
+        {{template "team-settings-dialog" .}}
       </section>
       {{end}}
 
@@ -327,7 +313,7 @@
   {{if .ProtectedLead}}{{template "session-fork-dialog" .}}{{end}}
   {{if or (not .ProtectedLead) .ProtectedLifecycle}}{{template "session-lifecycle-dialogs" .}}{{end}}
   {{if .HasTasks}}<script src="/static/tasks.js?v=6" defer></script>{{end}}
-  <script src="/static/app.js?v=1761" defer></script>
+  <script src="/static/app.js?v=1762" defer></script>
   {{if not .ProtectedLead}}
   <script src="/static/session-attention-store.js?v=4" defer></script>
   <script src="/static/browser-notifications.js?v=6" defer></script>
@@ -819,3 +805,20 @@
 {{define "session-tab-settings"}}
         <a id="session-tab-settings" class="tab" href="#settings" role="tab" aria-selected="false" aria-controls="settings" data-session-tab="settings" title="Settings" aria-label="Settings"><span class="rail-icon" aria-hidden="true">⚙</span><span class="rail-label">Settings</span></a>
 {{end}}
+
+{{define "team-settings-dialog"}}{{if not .Session.Archived}}<dialog id="team-settings-dialog" aria-labelledby="team-settings-title">
+          <div class="section-heading"><h2 id="team-settings-title">Member settings</h2><button id="team-settings-close" type="button" class="quiet">Close</button></div>
+          <div id="team-worker-provider" hidden>
+            <label>Provider<select id="team-provider" disabled></select></label>
+            <p id="team-provider-confirmed" class="muted"></p>
+            <div id="team-provider-status" class="lane-status" role="status" aria-live="polite"></div>
+            <button id="team-provider-save" type="button" disabled>Change provider</button>
+          </div>
+          <label>Model<select id="team-model" data-model-select required>{{range .TeamManagement.WorkerModels}}<option value="{{.Model}}" data-efforts="{{range .Efforts}}{{.}} {{end}}">{{.Model}}</option>{{else}}<option value="">Loading models…</option>{{end}}</select></label>
+          <label>Reasoning<select id="team-effort" data-effort-select required><option value="">Loading efforts…</option></select></label>
+          <p class="muted">{{.TeamManagement.SettingsHelp}}</p>
+          <button type="button" class="quiet" id="team-daybreak" aria-describedby="team-daybreak-help" hidden disabled>Enable Daybreak</button>
+          <p class="muted" id="team-daybreak-help" hidden></p>
+          <p id="team-settings-status" class="lane-status" role="status" aria-live="polite"></p>
+          <button id="team-settings-save" type="button" disabled>Save model and reasoning</button>
+        </dialog>{{end}}{{end}}

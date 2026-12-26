@@ -5980,6 +5980,89 @@
     return {pause, refresh};
   };
 
+  // The protected page has no thread client. Use its scoped Team reads
+  // for both opening the shared dialog and resolving an uncertain save.
+  const bindTeamWorkerSettings = ({page, panel, active, send, read, confirm}) => {
+    const dialog = page.getElementById("team-settings-dialog");
+    if (!dialog) return null;
+    const model = page.getElementById("team-model"), effort = page.getElementById("team-effort");
+    const save = page.getElementById("team-settings-save"), status = page.getElementById("team-settings-status");
+    const close = page.getElementById("team-settings-close");
+    let target = null, saving = false;
+    const observe = (row, settings) => {
+      if (!settings?.settingsRevision) return;
+      row.querySelector("[data-team-settings-summary]").textContent = settings.model + " · " + settings.reasoningEffort;
+      row.querySelector("[data-team-provider-summary]").textContent = settings.provider;
+    };
+    const update = () => {
+      close.disabled = saving;
+      model.disabled = effort.disabled = saving || !target?.settings;
+      save.disabled = model.disabled || !model.value || !effort.value ||
+        (target.settings.model === model.value && target.settings.reasoningEffort === effort.value);
+    };
+    const showEfforts = preferred => {
+      const choices = (model.selectedOptions[0]?.dataset.efforts || "").trim().split(/\s+/).filter(Boolean);
+      effort.replaceChildren(...choices.map(value => new Option(value, value)));
+      effort.value = choices.includes(preferred) ? preferred : "";
+      update();
+    };
+    model.addEventListener("change", () => showEfforts(effort.value));
+    effort.addEventListener("change", update);
+    const current = selected => target === selected && active() && selected.button.isConnected && dialog.open;
+    panel.addEventListener("click", async event => {
+      const button = event.target.closest("[data-team-settings]");
+      if (!button || button.disabled || !active() || saving) return;
+      const selected = target = {button, address: button.dataset.teamSettings, memberScope: button.dataset.conversationScope};
+      page.getElementById("team-settings-title").textContent = selected.address + " settings";
+      status.textContent = "Loading settings…";
+      model.value = "";
+      showEfforts("");
+      dialog.showModal();
+      const settings = await read(selected.address);
+      if (!current(selected)) return;
+      if (!settings?.settingsRevision) {
+        status.textContent = "Couldn’t load the worker’s settings. Reopen this dialog to try again.";
+        return;
+      }
+      selected.settings = settings;
+      status.textContent = "";
+      model.value = settings.model;
+      showEfforts(settings.reasoningEffort);
+    });
+    close.addEventListener("click", () => dialog.close());
+    dialog.addEventListener("cancel", event => { if (saving) event.preventDefault(); });
+    dialog.addEventListener("close", () => { target = null; });
+    save.addEventListener("click", async () => {
+      if (!active() || !target || save.disabled || saving) return;
+      const selected = target;
+      const {address, memberScope, settings} = selected;
+      const matches = saved => saved?.settingsRevision && saved.model === model.value &&
+        saved.reasoningEffort === effort.value && saved.provider === settings.provider;
+      saving = true;
+      update();
+      status.textContent = "Saving…";
+      try {
+        const result = await send({action: "configure", address, memberScope, settingsRevision: settings.settingsRevision,
+          model: model.value, reasoningEffort: effort.value});
+        if (!current(selected)) return;
+        if (result.address !== address || !matches(result.settings)) throw new Error("Change unconfirmed.");
+        confirm(address, result.settings);
+        dialog.close();
+      } catch (error) {
+        if (!current(selected)) return;
+        const observed = await read(address);
+        if (!current(selected)) return;
+        if (matches(observed)) { dialog.close(); return; }
+        selected.settings = observed?.settingsRevision && observed.provider === settings.provider ? observed : null;
+        status.textContent = selected.settings ? error.message : "Change unconfirmed. Reopen settings before retrying.";
+      } finally {
+        saving = false;
+        update();
+      }
+    });
+    return {observe, pause() { target = null; if (dialog.open) dialog.close(); }};
+  };
+
   const mountProtectedTeam = ({body, page, browser, assets, request, currentScope, openMember}) => {
     const panel = page.getElementById("team");
     if (!panel?.hasAttribute("data-protected-team")) return null;
@@ -5996,6 +6079,30 @@
     });
     const reads = createReadScope();
     let statsRead = null, timer = null, expiryTimer = null, displayed = null;
+    const cancelStats = () => {
+      reads.pause();
+      statsRead = null;
+      browser.clearTimeout(timer);
+      timer = null;
+    };
+    const settings = bindTeamWorkerSettings({page, panel, active, send,
+      async read(address) {
+        cancelStats();
+        reads.resume();
+        const members = await refreshStats();
+        return members?.find(row => row.address === address)?.settings;
+      },
+      confirm(address, saved) {
+        // An older poll or wake timer must not restore the pre-save pair.
+        cancelStats();
+        reads.resume();
+        const row = displayed?.members.find(row => row.address === address);
+        if (row) row.settings = saved;
+        const element = panel.querySelector(`[data-team-stats="${CSS.escape(address)}"]`);
+        if (element) settings.observe(element, saved);
+        timer = browser.setTimeout(refreshStats, 5000);
+      },
+    });
     const render = (members, receivedAt) => {
       const rows = new Map(members.map(row => [row.address, row]));
       const now = Date.now();
@@ -6007,6 +6114,7 @@
             Math.min(row.observed?.observedAtMs, receivedAt) + assets.refreshPolicy.activityIdleFreshMs) : null;
         if (wake) wakeExpiry = Math.min(wakeExpiry, wake.expiresAt);
         renderTeamActivityRow(element, row, {neutralMissing: true, wake});
+        settings?.observe(element, row.settings);
       });
       if (Number.isFinite(wakeExpiry)) expiryTimer = browser.setTimeout(() => {
         if (!sameBinding()) { displayed = null; render([]); return; }
@@ -6069,6 +6177,7 @@
         displayed = {scope, roster, members: result.members, receivedAt: Date.now()};
         render(result.members, displayed.receivedAt);
         updateRailCount(page, "team", "Team", {known: true, value: result.members.length});
+        return result.members;
       } catch (error) {
         if (!current()) return;
         browser.clearTimeout(expiryTimer);
@@ -6085,10 +6194,8 @@
       }
     };
     const pause = () => {
-      reads.pause();
-      statsRead = null;
-      browser.clearTimeout(timer);
-      timer = null;
+      cancelStats();
+      settings?.pause();
     };
     const resume = () => {
       if (!active()) { pause(); return; }

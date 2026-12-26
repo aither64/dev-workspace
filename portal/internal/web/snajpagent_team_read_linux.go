@@ -1177,6 +1177,16 @@ func (s *Server) setSnajpagentTeamPage(ctx context.Context, r *http.Request, dat
 		if member.Ready != nil {
 			row.State, row.StateLabel = "ready", "ready"
 			row.Stats = true
+			if !lead.recovered && teamWorkerSelectable(lead.custody.Spec.Descriptor.AppStorePath, lead.custody.Spec.Worker, member) {
+				if view.WorkerModels == nil {
+					view.WorkerModels = teamWorkerModels(s.config.SnajpagentNew.receiptMenu(lead.receipt), teamWorkerProvider(lead.custody.Spec.Worker))
+					view.SettingsHelp = "Choose a model and reasoning effort for this worker’s next turn. Its provider stays the same."
+				}
+				row.CanSettings = writable && len(view.WorkerModels) > 0
+				row.Model, row.Effort = "", ""
+			} else if member.Ready.Startup != nil {
+				row.SettingsReason = "This worker needs a newer runtime to change models."
+			}
 			row.Scope = s.snajpagentTeamMemberScope(&roster, member, lead.custody.Owner.InstanceID)
 			row.ProtectedHistory = true
 			if !lead.recovered && member.Ready.Startup != nil && roster.RoomIRC != nil && s.snajpagentProtectedDirect() {

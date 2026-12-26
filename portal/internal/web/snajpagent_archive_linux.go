@@ -80,6 +80,7 @@ type snajpagentArchiveHost interface {
 }
 
 type snajpagentArchiveServices struct {
+	memberMenu          *providerconfig.LaunchMenu
 	boundaries          SnajpagentRecoveryWriterBoundaries
 	recovery            SnajpagentReleasedRecoveryCheck
 	host                snajpagentArchiveHost
@@ -959,6 +960,10 @@ func archiveProviderAt(state sessionview.State, worker supervisor.WorkerRequest,
 	if worker.FixedPrimarySelection {
 		return messageDigestPattern.MatchString(state.SettingsRevision) &&
 			snajpagentArchiveMenuHost(menu, state.Provider, state.Model, state.Effort) != ""
+	}
+	if worker.IRCStartupPeer && menu != nil {
+		return state.Provider == teamWorkerProvider(worker) && messageDigestPattern.MatchString(state.SettingsRevision) &&
+			teamWorkerAllows(teamWorkerModels(menu, state.Provider), state.Model, state.Effort)
 	}
 	if worker.NativeDirect {
 		return state.Provider == string(providerconfig.Subscription) && state.Model == directModel.ID && state.Effort == directModel.Effort

@@ -69,6 +69,7 @@ func TestManagedSnajpagentRosterRead(t *testing.T) {
 		want = append(want, map[string]string{
 			"address": pick.Address, "role": pick.Role, "purpose": pick.Purpose,
 			"access": pick.Access, "state": "ready",
+			"provider": teamWorkerProvider(lead.Spec.Worker), "model": pick.Model, "reasoningEffort": pick.Effort,
 		})
 	}
 	if !reflect.DeepEqual(got, map[string]map[string][]map[string]string{"roster": {"members": want}}) {
@@ -131,6 +132,28 @@ func TestManagedSnajpagentRosterRead(t *testing.T) {
 		t.Fatal("request exclusion reached lead proof")
 	}
 
+	t.Run("configure", func(t *testing.T) {
+		defer func() { checked = checks }()
+		address := roster.Members[0].Selection.Address
+		configure := func(ctx context.Context, address string) *protectedHistoryResponse {
+			return read(request(ctx, http.MethodPost, path, strings.NewReader(`{"action":"configure","address":"`+address+`","model":"gpt-6.1-sol","reasoningEffort":"xhigh"}`)))
+		}
+		if w := configure(peer, "lead"); w.Code != http.StatusBadRequest {
+			t.Fatalf("lead target status %d", w.Code)
+		}
+		denied := WithManagedTeamRosterPeer(t.Context(), func(context.Context, CommunicationLeadOrigin) error { return errors.New("adjacent lead") })
+		if w := configure(denied, address); w.Code != http.StatusConflict || strings.Contains(w.Body.String(), "newer runtime") {
+			t.Fatalf("adjacent lead status %d", w.Code)
+		}
+		for _, caller := range []context.Context{peer, WithTeamConfigureOperator(t.Context(), context.Context.Err), operator} {
+			if w := configure(caller, address); w.Code != http.StatusConflict || !strings.Contains(w.Body.String(), "newer runtime") {
+				t.Fatalf("legacy worker status %d: %s", w.Code, w.Body.String())
+			}
+		}
+		if checks == checked || f.connects.Load() != 0 {
+			t.Fatal("missing lead proof or unexpected legacy mutation")
+		}
+	})
 	t.Run("adjacent caller", func(t *testing.T) {
 		denied := WithManagedTeamRosterPeer(t.Context(), func(context.Context, CommunicationLeadOrigin) error {
 			return errors.New("adjacent caller")
@@ -223,5 +246,19 @@ func TestManagedSnajpagentRosterRequiresSavedFull(t *testing.T) {
 				t.Fatalf("unproved roster status=%d", w.Code)
 			}
 		})
+	}
+}
+
+func TestTeamWorkerSettingsStayOnLaunchProvider(t *testing.T) {
+	menu := testSnajpagentSelectionMenu()
+	gateway := teamWorkerModels(&menu, "codex-lb")
+	if !teamWorkerAllows(gateway, "gateway-model", "high") || teamWorkerAllows(gateway, "subscription-model", "high") || teamWorkerAllows(gateway, "gateway-model", "xhigh") {
+		t.Fatal("wrong gateway offer")
+	}
+	menu.Profiles[1].Models[0].ID = "gateway-model"
+	menu.Profiles[1].Models[0].Efforts = []string{"high", "xhigh"}
+	direct := teamWorkerModels(&menu, "codex")
+	if !teamWorkerAllows(direct, "gateway-model", "high") || teamWorkerAllows(direct, "gateway-model", "low") || teamWorkerAllows(direct, "gateway-model", "xhigh") {
+		t.Fatal("subscription offer must support private dispatch too")
 	}
 }

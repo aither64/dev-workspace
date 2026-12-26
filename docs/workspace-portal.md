@@ -2817,6 +2817,28 @@ Open **Conversation → Team** to read `#team`. The **All** filter also shows
 the shared room. To assign work in a Full team, open the room in the attached
 terminal and send a message with the member's exact `@nick`. Use
 `dev-session team list <slug> --as-is` to see the roster.
+
+The session lead or operator can change an idle worker’s model and reasoning
+effort. In **Team**, select the pencil beside the worker’s model, or run
+the following commands with the session slug in `SESSION`.
+
+```sh
+dev-session team configure "$SESSION" implementer0 --model gpt-6.1-sol --effort xhigh --as-is
+dev-session team list "$SESSION" --compact --as-is
+```
+
+The worker uses the new settings on its next turn and keeps them on resume.
+The change keeps the same provider, conversation, role, access and room
+connection. Choose a pair from the worker’s launch configuration. A busy
+worker can finish its turn first. If confirmation fails, check the current
+settings with `team list` before retrying. A missing model means the portal
+couldn’t verify the worker’s settings.
+
+If your shell uses an older `dev-session`, [select the serving package](dev-sessions.md#starting-a-snajpagent-session) for these commands.
+
+Older workers need a runtime that supports model changes. Updating the
+portal alone leaves running workers on their original version.
+
 Agents use `irc_state` to find the joined `#team` channel and
 `irc_send` to send assignments, questions and reports to an exact `@nick`
 there. The classic `dev-session team assign` command cannot send
