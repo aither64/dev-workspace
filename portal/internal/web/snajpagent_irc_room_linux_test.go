@@ -467,6 +467,7 @@ func TestIRCRoomStepPublishesProgressAndFrozenTerminalThroughGuard(t *testing.T)
 			switch mode {
 			case "advance":
 				if aborted || w.Code != http.StatusAccepted || w.flushes != 1 ||
+					w.Result().Header.Get("Content-Type") != "application/json" ||
 					w.Body.String() != `{"continuation":"`+token+`"}`+"\n" || w.Header().Get("Cache-Control") != "no-store" ||
 					w.Header().Get("X-Workspace-Send-Frontier") != "" {
 					t.Fatal("Room progress carried terminal data or missed its guarded flush")

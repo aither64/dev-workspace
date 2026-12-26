@@ -152,7 +152,7 @@ func TestSnajpagentReadProgressHTTP1Publication(t *testing.T) {
 			body := make([]byte, len(want))
 			if _, err := io.ReadFull(reply.Body, body); err != nil || string(body) != want ||
 				reply.StatusCode != http.StatusAccepted || reply.Proto != "HTTP/1.1" ||
-				reply.Header.Get("Cache-Control") != "no-store" {
+				reply.Header.Get("Content-Type") != "application/json" || reply.Header.Get("Cache-Control") != "no-store" {
 				t.Fatalf("wrong progress frame: status %d, protocol %s, read error %v", reply.StatusCode, reply.Proto, err)
 			}
 

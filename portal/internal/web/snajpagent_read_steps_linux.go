@@ -66,6 +66,7 @@ func (w *snajpagentHistoryTransport) bindReadProgress(ctx context.Context, progr
 }
 
 func (w *snajpagentHistoryTransport) writeReadProgress() error {
+	w.Header().Set("Content-Type", "application/json")
 	w.WriteHeader(http.StatusAccepted)
 	return json.NewEncoder(w).Encode(struct {
 		Continuation string `json:"continuation"`
