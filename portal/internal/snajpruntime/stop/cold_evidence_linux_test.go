@@ -44,7 +44,7 @@ func TestSettledEOFReplyRequiresExactOwnerFilesAndFrame(t *testing.T) {
 	if err := decode(t, frame, true); err == nil {
 		t.Fatal("Update accepted Cold proof")
 	}
-	for _, op := range []string{"team_update", "live_update"} {
+	for _, op := range []string{"archive_eof", "team_update", "live_update"} {
 		request.Operation = op
 		if err := decode(t, frame, true); err == nil {
 			t.Fatal("crossed replay mode accepted")

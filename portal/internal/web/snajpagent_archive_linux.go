@@ -101,6 +101,7 @@ type snajpagentArchiveServices struct {
 	queueEmpty          func(context.Context, ownerlaunch.JournalSnapshot, string, func(context.Context) error) error
 
 	holdLastTurnFailed bool // Only the initial Full Room Archive sample.
+	verifyArchive      func(context.Context, ownerlaunch.StoppedJournalSnapshot) error
 }
 
 type SnajpagentArchiveSample struct {
@@ -895,7 +896,13 @@ func verifySnajpagentArchiveWriterIdle(ctx context.Context, services snajpagentA
 		services.queueEmpty(ctx, pin.snapshot, group, check) != nil {
 		return zero, sessionlaunch.ErrHeld
 	}
-	if replay {
+	if services.verifyArchive != nil {
+		// A valid native journal need not have a renderable chat page.
+		// Verify the sealed snapshot below, after the second idle observation.
+		if services.restart || !services.turns || writer.fork != nil || !writer.continuity.ForkOrigin.Role.IsZero() {
+			return zero, sessionlaunch.ErrHeld
+		}
+	} else if replay {
 		// A Full Update restores the native journal. Use the same frozen
 		// launch and cursor as the successor, without reading public rows.
 		if writer.fork != nil || !writer.continuity.ForkOrigin.Role.IsZero() || !services.turns {
@@ -951,6 +958,11 @@ func verifySnajpagentArchiveWriterIdle(ctx context.Context, services snajpagentA
 	stopped, err := services.snapshot(ctx, pin.snapshot, group)
 	if err != nil || check(ctx) != nil || !local(ctx) || writer.queueCut != nil && stopped != *writer.queueCut {
 		return zero, sessionlaunch.ErrHeld
+	}
+	if services.verifyArchive != nil {
+		if services.verifyArchive(ctx, stopped) != nil || check(ctx) != nil || !local(ctx) || pin.recheck == nil || pin.recheck(ctx) != nil {
+			return zero, sessionlaunch.ErrHeld
+		}
 	}
 	if replay {
 		var inputs *history.MemberDirectInputs

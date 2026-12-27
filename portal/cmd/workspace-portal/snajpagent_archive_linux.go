@@ -10,6 +10,7 @@ import (
 	"path/filepath"
 	"reflect"
 	"regexp"
+	"slices"
 	"strconv"
 	"strings"
 	"sync"
@@ -49,6 +50,7 @@ type snajpagentArchiveCommandScope struct {
 	transition, creation, runtime *os.File
 	config                        portalweb.Config
 	gateway                       string
+	archiveVerifier               string
 	archiveFinalizedAt            string
 	archivePrivacyPending         bool
 	shutdownPair                  *snajpagentArchivePair
@@ -435,7 +437,20 @@ func openSnajpagentArchiveCommand(options snajpagentArchiveOptions) (*snajpagent
 		}
 		return pair.native, nil
 	}
-	return &snajpagentArchiveCommandScope{ctx: ctx, cancel: cancel, started: started, options: options,
+	// Only the paired passive verifier is qualified to read these writers
+	// under a live lock. The selected writer still owns Prepare and Stop.
+	var verifier string
+	if (options.kind == "archive" || archivedFrom != "") && selection != nil && portalServingUpdateRoomVerifier != "" &&
+		(slices.Contains(selection.updateSources, app) || selection.isUpdateApp(app) || app == selection.primaryPackage()) {
+		verifier = portalServingUpdateRoomVerifier
+		digest := portalServingUpdateRoomVerifierSHA256
+		if !snajpagentStoreProgram(verifier, "snajpagent") || !validSnajpagentUpdateVerifierDigest(digest) ||
+			checkPortalServingReader(verifier, selection.updateWriter) != nil || snajpagentDirectWriterDigest(verifier) != digest {
+			cancel()
+			return fail()
+		}
+	}
+	return &snajpagentArchiveCommandScope{archiveVerifier: verifier, ctx: ctx, cancel: cancel, started: started, options: options,
 		transition: transition, creation: creation, runtime: runtime, config: config,
 		gateway: authority.GatewayProvider, check: check, readArchivedNative: readArchivedNative, shutdownPair: pair, shutdownErr: pairErr}, nil
 }
@@ -567,7 +582,7 @@ func (s *snajpagentArchiveCommandScope) preflightOptions(drain *portalweb.Snajpa
 		GatewayProvider: s.gateway, DrainSample: drain, Check: s.check,
 		Operation: s.options.kind, ArchivedFrom: s.options.archivedFrom,
 		InProgressFinalizedAt: s.archiveFinalizedAt, AllowPendingPrivacy: s.archivePrivacyPending,
-		ReadArchivedNative: s.readArchivedNative,
+		ReadArchivedNative: s.readArchivedNative, ArchiveVerifier: s.archiveVerifier,
 	}
 }
 

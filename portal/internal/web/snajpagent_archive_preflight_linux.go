@@ -23,6 +23,7 @@ import (
 	"github.com/aither64/dev-workspace/portal/internal/snajpruntime/sessionlaunch"
 	"github.com/aither64/dev-workspace/portal/internal/snajpruntime/sessionlifecycle"
 	"github.com/aither64/dev-workspace/portal/internal/snajpruntime/sessionview"
+	"github.com/aither64/dev-workspace/portal/internal/snajpruntime/stop"
 	"github.com/aither64/dev-workspace/portal/internal/teamruntime"
 	"github.com/aither64/dev-workspace/portal/internal/userstate"
 )
@@ -47,9 +48,19 @@ type SnajpagentArchivePreflightOptions struct {
 	CompletedResume       **sessionlaunch.ManagedResumeRecord
 	ExpectedRecord        *SnajpagentArchiveRecord
 	ReadArchivedNative    func(app string) (string, error)
+	ArchiveVerifier       string
 	Check                 func(context.Context) error
 	restartRelay          snajpagentRestartRelay
 	restartInitialFiles   func(context.Context, snajpagentCreationReceipt, agentbackend.ConversationRef, *snajpagentArchiveFiles) error
+}
+
+func (o SnajpagentArchivePreflightOptions) useNativeRoomArchive(installed *SnajpagentNewServices, receipt snajpagentCreationReceipt, lead sessionlaunch.LeadCustody) bool {
+	// Revive and deletion of archived tracking must reprove the same
+	// sealed journal even if no protected display page can be produced.
+	archived := o.ArchivedFrom != "" && (o.Operation == "revive" || o.Operation == "delete")
+	return (o.Operation == "archive" || archived) && o.ArchiveVerifier != "" && installed.ManagedSessionV1 &&
+		receipt.Request.Team != nil && receipt.Request.WholeFork == nil && lead.Spec.Worker.FixedPrimarySelection &&
+		lead.Spec.Descriptor.AppStorePath == o.Config.PackageRoot
 }
 
 // PreflightSnajpagentArchive samples the original owner without changing it.
@@ -335,6 +346,11 @@ func preflightSnajpagentArchiveCommand(ctx context.Context, options SnajpagentAr
 			}
 			services.running = &fresh
 			services.holdLastTurnFailed = options.Operation == "archive" && previous == nil
+			if options.useNativeRoomArchive(installed, receipt, lead) {
+				services.verifyArchive = func(ctx context.Context, snapshot ownerlaunch.StoppedJournalSnapshot) error {
+					return stop.VerifyArchiveEOF(ctx, snapshot, options.ArchiveVerifier, true)
+				}
+			}
 		}
 	}
 	sample, err := server.preflightSnajpagentArchive(ctx, archiveRequest, access, services)
@@ -715,6 +731,13 @@ func proveSnajpagentStoppedProtectedPage(ctx context.Context, ref agentbackend.C
 	writers sessionlaunch.WriterContinuity, sequence uint64, operation string, fork *history.ForkPageOrigin, check func(context.Context) error,
 	memberInputs ...*history.MemberDirectInputs,
 ) error {
+	return proveSnajpagentStoppedCut(ctx, "", ref, journal, writers, sequence, operation, fork, check, memberInputs...)
+}
+
+func proveSnajpagentStoppedCut(ctx context.Context, verifier string, ref agentbackend.ConversationRef, journal ownerlaunch.StoppedJournalSnapshot,
+	writers sessionlaunch.WriterContinuity, sequence uint64, operation string, fork *history.ForkPageOrigin, check func(context.Context) error,
+	memberInputs ...*history.MemberDirectInputs,
+) error {
 	if snajpagentHasRecoveryIssuerBoundary(writers) {
 		return sessionlaunch.ErrHeld
 	}
@@ -743,6 +766,20 @@ func proveSnajpagentStoppedProtectedPage(ctx context.Context, ref agentbackend.C
 	}
 	if err != nil || check(ctx) != nil {
 		return sessionlaunch.ErrHeld
+	}
+	if verifier != "" {
+		if fork != nil || !role.IsZero() {
+			return sessionlaunch.ErrHeld
+		}
+		pin, err := ownerlaunch.OpenStoppedJournal(ctx, journal, func(ctx context.Context, _ ownerlaunch.StoppedJournalSnapshot) error { return check(ctx) })
+		if err != nil {
+			return err
+		}
+		defer pin.Close()
+		if err := stop.VerifyArchiveEOF(ctx, journal, verifier, false); err != nil {
+			return err
+		}
+		return pin.Recheck(ctx)
 	}
 	id := backend.Identity{BackendID: string(ref.Backend), ScopeKey: ref.Incarnation, ConversationID: ref.NativeID,
 		Directory: filepath.Join(ref.Session.Workspace, "work", ref.Session.Slug), Generation: journal.Owner.InstanceID}

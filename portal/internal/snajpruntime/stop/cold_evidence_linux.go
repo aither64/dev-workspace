@@ -66,6 +66,24 @@ func ReadSettledEOF(ctx context.Context, source ownerlaunch.StoppedJournalSnapsh
 	return readNativeEOF(ctx, source, source.Executable, "settled_eof", nil)
 }
 
+// VerifyArchiveEOF proves native shutdown eligibility at the exact
+// authenticated journal boundary. The caller retains the live owner or
+// stopped reader pin for the entire check.
+func VerifyArchiveEOF(ctx context.Context, source ownerlaunch.StoppedJournalSnapshot, verifier string, live bool) error {
+	operation := "settled_eof"
+	if live {
+		operation = "archive_eof"
+	}
+	bound, _, err := readNativeEOF(ctx, source, verifier, operation, nil)
+	if err != nil {
+		return err
+	}
+	if bound != (sessionview.DirectWatermark{Sequence: source.Sequence, End: source.End, SHA256: source.SHA256}) {
+		return ErrConflict
+	}
+	return nil
+}
+
 // ReadUpdateEOF uses the independently qualified target verifier while
 // retaining the original producer and its exact stopped files in source.
 // It verifies stopped custody, the startup chain, physical EOF and decoded

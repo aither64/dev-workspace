@@ -215,7 +215,11 @@ func proveSnajpagentCohortDrain(ctx context.Context, options SnajpagentArchivePr
 		if err != nil {
 			return err
 		}
-		if err := proveSnajpagentStoppedProtectedPage(ctx, archiveCommunicationRef(sample), sample.Journal, continuity,
+		var verifier string
+		if c.RoomIRC != nil && options.useNativeRoomArchive(installed, receipt, lead) {
+			verifier = options.ArchiveVerifier
+		}
+		if err := proveSnajpagentStoppedCut(ctx, verifier, archiveCommunicationRef(sample), sample.Journal, continuity,
 			sample.InitialSequence, sample.InitialRequestID, origin, pageCheck); err != nil {
 			return err
 		}
@@ -246,7 +250,7 @@ func proveSnajpagentCohortDrain(ctx context.Context, options SnajpagentArchivePr
 				if err != nil {
 					return err
 				}
-				if err := proveSnajpagentStoppedProtectedPage(ctx, ref, cut, writers, m.FirstInput.Sequence, m.FirstInput.RequestID, origin, pageCheck, inputs); err != nil {
+				if err := proveSnajpagentStoppedCut(ctx, verifier, ref, cut, writers, m.FirstInput.Sequence, m.FirstInput.RequestID, origin, pageCheck, inputs); err != nil {
 					return err
 				}
 			}

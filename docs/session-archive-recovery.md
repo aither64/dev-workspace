@@ -174,6 +174,12 @@ records to clear a refusal.
 
 ### Shutdown and retained content
 
+If a managed Snajpagent Room archive fails, retry the original operation.
+On installations with a compatible journal verifier, Archive can check
+each worker's journal even when the portal cannot display its history.
+It verifies the last entry before and after shutdown. Active work or
+pending messages can still prevent shutdown.
+
 Pi runtime retirement waits for the exact asynchronous host stop to finish.
 It observes the original runtime, boot, invocation and cgroup without issuing
 another stop while that request is pending. A three-minute native wait deadline,

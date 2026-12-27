@@ -9,6 +9,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"reflect"
 	"strings"
@@ -112,8 +113,9 @@ func TestSnajpagentBrowserArchiveWorkerAdmission(t *testing.T) {
 	t.Setenv("PATH", dir+string(os.PathListSeparator)+os.Getenv("PATH"))
 	t.Setenv("ARCHIVE_TEST_LAUNCH", launch)
 	t.Setenv("ARCHIVE_TEST_DONE", done)
+	t.Setenv("ARCHIVE_TEST_FIRST", "fail")
 	for name, script := range map[string]string{
-		"systemd-run": "#!/bin/sh\nset -eu\ntest ! -e \"$ARCHIVE_TEST_LAUNCH\"\nprintf '%s\\n' \"$@\" > \"$ARCHIVE_TEST_LAUNCH.tmp\"\nmv \"$ARCHIVE_TEST_LAUNCH.tmp\" \"$ARCHIVE_TEST_LAUNCH\"\n",
+		"systemd-run": "#!/bin/sh\nset -eu\ntest \"$ARCHIVE_TEST_FIRST\" != fail\ntest ! -e \"$ARCHIVE_TEST_LAUNCH\"\nprintf '%s\\n' \"$@\" > \"$ARCHIVE_TEST_LAUNCH.tmp\"\nmv \"$ARCHIVE_TEST_LAUNCH.tmp\" \"$ARCHIVE_TEST_LAUNCH\"\n",
 		"systemctl": "#!/bin/sh\nif test -f \"$ARCHIVE_TEST_DONE\"; then\n" +
 			"  printf '%s\\n' LoadState=loaded ActiveState=active SubState=exited ExecMainCode=1 ExecMainStatus=0\n" +
 			"elif test -f \"$ARCHIVE_TEST_LAUNCH\"; then\n  printf '%s\\n' LoadState=loaded ActiveState=active SubState=running\n" +
@@ -226,6 +228,30 @@ func TestSnajpagentBrowserArchiveWorkerAdmission(t *testing.T) {
 	if response.Code != http.StatusAccepted || json.Unmarshal(response.Body.Bytes(), &accepted) != nil ||
 		accepted.ReceiptID == "" || accepted.Options.JournalID == "" || !accepted.Managed || accepted.State != "running" {
 		t.Fatalf("mounted managed Archive = %d %s", response.Code, response.Body)
+	}
+	server.operationWG.Wait()
+	failed, exists, _ := server.captureLifecycleOperation(scope.Slug)
+	if !exists || failed.State != "failed" || failed.ReceiptID != accepted.ReceiptID {
+		t.Fatal("expected a retryable launch failure")
+	}
+	t.Setenv("ARCHIVE_TEST_FIRST", "retry")
+	retry := func(receipt string) *httptest.ResponseRecorder {
+		return postCreation(t, server, "/api/sessions/"+scope.Slug+"/operation/retry",
+			fmt.Sprintf(`{"receiptId":%q,"journalId":%q}`, receipt, failed.Options.JournalID), "application/json")
+	}
+	if stale := retry(strings.Repeat("a", 64)); stale.Code != http.StatusConflict {
+		t.Fatalf("stale archive retry = %d %s", stale.Code, stale.Body)
+	}
+	server.config.SnajpagentNew.CheckOperator = nil
+	if denied := retry(failed.ReceiptID); denied.Code != http.StatusForbidden {
+		t.Fatalf("unauthorized archive retry = %d %s", denied.Code, denied.Body)
+	}
+	server.config.SnajpagentNew.CheckOperator = allow
+	response = retry(failed.ReceiptID)
+	if response.Code != http.StatusAccepted || json.Unmarshal(response.Body.Bytes(), &accepted) != nil ||
+		accepted.ReceiptID != failed.ReceiptID || accepted.Options.JournalID != failed.Options.JournalID ||
+		accepted.Attempt != failed.Attempt+1 || !accepted.Managed {
+		t.Fatalf("managed archive retry = %d %s", response.Code, response.Body)
 	}
 	deadline := time.Now().Add(3 * time.Second)
 	var command []byte
@@ -516,7 +542,7 @@ func newArchiveFixtureForHistory(t *testing.T, historyFixture *protectedHistoryF
 				t.Fatal("did not pin the original protected paging scope")
 			}
 			return snajpagentPinnedHistory{
-				bound: f.bound, snapshot: f.snapshot, close: func() { f.closed++ },
+				bound: f.bound, snapshot: f.snapshot, recheck: context.Context.Err, close: func() { f.closed++ },
 				observe: func(ctx context.Context) (sessionview.State, error) {
 					f.observations++
 					if f.observations == 2 {
@@ -1367,6 +1393,30 @@ func TestSnajpagentArchivePreflightOneBoundedSample(t *testing.T) {
 			tryArchiveLock(t, f.runtimeLockName(".creation.lock"), unix.LOCK_SH, true)
 			tryArchiveLock(t, f.runtimeLockName(".lock"), unix.LOCK_SH, true)
 		})
+	}
+}
+
+func TestArchiveRoomNativeCutDoesNotRequireDisplayRows(t *testing.T) {
+	for _, refuse := range []bool{false, true} {
+		f := newArchiveFixture(t)
+		f.lock(t)
+		f.services.turns = true
+		f.readFailure = errors.New("no public page")
+		called := 0
+		f.services.verifyArchive = func(ctx context.Context, got ownerlaunch.StoppedJournalSnapshot) error {
+			called++
+			if got != f.stopped || f.observations != 2 {
+				t.Fatal("unsealed native archive cut")
+			}
+			if refuse {
+				return sessionlaunch.ErrHeld
+			}
+			return ctx.Err()
+		}
+		err := f.preflight(t)
+		if (err != nil) != refuse || called != 1 || f.reads.Load() != 0 {
+			t.Fatalf("refuse=%v, calls=%d, pages=%d, err=%v", refuse, called, f.reads.Load(), err)
+		}
 	}
 }
 
@@ -2830,5 +2880,80 @@ func TestSnajpagentArchiveHostAcknowledgement(t *testing.T) {
 				t.Fatalf("drain proof hold=%v, helper sequence=%v", err, host.calls)
 			}
 		})
+	}
+}
+
+func TestArchiveRoomSealedJournalAcrossArchivedPreflights(t *testing.T) {
+	f := newArchiveFixture(t)
+	f.lock(t)
+	f.services.turns = true
+	f.readFailure = errors.New("no public page")
+	f.services.verifyArchive = func(_ context.Context, got ownerlaunch.StoppedJournalSnapshot) error {
+		if got != f.stopped {
+			t.Fatal("different live journal")
+		}
+		return nil
+	}
+	sample, err := f.server.preflightSnajpagentArchive(t.Context(), f.request, f.access, f.services)
+	if err != nil || f.reads.Load() != 0 {
+		t.Fatal("live preflight depended on public history", err)
+	}
+	j := sample.Journal
+	shell, err := exec.LookPath("sh")
+	if err != nil {
+		t.Fatal(err)
+	}
+	verifier := filepath.Join(t.TempDir(), "verifier")
+	id := func(v ownerlaunch.JournalFileID) map[string]uint64 {
+		return map[string]uint64{"device": v.Device, "inode": v.Inode}
+	}
+	// The fixture journal has no public rows. Only the exact native
+	// stopped proof is available to the three lifecycle consumers.
+	frame, err := json.Marshal(map[string]any{
+		"type": "settled_eof", "session_id": j.Owner.SessionID, "instance_id": j.Owner.InstanceID,
+		"directory": id(j.Directory), "journal": id(j.Journal), "lock": id(j.Lock),
+		"through": map[string]any{"seq": j.Sequence, "end": j.End, "sha256": j.SHA256},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(verifier, []byte("#!"+shell+"\ntest \"$1\" = --internal-stop-evidence-v1 || exit 1\nprintf '%s\\n' '"+string(frame)+"'\n"), 0700); err != nil {
+		t.Fatal(err)
+	}
+	writers := sessionlaunch.WriterContinuity{Owner: j.Owner, FirstOwner: j.Owner,
+		FirstInput: sessionview.Receipt{Sequence: f.initialSeq, RequestID: f.initialID, Status: sessionview.Committed, Event: "input_received"},
+		Intervals:  []sessionlaunch.WriterInterval{{Owner: j.Owner, Outgoing: &j}}}
+	prove := func(path string) error {
+		return proveSnajpagentStoppedCut(t.Context(), path, archiveCommunicationRef(sample), j, writers, f.initialSeq, f.initialID, nil, context.Context.Err)
+	}
+	if prove("") == nil {
+		t.Fatal("fixture unexpectedly rendered")
+	}
+	receipt := snajpagentCreationReceipt{}
+	receipt.Request.Team = &snajpagentNewTeam{}
+	lead := f.lead
+	lead.Spec.Worker.FixedPrimarySelection = true
+	services := &SnajpagentNewServices{ManagedSessionV1: true}
+	options := SnajpagentArchivePreflightOptions{ArchiveVerifier: verifier, Config: f.config}
+	options.Config.PackageRoot = lead.Spec.Descriptor.AppStorePath
+	for _, action := range []string{"archive", "revive", "delete"} {
+		options.Operation = action
+		options.ArchivedFrom = ""
+		if action != "archive" {
+			if options.useNativeRoomArchive(services, receipt, lead) {
+				t.Fatal("accepted live", action)
+			}
+			options.ArchivedFrom = f.request.OperationID
+		}
+		if !options.useNativeRoomArchive(services, receipt, lead) {
+			t.Fatal("missing verifier", action)
+		}
+		if err := prove(options.ArchiveVerifier); err != nil {
+			t.Fatal(action, err)
+		}
+	}
+	j.SHA256 = planDigest("crossed")
+	if prove(verifier) == nil {
+		t.Fatal("accepted another sealed journal")
 	}
 }

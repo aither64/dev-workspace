@@ -2880,7 +2880,16 @@ func (s *Server) sessionAPI(w http.ResponseWriter, r *http.Request) {
 	}
 	if len(parts) == 3 && r.Method == http.MethodPost &&
 		parts[1] == "operation" && parts[2] == "retry" {
-		s.withPortalMutation(w, r, parts[0], func() { s.retryLifecycleOperation(w, r, parts[0]) })
+		// A managed archive needs the same tracking reader and collision
+		// checks on retry as on initial admission. The executor revalidates
+		// the receipt, operator, profile and target under the transition lock.
+		s.withPortalMutationProviderAdmission(w, r, func() error {
+			op, exists, _ := s.captureLifecycleOperation(parts[0])
+			if exists && op.Managed && op.Kind == "archive" && op.Options.Mode == "archived" {
+				return s.requireLifecycleHostProfile(parts[0], op.Kind, op.Options.Mode)
+			}
+			return s.requireProviderAdmission(parts[0])
+		}, func(*piPackageInvocation) { s.retryLifecycleOperation(w, r, parts[0]) })
 		return
 	}
 	if len(parts) == 2 && r.Method == http.MethodPost && parts[1] == "delete" {
