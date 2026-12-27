@@ -33,7 +33,7 @@ func TestManagedStartupWitness(t *testing.T) {
 			value.Journal.Device, value.Journal.Inode, value.Startup.Sequence, value.Startup.End,
 			value.Startup.SHA256, value.AuthRevision))
 	}
-	resolved, err := decodeManagedStartupWitness(encode(record), snapshot, lock, 2, sessionview.StartupAnchor{})
+	resolved, err := decodeManagedStartupWitness(encode(record), snapshot, lock, 2, sessionview.StartupAnchor{}, "")
 	digest := sha256.Sum256([]byte(record.AuthRevision))
 	if err != nil || resolved.Startup != record.Startup || resolved.AuthRevisionSHA256 != hex.EncodeToString(digest[:]) {
 		t.Fatal("original startup did not yield a bound revision digest")
@@ -49,20 +49,48 @@ func TestManagedStartupWitness(t *testing.T) {
 		Sequence: record.Startup.Sequence, End: record.Startup.End, SHA256: record.Startup.SHA256,
 		ContextSHA256: observeDigest,
 	}
-	if peer, err := decodeManagedStartupWitness(encode(record), snapshot, lock, 0, anchor); err != nil || peer != resolved {
+	if peer, err := decodeManagedStartupWitness(encode(record), snapshot, lock, 0, anchor, ""); err != nil || peer != resolved {
 		t.Fatal("exact peer startup did not bind the same immutable witness")
 	}
 	later := record
 	later.Startup = sessionview.DirectWatermark{Sequence: 4, End: 128, SHA256: observeDigest}
-	if peer, err := decodeManagedStartupWitness(encode(later), snapshot, lock, 0, anchor); err != nil || peer.Startup != later.Startup {
+	if peer, err := decodeManagedStartupWitness(encode(later), snapshot, lock, 0, anchor, ""); err != nil || peer.Startup != later.Startup {
 		t.Fatal("later peer auth witness did not retain its distinct pinned startup cut")
 	}
+	t.Run("successor at exact handoff", func(t *testing.T) {
+		cut := "1:2:1:4:1:3:4:128:" + observeDigest + ":2:" + observeInstance + ":" + record.AuthRevision
+		read := func(value string, pin JournalSnapshot) error {
+			_, err := decodeManagedStartupWitness(encode(later), pin, lock, 0, sessionview.StartupAnchor{}, value)
+			return err
+		}
+		advanced := snapshot
+		advanced.Sequence++
+		advanced.End += 16
+		if read(cut, snapshot) != nil || read(cut, advanced) != nil {
+			t.Fatal("resume cut at or before the current head was refused")
+		}
+		for _, bad := range []string{
+			"", "invalid", strings.Replace(cut, "1:2:", "1:7:", 1),
+			strings.Replace(cut, "1:4:", "1:7:", 1), strings.Replace(cut, "1:3:", "1:7:", 1),
+			strings.Replace(cut, ":128:", ":127:", 1), strings.Replace(cut, observeDigest, strings.Repeat("b", 64), 1),
+			strings.TrimSuffix(cut, ":"+record.AuthRevision), cut + "1",
+		} {
+			if read(bad, advanced) == nil {
+				t.Fatal("changed resume evidence was accepted")
+			}
+		}
+		diverged := snapshot
+		diverged.SHA256 = strings.Repeat("e", 64)
+		if read(cut, diverged) == nil {
+			t.Fatal("divergent current head accepted")
+		}
+	})
 	later.Startup.End++
-	if _, err := decodeManagedStartupWitness(encode(later), snapshot, lock, 0, anchor); err == nil {
+	if _, err := decodeManagedStartupWitness(encode(later), snapshot, lock, 0, anchor, ""); err == nil {
 		t.Fatal("auth witness after the pinned tip was accepted")
 	}
 	anchor.End++
-	if _, err := decodeManagedStartupWitness(encode(record), snapshot, lock, 0, anchor); err == nil {
+	if _, err := decodeManagedStartupWitness(encode(record), snapshot, lock, 0, anchor, ""); err == nil {
 		t.Fatal("different peer startup cut was accepted")
 	}
 	for _, tc := range []struct {
@@ -80,7 +108,7 @@ func TestManagedStartupWitness(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			changed := record
 			tc.change(&changed)
-			if _, err := decodeManagedStartupWitness(encode(changed), snapshot, lock, 2, sessionview.StartupAnchor{}); err == nil {
+			if _, err := decodeManagedStartupWitness(encode(changed), snapshot, lock, 2, sessionview.StartupAnchor{}, ""); err == nil {
 				t.Fatal("ineligible startup evidence admitted")
 			}
 		})

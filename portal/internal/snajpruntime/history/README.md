@@ -83,6 +83,16 @@ sources on the same operator grant through publication. The older explicit
 owner-specific display witness remains a separate source. Display rows carry
 no lifecycle, delivery, or protected close evidence.
 
+After an approved Full team update, the current worker holds the same
+files and lock. Its named startup record must match the admitted resume
+cut and credential revision. The portal verifies this boundary on the
+live journal before selecting display. The original lead Submit or member
+Startup still identifies the first event. A settled input belongs to the
+worker that accepted it within its own interval. The portal never asks a
+successor to settle its predecessor's pending input. The same checks apply
+to the Room's passive display. Strict history still requires the original
+turn receipts.
+
 The patched gateway display reader follows committed model and effort changes
 between turns. Each scan starts with the launch configuration, checks the
 recorded previous selection and verifies the new pair against that provider's

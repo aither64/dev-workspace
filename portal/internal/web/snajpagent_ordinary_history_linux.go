@@ -194,9 +194,10 @@ func snajpagentPublicOrdinaryReceipt(lead *snajpagentHistoryLead, row inputdeliv
 	if err != nil || !ordinary {
 		return receipt, ordinary, err
 	}
-	ref, owner := lead.audience.handle.Conversation, lead.custody.Owner
+	ref := lead.audience.handle.Conversation
+	owner, ok := lead.publicInputOwner(row)
 	var detail snajpagentDirectIntentDetail
-	if row.Retired || row.Claim == nil || row.Key.Session != ref.Session || row.Key.Member != ref.Member ||
+	if !ok || row.Retired || row.Claim == nil || row.Key.Session != ref.Session || row.Key.Member != ref.Member ||
 		row.Key.Conversation != ref.Incarnation || row.Intent.Incarnation != ref.Incarnation || row.Claim.SessionID != owner.SessionID || row.Claim.InstanceID != owner.InstanceID ||
 		row.Intent.BindingRevision != lead.originalBinding.Revision || json.Unmarshal(row.Intent.Detail, &detail) != nil ||
 		detail.ReceiptID != lead.receipt.ReceiptID || detail.ReceiptSHA256 != lead.audience.receiptSHA256 ||

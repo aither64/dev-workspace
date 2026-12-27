@@ -107,8 +107,9 @@ func (s *Server) prefersSnajpagentPrimaryLeadDisplay(lead *snajpagentHistoryLead
 	return installed.isPrimaryHistoryWriter(lead.custody.Spec.Descriptor.AppStorePath) &&
 		(plan == nil || installed.CheckPlanSame == nil && installed.CheckPlanTransfer == nil) &&
 		request.Kind == "new" && request.WholeFork == nil && len(request.InitialInput.AttachmentIDs) == 0 &&
-		request.InitialInput.PrivateInputSHA256 == "" && worker.Action == supervisor.WorkerStart &&
-		worker.ManagedResume.IsZero() && !worker.PrimaryDaybreak && snajpagentFixedGatewayFallback(worker, lead.receipt)
+		request.InitialInput.PrivateInputSHA256 == "" && !worker.PrimaryDaybreak &&
+		(worker.Action == supervisor.WorkerStart && worker.ManagedResume.IsZero() || lead.publicWriters != nil) &&
+		snajpagentFixedGatewayFallback(worker, lead.receipt)
 }
 
 func (s *Server) snajpagentPublicHistoryWitness(ctx context.Context, lead *snajpagentHistoryLead,
@@ -124,7 +125,7 @@ func (s *Server) readSnajpagentPublicHistoryWitness(ctx context.Context, lead *s
 	authDirectory := s.snajpagentHistory.services.protected.authDirectory
 	if s.config.AuthorityDir == "" || lead.receipt.Request.Team == nil || lead.receipt.Request.Kind != "new" ||
 		lead.receipt.Request.Profile != providerconfig.Gateway || worker.ManagedNewV1 == "" ||
-		worker.Action != supervisor.WorkerStart || !worker.NativeTeamFallback || worker.NativeDirect ||
+		worker.Action != supervisor.WorkerStart && lead.publicWriters == nil || !worker.NativeTeamFallback || worker.NativeDirect ||
 		worker.AllowPrimarySelection || len(lead.receipt.Request.InitialInput.AttachmentIDs) != 0 ||
 		lead.receipt.Request.InitialInput.PrivateInputSHA256 != "" ||
 		!ownerlaunch.MatchesManagedAuthDirectory(authDirectory, pinned.authDirectory) {
@@ -132,7 +133,7 @@ func (s *Server) readSnajpagentPublicHistoryWitness(ctx context.Context, lead *s
 	}
 	ownerSHA256 := snajpagentPublicHistoryOwnerKey(lead.audience.handle.Conversation, lead.audience.receiptSHA256,
 		lead.custody.Owner, worker.ConfigDigest, authDirectory, pinned.authDirectory)
-	if kind == snajpagentPublicHistoryStartup && (selected == nil || selected.witness.startup.AuthRevisionSHA256 == "") {
+	if lead.publicWriters == nil && kind == snajpagentPublicHistoryStartup && (selected == nil || selected.witness.startup.AuthRevisionSHA256 == "") {
 		legacy, err := readSnajpagentPublicHistoryWitness(s.config.AuthorityDir, ownerSHA256)
 		if err == nil || selected != nil {
 			return legacy, err
@@ -140,17 +141,31 @@ func (s *Server) readSnajpagentPublicHistoryWitness(ctx context.Context, lead *s
 	}
 	installed := s.config.SnajpagentNew
 	sequence, _, err := lead.custody.Origin()
-	if err != nil || kind != snajpagentPublicObjectiveStartup && pinned.state.LastCompleted.Sequence <= sequence || !worker.FixedPrimarySelection ||
+	if err != nil || !lead.hasPublicStartup(kind, pinned.state, sequence) || !worker.FixedPrimarySelection ||
 		installed == nil || installed.CheckOperator == nil ||
 		installed.CheckOperator(ctx) != nil {
 		return snajpagentPublicHistoryWitness{}, errSnajpagentPublicHistoryOutsideScope
 	}
-	startup, err := pinned.readManagedStartupWitness(sequence)
+	var startup ownerlaunch.ManagedStartupWitness
+	if lead.publicWriters != nil {
+		startup, err = pinned.resumeWitness(worker, lead.publicWriters)
+	} else {
+		startup, err = pinned.readManagedStartupWitness(sequence)
+	}
 	if err != nil {
 		return snajpagentPublicHistoryWitness{}, errSnajpagentPublicHistoryOutsideScope
 	}
 	return snajpagentPublicHistoryWitness{Schema: 1, OwnerSHA256: ownerSHA256,
 		AuthRevisionSHA256: startup.AuthRevisionSHA256, startup: startup}, nil
+}
+
+func (lead *snajpagentHistoryLead) hasPublicStartup(kind snajpagentPublicWitnessKind, state sessionview.State, initial uint64) bool {
+	if writers := lead.publicWriters; writers != nil {
+		// LastCompleted describes the current process. The adopted writer
+		// has no such observation until its first new turn completes.
+		return writers.Incoming != nil && writers.FirstInput.Sequence == initial && writers.Incoming.Sequence > initial
+	}
+	return kind == snajpagentPublicObjectiveStartup || state.LastCompleted.Sequence > initial
 }
 
 func (p snajpagentPinnedHistory) readManagedStartupWitness(sequence uint64) (ownerlaunch.ManagedStartupWitness, error) {
@@ -621,6 +636,9 @@ func (s *Server) verifySnajpagentPublicStartup(ctx context.Context, grant *snajp
 	if prior := grant.publicReader.Load(); prior != nil && *prior == selected {
 		return ctx.Err()
 	}
+	if lead.publicWriters != nil {
+		return s.verifyUpdateDisplay(ctx, lead.custody, pinned, lead.publicWriters, selected.witness.startup)
+	}
 	files := pinned.idlePin.EvidenceFiles
 	if pinned.active {
 		files = pinned.activePin.EvidenceFiles
@@ -1020,8 +1038,8 @@ func readSnajpagentPublicInputsWithFiles(ctx context.Context, lead *snajpagentHi
 			return true
 		}
 		var detail snajpagentComposerDetail
-		owner := lead.custody.Owner
-		if row.Claim == nil || row.Claim.SessionID != owner.SessionID || row.Claim.InstanceID != owner.InstanceID ||
+		owner, ok := lead.publicInputOwner(row)
+		if !ok || row.Claim == nil || row.Claim.SessionID != owner.SessionID || row.Claim.InstanceID != owner.InstanceID ||
 			row.Intent.BindingRevision != lead.originalBinding.Revision || json.Unmarshal(row.Intent.Detail, &detail) != nil ||
 			detail.Schema != 1 || detail.ReceiptID != lead.receipt.ReceiptID || detail.ReceiptSHA256 != lead.audience.receiptSHA256 ||
 			detail.Boot != owner.BootID || detail.PID != owner.PID || detail.Start != owner.StartTicks {
@@ -1051,9 +1069,10 @@ func readSnajpagentPublicInputsWithFiles(ctx context.Context, lead *snajpagentHi
 func snajpagentPublicDirectReceipt(lead *snajpagentHistoryLead, row inputdelivery.ManagedAttempt) (sessionview.DirectRequest, sessionview.DirectReceipt, error) {
 	var emptyRequest sessionview.DirectRequest
 	var emptyReceipt sessionview.DirectReceipt
-	ref, owner := lead.audience.handle.Conversation, lead.custody.Owner
+	ref := lead.audience.handle.Conversation
+	owner, ok := lead.publicInputOwner(row)
 	var detail snajpagentDirectIntentDetail
-	if row.Claim == nil || !row.InputIssued || row.Key.Kind != inputdelivery.ManagedDirect ||
+	if !ok || row.Claim == nil || !row.InputIssued || row.Key.Kind != inputdelivery.ManagedDirect ||
 		row.Claim.SessionID != owner.SessionID || row.Claim.InstanceID != owner.InstanceID ||
 		json.Unmarshal(row.Intent.Detail, &detail) != nil || detail.PlanContext != "" ||
 		detail.Files == nil && detail.ProtectedDirectRevision != "" {
@@ -1137,10 +1156,11 @@ func (lead *snajpagentHistoryLead) publicSteerSelection(recorded snajpagentSaved
 
 func snajpagentPublicSteerIntent(lead *snajpagentHistoryLead, row inputdelivery.ManagedAttempt) (snajpagentPublicInput, snajpagentComposerDetail, error) {
 	var zero snajpagentPublicInput
-	ref, owner := lead.audience.handle.Conversation, lead.custody.Owner
+	ref := lead.audience.handle.Conversation
+	owner, ok := lead.publicInputOwner(row)
 	intent, claim := row.Intent, row.Claim
 	var detail snajpagentComposerDetail
-	if row.Key.Kind != inputdelivery.ManagedComposer || row.Key.Session != ref.Session ||
+	if !ok || row.Key.Kind != inputdelivery.ManagedComposer || row.Key.Session != ref.Session ||
 		row.Key.Member != ref.Member || row.Key.Conversation != ref.Incarnation ||
 		row.Validate(ref.Session.Workspace) != nil || !row.InputIssued || row.Retired || claim == nil ||
 		claim.SessionID != owner.SessionID || claim.InstanceID != owner.InstanceID ||

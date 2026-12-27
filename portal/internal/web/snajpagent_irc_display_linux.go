@@ -127,6 +127,13 @@ func (s *Server) publishSnajpagentPublicRoom(ctx context.Context, w http.Respons
 		return teamruntime.ErrSnajpagentTeamHeld
 	}
 	lead := &snajpagentHistoryLead{audience: grant.audience, binding: custody.Binding, custody: custody, originalBinding: op.Original, receipt: retained.receipt}
+	if _, adopted := custody.AdoptedUpdate(); adopted {
+		writers, _, err := lead.historyWriterContinuity(ctx, custody.Supervisor.ControlGroup)
+		if err != nil {
+			return err
+		}
+		lead.bindUpdateDisplay(writers)
+	}
 	snapshot := pin.Idle.Snapshot
 	if pin.Active != nil {
 		snapshot = pin.Active.Snapshot

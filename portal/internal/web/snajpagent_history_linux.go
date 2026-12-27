@@ -906,6 +906,7 @@ type snajpagentProtectedSourceRequest struct {
 	turns                      bool
 	fork                       *history.ForkPageOrigin
 	continuity                 *history.ProtectedContinuity
+	publicWriters              *sessionlaunch.WriterContinuity
 	memberDirect               func(context.Context, uint64) (*history.MemberDirectInputs, error)
 	memberCaption              *snajpagentMemberCaption
 }
@@ -2601,6 +2602,7 @@ type snajpagentHistoryLead struct {
 	selectionLaunch      *primaryselection.SelectionLaunch
 	publicLaunchConfig   []byte
 	publicTeamProvider   bool
+	publicWriters        *sessionlaunch.WriterContinuity
 	fork                 *history.ForkPageOrigin
 	automaticGoal        bool
 	runtimeLock          *os.File
@@ -3105,6 +3107,7 @@ func (s *Server) resolveSnajpagentProtectedHistory(ctx context.Context, slug, re
 	if err != nil {
 		return target, sessionlaunch.ErrHeld
 	}
+	lead.bindUpdateDisplay(writerContinuity)
 	executable := filepath.Join(custody.Spec.Descriptor.AppStorePath, "bin", "snajpagent")
 	if paging && services.turns && services.openReader != nil {
 		if _, _, err := custody.Origin(); err != nil {
@@ -3220,7 +3223,7 @@ func (s *Server) resolveSnajpagentProtectedHistory(ctx context.Context, slug, re
 	}
 	if roleSHA256 == "" && selectedReader != snajpagentStrictHistorySelection && (readerExecutable != "" || selectedReader != nil) {
 		historyPage.preferPublic = selectedReader != nil
-		historyPage.tryPublicNewest = pinned.active || mounted && continuity == nil &&
+		historyPage.tryPublicNewest = pinned.active || mounted && (continuity == nil || lead.publicWriters != nil) &&
 			s.prefersSnajpagentPrimaryLeadDisplay(lead, planPage)
 		readPublic := func(ctx context.Context, cursor backend.HistoryCursor, publicStep *history.ReadStep, receiptOnly bool) (backend.TranscriptPage, error) {
 			var candidate snajpagentPublicHistoryReader

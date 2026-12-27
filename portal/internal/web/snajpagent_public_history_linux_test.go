@@ -69,6 +69,26 @@ func TestSnajpagentPublicHistoryNativePlainIsDisplayOnly(t *testing.T) {
 	}
 }
 
+func TestSnajpagentUpdateHistoryBeforeFirstSuccessorTurn(t *testing.T) {
+	var lead snajpagentHistoryLead
+	var state sessionview.State
+	seal := ownerlaunch.StoppedJournalSnapshot{JournalSnapshot: ownerlaunch.JournalSnapshot{Sequence: 11}}
+	for _, kind := range []snajpagentPublicWitnessKind{snajpagentPublicHistoryStartup, snajpagentPublicRoomStartup} {
+		lead.publicWriters = nil
+		if lead.hasPublicStartup(kind, state, 5) {
+			t.Fatal("original launch still needs a completed turn")
+		}
+		lead.publicWriters = &sessionlaunch.WriterContinuity{Incoming: &seal, FirstInput: sessionview.Receipt{Sequence: 5}}
+		if !lead.hasPublicStartup(kind, state, 5) || lead.hasPublicStartup(kind, state, 6) {
+			t.Fatal("the predecessor must cover the exact original Submit")
+		}
+		lead.publicWriters.Incoming = nil
+		if lead.hasPublicStartup(kind, state, 5) {
+			t.Fatal("missing handoff admitted")
+		}
+	}
+}
+
 func TestSnajpagentPublicInputWitnessBindsAcceptedOrdinarySend(t *testing.T) {
 	owner := ownerlaunch.Owner{SessionID: strings.Repeat("a", 32), InstanceID: strings.Repeat("b", 32),
 		PID: 1, StartTicks: 1, BootID: "12345678-2222-4222-8222-123456789012"}
@@ -111,6 +131,36 @@ func TestSnajpagentPublicInputWitnessBindsAcceptedOrdinarySend(t *testing.T) {
 	if err != nil || seq != 126 || input.claim != *row.Claim || input.predecessor != row.Intent.Frontier {
 		t.Fatalf("committed later input evidence: seq=%d, error=%v", seq, err)
 	}
+	t.Run("sealed predecessor", func(t *testing.T) {
+		current := owner
+		current.InstanceID = strings.Repeat("c", 32)
+		current.PID++
+		seal := ownerlaunch.StoppedJournalSnapshot{JournalSnapshot: ownerlaunch.JournalSnapshot{
+			Owner: owner, Sequence: 126, End: 6800, SHA256: strings.Repeat("f", 64),
+		}}
+		resumed := *lead
+		resumed.custody.Owner = current
+		if _, _, err := snajpagentPublicDirectReceipt(&resumed, row); err == nil {
+			t.Fatal("old input attributed to successor")
+		}
+		resumed.publicWriters = &sessionlaunch.WriterContinuity{Owner: current, FirstOwner: owner, Incoming: &seal,
+			Intervals: []sessionlaunch.WriterInterval{{Owner: owner, Outgoing: &seal}, {Owner: current, Incoming: &seal}}}
+		for i := 0; i < 2; i++ {
+			_, got, err := snajpagentPublicDirectReceipt(&resumed, row)
+			if err != nil || got != receipt {
+				t.Fatal("settled predecessor input did not retain its receipt")
+			}
+		}
+		pending := row
+		pending.InputProof = inputdelivery.ManagedInputProof{}
+		if _, _, err := snajpagentPublicDirectReceipt(&resumed, pending); err == nil {
+			t.Fatal("unsettled predecessor lookup admitted")
+		}
+		seal.Sequence, seal.End, seal.SHA256 = 125, 6400, row.Intent.Frontier.SHA256
+		if _, _, err := snajpagentPublicDirectReceipt(&resumed, row); err == nil {
+			t.Fatal("old issuer crossed the handoff")
+		}
+	})
 	first := inputdelivery.ManagedTextSHA256("Initial synthetic input " + publicGatewayCanary + " and " + publicLoginCanary)
 	want := planDigest(fmt.Sprintf("3:%s\n126:6400:%s:%s\n127:6800:%s:%s\n", first,
 		row.Intent.Frontier.SHA256, row.Intent.TextSHA256, strings.Repeat("f", 64), strings.Repeat("b", 64)))

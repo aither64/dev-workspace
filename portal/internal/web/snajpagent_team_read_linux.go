@@ -518,7 +518,7 @@ func (s *Server) snajpagentTeamThreadAPI(w http.ResponseWriter, r *http.Request,
 		owner: proof.Worker.Owner, cgroup: op.Custody.Supervisor.ControlGroup, ref: ref,
 		policyRevision: policy, initialID: proof.FirstInput.RequestID, initialSequence: proof.FirstInput.Sequence,
 		paging: true, turns: runtime.services.protected.turns, startup: startup, fork: fork, continuity: continuity,
-		memberDirect: memberDirect, memberCaption: caption,
+		memberDirect: memberDirect, memberCaption: caption, publicWriters: &writers,
 	}, cursor, proof, handle)
 	return true
 }

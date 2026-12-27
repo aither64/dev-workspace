@@ -41,8 +41,9 @@ func (s *Server) prefersSnajpagentPrimaryMemberDisplay(op *SnajpagentTeamScope, 
 	request snajpagentProtectedSourceRequest,
 ) bool {
 	app := op.Custody.Spec.Descriptor.AppStorePath
+	_, updated := op.Custody.AdoptedUpdate()
 	return s.config.SnajpagentNew.isPrimaryHistoryWriter(app) && op.config.PackageRoot == app &&
-		request.startup.Valid() && request.reader != "" && request.fork == nil && request.continuity == nil &&
+		request.startup.Valid() && request.reader != "" && request.fork == nil && (request.continuity == nil || updated && request.publicWriters != nil) &&
 		snajpagentMemberDirectRoom(op, ready) != nil
 }
 
@@ -53,13 +54,17 @@ func (s *Server) qualifiedSnajpagentMemberStartup(op *SnajpagentTeamScope, ready
 	lead := op.Custody.Spec.Worker
 	member, found := op.member(request.ref.Member)
 	retained := installed.isRetainedPairedWriter(op.Custody.Spec.Descriptor.AppStorePath)
-	primary := primaryDisplay && s.prefersSnajpagentPrimaryMemberDisplay(op, ready, request) && member.PackageRoot == op.config.PackageRoot
+	primary := primaryDisplay && s.prefersSnajpagentPrimaryMemberDisplay(op, ready, request) && member.PackageRoot == op.Custody.OriginalApp()
+	original := request.continuity == nil && lead.Action == supervisor.WorkerStart && ready.Worker.PreviousOwner == (ownerlaunch.Owner{}) &&
+		member.Ready != nil && member.Ready.InstanceID == request.owner.InstanceID
+	updated := primary && request.continuity != nil && request.publicWriters != nil && request.publicWriters.Incoming != nil &&
+		lead.Action == supervisor.WorkerResume && request.publicWriters.Incoming.Owner == ready.Worker.PreviousOwner &&
+		member.Ready != nil && member.Ready.InstanceID == request.publicWriters.FirstOwner.InstanceID
 	if (!retained && !primary) || !found || member.Ready == nil || member.Ready.Startup == nil || ready.Startup == nil ||
 		*member.Ready.Startup != request.startup || *ready.Startup != request.startup ||
-		ready.Worker.Owner != request.owner || ready.Worker.PreviousOwner != (ownerlaunch.Owner{}) ||
-		member.Ready.InstanceID != request.owner.InstanceID || member.Ready.SessionID != request.owner.SessionID ||
-		request.continuity != nil || request.reader == "" || pinned.observe == nil ||
-		pinned.state.Startup != request.startup || lead.Action != supervisor.WorkerStart || !lead.Fork.IsZero() ||
+		ready.Worker.Owner != request.owner || !original && !updated || member.Ready.SessionID != request.owner.SessionID ||
+		request.reader == "" || pinned.observe == nil ||
+		pinned.state.Startup != request.startup || !lead.Fork.IsZero() ||
 		!lead.NativeTeamFallback || !lead.FixedPrimarySelection || lead.NativeDirect || lead.AllowPrimarySelection || lead.PrimaryDaybreak {
 		return teamruntime.SnajpagentRosterMember{}, false
 	}
@@ -99,7 +104,11 @@ func (s *Server) bindSnajpagentMemberStartupSource(ctx context.Context, op *Snaj
 	launch, err := supervisor.ReadWorkerLaunch(op.Custody.Spec.InstanceDirectory, op.Custody.Supervisor,
 		ready.WorkerRef, request.owner, request.executable, authDirectory)
 	worker := launch.Request
-	if err != nil || worker.Action != supervisor.WorkerStart || !worker.IRCStartupPeer ||
+	want := supervisor.WorkerStart
+	if request.continuity != nil {
+		want = supervisor.WorkerResume
+	}
+	if err != nil || worker.Action != want || !worker.IRCStartupPeer ||
 		!worker.NativeTeamFallback || worker.NativeDirect || worker.AllowPrimarySelection || worker.PrimaryDaybreak ||
 		worker.HostContextSHA256 != request.startup.ContextSHA256 || worker.ConfigDigest != member.ConfigDigest ||
 		launch.Native.Dotdir != request.dotdir || !bytes.Equal(launch.Config, expected) {
@@ -114,17 +123,31 @@ func (s *Server) bindSnajpagentMemberStartupSource(ctx context.Context, op *Snaj
 		return zero, sessionlaunch.ErrHeld
 	}
 
-	readStartup := pinned.idlePin.ReadManagedPeerStartupWitness
-	if pinned.active {
-		readStartup = pinned.activePin.ReadManagedPeerStartupWitness
+	readStartup := func() (ownerlaunch.ManagedStartupWitness, error) {
+		if request.continuity != nil {
+			return pinned.resumeWitness(worker, request.publicWriters)
+		}
+		if pinned.active {
+			return pinned.activePin.ReadManagedPeerStartupWitness(request.startup)
+		}
+		return pinned.idlePin.ReadManagedPeerStartupWitness(request.startup)
 	}
-	startup, err := readStartup(request.startup)
+	startup, err := readStartup()
 	if err != nil {
 		return zero, sessionlaunch.ErrHeld
 	}
+	displayStart := startup.Startup
+	if request.continuity != nil {
+		if err := s.verifyUpdateDisplay(ctx, op.Custody, pinned, request.publicWriters, startup); err != nil {
+			return zero, err
+		}
+		// Native display checks context at the original Ready event. The
+		// later login witness is at the separately verified handoff.
+		displayStart = sessionview.DirectWatermark{Sequence: request.startup.Sequence, End: request.startup.End, SHA256: request.startup.SHA256}
+	}
 
 	checkFiles := func() error {
-		current, err := readStartup(request.startup)
+		current, err := readStartup()
 		if err != nil || current != startup || !files.unchanged() {
 			return history.ErrSourceLost
 		}
@@ -135,7 +158,7 @@ func (s *Server) bindSnajpagentMemberStartupSource(ctx context.Context, op *Snaj
 			PolicyRevision: request.policyRevision, Startup: request.startup},
 		ActivePin: pinned.activePin, Reader: request.reader, Config: launch.Native.ConfigPath, ConfigSHA256: worker.ConfigDigest,
 		AuthDir: authDirectory, AuthDirectory: ownerlaunch.JournalFileID{Device: pinned.authDirectory.Device, Inode: pinned.authDirectory.Inode},
-		AuthRevisionSHA256: startup.AuthRevisionSHA256, InputSHA256: planDigest(""), StartupWitness: startup.Startup,
+		AuthRevisionSHA256: startup.AuthRevisionSHA256, InputSHA256: planDigest(""), StartupWitness: displayStart,
 		MemberRoom: snajpagentTeamIRCEndpoint(*op.Roster),
 		TimerDue:   installed.SupportsHistoryTimerDue != nil && installed.SupportsHistoryTimerDue(request.reader),
 	}, startup: startup, files: files, checkFiles: checkFiles}, nil
@@ -213,7 +236,7 @@ func (s *Server) bindSnajpagentMemberPublicHistory(ctx context.Context, op *Snaj
 		if err != nil || currentReceipt.facts != retained.facts {
 			return sessionview.State{}, history.ErrSourceLost
 		}
-		current, err := teamruntime.ReadSnajpagentReadyMember(ctx, store, request.ref.Session, member)
+		current, err := teamruntime.CurrentSnajpagentReadyMember(ctx, store, request.ref.Session, member, op.Custody)
 		if err != nil || current.Startup == nil || *current.Startup != request.startup ||
 			current.Caller != ready.Caller || current.WorkerRef != ready.WorkerRef || current.Worker != ready.Worker {
 			return sessionview.State{}, history.ErrSourceLost
@@ -271,7 +294,7 @@ func (s *Server) openSnajpagentMemberPublicHistory(ctx context.Context, op *Snaj
 func (s *Server) canRecoverSnajpagentMemberStrict(op *SnajpagentTeamScope, request snajpagentProtectedSourceRequest,
 	prefer bool, selection snajpagentMemberHistorySample,
 ) bool {
-	return prefer && selection.display == nil && request.turns && request.paging && request.memberDirect != nil &&
+	return prefer && request.continuity == nil && selection.display == nil && request.turns && request.paging && request.memberDirect != nil &&
 		s.config.SnajpagentNew != nil && s.config.SnajpagentNew.CheckOperator != nil &&
 		s.config.SnajpagentNew.earlierHistoryWriter(op.Custody.Spec.Descriptor.AppStorePath)
 }
@@ -454,8 +477,16 @@ func requireSnajpagentMemberPublicInputs(ctx context.Context, store *inputdelive
 			return false
 		}
 		if row.InputIssued {
-			if snajpagentMemberDirectIssuer(row) != request.owner {
-				return false
+			if issuer := snajpagentMemberDirectIssuer(row); issuer != request.owner {
+				// A sealed Direct still requires the strict reader. It checks
+				// the full receipt against this member's issuer intervals.
+				if request.continuity == nil || request.publicWriters == nil || request.publicWriters.Owner != request.owner {
+					return false
+				}
+				prior, ok := request.publicWriters.Issuer(issuer)
+				if !ok || prior.Outgoing == nil {
+					return false
+				}
 			}
 			issued = true
 		}

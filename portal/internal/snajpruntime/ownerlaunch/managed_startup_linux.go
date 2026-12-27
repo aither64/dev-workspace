@@ -55,7 +55,7 @@ type managedStartupRecord struct {
 }
 
 func (pin *JournalPin) ReadManagedStartupWitness(initialSequence uint64) (ManagedStartupWitness, error) {
-	return pin.readManagedStartupWitness(initialSequence, sessionview.StartupAnchor{})
+	return pin.readManagedStartupWitness(initialSequence, sessionview.StartupAnchor{}, "")
 }
 
 // ReadManagedPeerStartupWitness reads the original peer's named auth
@@ -64,10 +64,26 @@ func (pin *JournalPin) ReadManagedPeerStartupWitness(anchor sessionview.StartupA
 	if !anchor.Valid() {
 		return ManagedStartupWitness{}, errJournalCustody
 	}
-	return pin.readManagedStartupWitness(0, anchor)
+	return pin.readManagedStartupWitness(0, anchor, "")
 }
 
-func (pin *JournalPin) readManagedStartupWitness(initialSequence uint64, anchor sessionview.StartupAnchor) (ManagedStartupWitness, error) {
+// ReadManagedResumeWitness checks the successor's named startup against the
+// admitted launch cut. It does not replace the original Submit or peer Startup.
+func (pin *JournalPin) ReadManagedResumeWitness(cut string) (ManagedStartupWitness, error) {
+	if !ValidResumeCut(cut) || !ResumeCutHasAuthRevision(cut) {
+		return ManagedStartupWitness{}, errJournalCustody
+	}
+	return pin.readManagedStartupWitness(0, sessionview.StartupAnchor{}, cut)
+}
+
+func (pin *ActiveJournalPin) ReadManagedResumeWitness(cut string) (ManagedStartupWitness, error) {
+	if pin == nil {
+		return ManagedStartupWitness{}, errJournalCustody
+	}
+	return pin.pin.ReadManagedResumeWitness(cut)
+}
+
+func (pin *JournalPin) readManagedStartupWitness(initialSequence uint64, anchor sessionview.StartupAnchor, resume string) (ManagedStartupWitness, error) {
 	if pin == nil {
 		return ManagedStartupWitness{}, errJournalCustody
 	}
@@ -76,7 +92,7 @@ func (pin *JournalPin) readManagedStartupWitness(initialSequence uint64, anchor 
 	if pin.journalSource == nil || !pin.currentNames() {
 		return ManagedStartupWitness{}, errJournalCustody
 	}
-	return pin.journalSource.readManagedStartupWitness(initialSequence, anchor)
+	return pin.journalSource.readManagedStartupWitness(initialSequence, anchor, resume)
 }
 
 func (pin *ActiveJournalPin) ReadManagedStartupWitness(initialSequence uint64) (ManagedStartupWitness, error) {
@@ -93,7 +109,7 @@ func (pin *ActiveJournalPin) ReadManagedPeerStartupWitness(anchor sessionview.St
 	return pin.pin.ReadManagedPeerStartupWitness(anchor)
 }
 
-func (source *journalSource) readManagedStartupWitness(initialSequence uint64, anchor sessionview.StartupAnchor) (ManagedStartupWitness, error) {
+func (source *journalSource) readManagedStartupWitness(initialSequence uint64, anchor sessionview.StartupAnchor, resume string) (ManagedStartupWitness, error) {
 	var empty ManagedStartupWitness
 	file, err := openStoppedAt(source.directory, managedStartupWitnessName, unix.O_NONBLOCK)
 	if err != nil {
@@ -125,12 +141,12 @@ func (source *journalSource) readManagedStartupWitness(initialSequence uint64, a
 		!privateJournalStat(&namedLock, unix.S_IFREG) || journalFileID(&namedLock) != lockID || !source.currentNames() {
 		return empty, errJournalCustody
 	}
-	witness, err := decodeManagedStartupWitness(data, source.snapshot, lockID, initialSequence, anchor)
+	witness, err := decodeManagedStartupWitness(data, source.snapshot, lockID, initialSequence, anchor, resume)
 	witness.file = journalFileID(&before)
 	return witness, err
 }
 
-func decodeManagedStartupWitness(data []byte, snapshot JournalSnapshot, lock JournalFileID, initialSequence uint64, anchor sessionview.StartupAnchor) (ManagedStartupWitness, error) {
+func decodeManagedStartupWitness(data []byte, snapshot JournalSnapshot, lock JournalFileID, initialSequence uint64, anchor sessionview.StartupAnchor, resume string) (ManagedStartupWitness, error) {
 	var raw managedStartupRecord
 	var empty ManagedStartupWitness
 	if json.Unmarshal(data, &raw) != nil || raw.Schema != 1 || raw.Session != snapshot.Owner.SessionID ||
@@ -141,9 +157,18 @@ func decodeManagedStartupWitness(data []byte, snapshot JournalSnapshot, lock Jou
 		raw.Startup.End == 0 {
 		return empty, errJournalCustody
 	}
-	if anchor.Valid() {
+	if resume != "" {
+		parts := strings.Split(resume, ":")
+		if !ValidResumeCut(resume) || raw.Startup != ResumeCutWatermark(resume) || raw.AuthRevision != parts[len(parts)-1] ||
+			(JournalFileID{Device: parseResumeUint(parts[0]), Inode: parseResumeUint(parts[1])}) != snapshot.Directory ||
+			(JournalFileID{Device: parseResumeUint(parts[2]), Inode: parseResumeUint(parts[3])}) != lock ||
+			(JournalFileID{Device: parseResumeUint(parts[4]), Inode: parseResumeUint(parts[5])}) != snapshot.Journal {
+			return empty, errJournalCustody
+		}
+	}
+	if anchor.Valid() || resume != "" {
 		bound := sessionview.DirectWatermark{Sequence: snapshot.Sequence, End: snapshot.End, SHA256: snapshot.SHA256}
-		if !anchor.Matches(raw.Startup) || raw.Startup != bound &&
+		if resume == "" && !anchor.Matches(raw.Startup) || raw.Startup != bound &&
 			(raw.Startup.Sequence >= bound.Sequence || raw.Startup.End >= bound.End) {
 			return empty, errJournalCustody
 		}
