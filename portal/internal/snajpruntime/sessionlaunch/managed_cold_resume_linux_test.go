@@ -206,7 +206,7 @@ func testManagedResumeChain(t *testing.T, scenario managedResumeChain) {
 	archiveTransfer, lastTransfer := 2, 3
 	if update && !fork && scenario.repair == "" {
 		// Archive must route the adopted app after a same-app Cold.
-		archiveTransfer, lastTransfer = 3, 4
+		archiveTransfer, lastTransfer = 4, 5
 	}
 	var adoptedLink ManagedUpdateResumeLink
 	for transfer := 1; transfer <= lastTransfer; transfer++ {
@@ -217,7 +217,7 @@ func testManagedResumeChain(t *testing.T, scenario managedResumeChain) {
 		cut := fmt.Sprintf("1:2:1:3:1:4:%d:%d:%s:%d:%s", 40+transfer, 8192+transfer,
 			strings.Repeat("a", 64), originSequence, originOperation)
 		boot := prior.Running.BootID
-		updating := update && transfer == 1
+		updating := update && (transfer == 1 || lastTransfer == 5 && transfer == 2)
 		if transfer != archiveTransfer && !updating {
 			boot = fmt.Sprintf("11111111-2222-4333-8444-%012d", transfer)
 		}
@@ -226,7 +226,7 @@ func testManagedResumeChain(t *testing.T, scenario managedResumeChain) {
 		d.RequestID = fmt.Sprintf("22222222-2222-4222-8222-%012d", transfer)
 		d.ReplacesRequestID = prior.Spec.Descriptor.RequestID
 		if updating {
-			d.AppStorePath = filepath.Join(filepath.Dir(d.AppStorePath), strings.Repeat("8", 32)+"-workspace-successor")
+			d.AppStorePath = filepath.Join(filepath.Dir(d.AppStorePath), strings.Repeat("8", 32)+fmt.Sprintf("-workspace-successor-%d", transfer))
 		}
 		request.Spec.PackageRoot = filepath.Join(prior.Spec.InstanceDirectory, "requests", d.RequestID, "package-root")
 		w := &request.Spec.Worker
@@ -311,7 +311,7 @@ func testManagedResumeChain(t *testing.T, scenario managedResumeChain) {
 		} else if transfer == archiveTransfer {
 			link := ManagedResumeLink{ArchiveOperation: strings.Repeat("b", 64), ArchiveSHA256: strings.Repeat("c", 64)}
 			request.Archive, archives[link] = &link, ManagedResumeArchive(proof)
-			if update && lastTransfer == 4 {
+			if update && lastTransfer == 5 {
 				archived, err := c.ArchivedLead(ctx, original, archives[link])
 				adopted, ok := archived.AdoptedUpdate()
 				if err != nil || !ok || adopted.Link != adoptedLink || archived.Spec.Worker.ManagedResume.UpdateOperationID != "" ||
@@ -515,7 +515,7 @@ func testManagedResumeChain(t *testing.T, scenario managedResumeChain) {
 			t.Fatalf("transfer %d: owner=%v releases=%d err=%v", transfer, current.Owner, releases, err)
 		}
 		switch {
-		case transfer == 1:
+		case transfer == 1 || updating:
 			checkCalls(t, peer, "host-inspect", "observe", "worker-inspect")
 		case transfer == archiveTransfer:
 			checkCalls(t, peer, "host-prepare", "host-start", "observe", "worker-stage", "worker-resume")
@@ -554,7 +554,7 @@ func testManagedResumeChain(t *testing.T, scenario managedResumeChain) {
 			checkCalls(t, peer)
 		}
 		adopted, ok := current.AdoptedUpdate()
-		if ok != update || update && (adopted.Link != adoptedLink || adopted.SourceApp != originalSpec.Descriptor.AppStorePath ||
+		if ok != update || update && (adopted.Link != adoptedLink || adopted.SourceApp != updates[adoptedLink].SourceApp || current.OriginalApp() != originalSpec.Descriptor.AppStorePath ||
 			adopted.TargetApp != current.Spec.Descriptor.AppStorePath || !updating && current.Spec.Worker.ManagedResume.UpdateOperationID != "") {
 			t.Fatalf("transfer %d has the wrong adopted Update projection: %+v", transfer, adopted)
 		}

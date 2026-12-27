@@ -105,8 +105,8 @@ func (op *SnajpagentTeamScope) currentReadyMemberWithRelease(ctx context.Context
 ) (teamruntime.SnajpagentReadyMember, error) {
 	member, exists := op.member(address)
 	memberApp := op.config.PackageRoot
-	if update, adopted := op.Custody.AdoptedUpdate(); adopted {
-		memberApp = update.SourceApp
+	if _, adopted := op.Custody.AdoptedUpdate(); adopted {
+		memberApp = op.Custody.OriginalApp()
 	}
 	if !exists || len(op.recovery.Recovery) == 0 && member.PackageRoot != memberApp {
 		return teamruntime.SnajpagentReadyMember{}, teamruntime.ErrSnajpagentTeamHeld

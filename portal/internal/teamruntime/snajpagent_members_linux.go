@@ -129,8 +129,8 @@ func currentSnajpagentReadyMember(ctx context.Context, member SnajpagentRosterMe
 	var zero SnajpagentReadyMember
 	readySHA256 := inputdelivery.Digest(original)
 	memberApp := lead.Spec.Descriptor.AppStorePath
-	if update, adopted := lead.AdoptedUpdate(); adopted {
-		memberApp = update.SourceApp
+	if _, adopted := lead.AdoptedUpdate(); adopted {
+		memberApp = lead.OriginalApp()
 	}
 	for _, current := range lead.Members {
 		worker := current.Spec.Request

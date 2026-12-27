@@ -164,9 +164,11 @@ func (r ManagedResumeSpec) validateIdentity(original Spec, predecessor LeadCusto
 	if err := r.validateShape(original); err != nil {
 		return err
 	}
-	// Ordinary Update crosses the original app once. The capacity and issue
-	// paths both refuse an assisted handoff on that chain.
-	if r.Update != nil && (predecessor.originalApp != "" || predecessor.Spec.Descriptor.AppStorePath != original.Descriptor.AppStorePath) ||
+	// A later update must follow a proved ordinary transition. Never mix
+	// assisted recovery with ordinary updates in either direction.
+	_, adopted := predecessor.AdoptedUpdate()
+	if r.Update != nil && (predecessor.OriginalApp() != original.Descriptor.AppStorePath ||
+		predecessor.originalApp != "" && !adopted || r.Spec.Descriptor.AppStorePath == predecessor.OriginalApp()) ||
 		r.Recovery != nil && predecessor.adoptedUpdate.Link != (ManagedUpdateResumeLink{}) {
 		return ErrConflict
 	}

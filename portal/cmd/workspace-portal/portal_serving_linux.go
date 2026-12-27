@@ -842,7 +842,7 @@ func checkInstalledSnajpagentWriter(ctx context.Context, options serveOptions, a
 
 func preparePairedSnajpagentWriter(ctx context.Context, options serveOptions, authority snajpagentNewAuthority,
 	selection *portalServingSelection, app string) (*portalweb.SnajpagentPairedWriter, error) {
-	update := app != "" && app == selection.updatePackage
+	update := selection.isUpdateApp(app)
 	if !selection.includesPairedPackage(app) && !update {
 		return nil, errPortalServingSelection
 	}
@@ -1006,7 +1006,7 @@ func (s *portalServingSelection) pairedWriterAllowsFreshDurableComposer(app, dig
 	}
 	// A detached target is outside the New chain. Keep Steer and Queue
 	// only for the measured peer-selection build with its checked reader.
-	if app == s.updatePackage {
+	if s.isUpdateApp(app) {
 		return len(s.updateSources) != 0 && s.updateWriter != "" && s.updateWriter == s.primaryWriter &&
 			s.updateReader != "" && s.updateReader == s.primaryReader && ordinaryBoundDirectProof() &&
 			digest == portalServingOrdinaryWriterSHA256 && digest == "62eb97d31c57a14cfeddd0bfe0873673fc801ca8a0b697bc2c7790a6338a4fdc"
@@ -1042,7 +1042,7 @@ func (s *portalServingSelection) pairedWriterAllowsFreshDurableComposer(app, dig
 // The longer chain requires the rebased writer whose packaged transport and
 // History are qualified together. Original D and H keep their Direct grants.
 func (s *portalServingSelection) pairedWriterDirectCapabilities(app, digest string) (bool, bool, error) {
-	if app != "" && app == s.updatePackage {
+	if s.isUpdateApp(app) {
 		if len(s.updateSources) > 0 {
 			if s.updateWriter == "" || s.updateWriter != s.primaryWriter || digest != portalServingOrdinaryWriterSHA256 {
 				return false, false, errPortalServingSelection

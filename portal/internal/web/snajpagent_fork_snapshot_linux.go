@@ -196,7 +196,7 @@ func (s *Server) bindSnajpagentForkRetainedSource(ctx context.Context, grant *sn
 	auth := s.snajpagentHistory.services.protected.authDirectory
 	launch, err := supervisor.ReadWorkerLaunch(lead.custody.Spec.InstanceDirectory, lead.custody.Supervisor,
 		lead.custody.Worker, lead.custody.Owner, snapshot.Executable, auth)
-	if err != nil || launch.Request != lead.custody.Spec.Worker || launch.Native.ConfigDigest != lead.receipt.Snajpagent.ConfigDigest {
+	if err != nil || launch.Request != lead.custody.Spec.Worker || launch.Request.ConfigDigest != lead.receipt.Snajpagent.ConfigDigest {
 		return nil, sessionlaunch.ErrHeld
 	}
 	gateway, ok := providerconfig.ManagedGatewayKeyPath(launch.Config)

@@ -360,7 +360,7 @@ func readSnajpagentPublicLaunch(lead *snajpagentHistoryLead, executable, authDir
 	custody := lead.custody
 	launch, err := supervisor.ReadWorkerLaunch(custody.Spec.InstanceDirectory, custody.Supervisor,
 		custody.Worker, custody.Owner, executable, authDirectory)
-	if err != nil || launch.Request != custody.Spec.Worker || launch.Native.ConfigDigest != lead.receipt.Snajpagent.ConfigDigest {
+	if err != nil || launch.Request != custody.Spec.Worker || launch.Request.ConfigDigest != lead.receipt.Snajpagent.ConfigDigest {
 		return supervisor.WorkerLaunchProjection{}, sessionlaunch.ErrHeld
 	}
 	if custody.Spec.Worker.FixedPrimarySelection && custody.Spec.Worker.NativeTeamFallback {
@@ -369,7 +369,7 @@ func readSnajpagentPublicLaunch(lead *snajpagentHistoryLead, executable, authDir
 			return supervisor.WorkerLaunchProjection{}, sessionlaunch.ErrHeld
 		}
 	}
-	lead.publicLaunchConfig = launch.Config
+	lead.publicLaunchConfig = launch.NativeConfig
 	return launch, nil
 }
 

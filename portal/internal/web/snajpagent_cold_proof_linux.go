@@ -230,7 +230,7 @@ func (s *Server) proveSnajpagentStoppedPlan(ctx context.Context, a *snajpagentCo
 	// A later Cold launch has no Update ID. Require authenticated adoption
 	// of this exact installed successor before reusing team replay.
 	p.teamReplay = roster != nil && len(installed.UpdateSources) != 0 && (source.Update != nil ||
-		adopted && installed.ordinaryUpdateSelection(update.SourceApp, update.TargetApp))
+		adopted && installed.adoptedTeamReplay(update))
 	released := app != a.original.Spec.Descriptor.AppStorePath && !adopted
 	retryPassiveDeadline := source.Update == nil && !released
 	executable := filepath.Join(app, "bin", "snajpagent")
@@ -514,7 +514,7 @@ func (s *Server) proveSnajpagentColdDeliveries(ctx context.Context, a *snajpagen
 	worker, installed := issuer.Spec.Worker, s.config.SnajpagentNew
 	composerScope := archiveComposerScope{ref: ref, owner: issuer.Owner, binding: issuer.Binding.Revision, receipt: a.proof,
 		initialID: issuer.Spec.InitialOperationID, configDigest: worker.ConfigDigest, provider: installed.GatewayProvider,
-		menu: installed.receiptMenu(a.receipt), stop: settled, stopID: stopID, nativeDirect: worker.NativeDirect,
+		menu: installed.teamMenu(issuer.Spec.Descriptor.AppStorePath, a.receipt), stop: settled, stopID: stopID, nativeDirect: worker.NativeDirect,
 		primaryDaybreak: worker.PrimaryDaybreak, fixedPrimarySelection: worker.FixedPrimarySelection,
 		directModel: providerconfig.Model{ID: a.receipt.Request.Model, Effort: a.receipt.Request.Effort}, continuity: writers}
 	if err := composerScope.readRetiredStops(ctx, store, a.scope.UserStateRoot); err != nil {

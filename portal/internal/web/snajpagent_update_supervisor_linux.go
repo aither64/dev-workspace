@@ -81,7 +81,7 @@ func CheckSnajpagentUpdateSupervisor(ctx context.Context, scope SnajpagentReceip
 	}
 	saved, err := readSnajpagentTransferSource(ctx, scope, link.OperationID, link.SourceSHA256, true)
 	if err != nil || saved.ReceiptID != proof.ExpectedReceiptID || saved.ReceiptSHA256 != proof.ExpectedReceiptSHA256 ||
-		saved.Update.SourceApp != sourceApp || saved.Update.TargetApp != current.AppStorePath {
+		saved.Update == nil || !slices.Contains(sources, saved.Update.SourceApp) || saved.Update.TargetApp != current.AppStorePath {
 		return "", sessionlaunch.ErrHeld
 	}
 	if direct {
@@ -95,5 +95,5 @@ func CheckSnajpagentUpdateSupervisor(ctx context.Context, scope SnajpagentReceip
 	if err := c.Admit(ctx, creation.Session, creation.ReceiptID); err != nil {
 		return "", err
 	}
-	return sourceApp, nil
+	return saved.Update.SourceApp, nil
 }

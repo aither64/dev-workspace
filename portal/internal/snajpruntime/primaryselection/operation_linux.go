@@ -331,6 +331,14 @@ func selectionLaunch(live LiveLead, origin Origin) (*SelectionLaunch, error) {
 		SessionID: request.SessionID, ResumeCut: request.ManagedResume.Cut,
 		UpdateOperationID: request.ManagedResume.NativeUpdateOperationID(),
 	}
+	if request.FixedPrimarySelection && native.ConfigDigest != request.ConfigDigest {
+		rows, err := supervisor.ReadTeamModels(origin.Package)
+		if err != nil || rows == nil {
+			return nil, errEvidence
+		}
+		expected.ConfigPath = supervisor.TeamConfigPath(member, request.ID)
+		expected.ConfigDigest = launch.Catalog.Revision
+	}
 	if native.Environment != nil || !absolute(native.AuthDirectory) || !reflect.DeepEqual(native, expected) ||
 		launch.Catalog.Owner != origin.Owner || launch.Catalog.SettingsRevision != "" ||
 		!launch.Catalog.staticValid() || !validTuple(launch.Initial) ||

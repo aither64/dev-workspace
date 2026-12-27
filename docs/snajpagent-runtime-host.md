@@ -281,6 +281,10 @@ with `viewer` set to the current viewer package directory. Check the
 current and proposed versions before confirming. The action restarts
 the lead and all its workers together. It keeps their conversations,
 assignments and model choices. It leaves other sessions running.
+For a Full team, an update can also refresh the available models and
+reasoning efforts. The lead can choose a new pair for each idle worker
+with `dev-session team configure`. Updating the team leaves each worker
+on its last saved model and provider until someone changes it.
 Older workers without the drain protocol cannot use this action.
 
 The portal stops the session only if the selected invocation still owns
@@ -483,6 +487,21 @@ and predecessor list. Workers use the
 portal socket to locate the viewer that serves their updated session.
 The viewer checks both the original and current packages for worktree
 commands.
+
+To refresh a Full team's choices, pass the current workspace model
+declaration’s `profiles` as `modelProfiles` when building the target.
+Include every previously available model and effort so the worker can
+replay its journal. The portal checks coverage before stopping the team.
+At launch, the supervisor replaces only the model limits in a private copy
+of the original configuration. The package supplies the same choices on
+later resumes. Changing the workspace defaults leaves running workers alone.
+
+For a subsequent update, append the previous target to its ordered
+`sources` list and pass all the detached targets in that list as
+`previousUpdates`, oldest first. Each must use the same primary, writer
+and reader. The viewer can still serve teams on these earlier targets.
+Only the newest target is offered for installation.
+
 Use a viewer with `updatePackage`, `updateHost` and, for teams, a qualified
 `updateRoomVerifier`. Build the passive verifier with
 `import ./nix/snajpagent-room-verifier.nix { inherit writer; }` using the
@@ -506,7 +525,7 @@ Run the installed update helper with just `start-update` to check the
 incumbent authority and the target's `snajpagent-update.json` without
 opening an instance. A successful check returns
 `{"schema":2,"outcome":"update_ready"}`. The schema 3 marker names
-the primary, reader and approved ordinary predecessors. The legacy
+the primary, reader and approved source applications. The legacy
 schema 2 marker still admits only the original N to R pair. Each
 restart must match one exact source and its stopped transfer record.
 

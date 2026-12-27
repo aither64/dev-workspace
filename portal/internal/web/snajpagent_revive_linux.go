@@ -510,7 +510,7 @@ func ResumeSnajpagentArchivedLead(ctx context.Context, options SnajpagentManaged
 			sample.Worker.Worker, sample.Owner, filepath.Join(predecessor.Spec.Descriptor.AppStorePath, "bin", "snajpagent"),
 			installed.AuthDirectory)
 		if err != nil || launch.Request != predecessor.Spec.Worker || launch.Predecessor != sample.Worker ||
-			launch.Owner != sample.Owner || launch.Native.ConfigDigest != predecessor.Spec.Worker.ConfigDigest {
+			launch.Owner != sample.Owner || launch.Request.ConfigDigest != predecessor.Spec.Worker.ConfigDigest {
 			return zero, sessionlaunch.ErrHeld
 		}
 		if err := server.checkSnajpagentResumeLaunch(ctx, scope, sample, launch, predecessor.OriginalApp()); err != nil {

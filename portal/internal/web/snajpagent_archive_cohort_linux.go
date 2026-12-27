@@ -491,6 +491,9 @@ func sampleSnajpagentArchiveMembers(ctx context.Context, services snajpagentArch
 			worker.Predecessor.Worker != ready.WorkerRef || worker.Predecessor.Host != lead.Supervisor {
 			return SnajpagentArchiveCohort{}, zeroPlan, errors.Join(err, sessionlaunch.ErrHeld)
 		}
+		if err := services.checkUpdateModels(worker); err != nil {
+			return SnajpagentArchiveCohort{}, zeroPlan, err
+		}
 		wire := supervisor.WorkerWireRequest{Version: supervisor.MemberWorkerWireVersion, Operation: supervisor.WorkerWireInspect,
 			Host: lead.Supervisor.WorkerHost(), Worker: ready.WorkerRef}
 		switch worker.Request.Action {

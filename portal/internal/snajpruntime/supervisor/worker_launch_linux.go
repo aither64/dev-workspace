@@ -18,7 +18,8 @@ type WorkerLaunchProjection struct {
 	Owner             ownerlaunch.Owner
 	Predecessor       ManagedResumePredecessor
 	EnvironmentDigest string
-	Config            []byte
+	Config            []byte // original receipt bytes
+	NativeConfig      []byte // exact file supplied to this owner
 }
 
 // ReadWorkerLaunch reconstructs the exact original launch from the canonical
@@ -54,7 +55,7 @@ func ReadWorkerLaunch(instanceDirectory string, host Observation, ref WorkerRequ
 	if err != nil {
 		return WorkerLaunchProjection{}, err
 	}
-	return projectWorkerLaunch(directory, host, ref, record, config), nil
+	return projectWorkerLaunch(directory, host, ref, record, config, readPrivateWorkerFile)
 }
 
 // ReadRetainedWorkerLaunch reconstructs an original launch during recovery
@@ -101,7 +102,7 @@ func ReadRetainedWorkerLaunch(instanceDirectory string, host Observation, ref Wo
 	if err := validateWorkerConfig(config, record.Request.ConfigDigest); err != nil {
 		return WorkerLaunchProjection{}, err
 	}
-	return projectWorkerLaunch(directory, host, ref, record, bytes.Clone(config)), nil
+	return projectWorkerLaunch(directory, host, ref, record, bytes.Clone(config), readChecked)
 }
 
 func workerLaunchStageVersion(member string) int {
@@ -123,8 +124,8 @@ func workerLaunchStage(host Observation, ref WorkerRequestRef, owner ownerlaunch
 }
 
 func projectWorkerLaunch(directory string, host Observation, ref WorkerRequestRef, record workerAttempt,
-	config []byte,
-) WorkerLaunchProjection {
+	config []byte, read func(string, int64) ([]byte, error),
+) (WorkerLaunchProjection, error) {
 	native := ownerlaunch.Request{
 		Executable: record.Binding.Executable, WorkingDirectory: record.Request.WorkingDirectory,
 		Dotdir: filepath.Join(directory, "dotdir"), ConfigPath: configSnapshot(directory, ref.RequestID),
@@ -146,7 +147,19 @@ func projectWorkerLaunch(directory string, host Observation, ref WorkerRequestRe
 		native.RecoveryOperation = record.Request.ManagedResume.RecoveryOperation
 		native.RecoveryPredecessor = record.Request.ManagedResume.Owner.InstanceID
 	}
+	effective, err := teamConfig(host.Descriptor.AppStorePath, record.Request, config)
+	if err != nil {
+		return WorkerLaunchProjection{}, err
+	}
+	if !bytes.Equal(effective, config) {
+		native.ConfigPath = TeamConfigPath(directory, record.Request.ID)
+		native.ConfigDigest = sumHex(effective)
+		snapshot, err := read(native.ConfigPath, workerConfigLimit)
+		if err != nil || !bytes.Equal(snapshot, effective) {
+			return WorkerLaunchProjection{}, ErrIdentity
+		}
+	}
 	return WorkerLaunchProjection{Request: record.Request, Native: native, Owner: record.Owner,
 		Predecessor:       ManagedResumePredecessor{Host: host, Worker: ref, EnvironmentDigest: record.Binding.EnvironmentDigest},
-		EnvironmentDigest: record.Binding.EnvironmentDigest, Config: config}
+		EnvironmentDigest: record.Binding.EnvironmentDigest, Config: config, NativeConfig: effective}, nil
 }

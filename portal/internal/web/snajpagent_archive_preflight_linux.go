@@ -350,7 +350,7 @@ func preflightSnajpagentArchiveCommand(ctx context.Context, options SnajpagentAr
 			previous = team.previous.Cohort
 		}
 		if receipt.Request.Team != nil && peerSelectionSupported(lead.Spec.Descriptor.AppStorePath) {
-			services.memberMenu = installed.receiptMenu(receipt)
+			services.memberMenu = installed.teamMenu(lead.Spec.Descriptor.AppStorePath, receipt)
 		}
 		cohort, attempts, err := sampleSnajpagentArchiveMembers(ctx, services, scope, lead, sample, teamRead.roster, previous, teamCheck)
 		if services.restart && snajpagentRestartPreflightRace(err) && teamCheck(ctx) != nil {

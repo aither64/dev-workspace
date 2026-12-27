@@ -3,6 +3,7 @@
 package supervisor
 
 import (
+	"bytes"
 	"context"
 	"crypto/sha256"
 	"encoding/hex"
@@ -313,6 +314,10 @@ func launchWorker(ctx context.Context, scope WorkerScope, request WorkerRequest,
 	if err != nil {
 		return WorkerReceipt{}, err
 	}
+	effective, err := teamConfig(binding.Descriptor.AppStorePath, request, config)
+	if err != nil {
+		return WorkerReceipt{}, err
+	}
 	var forkPayload []byte
 	if !request.ForkRole.IsZero() {
 		forkPayload, err = readForkRoleSeed(filepath.Join(directory, "requests"), request)
@@ -343,6 +348,13 @@ func launchWorker(ctx context.Context, scope WorkerScope, request WorkerRequest,
 		native.NativeDirect = request.NativeDirect
 		native.PrimaryDaybreak = request.PrimaryDaybreak
 		native.ConfigDigest = request.ConfigDigest
+		if !bytes.Equal(effective, config) {
+			native.ConfigPath = TeamConfigPath(directory, request.ID)
+			native.ConfigDigest = sumHex(effective)
+			if err := writeNewWorkerConfig(native.ConfigPath, effective); err != nil {
+				return finishWorker(directory, &record, WorkerRefused, err)
+			}
+		}
 		native.Cgroup = binding.ControlGroup
 		native.ResumeCut = request.ManagedResume.Cut
 		if request.ManagedResume.RecoveryOperation != "" {

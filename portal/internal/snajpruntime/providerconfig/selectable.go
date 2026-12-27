@@ -98,7 +98,7 @@ func (m LaunchMenu) Validate() error {
 	seenProfiles := make(map[string]bool, len(m.Profiles))
 	for _, profile := range m.Profiles {
 		if !hostProviderID.MatchString(profile.HostProvider) || seenProfiles[profile.HostProvider] ||
-			!validINIValue(profile.Label, 128) || len(profile.Models) < 1 || len(profile.Models) > 32 {
+			!validINIValue(profile.Label, 128) {
 			return errors.New("invalid selectable provider profile")
 		}
 		seenProfiles[profile.HostProvider] = true
@@ -120,17 +120,8 @@ func (m LaunchMenu) Validate() error {
 		default:
 			return errors.New("invalid selectable native profile")
 		}
-		seenModels := make(map[string]bool, len(profile.Models))
-		for _, model := range profile.Models {
-			if !nativeModelID.MatchString(model.ID) || seenModels[model.ID] || len(model.Efforts) < 1 || len(model.Efforts) > 32 {
-				return errors.New("invalid selectable model row")
-			}
-			seenModels[model.ID] = true
-			for i, effort := range model.Efforts {
-				if !validINIValue(effort, maxEffortBytes) || strings.Contains(effort, "/") || slices.Contains(model.Efforts[:i], effort) {
-					return errors.New("invalid selectable effort row")
-				}
-			}
+		if err := validateModels(profile.Models); err != nil {
+			return err
 		}
 	}
 	if m.FallbackOriginalEffort && (m.Fallback == nil || m.Fallback.Model.Effort != "" ||
@@ -141,6 +132,25 @@ func (m LaunchMenu) Validate() error {
 		Profile: Subscription, Model: Model{ID: m.Fallback.Model.ID, Effort: m.fallbackEffort()},
 	}) {
 		return errors.New("invalid selectable initial or fallback selection")
+	}
+	return nil
+}
+
+func validateModels(models []LaunchModel) error {
+	if len(models) == 0 || len(models) > 32 {
+		return errors.New("invalid model count")
+	}
+	seenModels := make(map[string]bool, len(models))
+	for _, model := range models {
+		if !nativeModelID.MatchString(model.ID) || seenModels[model.ID] || len(model.Efforts) < 1 || len(model.Efforts) > 32 {
+			return errors.New("invalid selectable model row")
+		}
+		seenModels[model.ID] = true
+		for i, effort := range model.Efforts {
+			if !validINIValue(effort, maxEffortBytes) || strings.Contains(effort, "/") || slices.Contains(model.Efforts[:i], effort) {
+				return errors.New("invalid selectable effort row")
+			}
+		}
 	}
 	return nil
 }
@@ -238,10 +248,7 @@ func prepareSelectable(config Config, menu LaunchMenu, primaryDaybreak bool) (Pr
 			}
 		}
 		ini.WriteString("exact_token_count = false\n")
-		for _, model := range profile.Models {
-			encoded, _ := json.Marshal(model.Efforts)
-			fmt.Fprintf(&ini, "\n[model-limit %s/%s]\nreasoning_efforts = %s\n", profile.Native, model.ID, encoded)
-		}
+		writeLimits(&ini, profile.Native, profile.Models)
 	}
 	if ini.Len() > maxINIBytes {
 		return Prepared{}, errors.New("provider INI exceeds the native file size limit")
@@ -311,4 +318,11 @@ func DirectLaunchChoices(ini []byte, current LaunchMenu, initial Selection) (Lau
 func digestText(value string) string {
 	digest := sha256.Sum256([]byte(value))
 	return hex.EncodeToString(digest[:])
+}
+
+func writeLimits(ini *strings.Builder, native ProfileID, models []LaunchModel) {
+	for _, model := range models {
+		encoded, _ := json.Marshal(model.Efforts)
+		fmt.Fprintf(ini, "\n[model-limit %s/%s]\nreasoning_efforts = %s\n", native, model.ID, encoded)
+	}
 }

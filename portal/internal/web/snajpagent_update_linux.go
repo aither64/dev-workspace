@@ -72,6 +72,18 @@ func (s *Server) checkSnajpagentGracefulRestart(ctx context.Context, source, tar
 	return installed.CheckUpdate(ctx, source, target)
 }
 
+func (installed *SnajpagentNewServices) adoptedTeamReplay(update sessionlaunch.UpdateLaunchPackages) bool {
+	if installed.ordinaryUpdateSelection(update.SourceApp, update.TargetApp) {
+		return true
+	}
+	// A retained detached target remains readable until it is upgraded.
+	if !slices.Contains(installed.UpdateSources, update.TargetApp) || installed.primaryPairedWriter(update.TargetApp) == nil {
+		return false
+	}
+	marker, err := supervisor.ReadGracefulUpdateMarker(update.TargetApp)
+	return err == nil && marker.Primary != "" && slices.Contains(marker.Sources, update.SourceApp)
+}
+
 // Legacy pairs admit N only. Current targets name specific ordinary predecessors.
 // Selection cannot reuse an established writer role as its target.
 func (installed *SnajpagentNewServices) ordinaryUpdateSelection(source, target string) bool {
@@ -598,6 +610,22 @@ func (a *snajpagentColdAdmission) openUpdateSource(ctx context.Context, link ses
 		return snajpagentColdSource{}, zero, errors.Join(err, sessionlaunch.ErrHeld)
 	}
 	return source, prior, nil
+}
+
+// Check replay coverage for every seat before draining any owner.
+func (services snajpagentArchiveServices) checkUpdateModels(launch supervisor.WorkerLaunchProjection) error {
+	if services.restartVerifier == "" {
+		return nil
+	}
+	rows, err := supervisor.ReadTeamModels(filepath.Dir(filepath.Dir(services.restartVerifier)))
+	if err != nil {
+		return err
+	}
+	if rows == nil && launch.Native.ConfigDigest != launch.Request.ConfigDigest {
+		return sessionlaunch.ErrHeld
+	}
+	_, err = rows.Expand(launch.NativeConfig)
+	return err
 }
 
 // The budget pass uses the live, authenticated file identities and reserves

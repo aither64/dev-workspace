@@ -1179,7 +1179,7 @@ func (s *Server) setSnajpagentTeamPage(ctx context.Context, r *http.Request, dat
 			row.Stats = true
 			if !lead.recovered && teamWorkerSelectable(lead.custody.Spec.Descriptor.AppStorePath, lead.custody.Spec.Worker, member) {
 				if view.WorkerModels == nil {
-					view.WorkerModels = teamWorkerModels(s.config.SnajpagentNew.receiptMenu(lead.receipt), teamWorkerProvider(lead.custody.Spec.Worker))
+					view.WorkerModels = teamWorkerModels(s.config.SnajpagentNew.teamMenu(lead.custody.Spec.Descriptor.AppStorePath, lead.receipt), teamWorkerProvider(lead.custody.Spec.Worker))
 					view.SettingsHelp = "Choose a model and reasoning effort for this worker’s next turn. Its provider stays the same."
 				}
 				row.CanSettings = writable && len(view.WorkerModels) > 0

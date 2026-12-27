@@ -640,7 +640,7 @@ func TestSnajpagentMemberDirectGatewayEnrollment(t *testing.T) {
 				}, ctx.Err()
 			}
 			var pin *SnajpagentEnrollmentPin
-			allowExpiry, err := server.proveSnajpagentMemberDirectGateway(lead, receipt, member, state)
+			allowExpiry, err := server.proveSnajpagentMemberDirectGateway(member.PackageRoot, lead, receipt, member, state)
 			if !server.snajpagentNewTeamRouteAvailable(t.Context(), receipt.Snajpagent) {
 				err = sessionlaunch.ErrHeld
 			}

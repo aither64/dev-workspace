@@ -220,7 +220,7 @@ func (s *Server) snajpagentMemberDirectOffer(ctx context.Context, host snajpagen
 		readMemberOfferFailure(ctx, "provider")
 		return "", false
 	}
-	allowExpiry, err := s.proveSnajpagentMemberDirectGateway(op.Custody.Spec.Worker, retained.receipt, member, state)
+	allowExpiry, err := s.proveSnajpagentMemberDirectGateway(op.config.PackageRoot, op.Custody.Spec.Worker, retained.receipt, member, state)
 	if err != nil {
 		readMemberOfferFailure(ctx, "enrollment")
 		return "", false
@@ -245,7 +245,7 @@ func (s *Server) snajpagentMemberDirectOffer(ctx context.Context, host snajpagen
 }
 
 // The caller has admitted the current Team route and the selected idle owner.
-func (s *Server) proveSnajpagentMemberDirectGateway(lead supervisor.WorkerRequest, receipt snajpagentCreationReceipt,
+func (s *Server) proveSnajpagentMemberDirectGateway(app string, lead supervisor.WorkerRequest, receipt snajpagentCreationReceipt,
 	member teamruntime.SnajpagentRosterMember, state sessionview.State,
 ) (bool, error) {
 	installed := s.config.SnajpagentNew
@@ -258,7 +258,7 @@ func (s *Server) proveSnajpagentMemberDirectGateway(lead supervisor.WorkerReques
 	if !found || member.Selection != selected || member.AddID != addID ||
 		state.Provider != string(providerconfig.Gateway) ||
 		(state.Model != selected.Model || state.Effort != selected.Effort) &&
-			(!teamWorkerSelectable(member.PackageRoot, lead, member) || !teamWorkerAllows(teamWorkerModels(menu, state.Provider), state.Model, state.Effort)) ||
+			(!teamWorkerSelectable(app, lead, member) || !teamWorkerAllows(teamWorkerModels(installed.teamMenu(app, receipt), state.Provider), state.Model, state.Effort)) ||
 		proveSnajpagentFixedFallbackProvider(lead, receipt, menu) != nil {
 		return false, sessionlaunch.ErrHeld
 	}
@@ -503,7 +503,7 @@ func (op *snajpagentMemberDirect) deliver(ctx context.Context, request backend.S
 	if err := checkAction(ctx); err != nil {
 		return notSent, err
 	}
-	allowExpiry, err := op.server.proveSnajpagentMemberDirectGateway(team.Custody.Spec.Worker, retained.receipt, op.member, pin.initial)
+	allowExpiry, err := op.server.proveSnajpagentMemberDirectGateway(team.config.PackageRoot, team.Custody.Spec.Worker, retained.receipt, op.member, pin.initial)
 	if err != nil {
 		return notSent, err
 	}

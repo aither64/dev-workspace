@@ -199,12 +199,23 @@ func (s *Server) snajpagentFixedPrimaryMenu(ctx context.Context, lead sessionlau
 	if err != nil {
 		return zero, nil, sessionlaunch.ErrHeld
 	}
+	rows, err := supervisor.ReadTeamModels(lead.Spec.Descriptor.AppStorePath)
+	if err != nil {
+		return zero, nil, err
+	}
+	project := func(menu providerconfig.LaunchMenu, ini []byte) (providerconfig.LaunchMenu, []byte, error) {
+		expanded := rows.Menu(&menu)
+		if expanded == nil {
+			return zero, nil, sessionlaunch.ErrHeld
+		}
+		return teamPrimaryMenu(*expanded, switching), ini, nil
+	}
 	if worker.NativeDirect {
 		menu, ini, err := s.runningDirectLaunch(lead, receipt)
 		if err != nil {
 			return zero, nil, err
 		}
-		return teamPrimaryMenu(menu, switching), ini, nil
+		return project(menu, ini)
 	}
 	config, err := s.installedSnajpagentSelection(receipt.Request)
 	if err != nil {
@@ -220,7 +231,7 @@ func (s *Server) snajpagentFixedPrimaryMenu(ctx context.Context, lead sessionlau
 		return zero, nil, err
 	}
 	menu.Initial = config.Primary
-	return teamPrimaryMenu(menu, switching), ini, nil
+	return project(menu, ini)
 }
 
 func (s *Server) snajpagentSelectionLaunch(ctx context.Context, lead sessionlaunch.LeadCustody, receipt snajpagentCreationReceipt,
@@ -267,11 +278,11 @@ func (s *Server) snajpagentSelectionLaunch(ctx context.Context, lead sessionlaun
 		projection.Native.AuthDirectory != services.authDirectory || observedWorker.Receipt == nil || observedWorker.Receipt.Owner != lead.Owner {
 		return nil, sessionlaunch.ErrHeld
 	}
-	if !bytes.Equal(projection.Config, config) || projection.Native.ConfigDigest != lead.Spec.Worker.ConfigDigest ||
+	if !bytes.Equal(projection.Config, config) ||
 		receipt.Snajpagent.ConfigDigest != lead.Spec.Worker.ConfigDigest {
 		return nil, sessionlaunch.ErrHeld
 	}
-	catalog := selectionCatalog(menu, lead.Owner, projection.Config)
+	catalog := selectionCatalog(menu, lead.Owner, projection.NativeConfig)
 	return &primaryselection.SelectionLaunch{
 		Request: projection.Native,
 		Catalog: catalog,
@@ -312,7 +323,7 @@ func (s *Server) bindSnajpagentSelectionLaunch(ctx context.Context, lead *snajpa
 	selection := lead.selection
 	if launch.Initial != (sessionview.PrimarySettings{
 		Provider: selection.Provider, Model: selection.Model, Effort: selection.Effort,
-	}) || launch.Request.ConfigDigest != selection.ConfigDigest {
+	}) || lead.custody.Spec.Worker.ConfigDigest != selection.ConfigDigest {
 		return sessionlaunch.ErrHeld
 	}
 	matched := false

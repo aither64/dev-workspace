@@ -22,6 +22,18 @@ class TeamUpdate(native.ManagedTeamFallback):
             binary = Path(os.environ["UPGRADE_SOURCE"]).resolve()
         return super().managed_new_frontend(root, args, binary=binary, **kwargs)
 
+    def launch(self, name, **options):
+        # The update package can widen model limits without changing the
+        # original selection. Replay a choice absent from the source config.
+        if options.get("update_operation") and name == "peer":
+            config = options["root"] / "frozen.ini"
+            original = config.read_text()
+            self.assertNotIn("fixture-updated", original)
+            config.write_text(original.replace("[irc]", (
+                '[model-limit codex-lb/fixture-updated]\n'
+                'reasoning_efforts = ["xhigh"]\n[irc]')))
+        return super().launch(name, **options)
+
     def start_fixed_primary(self, direct):
         lead, peer, initial, state = super().start_fixed_primary(direct, peer_recovery=True)
         self.original_peer = peer
@@ -114,6 +126,13 @@ class TeamUpdate(native.ManagedTeamFallback):
         self.idle_after_terminal(view, peer[1], receipt)
         self.check_live_replay(peer, dict(id=send["id"], seq=receipt["seq"]))
 
+        with closing(native.View(peer[1].parent)) as observer:
+            state = observer.until("state")["state"]
+        change = view.result(self.send_primary_selection(
+            view, state["provider"], "fixture-updated", "xhigh", state["settings_revision"]))
+        self.assertEqual(change["status"], "committed", change)
+        view.until("state", lambda row: row["state"]["seq"] >= change["seq"])
+
         # Later host recovery launches the adopted binary without an Update ID.
         journal = peer[1]
         startup = peer[0].states[-1]["startup"]
@@ -130,6 +149,8 @@ class TeamUpdate(native.ManagedTeamFallback):
                            environment=self.environment, fixed_primary=True,
                            resume=(journal.parent.name, cut))
         self.assertEqual(cold[1], journal)
+        self.assertEqual(cold[0].states[-1]["model"], "fixture-updated")
+        self.assertEqual(cold[0].states[-1]["provider"], state["provider"])
         self.assertEqual(cold[0].states[-1]["startup"], startup)
         self.assertTrue(journal.read_bytes().startswith(before))
 

@@ -77,8 +77,8 @@ func (s *Server) readSnajpagentResumeTeam(ctx context.Context, scope SnajpagentR
 		}
 	}
 	plan := snajpagentResumeTeamPlan{roster: roster}
-	if origin.Snajpagent.NativeDirect && peerSelectionSupported(originalApp) {
-		plan.models = teamWorkerModels(installed.receiptMenu(origin), string(providerconfig.Subscription))
+	if origin.Snajpagent.NativeDirect && len(c.Members) != 0 && peerSelectionSupported(c.Members[0].Worker.Host.Descriptor.AppStorePath) {
+		plan.models = teamWorkerModels(installed.teamMenu(c.Members[0].Worker.Host.Descriptor.AppStorePath, origin), string(providerconfig.Subscription))
 	}
 	for i, m := range roster.Members {
 		seal := c.Members[i]
@@ -172,8 +172,7 @@ func (s *Server) checkSnajpagentResumeMemberLaunch(ctx context.Context, scope Sn
 		worker.Member != selected.Address || worker.AddID != member.AddID || worker.MemberIncarnation != member.Incarnation ||
 		!worker.IRCControl || !archivePeerLaunchMatches(member, worker) ||
 		team != nil && !origin.Snajpagent.matchesProvider(worker) ||
-		worker.WorkingDirectory != filepath.Join(scope.Workspace, "work", scope.Slug) || worker.ConfigDigest != member.ConfigDigest ||
-		launch.Native.ConfigDigest != member.ConfigDigest || launch.Native.AuthDirectory != installed.AuthDirectory {
+		worker.WorkingDirectory != filepath.Join(scope.Workspace, "work", scope.Slug) || worker.ConfigDigest != member.ConfigDigest || launch.Native.AuthDirectory != installed.AuthDirectory {
 		return sessionlaunch.ErrHeld
 	}
 	if team != nil {

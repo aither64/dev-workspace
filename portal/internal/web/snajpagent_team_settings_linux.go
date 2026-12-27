@@ -42,6 +42,18 @@ func peerSelectionSupported(app string) bool {
 	return ok && err == nil
 }
 
+func (installed *SnajpagentNewServices) teamMenu(app string, receipt snajpagentCreationReceipt) *providerconfig.LaunchMenu {
+	menu := installed.receiptMenu(receipt)
+	if receipt.Request.Team == nil {
+		return menu
+	}
+	rows, err := supervisor.ReadTeamModels(app)
+	if err != nil {
+		return nil
+	}
+	return rows.Menu(menu)
+}
+
 func teamWorkerModels(menu *providerconfig.LaunchMenu, provider string) []teamWorkerModel {
 	if menu == nil || menu.Validate() != nil {
 		return nil
@@ -138,7 +150,7 @@ func (s *Server) configureTeamWorker(ctx context.Context, op *SnajpagentTeamScop
 		return zero, errTeamWorkerUnavailable
 	}
 	provider := teamWorkerProvider(op.Custody.Spec.Worker)
-	models := teamWorkerModels(s.config.SnajpagentNew.receiptMenu(receipt), provider)
+	models := teamWorkerModels(s.config.SnajpagentNew.teamMenu(op.config.PackageRoot, receipt), provider)
 	if !teamWorkerAllows(models, r.Model, r.Effort) {
 		return zero, errors.New("That model and reasoning effort are unavailable on this worker’s provider.")
 	}

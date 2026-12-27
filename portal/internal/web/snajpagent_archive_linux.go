@@ -251,6 +251,9 @@ func (s *Server) preflightSnajpagentArchive(ctx context.Context, request session
 		projection.Predecessor.Worker != lead.Worker || menu != nil && !bytes.Equal(projection.Config, selectableConfig) || !local(ctx) {
 		return sample, sessionlaunch.ErrHeld
 	}
+	if err := services.checkUpdateModels(projection); err != nil {
+		return sample, err
+	}
 	ref.NativeID = lead.Owner.SessionID
 	issued := lead
 	if access.team != nil {

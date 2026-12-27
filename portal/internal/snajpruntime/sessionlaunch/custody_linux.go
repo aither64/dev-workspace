@@ -73,7 +73,7 @@ func (lead LeadCustody) OriginalApp() string {
 	return lead.Spec.Descriptor.AppStorePath
 }
 
-// UpdateLaunchPackages identifies the source and destination of the single
+// UpdateLaunchPackages identifies the source and destination of the latest
 // completed ordinary Update on the verified custody chain.
 type UpdateLaunchPackages struct {
 	Link                 ManagedUpdateResumeLink
@@ -84,7 +84,7 @@ type UpdateLaunchPackages struct {
 // same-app Cold or Revive. A worker's immediate resume marker is not a proof.
 func (lead LeadCustody) AdoptedUpdate() (UpdateLaunchPackages, bool) {
 	update := lead.adoptedUpdate
-	if update.Link.Valid() && update.SourceApp == lead.OriginalApp() &&
+	if update.Link.Valid() && absolute(update.SourceApp) && update.SourceApp != update.TargetApp &&
 		update.TargetApp == lead.Spec.Descriptor.AppStorePath && update.TargetApp == lead.Supervisor.Descriptor.AppStorePath {
 		return update, true
 	}

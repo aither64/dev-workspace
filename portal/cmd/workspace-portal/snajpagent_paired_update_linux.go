@@ -20,6 +20,12 @@ func (s *portalServingSelection) checkUpdateTarget() error {
 	}
 	if marker.Primary != "" {
 		s.updateSources = slices.Clone(marker.Sources)
+		s.retainedUpdates = nil
+		for _, app := range marker.Sources {
+			if s.ordinaryPredecessor(app) == nil {
+				s.retainedUpdates = append(s.retainedUpdates, app)
+			}
+		}
 	}
 	s.updateWriter, s.updateReader = writer, marker.Reader
 	return nil
@@ -73,11 +79,22 @@ func (s *portalServingSelection) matchesUpdateMarker(marker supervisor.GracefulU
 }
 
 func (s *portalServingSelection) qualifiedUpdateSources(sources []string) bool {
+	return s.qualifiedUpdateChain(sources, s.primaryWriter, s.primaryReader)
+}
+
+func (s *portalServingSelection) qualifiedUpdateChain(sources []string, native, reader string) bool {
 	if len(sources) == 0 {
 		return false
 	}
-	for _, source := range sources {
-		if s.ordinaryPredecessor(source) == nil {
+	for i, source := range sources {
+		if s.ordinaryPredecessor(source) != nil {
+			continue
+		}
+		// A previously detached target is eligible only with the same
+		// primary, native writer and reader. Keep its full source chain.
+		writer, marker, err := readSnajpagentUpdateTarget(source)
+		if err != nil || marker.Primary == "" || marker.Primary != s.primaryPackage() ||
+			writer != native || marker.Reader != reader || !slices.Equal(marker.Sources, sources[:i]) {
 			return false
 		}
 	}
@@ -120,6 +137,19 @@ func bindSnajpagentPairedUpdate(ctx context.Context, options serveOptions, selec
 	if err != nil {
 		return err
 	}
+	for _, app := range selection.retainedUpdates {
+		if !services.CanBindUpdateWriter(app) {
+			return errPortalServingSelection
+		}
+		previous, err := preparePairedSnajpagentWriter(ctx, options, authority, selection, app)
+		if err != nil {
+			return err
+		}
+		bindSnajpagentPairedFiles(previous, authority, func() ([]byte, error) {
+			return readSnajpagentAuthorityFile(snajpagentPairedFilesPath, 0)
+		})
+		services.SavedOrdinaryWriters = append(services.SavedOrdinaryWriters, previous)
+	}
 	target, err := preparePairedSnajpagentWriter(ctx, options, authority, selection, targetApp)
 	if err != nil {
 		return err
@@ -144,31 +174,39 @@ func bindSnajpagentPairedUpdate(ctx context.Context, options serveOptions, selec
 	}
 	services.UpdateSources = slices.Clone(selection.updateSources)
 	services.UpdateHostHelper = selection.updateHost
-	services.CheckUpdate = func(ctx context.Context, sourceApp, targetApp string) error {
-		if targetApp != target.PackageRoot || !slices.Contains(sources, sourceApp) ||
+	// Only the new package is an update destination. Historical display
+	// also needs to check an already adopted predecessor during rollout.
+	writers := map[string]*portalweb.SnajpagentPairedWriter{targetApp: target, selection.savedN: services.SavedNWriter}
+	for _, writer := range services.SavedOrdinaryWriters {
+		if writer != nil {
+			writers[writer.PackageRoot] = writer
+		}
+	}
+	checkPair := func(ctx context.Context, sourceApp, destination string) error {
+		source, next := writers[sourceApp], writers[destination]
+		if !slices.Contains(sources, sourceApp) || source == nil || next == nil ||
+			source.Check == nil || next.Check == nil ||
 			services.GatewayTurns != portalweb.GatewayTurnsWrite || !services.ManagedSessionV1 ||
-			services.CheckHistoryPair == nil || services.CheckHistoryPair(ctx) != nil || target.Check(ctx) != nil {
-			return errPortalServingSelection
-		}
-		source := services.SavedNWriter
-		if len(selection.updateSources) != 0 {
-			source = nil
-			for _, w := range services.SavedOrdinaryWriters {
-				if w != nil && w.PackageRoot == sourceApp {
-					source = w
-					break
-				}
-			}
-		}
-		if source == nil || source.PackageRoot != sourceApp || source.Check == nil || source.Check(ctx) != nil {
+			services.CheckHistoryPair == nil || services.CheckHistoryPair(ctx) != nil ||
+			next.Check(ctx) != nil || source.Check(ctx) != nil {
 			return errPortalServingSelection
 		}
 		return ctx.Err()
 	}
+	services.CheckUpdate = func(ctx context.Context, sourceApp, destination string) error {
+		if destination != targetApp {
+			return errPortalServingSelection
+		}
+		return checkPair(ctx, sourceApp, destination)
+	}
 	program, digest := portalServingUpdateRoomVerifier, portalServingUpdateRoomVerifierSHA256
 	if program != "" || digest != "" {
 		services.OpenUpdateRoomVerifier = func(ctx context.Context, sourceApp, targetApp string) (string, error) {
-			if err := services.CheckUpdate(ctx, sourceApp, targetApp); err != nil {
+			if !selection.isUpdateApp(targetApp) || targetApp != target.PackageRoot &&
+				slices.Index(sources, sourceApp) >= slices.Index(sources, targetApp) {
+				return "", errPortalServingSelection
+			}
+			if err := checkPair(ctx, sourceApp, targetApp); err != nil {
 				return "", err
 			}
 			if !snajpagentStoreProgram(program, "snajpagent") || !validSnajpagentUpdateVerifierDigest(digest) ||

@@ -39,7 +39,7 @@ func installedSnajpagentUpdateSupervisor(ctx context.Context, authority snajpage
 	} else {
 		source, err = readPortalServingPackage(options, filepath.Join(marker.Primary, "bin", "workspace-portal"), false, read)
 		if err != nil || !source.useOwnWriter || !source.freshManagedNew || source.primaryPackage() != marker.Primary ||
-			!source.qualifiedUpdateSources(marker.Sources) || portalServingOrdinaryOwnReaderSHA256 == "" ||
+			!source.qualifiedUpdateChain(marker.Sources, targetNative, marker.Reader) || portalServingOrdinaryOwnReaderSHA256 == "" ||
 			snajpagentDirectWriterDigest(source.primaryReader) != portalServingOrdinaryOwnReaderSHA256 {
 			return "", nil, errPortalServingSelection
 		}
@@ -58,7 +58,10 @@ func installedSnajpagentUpdateSupervisor(ctx context.Context, authority snajpage
 	for _, root := range marker.Sources {
 		expected := originalNWriterSHA256
 		if marker.Primary != "" {
-			expected = source.ordinaryPredecessor(root).WriterSHA256
+			expected = portalServingOrdinaryWriterSHA256
+			if prior := source.ordinaryPredecessor(root); prior != nil {
+				expected = prior.WriterSHA256
+			}
 		} else if snajpagentDirectWriterDigest(source.primaryReader) != originalNOwnReaderSHA256 {
 			return "", nil, errPortalServingSelection
 		}

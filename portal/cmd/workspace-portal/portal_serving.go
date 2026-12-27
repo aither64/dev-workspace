@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"path/filepath"
+	"slices"
 
 	"github.com/aither64/dev-workspace/portal/internal/snajpruntime/history"
 )
@@ -56,6 +57,7 @@ type portalServingSelection struct {
 	updatePackage, updateWriter, updateReader         string
 	updateHost                                        string
 	updateSources                                     []string
+	retainedUpdates                                   []string
 	previousPrimaryWriter, savedPrimaryWriter         string
 	savedRReader, originalSavedRReader                string
 	savedNReader, originalSavedNReader                string
@@ -228,7 +230,12 @@ func matchesServingWriter(writer, actual, app string) bool {
 
 func (s *portalServingSelection) isUpdateWriterLink(writer string) bool {
 	// The target shares a native executable. Each app owns its own receipts.
-	return s.updatePackage != "" && writer == filepath.Join(s.updatePackage, "bin", "snajpagent")
+	app := filepath.Dir(filepath.Dir(writer))
+	return s.isUpdateApp(app) && writer == filepath.Join(app, "bin", "snajpagent")
+}
+
+func (s *portalServingSelection) isUpdateApp(app string) bool {
+	return app != "" && (app == s.updatePackage || slices.Contains(s.retainedUpdates, app))
 }
 
 func (s *portalServingSelection) failedDirectReaderMode(writer, reader string) history.FailedDirectProofMode {

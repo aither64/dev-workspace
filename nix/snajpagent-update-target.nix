@@ -11,10 +11,16 @@
   primary,
   reader,
   sources,
+  previousUpdates ? [ ],
+  modelProfiles ? null,
 }:
 let
   roots = map toString sources;
   predecessors = map (pin: toString pin.package) primary.ordinaryNewPredecessors;
+  offers = writeText "snajpagent-team-models.json" (builtins.toJSON (map (profile: {
+    inherit (profile) provider;
+    models = map (row: { id = row.model; inherit (row) efforts; }) profile.models;
+  }) modelProfiles));
   marker = writeText "snajpagent-update.json" (builtins.toJSON {
     schema = 3;
     primary = toString primary;
@@ -24,8 +30,10 @@ let
 in
 assert lib.assertMsg (
   roots != [ ] && lib.unique roots == roots
-  && lib.all (root: builtins.elem root predecessors) roots
-) "Snajpagent Update needs distinct ordinary predecessors";
+  && builtins.length roots <= 8 && builtins.length previousUpdates < builtins.length roots
+  && lib.all (root: builtins.elem root predecessors || builtins.elem root (map toString previousUpdates)) roots
+  && lib.drop (builtins.length roots - builtins.length previousUpdates) roots == map toString previousUpdates
+) "Snajpagent Update needs distinct predecessors followed by the retained update chain";
 application.overrideAttrs (old: {
   # Native auth revisions require real user xattrs outside the Nix sandbox.
   # Run this check on the host before enabling a new target.
@@ -58,5 +66,8 @@ application.overrideAttrs (old: {
     rm "$share/portal-serving.json"
     test "$(readlink -f "$share/session-tools/dev-session")" = "$out/bin/dev-session"
     install -m444 ${marker} "$share/snajpagent-update.json"
+    ${lib.optionalString (modelProfiles != null) ''
+      install -m444 ${offers} "$share/snajpagent-team-models.json"
+    ''}
   '';
 })

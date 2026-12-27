@@ -24,28 +24,39 @@ type GracefulUpdateMarker struct {
 // ReadGracefulUpdateMarker checks the legacy pair or current primary in the
 // selected immutable app. Callers independently check the source and reader.
 func ReadGracefulUpdateMarker(app string) (GracefulUpdateMarker, error) {
-	if !storePattern.MatchString(app) || !validPath(app) {
-		return GracefulUpdateMarker{}, ErrIdentity
-	}
-	path := filepath.Join(app, "share", "dev-workspace", "snajpagent-update.json")
-	file, err := os.OpenFile(path, os.O_RDONLY|syscall.O_NOFOLLOW|syscall.O_NONBLOCK, 0)
-	if err != nil {
-		return GracefulUpdateMarker{}, err
-	}
-	defer file.Close()
-	info, err := file.Stat()
-	if err != nil {
-		return GracefulUpdateMarker{}, err
-	}
-	stat, owned := info.Sys().(*syscall.Stat_t)
-	if !owned || stat.Uid != 0 || info.Mode() != 0o444 || info.Size() > gracefulUpdateMarkerLimit {
-		return GracefulUpdateMarker{}, ErrIdentity
-	}
-	data, err := io.ReadAll(io.LimitReader(file, gracefulUpdateMarkerLimit+1))
+	data, err := readUpdateFile(app, "snajpagent-update.json", gracefulUpdateMarkerLimit)
 	if err != nil {
 		return GracefulUpdateMarker{}, err
 	}
 	return decodeGracefulUpdateMarker(data, app)
+}
+
+func readUpdateFile(app, name string, limit int64) ([]byte, error) {
+	if !storePattern.MatchString(app) || !validPath(app) {
+		return nil, ErrIdentity
+	}
+	path := filepath.Join(app, "share", "dev-workspace", name)
+	file, err := os.OpenFile(path, os.O_RDONLY|syscall.O_NOFOLLOW|syscall.O_NONBLOCK, 0)
+	if err != nil {
+		return nil, err
+	}
+	defer file.Close()
+	info, err := file.Stat()
+	if err != nil {
+		return nil, err
+	}
+	stat, owned := info.Sys().(*syscall.Stat_t)
+	if !owned || stat.Uid != 0 || info.Mode() != 0o444 || info.Size() > limit {
+		return nil, ErrIdentity
+	}
+	data, err := io.ReadAll(io.LimitReader(file, limit+1))
+	if err != nil {
+		return nil, err
+	}
+	if int64(len(data)) > limit {
+		return nil, ErrIdentity
+	}
+	return data, nil
 }
 
 func decodeGracefulUpdateMarker(data []byte, app string) (GracefulUpdateMarker, error) {
