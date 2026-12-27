@@ -47,31 +47,10 @@ func activityOffset(seq uint64) int64 {
 }
 
 func indexActivityPhase(idx io.ReaderAt, id string, state sessionview.State) string {
-	var header [112]byte
-	seq := state.Sequence
-	if seq == 0 || seq > math.MaxInt64/128 || !lowerHex(state.SHA256, 64) {
-		return ""
-	}
-	le := binary.LittleEndian
-	if _, err := idx.ReadAt(header[:], 0); err != nil ||
-		string(header[:10]) != "SNAGIDX\x00\x00\x00" || le.Uint16(header[10:]) != 2 ||
-		le.Uint32(header[12:]) != 112 || le.Uint32(header[16:]) != 96 || le.Uint32(header[20:]) != 32 ||
-		hex.EncodeToString(header[24:40]) != id || sha256.Sum256(header[:80]) != [32]byte(header[80:]) {
-		return ""
-	}
-	first := max(seq, 32) - 31
-	start := activityOffset(first)
-	tail := make([]byte, activityOffset(seq)+96-start)
-	if _, err := idx.ReadAt(tail, start); err != nil {
-		return ""
-	}
+	entries := activityIndex(idx, id, state.Sequence, state.SHA256, 32)
 	failed := false
-	for n := seq; n >= first; n-- {
-		entry := tail[activityOffset(n)-start:][:96]
-		if le.Uint64(entry) != n || n == seq && hex.EncodeToString(entry[32:64]) != state.SHA256 ||
-			sha256.Sum256(append(header[48:80:80], entry[:64]...)) != [32]byte(entry[64:]) {
-			return ""
-		}
+	for _, entry := range entries {
+		le := binary.LittleEndian
 		switch le.Uint16(entry[20:]) {
 		case 135: // turn_failed
 			if state.Active {
@@ -104,4 +83,37 @@ func indexActivityPhase(idx io.ReaderAt, id string, state sessionview.State) str
 		return "failed"
 	}
 	return ""
+}
+
+// Newest first. Check the whole bounded window before exposing any hints.
+func activityIndex(idx io.ReaderAt, id string, seq uint64, digest string, limit uint64) [][]byte {
+	var header [112]byte
+
+	if seq == 0 || seq > math.MaxInt64/128 || !lowerHex(digest, 64) {
+		return nil
+	}
+	le := binary.LittleEndian
+	if _, err := idx.ReadAt(header[:], 0); err != nil ||
+		string(header[:10]) != "SNAGIDX\x00\x00\x00" || le.Uint16(header[10:]) != 2 ||
+		le.Uint32(header[12:]) != 112 || le.Uint32(header[16:]) != 96 || le.Uint32(header[20:]) != 32 ||
+		hex.EncodeToString(header[24:40]) != id || sha256.Sum256(header[:80]) != [32]byte(header[80:]) {
+		return nil
+	}
+	first := max(seq, limit) - limit + 1
+	start := activityOffset(first)
+	tail := make([]byte, activityOffset(seq)+96-start)
+	if _, err := idx.ReadAt(tail, start); err != nil {
+		return nil
+	}
+	entries := make([][]byte, 0, seq-first+1)
+
+	for n := seq; n >= first; n-- {
+		entry := tail[activityOffset(n)-start:][:96]
+		if le.Uint64(entry) != n || n == seq && hex.EncodeToString(entry[32:64]) != digest ||
+			sha256.Sum256(append(header[48:80:80], entry[:64]...)) != [32]byte(entry[64:]) {
+			return nil
+		}
+		entries = append(entries, entry)
+	}
+	return entries
 }

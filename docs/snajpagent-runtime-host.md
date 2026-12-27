@@ -967,3 +967,19 @@ service settings, and coexistence with Pi. An installed NixOS VM check needs
 the real supervisor and native shared-auth selector. Verify readiness,
 host UID and namespaces, hot member addition, stale stop refusal, complete
 descendant drain and scratch retention through that path.
+
+### Response errors in chat
+
+The latest live chat page can show up to three recent failed requests
+that ended a turn. A row includes the request number within the turn,
+transport retries and, when available, elapsed time and HTTP status.
+Older writers may have recorded only a generic provider failure. A
+detached writer with transport diagnostics can also distinguish a timeout,
+a connection failure and an incomplete response. The portal never shows
+provider error bodies or automatically resubmits a failed turn.
+
+The optional `X-Workspace-History-Response-Failures` header comes from
+the same authorized journal as the page. The portal checks at most 2,048
+index entries and nine 16 KiB frames. Unsupported or incomplete data
+leaves the conversation usable. These rows have no delivery or retry
+authority and do not change pagination.

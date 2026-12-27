@@ -462,8 +462,11 @@ func (s *Server) serveSnajpagentMemberPublicHistory(ctx context.Context, w http.
 			grant.memberTiming.remember(revision, identity.ScopeKey, snajpagentMemberHistorySample{timing: timing, proof: proof})
 		}
 	}
-	s.publishSnajpagentMemberPage(ctx, w, grant, request.ref.Member, page, recheck, nil, rememberTiming,
-		&snajpagentMemberProjection{revision: revision, reader: display})
+	projection := &snajpagentMemberProjection{revision: revision, reader: display}
+	if cursor == "" && (step == nil || step.Cut() == (history.Watermark{}) || step.Cut() == pinned.bound) {
+		projection.failures = responseFailureHint(pinned.snapshot)
+	}
+	s.publishSnajpagentMemberPage(ctx, w, grant, request.ref.Member, page, recheck, nil, rememberTiming, projection)
 	return nil
 }
 

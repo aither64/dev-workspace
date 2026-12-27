@@ -305,6 +305,7 @@ func (timing *snajpagentMemberHistoryTiming) load(revision uint64, scope string)
 }
 
 type snajpagentMemberProjection struct {
+	failures   string
 	revision   uint64
 	reader     snajpagentPublicHistoryReader
 	strict     bool
@@ -370,6 +371,9 @@ func (s *Server) publishSnajpagentMemberPage(ctx context.Context, w http.Respons
 		recheck = func(ctx context.Context) error {
 			if err := check(ctx); err != nil {
 				return err
+			}
+			if display.failures != "" {
+				w.Header().Set(responseFailureHeader, display.failures)
 			}
 			if display.strict {
 				if !grant.memberTiming.selectStrict(display.revision, page.ThreadID, display.prior) {
@@ -787,6 +791,9 @@ func (s *Server) serveSnajpagentReadyMemberThread(ctx context.Context, w http.Re
 	var projection *snajpagentMemberProjection
 	if cursor == "" && (issued || selection.strict || recoveryCheck != nil) {
 		projection = &snajpagentMemberProjection{revision: revision, strict: true, prior: selection.display, unselected: recoveryCheck != nil}
+		if recoveryCheck == nil && (step == nil || step.Cut() == (history.Watermark{}) || step.Cut() == pinned.bound) {
+			projection.failures = responseFailureHint(pinned.snapshot)
+		}
 	}
 	var rememberTiming func()
 	if timing != nil {

@@ -78,7 +78,7 @@ function protectedTranscriptFixture() {
   });
   const entries = element();
   const state = {
-    protectedProvisionalInput, entries, transcript: null, history: {rows: []}, historyStale: false, earlierHistory: null, workingCaption: null,
+    protectedProvisionalInput, entries, transcript: null, history: {rows: []}, failureRows: [], historyStale: false, earlierHistory: null, workingCaption: null,
     workingRows: () => state.workingCaption ? [state.workingCaption] : [], visible: () => true,
     filter: "all", turns: true, roomRows: [], sessionRows: [], showSessions: () => true, showRoom: () => true,
     roomEpoch: null, priorRoomRows: [], roomRechecking: false, composer: {reconcileVisible: () => reconciled++},
@@ -108,11 +108,28 @@ function protectedTranscriptFixture() {
   const render = vm.runInNewContext(
     messageModeSource + eventSequenceSource +
     appSection("  const updateTranscriptTimestamp =", "  const mountConversationWork =") +
-    appSection("    const mountedRows =", "    const clearWorkingCaption =") + "\nrenderRows", state);
+    appSection("    const responseFailureRows =", "    const clearWorkingCaption =") + "\n({renderRows, responseFailureRows})", state);
   const row = (key, timestamp, kind = "agentMessage") => ({key, entry: {kind, text: key, timestamp}});
-  return {state, row, render, entries, focus: node => { focus = node; },
+  return {state, row, render: render.renderRows, failures: render.responseFailureRows, entries, focus: node => { focus = node; },
     counts: () => ({detached, focus, formats, reconciled})};
 }
+
+test("response failures stay in chat order and outside receipt reconciliation", () => {
+  const h = protectedTranscriptFixture();
+  const failure = {at: 3000, reason: "Provider returned HTTP 429", duration: 1234, cycle: 3, retries: 1};
+  h.state.failureRows = h.failures(JSON.stringify([failure, failure]));
+  h.state.history.rows = [h.row("before", new Date(2000).toISOString()), h.row("after", new Date(4000).toISOString())];
+  h.state.composer.reconcileVisible = rows => assert.deepEqual(Array.from(rows, r => r.key), ["before", "after"]);
+  h.render(new Set(), true);
+  h.render(new Set(), false);
+  const rows = h.entries.children.filter(node => node.dataset.transcriptEntryKey);
+  assert.deepEqual(rows.map(node => node.textContent), ["before", "Provider returned HTTP 429 after 1.2 s. Request 3, 1 transport retry.", "after"]);
+  assert.equal(h.failures("{").length, 0);
+  assert.equal(h.failures(JSON.stringify([{...failure, reason: "<script>"}])).length, 0);
+  h.state.failureRows = [];
+  h.render(new Set(), false);
+  assert.equal(h.entries.children.filter(node => node.className === "message error").length, 0);
+});
 
 test("protected History footer labels only proved local user events", () => {
   const h = protectedTranscriptFixture();

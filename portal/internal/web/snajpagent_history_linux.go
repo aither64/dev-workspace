@@ -911,6 +911,18 @@ type snajpagentProtectedSourceRequest struct {
 	memberCaption              *snajpagentMemberCaption
 }
 
+const responseFailureHeader = "X-Workspace-History-Response-Failures"
+
+// This optional display hint belongs to the validated Newest page. It
+// cannot change native rows, receipt matching, paging or Send authority.
+func responseFailureHint(snapshot ownerlaunch.JournalSnapshot) string {
+	if failures := ownerlaunch.RecentResponseFailures(snapshot); len(failures) > 0 {
+		data, _ := json.Marshal(failures)
+		return string(data)
+	}
+	return ""
+}
+
 type snajpagentPinnedHistory struct {
 	source        history.Source
 	bound         history.Watermark
@@ -2368,6 +2380,7 @@ func (w *snajpagentHistoryTransport) WriteHeader(status int) {
 		w.Header().Del(snajpagentPublicHistoryHeader)
 		w.Header().Del(snajpagentEarlierBoundHeader)
 		w.Header().Del(snajpagentHistoryQueueOriginsHeader)
+		w.Header().Del(responseFailureHeader)
 	}
 	if !w.single {
 		w.startPublication()
@@ -3410,6 +3423,10 @@ func (s *Server) resolveSnajpagentProtectedHistory(ctx context.Context, slug, re
 			return nil
 		}
 		lagged := step != nil && step.Cut() != (history.Watermark{}) && step.Cut() != pinned.bound
+		var failures string
+		if newest && !lagged && !publicClipped && mounted && paging && lead.fork == nil && pinned.observe != nil {
+			failures = responseFailureHint(pinned.snapshot)
+		}
 		var queueOrigins string
 		if annotated != nil && !publicProjection {
 			s.snajpagentHistoryAttachments(ctx, grant, lead, continuity, annotated.rows, page)
@@ -3671,6 +3688,9 @@ func (s *Server) resolveSnajpagentProtectedHistory(ctx context.Context, slug, re
 				_, err := lead.admit(ctx, scope)
 				return err
 			}
+		}
+		if failures != "" {
+			transport.Header().Set(responseFailureHeader, failures)
 		}
 		if queueOrigins != "" {
 			bindSnajpagentHistoryQueueOrigins(transport, queueOrigins, s.config.SnajpagentNew.CheckOperator)

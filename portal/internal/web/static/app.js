@@ -18,6 +18,7 @@
   const protectedHistoryEarlierBound = Symbol("protectedHistoryEarlierBound");
   const earlierHistoryVersion = "earlier-v1";
   const intervalHistoryVersion = "interval-v1";
+  const protectedHistoryFailures = Symbol("protectedHistoryFailures");
   const protectedHistoryQueueOrigins = Symbol("protectedHistoryQueueOrigins");
   const protectedQueueOrigin = Symbol("protectedQueueOrigin");
   const protectedProvisionalInput = Symbol("protectedProvisionalInput");
@@ -100,6 +101,7 @@
         data[protectedHistoryEarlierBound] = response.headers.get("X-Workspace-History-Earlier-Bound");
       }
       data[protectedHistoryMarkdown] = response.headers.get("X-Workspace-History-Markdown") === "1";
+      if (response.status === 200) data[protectedHistoryFailures] = response.headers.get("X-Workspace-History-Response-Failures");
       if (response.status === 200) data[protectedHistoryQueueOrigins] = response.headers.get("X-Workspace-History-Queue-Origins");
     }
     if (readSendFrontier && data && typeof data === "object") {
@@ -6931,6 +6933,7 @@
             result.transcript.hasOlder !== (result.transcript.olderCursor != null)) {
           throw changedHistory;
         }
+        result.transcript[protectedHistoryFailures] = result[protectedHistoryFailures];
         result.transcript[protectedHistoryProjection] = result[protectedHistoryProjection];
         result.transcript[protectedHistoryMarkdown] = result[protectedHistoryMarkdown];
         return result.transcript;
@@ -6993,7 +6996,7 @@
     let activityReadNumber = 0, idleThroughActivityRead = 0;
     const changedHistory = new Error("Conversation history changed");
     const publicRows = new WeakMap();
-    let workingToolRows = [], workingCaption = null;
+    let workingToolRows = [], workingCaption = null, failureRows = [];
     const workingRows = () => workingCaption ? [workingCaption, ...workingToolRows] : workingToolRows;
     const toolDetails = new WeakMap();
     let expandedTools = new Set(), toolExpansionKey = "";
@@ -7076,6 +7079,7 @@
       earlierHistory = {};
       pendingEarlier = "";
       removeSourceRows(history.rows);
+      failureRows = [];
       history.clear(threadID);
       if (historyStale) {
         for (const row of [...entries.children]) if (row.dataset.transcriptDateKey) row.remove();
@@ -7150,6 +7154,7 @@
       earlierHistory = null;
       intervalHistory = false;
       intervalNewestCursor = null;
+      failureRows = [];
       history.clear();
       workingToolRows = [];
       workingCaption = null;
@@ -8153,6 +8158,24 @@
       return JSON.stringify([browser.location.origin, slug, backend, body.dataset.sessionObservation,
         body.dataset.lifecycle, body.dataset.lifecycleTargetId, body.dataset.archived, identity, scope, teamScope, roster, address, member?.scope]);
     };
+    const responseFailureRows = raw => {
+      if (!raw || raw.length > 1024) return [];
+      try {
+        const list = JSON.parse(raw);
+        if (!Array.isArray(list) || list.length > 3) return [];
+        const rows = new Map();
+        for (const {at, reason, cycle, retries, duration} of list) {
+          if (!Number.isSafeInteger(at) || at <= 0 || !Number.isSafeInteger(cycle) || cycle < 0 ||
+              !Number.isInteger(retries) || retries < 0 || retries > 2 || typeof reason !== "string" ||
+              !/^[a-zA-Z0-9 ]{1,64}$/.test(reason)) continue;
+          const elapsed = Number.isSafeInteger(duration) && duration > 0 ? ` after ${(duration / 1000).toFixed(1)} s` : "";
+          const text = `${reason}${elapsed}. Request ${cycle}, ${retries} transport ${retries === 1 ? "retry" : "retries"}.`;
+          const key = `response-failure/${at}/${cycle}`;
+          rows.set(key, {key, entry: {itemId: key, kind: "error", timestamp: new Date(at).toISOString(), text}});
+        }
+        return [...rows.values()];
+      } catch { return []; }
+    };
     const mountedRows = new WeakMap();
     const updateOutput = () => { if (newOutput) newOutput.hidden = !activeView().unread; };
     const viewport = transcript && mountProtectedTranscriptViewport({
@@ -8192,7 +8215,17 @@
         }
       }
       const knownHistory = roomOnly ? [] : [...history.rows, ...workingRows()];
-      const historyRows = filter === "team" || filter === "sessions" ? [] : knownHistory.filter(({entry}) => visible(entry));
+      const nativeRows = filter === "team" || filter === "sessions" ? [] : knownHistory.filter(({entry}) => visible(entry));
+      const historyRows = [...nativeRows];
+      if (!roomOnly && !earlierHistory && filter !== "team" && filter !== "sessions") {
+        const first = history.hasOlder ? Date.parse(history.rows[0]?.entry.timestamp) : 0;
+        for (const row of failureRows) {
+          const at = Date.parse(row.entry.timestamp);
+          if (at < first) continue;
+          const pos = historyRows.findIndex(({entry}) => Date.parse(entry.timestamp) > at);
+          historyRows.splice(pos < 0 ? historyRows.length : pos, 0, row);
+        }
+      }
       const earlier = earlierHistory && filter === "all";
       const visibleSessions = !roomOnly && !earlier && showSessions() ? sessionRows : [];
       const participants = new Set(historyRows.filter(({entry}) => entry.kind === "teamMessage").map(({entry}) => entry.itemId));
@@ -8295,7 +8328,7 @@
       nodes.forEach((node, index) => {
         if (entries.children[index] !== node) entries.insertBefore(node, entries.children[index] || null);
       });
-      if (!roomOnly && !earlierHistory) composer?.reconcileVisible(historyRows, workingCaption?.entry, knownHistory);
+      if (!roomOnly && !earlierHistory) composer?.reconcileVisible(nativeRows, workingCaption?.entry, knownHistory);
     };
     const paintRows = (changed = new Set(), roomOnly = false) => {
       // The response can arrive before the browser dispatches a queued scroll event.
@@ -8550,6 +8583,7 @@
       historyRead = null; retryKind = "";
       displayedOffer = null;
       planView?.clear();
+      failureRows = [];
       history.clear(threadId);
     };
     const resetProjectionPosition = () => {
@@ -8700,6 +8734,7 @@
       }
       if (switching) publicHistory = projected;
       if (kind === "newest") {
+        failureRows = responseFailureRows(result[protectedHistoryFailures]);
         const previous = new Map(workingToolRows.map(row => [row.key, row.entry]));
         workingToolRows = tools.map(entry => ({entry, key: assets.transcriptEntryKey(entry)}));
         for (const {key, entry} of workingToolRows) {
