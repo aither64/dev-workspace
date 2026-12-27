@@ -149,6 +149,12 @@ not reattach the reader. Use a new monitor ID to observe again. If you archive
 the revived session, the previous reader keeps its original receipt and stays
 detached. Only new observations need to stop.
 
+If you canceled a local monitor before it received an assignment and the
+reply to thread creation was lost, Archive checks the monitor's project.
+It can retire the canceled monitor if the project has no active or archived
+threads and the records show that neither bootstrap nor the local command
+started. If Archive cannot verify this, it keeps the monitor for recovery.
+
 If a native watcher reported `incomplete` with an exit status or CI conclusion
 and no outstanding work listed, browser preparation can ask the original lead
 to check the evidence. The lead can still inspect and resolve its own monitor

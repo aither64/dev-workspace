@@ -801,3 +801,48 @@ func (c *maintenanceProofContextClient) RequireArchiveThreadIdle(ctx context.Con
 	}
 	return nil
 }
+
+func TestArchiveCanceledEmptyMonitorProject(t *testing.T) {
+	ctx := t.Context()
+	service, native, request, owner := operationFixture(t)
+	native.lostStart, native.hiddenThread = true, true
+	if _, err := service.Start(ctx, "lead", request); err == nil {
+		t.Fatal("missing create failure")
+	}
+	client := &lifecycleFixtureClient{launchFixtureClient: native}
+	l := Lifecycle{Store: service.Store, Client: client}
+	op, err := service.Store.Get(ctx, request.ID)
+	if err != nil || l.ProveQuiescent(ctx, op) == nil {
+		t.Fatal("uncanceled creation was admitted", err)
+	}
+	op, err = service.Cancel(ctx, "lead", request.ID)
+	if err != nil || op.CanceledAt == nil || op.Launch.ThreadID != "" || op.Launch.State != "creating" {
+		t.Fatal("not a canceled creation", err)
+	}
+	native.hiddenThread = false
+	if l.ProveQuiescent(ctx, op) == nil {
+		t.Fatal("visible thread was ignored")
+	}
+	native.hiddenThread = true
+	path, err := service.Store.path(op.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := service.Store.writeRecord(path+".source", []byte(op.RequestDigest+" launching")); err != nil {
+		t.Fatal(err)
+	}
+	if l.ProveQuiescent(ctx, op) == nil {
+		t.Fatal("source launch intent was ignored")
+	}
+	if err := os.Remove(path + ".source"); err != nil {
+		t.Fatal(err)
+	}
+	if err := l.Archive(ctx, owner.Slug, owner.RootThreadID); err != nil {
+		t.Fatal(err)
+	}
+	saved, err := service.Store.Get(ctx, request.ID)
+	if err != nil || saved.Disposition != "archived" || !saved.Launch.CreateAttempted || saved.Launch.ThreadID != "" ||
+		native.starts != 1 || native.sends != 0 || client.archives != 0 {
+		t.Fatal("changed launch facts or executed work", err)
+	}
+}

@@ -236,12 +236,48 @@ func canceledPreparation(op Operation) bool {
 		op.Launch.State == "terminated" && op.Launch.Termination == "quiescent" && op.Launch.TerminatedAt != nil && op.Resolution != nil
 }
 
+// A lost thread/start reply can leave an empty native project forever.
+// The launch transaction must save the thread and bootstrap intent before
+// any turn can be sent. Recheck both the native project and the local
+// launcher receipt on every proof, including under the retirement lock.
+func (l Lifecycle) canceledEmptyProject(ctx context.Context, op Operation) bool {
+	if l.Store == nil || op.Workspace != l.Store.workspace || op.CanceledAt == nil || op.Source.Kind != "local" ||
+		op.Launch.State != "creating" || !op.Launch.CreateAttempted || op.Launch.ProjectID == "" ||
+		op.Launch.ThreadID != "" || op.Launch.BootstrapAttempted || op.Launch.BootstrapMarker != "" ||
+		op.Launch.ActivatedEpoch != "" || op.Launch.Receipt != nil || len(op.Events) != 0 ||
+		!l.Store.hasFrozenSourceLauncher(op) {
+		return false
+	}
+	client, ok := l.Client.(interface {
+		ListThreads(context.Context, codex.ThreadListOptions) ([]codex.ThreadMetadata, *string, error)
+	})
+	if !ok {
+		return false
+	}
+	state, err := l.Store.sourceState(op)
+	if err != nil || state != "not_launched" {
+		return false
+	}
+	project, err := l.Client.ReadProject(ctx, op.Launch.ProjectID)
+	if err != nil || project.ID != op.Launch.ProjectID || project.Name != "monitor "+op.ID {
+		return false
+	}
+	for _, archived := range []bool{false, true} {
+		threads, next, err := client.ListThreads(ctx, codex.ThreadListOptions{ProjectID: project.ID, Archived: &archived,
+			ModelProviders: []string{}, SourceKinds: workspacecodex.ArchiveDiscoverySourceKinds(), Limit: 1})
+		if err != nil || len(threads) != 0 || next != nil {
+			return false
+		}
+	}
+	return ctx.Err() == nil
+}
+
 func (l Lifecycle) proveUtilityQuiescent(ctx context.Context, op Operation) error {
 	if op.Launch.ThreadID == "" {
-		if op.Launch.CreateAttempted {
+		if op.Launch.CreateAttempted && !l.canceledEmptyProject(ctx, op) {
 			return lifecycleDiagnostic(op, "native-thread", "uncertain-state", errors.New("monitor thread creation is still uncertain"), nil)
 		}
-		return nil // Durable intent proves thread/start was never attempted.
+		return nil // No assignment was possible.
 	}
 	state, err := l.State(ctx, op)
 	if err != nil {
@@ -432,7 +468,7 @@ func (l Lifecycle) archiveLocked(ctx context.Context, tx *Transaction) error {
 	if err := l.ProveQuiescent(ctx, *op); err != nil {
 		return err
 	}
-	if op.Launch.ThreadID == "" && !op.Launch.CreateAttempted {
+	if op.Pi == nil && op.Launch.ThreadID == "" {
 		op.Disposition = "archived"
 		return tx.Save()
 	}
