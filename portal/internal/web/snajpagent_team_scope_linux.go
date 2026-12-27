@@ -97,6 +97,7 @@ type SnajpagentTeamConfig struct {
 	checkRoomRecovery          snajpagentRoomRecoveryProof
 	IRCWatchPaths              []IRCAuthorityPath
 	requireSavedFullRoster     bool
+	historyRead                bool
 	liveRoomGeneration         string
 	liveRoomRecovery           *SnajpagentNewServices
 	reportDuringUpdateGrace    bool
@@ -165,6 +166,15 @@ type SnajpagentTeamScope struct {
 	reportGrace        snajpagentUpdateReportGrace
 }
 
+// Only classify waits at the lock sites. A deadline from a later authority
+// check is not evidence that the scoped transcript can be retained.
+func (config SnajpagentTeamConfig) lockError(err error) error {
+	if config.historyRead && (errors.Is(err, unix.EWOULDBLOCK) || errors.Is(err, context.DeadlineExceeded)) {
+		return errSnajpagentHistoryBusy
+	}
+	return err
+}
+
 // OpenSnajpagentTeamScope opens an independently qualified Team operation.
 // The only exception to the full roster/binding join is retry of the same
 // roster-first Add. No delivery or reader calls this with an Add ID.
@@ -192,7 +202,7 @@ func openSnajpagentTeamScope(ctx context.Context, config SnajpagentTeamConfig, w
 		}
 	}()
 	if err := unix.Flock(int(transition.Fd()), unix.LOCK_SH|unix.LOCK_NB); err != nil {
-		return nil, err
+		return nil, config.lockError(err)
 	}
 	lockRuntime := session.LockExistingRuntimeSharedContext
 	if exclusive {
@@ -200,7 +210,7 @@ func openSnajpagentTeamScope(ctx context.Context, config SnajpagentTeamConfig, w
 	}
 	lock, err := lockRuntime(ctx, config.AuthorityDir, scope.Slug)
 	if err != nil {
-		return nil, err
+		return nil, config.lockError(err)
 	}
 	defer lock.Close()
 	operation, err := openSnajpagentTeamScopeLocked(ctx, config, transition, lock, write, exclusive, addID, assignment, startupAddress)
@@ -252,7 +262,7 @@ func openSnajpagentTeamScopeLocked(ctx context.Context, config SnajpagentTeamCon
 	}
 	operation.release, err = lockTeam(ctx, scope.Slug)
 	if err != nil {
-		return nil, err
+		return nil, config.lockError(err)
 	}
 	operation.bindings = session.BackendBindingStore{Root: scope.UserStateRoot, Workspace: scope.Workspace}
 	binding, err := operation.bindings.LoadRetained(scope.Slug)

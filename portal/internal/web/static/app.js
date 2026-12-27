@@ -77,6 +77,9 @@
           response.headers.get("X-Workspace-Member-Refusal") === "1") error[protectedMemberRefusal] = true;
       if (readHistoryProjection && response.status === 503) {
         error[protectedHistoryRetry] = response.headers.get("X-Workspace-History-Retry") === "1";
+        // A busy read has no publication proof. Use normal reconnect and
+        // binding checks, including on the first page.
+        if (response.headers.get("Retry-After") === "1") error[protectedHistoryTransportLoss] = true;
       }
       throw error;
     }
@@ -9082,7 +9085,7 @@
             handoffAdmitted = false;
             roomClosing = false;
           }
-          latestFailed = !member;
+          latestFailed = !member && !historyTransportLost(error);
           sourceWarning();
           const changed = error === changedHistory || error.code === "transcript_reset_required";
           if (denied || changed) readingPosition?.cancel();

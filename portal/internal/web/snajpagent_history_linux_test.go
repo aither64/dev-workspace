@@ -1616,8 +1616,24 @@ func TestSnajpagentProtectedHistoryMountedLandingAndColdRead(t *testing.T) {
 	busy := f.mountedRequest(t, f.path, fresh, nil)
 	closeErr := lock.Close()
 	assertProtectedHistoryHeld(t, busy.ResponseRecorder)
-	if closeErr != nil || busy.Code != http.StatusNotFound || strings.Contains(busy.Body.String(), "conversation_scope_retired") {
+	if closeErr != nil || busy.Code != http.StatusServiceUnavailable || busy.Header().Get("Retry-After") != "1" ||
+		busy.Header().Get("X-Workspace-History-Retry") != "" || strings.Contains(busy.Body.String(), "conversation_scope_retired") {
 		t.Fatalf("busy scope was treated as retired: %d %v", busy.Code, closeErr)
+	}
+	assertProtectedHistoryPage(t, f.mountedRequest(t, f.path, fresh, nil), f)
+	teams, err := teamruntime.NewStore(f.config.UserStateRoot, f.config.Workspace)
+	if err != nil {
+		t.Fatal(err)
+	}
+	release, err := teams.LockOperation(t.Context(), slug)
+	if err != nil {
+		t.Fatal(err)
+	}
+	busy = f.mountedRequest(t, f.path, fresh, nil)
+	release()
+	assertProtectedHistoryHeld(t, busy.ResponseRecorder)
+	if busy.Code != http.StatusServiceUnavailable || busy.Header().Get("Retry-After") != "1" {
+		t.Fatalf("busy team retired the lead scope: %d", busy.Code)
 	}
 	assertProtectedHistoryPage(t, f.mountedRequest(t, f.path, fresh, nil), f)
 	for path, before := range frozen {

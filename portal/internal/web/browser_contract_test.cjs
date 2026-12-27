@@ -317,7 +317,7 @@ const conversationAssets = await import(pathToFileURL(conversationModulePath).hr
   page.querySelectorAll = () => [];
   page.querySelector = () => null;
   const body = {dataset: {session: "original-lead", conversationScope: "a".repeat(64)}};
-  let sync, runImmediate, reads = 0, retries = 0, mode = "ready", started, finish;
+  let sync, runImmediate, warningMs = 0, reads = 0, retries = 0, mode = "ready", started, finish;
   const sharedAssets = {...conversationAssets,
     createTranscriptCopyButton: () => new Element(),
     createConversationSync: options => {
@@ -333,7 +333,7 @@ const conversationAssets = await import(pathToFileURL(conversationModulePath).hr
       };
       sync = conversationAssets.createConversationSync({...options,
         EventSource: class { constructor() { assert.fail("protected shell opened an event stream"); } },
-        policy: {warningMs: 0},
+        policy: {warningMs},
         setTimeout(callback, delay) {
           const id = ++nextTimer;
           timers.set(id, {callback, delay});
@@ -474,6 +474,34 @@ const conversationAssets = await import(pathToFileURL(conversationModulePath).hr
     const latest = pair(13, "c", "Latest");
     const original = pair(4, "b", "Original");
     const tokenA = "1".repeat(64), tokenB = "2".repeat(64), stale = "3".repeat(64), tokenTab = "4".repeat(64);
+    {
+      const busy = () => new Response("{}", {status: 503, headers: {"Retry-After": "1"}});
+      let reply = busy;
+      warningMs = conversationAssets.refreshPolicy.warningMs;
+      const fixture = mountedPaging(() => reply());
+      warningMs = 0;
+      const rows = fixture.elements["transcript-entries"];
+      const warning = fixture.elements["conversation-connection"];
+      assert.equal(await fixture.sync.refresh(), false);
+      assert.equal(warning.hidden, true, "a brief lock wait is not a failed cold load");
+      reply = () => protectedResponse(privatePage(latest), tokenA);
+      assert.equal(await fixture.sync.refresh(), true);
+      const first = rows.firstChild;
+      reply = busy;
+      assert.equal(await fixture.sync.refresh(), false);
+      assert.equal(rows.firstChild, first);
+      assert.equal(rows.inert, true);
+      assert.equal(fixture.view.sendFrontier(), "");
+      assert.equal(warning.hidden, true);
+      reply = () => protectedResponse(privatePage(latest), tokenB);
+      assert.equal(await fixture.sync.refresh(), true);
+      assert.equal(rows.inert, false);
+      assert.equal(fixture.view.sendFrontier(), tokenB);
+      reply = () => protectedResponse({}, undefined, 404);
+      assert.equal(await fixture.sync.refresh(), false);
+      assert.equal(rows.children.length, 0);
+      fixture.sync.destroy();
+    }
     let newestPage = protectedResponse(privatePage(latest, "old"), tokenA);
     let delayed, startDelay;
     const firstTab = mountedPaging(cursor => {

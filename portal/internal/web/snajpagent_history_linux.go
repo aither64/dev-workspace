@@ -1966,6 +1966,7 @@ func (r *snajpagentHistoryRuntime) protectedHandler(handler http.Handler) http.H
 			return
 		}
 		transport.refusal = req.Context()
+		transport.readOnly = req.Method == http.MethodGet
 		defer transport.abortUnfinished()
 		ctx := context.WithValue(req.Context(), snajpagentHistoryWriteKey{}, transport)
 		if accept := req.Header.Values(snajpagentEarlierAcceptHeader); len(accept) == 1 && accept[0] == snajpagentEarlierVersion {
@@ -2275,6 +2276,8 @@ type snajpagentHistoryTransport struct {
 	deadline         *snajpagentHTTPDeadline
 	firstWriteCtx    context.Context
 	refusal          context.Context
+	readOnly         bool
+	readLockBusy     bool
 	checkPublication func(context.Context) error
 	rememberTiming   func()
 	stepProgress     *history.ReadProgress
@@ -2337,6 +2340,12 @@ func (w *snajpagentHistoryTransport) checkWrite() {
 
 func (w *snajpagentHistoryTransport) WriteHeader(status int) {
 	w.checkWrite()
+	// The shared handler hides both resolver and verifier failures behind
+	// 404. A lock timeout on a scoped GET did not revoke the conversation.
+	if status == http.StatusNotFound && w.readLockBusy {
+		status = http.StatusServiceUnavailable
+		w.Header().Set("Retry-After", "1")
+	}
 	if w.stepProgress != nil {
 		if status != http.StatusAccepted {
 			w.abort()
@@ -2706,14 +2715,26 @@ func (s *Server) openProtectedHistoryLeadWithRoom(ctx context.Context, scope Sna
 	if !scope.valid() || s.config.TransitionLock == "" {
 		return nil, sessionlaunch.ErrHeld
 	}
-	transitionWait, stopTransitionWait := context.WithTimeout(ctx, 200*time.Millisecond)
+	transport, _ := ctx.Value(snajpagentHistoryWriteKey{}).(*snajpagentHistoryTransport)
+	read := transport != nil && transport.readOnly
+	wait := 200 * time.Millisecond
+	if read {
+		wait = time.Second
+	}
+	lockError := func(err error) error {
+		if !errors.Is(err, context.DeadlineExceeded) {
+			return sessionlaunch.ErrHeld
+		}
+		if read {
+			transport.readLockBusy = true
+		}
+		return errSnajpagentHistoryBusy
+	}
+	transitionWait, stopTransitionWait := context.WithTimeout(ctx, wait)
 	transition, unlock, err := s.acquireTransitionContext(transitionWait, unix.LOCK_SH)
 	stopTransitionWait()
 	if err != nil {
-		if errors.Is(err, context.DeadlineExceeded) {
-			return nil, errSnajpagentHistoryBusy
-		}
-		return nil, sessionlaunch.ErrHeld
+		return nil, lockError(err)
 	}
 	keepTransition := false
 	defer func() {
@@ -2733,17 +2754,17 @@ func (s *Server) openProtectedHistoryLeadWithRoom(ctx context.Context, scope Sna
 	}
 	// Authority checks use the request budget. Start the runtime lock wait
 	// only when those checks have passed.
-	runtimeWait, stopRuntimeWait := context.WithTimeout(ctx, 200*time.Millisecond)
+	runtimeWait, stopRuntimeWait := context.WithTimeout(ctx, wait)
 	lock, err := lockRead(runtimeWait, s.config.AuthorityDir, scope.Slug)
 	stopRuntimeWait()
 	if err != nil {
-		if errors.Is(err, context.DeadlineExceeded) {
-			return nil, errSnajpagentHistoryBusy
-		}
-		return nil, sessionlaunch.ErrHeld
+		return nil, lockError(err)
 	}
 	lead, err := s.openProtectedHistoryLeadLockedWithRoom(ctx, scope, lock, check, loadRoom, readRecovery)
 	if err != nil {
+		if read && errors.Is(err, errSnajpagentHistoryBusy) {
+			transport.readLockBusy = true
+		}
 		return nil, err
 	}
 	lead.transition = transition

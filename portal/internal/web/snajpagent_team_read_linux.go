@@ -419,7 +419,13 @@ func (s *Server) snajpagentTeamThreadAPI(w http.ResponseWriter, r *http.Request,
 		return true
 	}
 	config := s.snajpagentTeamRetainedReadConfig(r, summary.Slug)
+	config.historyRead = r.Method == http.MethodGet
 	op, err := OpenSnajpagentTeamScope(ctx, config, false, false, "", nil)
+	if errors.Is(err, errSnajpagentHistoryBusy) {
+		w.Header().Set("Retry-After", "1")
+		w.WriteHeader(http.StatusServiceUnavailable)
+		return true
+	}
 	if err != nil {
 		http.NotFound(w, r)
 		return true

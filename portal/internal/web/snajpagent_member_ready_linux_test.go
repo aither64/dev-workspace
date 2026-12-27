@@ -6,6 +6,7 @@ import (
 	"errors"
 	"net/http"
 	"net/http/httptest"
+	"os"
 	"path/filepath"
 	"sync"
 	"sync/atomic"
@@ -150,6 +151,20 @@ func TestSnajpagentMemberReadyOrdersRoomStatus(t *testing.T) {
 			req := httptest.NewRequest(http.MethodGet, path, nil)
 			req.Header.Set("Origin", s.config.BaseURL)
 			req.Header.Set(snajpagentConversationScopeHeader, scope)
+			lock, err := os.Open(filepath.Join(s.config.UserStateRoot, "transition.lock"))
+			if err != nil {
+				t.Fatal(err)
+			}
+			if err := unix.Flock(int(lock.Fd()), unix.LOCK_EX|unix.LOCK_NB); err != nil {
+				lock.Close()
+				t.Fatal(err)
+			}
+			busy := httptest.NewRecorder()
+			s.Handler().ServeHTTP(busy, req.Clone(ctx))
+			lock.Close()
+			if busy.Code != http.StatusServiceUnavailable || busy.Header().Get("Retry-After") != "1" {
+				t.Fatalf("busy team retired the member scope: %d", busy.Code)
+			}
 			op, err := OpenSnajpagentTeamScope(ctx, s.snajpagentTeamRequestConfig(req, roster.Slug), false, false, "", nil)
 			if err != nil {
 				t.Fatal(err)

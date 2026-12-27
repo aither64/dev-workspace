@@ -928,7 +928,7 @@ func testSnajpagentMountedGoals(t *testing.T, pairedApp string, retainedFull boo
 			defer lock.Close()
 			before := connects
 			response := f.mountedRequest(t, path, browserScope, nil)
-			if response.Code != http.StatusNotFound || connects != before {
+			if response.Code != http.StatusServiceUnavailable || response.Header().Get("Retry-After") != "1" || connects != before {
 				t.Fatalf("contended Goal GET: status %d, native connections %d", response.Code, connects-before)
 			}
 		})
