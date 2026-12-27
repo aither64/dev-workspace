@@ -49,6 +49,21 @@ main(void)
             .direction = SNAG_IRC_OUTGOING, .send = "send", .delivery = SNAG_IRC_PENDING}};
     assert(!relay_event(&scan, NULL, 1, "irc_event_v2", NULL, NULL, 0));
     assert(json_object_size(scan.pending) == 1u);
+    /* The closing marker from an earlier upgrade cannot settle a send. */
+    struct snag_irc_event message = next;
+    next = (struct snag_irc_event){.kind = SNAG_IRC_DISCONNECTED, .classified = true,
+        .endpoint = "team/test", .nick = "peer", .room = "#team", .text = "endpoint removed"};
+    assert(!relay_event(&scan, NULL, 1, "irc_event", NULL, NULL, 0));
+    assert(!scan.peers[0].seen && json_object_size(scan.pending) == 1u);
+    next.input = true;
+    assert(relay_event(&scan, NULL, 1, "irc_event", NULL, NULL, 0) < 0);
+    next.input = false;
+    next.endpoint[5] = 'x';
+    assert(relay_event(&scan, NULL, 1, "irc_event", NULL, NULL, 0) < 0);
+    next.endpoint[5] = 't';
+    next.kind = SNAG_IRC_MESSAGE;
+    assert(relay_event(&scan, NULL, 1, "irc_event", NULL, NULL, 0) < 0);
+    next = message;
     next.route.delivery = SNAG_IRC_WRITTEN;
     assert(!relay_event(&scan, NULL, 2, "irc_event_v2", NULL, NULL, 0));
     assert(scan.peers[0].seen && !json_object_size(scan.pending));
