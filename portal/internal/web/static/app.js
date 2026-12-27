@@ -5636,6 +5636,7 @@
     const dialog = page.getElementById("codex-settings-dialog");
     const trigger = page.getElementById("codex-settings-open");
     const summary = page.getElementById("codex-settings-summary");
+    const teamLead = summary && page.querySelector('#team [data-team-settings-summary="lead"]');
     const providerPanel = page.getElementById("codex-settings-provider");
     const settings = page.getElementById("settings");
     const automation = page.getElementById("settings-automation");
@@ -5790,6 +5791,7 @@
             !Array.isArray(value.choices)) return;
         const label = value.choices.find(choice => choice.id === value.providerId)?.label || value.providerId;
         summary.textContent = [label, value.model, value.reasoningEffort].join(" · ");
+        if (teamLead) teamLead.textContent = [value.model, value.reasoningEffort].join(" · ");
       };
       readSummary = () => {
         if (!summary || !available() || summaryRead || dialog.open) return;
@@ -5863,6 +5865,7 @@
       policy?.suspend();
       if (trigger) trigger.disabled = true;
       if (retired && summary) summary.textContent = "Settings unavailable";
+      if (retired && teamLead) teamLead.textContent = "Settings unavailable";
     }, resume() {
       if (!suspended || !current()) return;
       suspended = false;

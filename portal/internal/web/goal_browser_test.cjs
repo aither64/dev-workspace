@@ -1385,6 +1385,8 @@ test("protected Settings and goal placement matches the session workflow", {skip
       });
       await expect(page.locator("#message-form .composer-controls #codex-settings-open")).toBeEnabled();
       await expect(summary).toHaveText("Gateway · primary-model · high");
+      const teamLead = page.locator('#team [data-team-settings-summary="lead"]');
+      await expect(teamLead).toHaveText("primary-model · high");
       assert.equal(providerReads, width === 1100 ? 2 : 1);
       assert.equal(modelReads, 0);
       assert.equal(policyReads, 0);
@@ -1401,6 +1403,7 @@ test("protected Settings and goal placement matches the session workflow", {skip
       ]);
       await settings.getByRole("button", {name: "Close settings"}).click();
       await expect(page.locator("#codex-settings-summary")).toHaveText("Gateway · other-model · xhigh");
+      await expect(teamLead).toHaveText("other-model · xhigh");
       await page.locator("#session-tab-settings").click();
       await page.locator("#settings-tab-automation").click();
       const policy = page.locator("#settings-automation #goal-policy-enabled");

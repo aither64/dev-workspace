@@ -1175,7 +1175,7 @@ func (s *Server) setSnajpagentTeamPage(ctx context.Context, r *http.Request, dat
 	}
 	writable := s.snajpagentGatewayTurns() == GatewayTurnsWrite && s.requireSnajpagentProviderAdmission(scope.Slug) == nil
 	view := &teamManagementView{RosterRevision: roster.Revision, CanAdd: writable && !lead.custody.Spec.Worker.NativeDirect, Rows: []teamMemberView{{Address: "lead", Role: "lead", State: "ready", StateLabel: "ready", Stats: true,
-		Model: lead.selection.Model, Effort: lead.selection.Effort}}}
+		Model: data.ProtectedSettingsModel, Effort: data.ProtectedSettingsEffort}}}
 	for _, member := range roster.Members {
 		selection := member.Selection
 		row := teamMemberView{Address: selection.Address, Role: selection.Role, State: "creating", StateLabel: "Awaiting first assignment",

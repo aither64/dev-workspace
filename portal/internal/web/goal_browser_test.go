@@ -178,6 +178,8 @@ func TestProtectedSettingsAndGoalPlacement(t *testing.T) {
 		switch mode {
 		case "editable":
 			data.ProtectedProviderSettings, data.ProtectedProviderWrite = strings.Repeat("b", 64), true
+			data.ProtectedTeam, data.TeamOperatorScope = true, strings.Repeat("c", 64)
+			data.TeamView = &teamManagementView{Rows: []teamMemberView{{Address: "lead", Role: "lead", State: "ready"}}}
 		case "readonly":
 			data.ProtectedSettingsModel, data.ProtectedSettingsEffort = "fixed-model", "high"
 		}
