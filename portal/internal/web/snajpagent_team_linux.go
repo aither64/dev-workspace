@@ -343,7 +343,11 @@ func (s *Server) serveManagedSnajpagentRoster(ctx context.Context, w http.Respon
 		s.writeJSON(w, http.StatusBadRequest, map[string]string{"error": "Choose a team member, model and reasoning effort."})
 		return
 	}
-	operation, err := OpenSnajpagentTeamScope(ctx, config, configure, configure, "", nil)
+	// Configure writes the native worker, never the roster. Inspect must
+	// be able to acquire the same shared locks in the supervisor. Keep
+	// write admission here and serialize selection with the worker's
+	// controller and expected settings revision.
+	operation, err := OpenSnajpagentTeamScope(ctx, config, configure, false, "", nil)
 	if err != nil {
 		held()
 		return

@@ -14,6 +14,7 @@ import (
 	"reflect"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/aither64/dev-workspace/portal/internal/agentteams"
 	"github.com/aither64/dev-workspace/portal/internal/session"
@@ -145,7 +146,18 @@ func TestManagedSnajpagentRosterRead(t *testing.T) {
 		if w := configure(denied, address); w.Code != http.StatusConflict || strings.Contains(w.Body.String(), "newer runtime") {
 			t.Fatalf("adjacent lead status %d", w.Code)
 		}
-		for _, caller := range []context.Context{peer, WithTeamConfigureOperator(t.Context(), context.Context.Err), operator} {
+		// Inspect opens a second read scope in the supervisor while the
+		// authorized configure request still holds its own scope.
+		inspect := WithManagedTeamRosterPeer(t.Context(), func(ctx context.Context, _ CommunicationLeadOrigin) error {
+			ctx, cancel := context.WithTimeout(ctx, time.Second)
+			defer cancel()
+			op, err := OpenSnajpagentTeamScope(ctx, s.snajpagentTeamConfig(scope.Slug), false, false, "", nil)
+			if err != nil {
+				t.Fatalf("supervisor inspection during configure: %v", err)
+			}
+			return op.Close(ctx)
+		})
+		for _, caller := range []context.Context{peer, inspect, WithTeamConfigureOperator(t.Context(), context.Context.Err), operator} {
 			if w := configure(caller, address); w.Code != http.StatusConflict || !strings.Contains(w.Body.String(), "newer runtime") {
 				t.Fatalf("legacy worker status %d: %s", w.Code, w.Body.String())
 			}
