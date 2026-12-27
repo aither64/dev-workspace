@@ -1404,7 +1404,8 @@ func TestArchivePreparationCheckForwardsOriginalReceipt(t *testing.T) {
 	if err := os.WriteFile(helper, []byte(script), 0700); err != nil {
 		t.Fatal(err)
 	}
-	s.config.DevSession = helper
+	s.config.DevSession = "/unselected/dev-session"
+	s.config.CodexViewerCLI = func() string { return helper }
 	expected := archivePreparationReadExpectation(t, s, op)
 	// A different current record must not be adopted by the launcher.
 	changed := op

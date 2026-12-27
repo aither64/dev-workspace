@@ -26,7 +26,7 @@ func (service Service) includeMonitorActive(ctx context.Context, slug, root stri
 	if err != nil {
 		return err
 	}
-	inventory, err := lifecycle.Store.Inventory(ctx, slug, root)
+	inventory, err := lifecycle.ArchiveInventory(ctx, slug, root)
 	if err != nil {
 		return err
 	}

@@ -294,7 +294,14 @@ func (s *Server) runArchivePreparationCheck(ctx context.Context, op lifecycleOpe
 	} else if _, err = DecodeArchivePreparationInput(data); err != nil {
 		return "", "", err
 	}
-	command := exec.Command(s.config.DevSession, "archive-check", p.Slug, "--as-is", "--json", "--archive-preparation-input")
+	cli := s.config.DevSession
+	if !threadless && s.config.CodexViewerCLI != nil {
+		cli = s.config.CodexViewerCLI()
+		if cli == "" {
+			return "", "", errors.New("Codex archive command selection changed")
+		}
+	}
+	command := exec.Command(cli, "archive-check", p.Slug, "--as-is", "--json", "--archive-preparation-input")
 	command.Stdin = bytes.NewReader(data)
 	return runDevSessionCommand(ctx, command)
 }

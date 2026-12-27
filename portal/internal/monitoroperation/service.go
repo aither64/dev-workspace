@@ -10,6 +10,7 @@ import (
 	"path/filepath"
 	"reflect"
 	"regexp"
+	"slices"
 	"strings"
 	"time"
 	"unicode/utf8"
@@ -547,9 +548,25 @@ func (s *Service) cancelAdmitted(ctx context.Context, owner Owner, id string) (O
 }
 
 func (s *Store) Inventory(ctx context.Context, slug, root string) (Inventory, error) {
+	return s.inventory(ctx, slug, root, nil)
+}
+
+// ArchiveInventory may exclude an unresolved creation only after proving
+// that the canceled operation owns no native thread. Keep ordinary discovery,
+// ambiguous ownership, observer and submission checks unchanged.
+func (l Lifecycle) ArchiveInventory(ctx context.Context, slug, root string) (Inventory, error) {
+	return l.Store.inventory(ctx, slug, root, func(op Operation) bool {
+		return op.Owner.RootThreadID == root && op.Disposition == "" && op.Pi == nil && l.canceledEmptyProject(ctx, op)
+	})
+}
+
+func (s *Store) inventory(ctx context.Context, slug, root string, empty func(Operation) bool) (Inventory, error) {
 	ops, err := s.List(ctx, slug)
 	if err != nil {
 		return Inventory{}, err
+	}
+	if empty != nil {
+		ops = slices.DeleteFunc(ops, empty)
 	}
 	view, err := s.inventoryOperations(ops, slug, root)
 	if err != nil {

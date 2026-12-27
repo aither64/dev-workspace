@@ -56,6 +56,12 @@ func admitArchivePreparationRead(input io.Reader, options communicationAdmission
 		return nil, err
 	}
 	parent := &communicationAdmission{active: true, options: options, fd: fd, profile: identity, executable: executable}
+	if executable != filepath.Join(options.packageRoot, "bin/workspace-portal") {
+		parent.checkForwarder, err = monitorArchiveExecutor(stateRoot, workspace)
+		if err != nil {
+			return nil, err
+		}
+	}
 	if err = parent.recheckParentInvocation(); err != nil {
 		return nil, err
 	}

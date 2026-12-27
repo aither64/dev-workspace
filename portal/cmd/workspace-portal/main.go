@@ -466,7 +466,11 @@ func admitLifecycleCommand(workspace, stateRoot, authorityDir, slug, socket, nat
 		return fail(err)
 	}
 	if summary.Codex.BindingSchema >= 3 {
-		if err := monitorArchiveGeneration(stateRoot); err != nil {
+		if operation == "archive" && (nativeCommand == "team/require-archive-identities" || nativeCommand == "team/require-archive-ready") {
+			if _, err := monitorArchiveExecutor(stateRoot, workspace); err != nil {
+				return fail(err)
+			}
+		} else if err := monitorArchiveGeneration(stateRoot); err != nil {
 			return fail(err)
 		}
 		profile := os.Getenv("DEV_WORKSPACES_PROFILE")

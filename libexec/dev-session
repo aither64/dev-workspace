@@ -2810,11 +2810,13 @@ module DevSession
       raise Error, 'monitor shutdown returned invalid output'
     end
 
-    # The viewer can be newer than the profile. Use its monitor helper
-    # only for this admitted archive. Leave the other commands on the profile.
-    def archive_monitor_command(slug)
+    # The viewer can be newer than the runtime profile. Keep preparation
+    # and execution on the same monitor and native identity readers.
+    def archive_monitor_command(slug, preparation: false)
       request = @lifecycle_access
-      return @portal_command unless request && request[:operation] == 'archive' && request[:slug] == slug && request[:admitted]
+      checking = preparation && @communication_invocation && !request
+      executing = request && request[:operation] == 'archive' && request[:slug] == slug && request[:admitted]
+      return @portal_command unless checking || executing
 
       helper = DevSession.installed_portal_helper
       helper ? [helper] : @portal_command
@@ -2851,7 +2853,7 @@ module DevSession
       unless root.nil? || root.is_a?(String) && root.match?(/\A[0-9A-Za-z-]{1,128}\z/)
         raise Error, 'monitor operation state requires its exact retained lead'
       end
-      @command_runner.capture([*archive_monitor_command(slug), 'monitor-lifecycle', action,
+      @command_runner.capture([*archive_monitor_command(slug, preparation: action == 'assess-local' && !root.to_s.empty?), 'monitor-lifecycle', action,
                                '--workspace', workspace, '--user-state-root', @workspace_state_root,
                                '--session-slug', slug, '--root-thread-id', root.to_s, '--socket', @codex_socket.to_s])
     end
@@ -2982,7 +2984,12 @@ module DevSession
       unless root_thread.is_a?(String) && root_thread.match?(/\A[0-9A-Za-z-]+\z/)
         raise Error, "session has no valid lead Codex thread: #{slug}"
       end
-	  command = [*@portal_command, 'team', action == 'archive-retained' ? 'archive' : action,
+      reader = if %w[require-archive-identities require-archive-ready].include?(action)
+                 archive_monitor_command(slug, preparation: !archive_preparation_input.nil?)
+               else
+                 @portal_command
+               end
+      command = [*reader, 'team', action == 'archive-retained' ? 'archive' : action,
                  '--user-state-root', @workspace_state_root,
                  '--host-profile', @host_profile,
                  '--workspace', workspace,
@@ -5098,10 +5105,29 @@ module DevSession
       capture
     end
 
+    # The host can select a newer installed CLI solely for archive. Prove
+    # the configured pair under this invocation's actual locks before reading
+    # binding state. The profile still owns the contract and native commands.
+    def paired_archive_package?(selected)
+      request = @lifecycle_access
+      invocation = @communication_invocation
+      lock = @held_slug_lock
+      helper = DevSession.installed_portal_helper
+      return false unless helper && request && request[:operation] == 'archive' &&
+                          lock && lock.values_at(:slug, :mode) == [request[:slug], File::LOCK_EX] &&
+                          invocation && invocation.profile == @host_profile && invocation.package == selected
+
+      invocation.arguments
+      @command_runner.capture([helper, 'monitor-lifecycle', 'check-archive-executor',
+                               '--workspace', workspace, '--user-state-root', @workspace_state_root,
+                               '--session-slug', request.fetch(:slug)])
+      true
+    end
+
     def require_bound_command_package!
       selected = File.realpath(@host_profile)
       running = File.realpath(File.join(__dir__, '../..'))
-      unless File.symlink?(@host_profile) && selected == running
+      unless File.symlink?(@host_profile) && (selected == running || paired_archive_package?(selected))
         raise Error, 'bound command belongs to a different selected package'
       end
       contract = JSON.parse(read_bounded_file(File.join(selected, 'share/workspace-portal/runtime-contract.json'),

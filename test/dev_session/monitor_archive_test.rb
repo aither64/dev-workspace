@@ -166,3 +166,41 @@ class DevSessionTest < Minitest::Test
     end
   end
 end
+
+class DevSessionTest < Minitest::Test
+  def test_monitor_archive_selected_reader_and_bound_package
+    with_monitor_archive_parent do |runner, workspace, slug, transport, _admitted, _selected|
+      helper = '/viewer/bin/workspace-portal'
+      package = File.join(workspace, 'runtime')
+      profile = File.join(workspace, 'profile')
+      FileUtils.mkdir_p(package)
+      File.symlink(package, profile)
+      runner.instance_variable_set(:@host_profile, profile)
+      calls = []
+      transport.define_singleton_method(:capture) { |argv| calls << argv }
+      path = File.join(workspace, 'transition.lock')
+      File.open(path, 'w', 0o600) do |file|
+        file.flock(File::LOCK_SH)
+        invocation = DevSession::CommunicationInvocation.new(file:, path:, package:, profile:)
+        prior = DevSession.method(:installed_portal_helper)
+        DevSession.define_singleton_method(:installed_portal_helper) { helper }
+        begin
+          refute runner.send(:paired_archive_package?, package)
+          runner.with_communication_invocation(invocation) do
+            assert_equal [helper], runner.send(:archive_monitor_command, slug, preparation: true)
+            assert_equal ['portal-fixture'], runner.send(:archive_monitor_command, slug)
+            runner.instance_variable_set(:@lifecycle_access, { slug:, operation: 'archive', admitted: true })
+            refute runner.send(:paired_archive_package?, package)
+            runner.instance_variable_set(:@held_slug_lock, { slug:, mode: File::LOCK_EX })
+            assert runner.send(:paired_archive_package?, package)
+            assert_equal [helper], runner.send(:archive_monitor_command, slug)
+            runner.instance_variable_set(:@lifecycle_access, { slug:, operation: 'delete', admitted: true })
+            refute runner.send(:paired_archive_package?, package)
+            assert_equal ['portal-fixture'], runner.send(:archive_monitor_command, slug)
+            assert_equal [[helper, 'monitor-lifecycle', 'check-archive-executor']], calls.map { |c| c.first(3) }
+          end
+        end
+      end
+    end
+  end
+end

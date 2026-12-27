@@ -834,9 +834,25 @@ func TestArchiveCanceledEmptyMonitorProject(t *testing.T) {
 	if l.ProveQuiescent(ctx, op) == nil {
 		t.Fatal("source launch intent was ignored")
 	}
+	checkInventory := func(want int) {
+		t.Helper()
+		raw, err := l.Store.Inventory(ctx, owner.Slug, owner.RootThreadID)
+		if err != nil || len(raw.Unresolved) != 1 {
+			t.Fatal("ordinary inventory", raw, err)
+		}
+		view, err := l.ArchiveInventory(ctx, owner.Slug, owner.RootThreadID)
+		if err != nil || len(view.Unresolved) != want {
+			t.Fatal("archive inventory", view, err)
+		}
+	}
+	checkInventory(1)
 	if err := os.Remove(path + ".source"); err != nil {
 		t.Fatal(err)
 	}
+	checkInventory(0)
+	native.hiddenThread = false
+	checkInventory(1)
+	native.hiddenThread = true
 	if err := l.Archive(ctx, owner.Slug, owner.RootThreadID); err != nil {
 		t.Fatal(err)
 	}

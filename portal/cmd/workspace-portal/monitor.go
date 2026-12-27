@@ -277,6 +277,13 @@ func monitorLifecycleCommand(args []string) error {
 		!session.ValidSlug(*slug) || (*root != "" && (!canonicalAbsolutePath(*socket) || !teamMCPThreadIDPattern.MatchString(*root))) {
 		return errors.New("monitor lifecycle requires exact workspace, state, session, lead and socket")
 	}
+	if action == "check-archive-executor" {
+		check, err := monitorArchiveExecutor(*stateRoot, *workspace)
+		if err != nil {
+			return err
+		}
+		return check()
+	}
 	if action == "archive" || action == "revoke" {
 		pending, err := session.PendingLifecycle(*workspace, *slug)
 		if err != nil || (pending != "archive" && pending != "delete") {
