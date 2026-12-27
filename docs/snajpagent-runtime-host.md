@@ -377,6 +377,12 @@ The verifier accepts a checkpoint receipt written after a complete
 Room disconnect only when it matches the exact preceding journal
 boundary. It still rejects new work in that interval.
 
+At release, the ordinary Stop reader can check up to 32 MiB of
+history. For a larger Full team journal the portal uses the same
+qualified Room verifier to check the sealed boundary on the live
+worker’s files. This check covers one exact position in a binary
+journal. The limits for inspecting a turn or a range still apply.
+
 The scheduling reservation itself leaves policy, goals and
 Queue state intact. The current Full lead can send a Report to Codex
 during grace from its active turn using an approval recorded before the

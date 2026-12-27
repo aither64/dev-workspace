@@ -98,7 +98,7 @@ func (s *Server) visitSnajpagentUpdateSeat(ctx context.Context, receipt snajpage
 			keep = goalRelease
 		}
 		status, err := s.checkSnajpagentUpdateSeat(ctx, receipt, client, peer, target, old, seat, executable, group, enrollment,
-			check, source.Room != nil, room, issue, keep)
+			check, source, room, issue, keep)
 		if keep == nil || keep.client != client {
 			_ = client.Close()
 		}
@@ -118,8 +118,9 @@ func (s *Server) visitSnajpagentUpdateSeat(ctx context.Context, receipt snajpage
 func (s *Server) checkSnajpagentUpdateSeat(ctx context.Context, receipt snajpagentCreationReceipt,
 	client *sessionview.Client, peer func(context.Context) error,
 	target sessionview.UpdateResumeTarget, old ownerlaunch.StoppedJournalSnapshot, seat snajpagentUpdateSeat, executable, group string,
-	enrollment *SnajpagentEnrollmentPin, check func(context.Context) error, full bool, room snajpagentUpdateRoomPhase, issue bool, goalRelease *snajpagentUpdateGoalRelease,
+	enrollment *SnajpagentEnrollmentPin, check func(context.Context) error, source snajpagentColdSource, room snajpagentUpdateRoomPhase, issue bool, goalRelease *snajpagentUpdateGoalRelease,
 ) (sessionview.UpdateResumeStatus, error) {
+	full := source.Room != nil
 	state, err := client.NextState(ctx)
 	marker := state.UpdateResume
 	if err != nil || !marker.Matches(target) || !room.admits(full, marker.Status) ||
@@ -142,8 +143,14 @@ func (s *Server) checkSnajpagentUpdateSeat(ctx context.Context, receipt snajpage
 		}
 		return ctx.Err()
 	}
+	var openVerifier func(context.Context) (string, error)
+	if full && source.Update != nil {
+		openVerifier = func(ctx context.Context) (string, error) {
+			return s.openSnajpagentUpdateRoomVerifier(ctx, source.Update.SourceApp, source.Update.TargetApp)
+		}
+	}
 	if marker.Status == sessionview.UpdateResumeReleased {
-		return marker.Status, stop.VerifyUpdateJournalPrefix(ctx, old, current, group, proof)
+		return marker.Status, stop.VerifyUpdateJournalPrefix(ctx, old, current, group, proof, openVerifier)
 	}
 	if sampled.GoalPolicy != state.GoalPolicy || sampled.Active || sampled.ActiveTurnID != "" ||
 		sampled.ActiveGoals.ActiveGoalCount != 0 ||
@@ -157,7 +164,7 @@ func (s *Server) checkSnajpagentUpdateSeat(ctx context.Context, receipt snajpage
 		if snajpagentStopBound(sampled) != snajpagentStopBound(state) {
 			return "", sessionlaunch.ErrHeld
 		}
-		if err := stop.VerifyUpdateJournalPrefix(ctx, old, current, group, proof); err != nil {
+		if err := stop.VerifyUpdateJournalPrefix(ctx, old, current, group, proof, openVerifier); err != nil {
 			return "", err
 		}
 	} else if archiveShutdownWatermark(current) != target.Cut {

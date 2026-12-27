@@ -248,7 +248,7 @@ func VerifyIdleJournalChain(ctx context.Context, sampled, final ownerlaunch.Stop
 // actual files even if work has appended since release. The caller has
 // already proved the exact held/released Update identity.
 func VerifyUpdateJournalPrefix(ctx context.Context, sealed, current ownerlaunch.StoppedJournalSnapshot,
-	controlGroup string, check func(context.Context, string) error,
+	controlGroup string, check func(context.Context, string) error, openVerifier func(context.Context) (string, error),
 ) error {
 	from := Bound{Sequence: sealed.Sequence, End: sealed.End, SHA256: sealed.SHA256}
 	if sealed.Owner.SessionID != current.Owner.SessionID || sealed.Owner.InstanceID == current.Owner.InstanceID ||
@@ -304,7 +304,35 @@ func VerifyUpdateJournalPrefix(ctx context.Context, sealed, current ownerlaunch.
 	}
 	source := EvidenceSource{Target: target, Dotdir: current.Dotdir, Executable: current.Executable,
 		Directory: directory, Journal: journal, Recheck: recheckCut}
-	_, err = readEvidenceSource(ctx, source, from, from, ceiling, "", check)
+	return readUpdateJournalPrefix(ctx, source, from, ceiling, check, openVerifier)
+}
+
+// The ordinary Stop reader caps even a single sealed boundary. Only a
+// qualified Full update can use the passive verifier for a larger binary
+// journal. Its executable never supplies the live worker's identity.
+func readUpdateJournalPrefix(ctx context.Context, source EvidenceSource, from, ceiling Bound,
+	check func(context.Context, string) error, openVerifier func(context.Context) (string, error),
+) error {
+	if from.End <= evidencePrefixMax {
+		_, err := readEvidenceSource(ctx, source, from, from, ceiling, "", check)
+		return err
+	}
+	if !validBound(from) || !follows(from, ceiling) {
+		return ErrConflict
+	}
+	if openVerifier == nil || check(ctx, source.Executable) != nil {
+		return ErrHeld
+	}
+	verifier, err := openVerifier(ctx)
+	if err != nil || !absoluteEvidencePath(verifier) {
+		return errors.Join(ErrHeld, err)
+	}
+	pins, ok := source.pins(ceiling)
+	if !ok || pins.name != "journal.bin" {
+		return ErrConflict
+	}
+	source.Executable = verifier
+	_, err = readPinnedEvidence(ctx, source, pins, from, from, ceiling, "")
 	return err
 }
 
@@ -325,6 +353,10 @@ func readEvidenceSource(ctx context.Context, source EvidenceSource, from, throug
 	if !ok {
 		return Terminal{}, ErrConflict
 	}
+	return readPinnedEvidence(ctx, source, pins, from, through, ceiling, turn)
+}
+
+func readPinnedEvidence(ctx context.Context, source EvidenceSource, pins evidencePins, from, through, ceiling Bound, turn string) (Terminal, error) {
 	req := evidenceRequest{Directory: pins.directory, Journal: pins.journal,
 		From: wireEvidenceBound(from), Through: wireEvidenceBound(through), TurnID: turn}
 	result, err := runEvidence(ctx, source, req, from, through)

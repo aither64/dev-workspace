@@ -1,6 +1,18 @@
 --- a/src/stop_evidence.c
 +++ b/src/stop_evidence.c
-@@ -341,6 +341,21 @@
+@@ -181,7 +181,10 @@
+         (through->offset <= from->offset || through->next_seq <= from->next_seq)) {
+         return "invalid_chain";
+     }
+-    if ((!room_close && from->offset > SNAG_STOP_PREFIX_BYTES) ||
++    /* The passive Full update verifier can reopen one already sealed
++     * binary boundary. Keep the Stop limit for every turn and range. */
++    if ((!room_close && from->offset > SNAG_STOP_PREFIX_BYTES &&
++            (turn || !same_bound(from, through))) ||
+         through->offset - from->offset > SNAG_STOP_INTERVAL_BYTES ||
+         through->next_seq - from->next_seq > SNAG_STOP_INTERVAL_RECORDS) return "limit";
+     return NULL;
+@@ -341,6 +344,21 @@
      return matched;
  }
 
@@ -22,7 +34,7 @@
  static int
  scan_binary(struct snag_session *session, struct stop_scan *scan, struct snag_binary_anchor at,
      const struct snag_binary_anchor *through, const struct room_close_scope *room)
-@@ -361,6 +376,8 @@
+@@ -361,6 +379,8 @@
          while ((step = snag_binary_record_next(&batch, &position, &record, &sequence)) == 0) {
              if (stop_expired(scan)) goto done;
              if (room) {
@@ -31,7 +43,17 @@
                  if (scan_room_close(room, &closing, &record)) continue;
                  errno = ENOTSUP;
                  goto done;
-@@ -755,11 +772,138 @@
+@@ -434,7 +454,8 @@
+     bool native;
+     if (!source_matches(&session, request, &native)) goto done;
+     failure = "invalid_chain";
+-    if (opened < 0 || native != (session.binary != NULL)) goto done;
++    if (opened < 0 || native != (session.binary != NULL) ||
++        (!native && request->from.offset > SNAG_STOP_PREFIX_BYTES)) goto done;
+     struct snag_binary_anchor lower;
+     if (native && request->turn &&
+         snag_session_binary_checkpoint_capture(&session, &lower, NULL, NULL, NULL, 0u) < 0) {
+@@ -755,11 +776,138 @@
          !json_array_size(session->download_queue) && !snag_ui_active_goal_count(session);
  }
 
@@ -171,7 +193,7 @@
      bool team = live || !strcmp(operation, "team_update");
      bool update = team || !strcmp(operation, "update_eof");
      if (team) scan->deadline += 10000u;
-@@ -767,7 +911,8 @@
+@@ -767,7 +915,8 @@
      struct file_identity files[3];
      const char *instance = snag_json_bounded_string(
          json_object_get(request, "instance_id"), SNAG_ID_HEX_LEN);
@@ -181,7 +203,7 @@
              "operation instance_id directory lock journal launch" :
              "operation instance_id directory lock journal") ||
          !instance || !snag_hex_is_lower(instance, SNAG_ID_HEX_LEN)) return "unsupported";
-@@ -844,7 +989,7 @@
+@@ -844,7 +993,7 @@
      }
 
      json_t *launch = json_object_get(request, "launch");
@@ -190,7 +212,7 @@
              !json_is_object(json_object_get(launch, "direct")) ||
              json_object_set(launch, "instance", json_object_get(request, "instance_id")) < 0 ||
              !snag_app_check_team_update(&store, &session, dotdir, revision, launch))) {
-@@ -866,7 +1011,8 @@
+@@ -866,7 +1015,8 @@
          "lock", json_object_get(request, "lock"), "journal", json_object_get(request, "journal"),
          "through", "seq", (json_int_t)(state->next_seq - 1u),
          "end", (json_int_t)state->log_end, "sha256", state->prev_sha256);
@@ -200,7 +222,7 @@
              json_string(revision)) == 0)) failure = NULL;
      else failure = "limit";
  done:
-@@ -890,7 +1036,7 @@
+@@ -890,7 +1040,7 @@
          value = read_request(&scan, &failure);
          const char *operation = snag_json_bounded_string(
              json_object_get(value, "operation"), sizeof("settled_eof") - 1u);

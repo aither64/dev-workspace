@@ -339,6 +339,59 @@ func TestEvidenceRejectsUnrepresentableAndOverBudgetInputs(t *testing.T) {
 	f.assertClosed()
 }
 
+func TestUpdatePrefixUsesQualifiedReaderOnlyAboveStopLimit(t *testing.T) {
+	ctx := t.Context()
+	f := newEvidenceFixture(t)
+	f.from.End = evidencePrefixMax
+	f.through.End = evidencePrefixMax + 4096
+	if err := os.Truncate(f.journal, int64(f.through.End)); err != nil {
+		t.Fatal(err)
+	}
+	source := f.source()
+	check := f.reader().VerifyHelper
+	f.reply(string(mustJSON(t, f.response("", f.from))), 0)
+	if err := readUpdateJournalPrefix(ctx, source, f.from, f.through, check, nil); err != nil {
+		t.Fatal(err)
+	}
+	f.from.End++
+	if err := readUpdateJournalPrefix(ctx, source, f.from, f.through, check, nil); !errors.Is(err, ErrHeld) {
+		t.Fatalf("unqualified large prefix: %v", err)
+	}
+	if err := f.reader().VerifyChain(ctx, f.target, f.from, f.from); !errors.Is(err, ErrHeld) {
+		t.Fatalf("changed ordinary Stop limit: %v", err)
+	}
+	verifier := filepath.Join(f.root, "verifier")
+	open := func(context.Context) (string, error) { return verifier, nil }
+	f.reply(string(mustJSON(t, f.response("", f.from))), 0)
+	if err := os.Rename(f.executable, verifier); err != nil {
+		t.Fatal(err)
+	}
+	if err := readUpdateJournalPrefix(ctx, source, f.from, f.through, check, open); err != nil {
+		t.Fatal(err)
+	}
+	var request evidenceRequest
+	raw, err := os.ReadFile(f.requestLog)
+	if err != nil || json.Unmarshal(raw, &request) != nil || request.From != wireEvidenceBound(f.from) ||
+		request.From != request.Through || request.TurnID != "" || f.calls[2] != 2 {
+		t.Fatal("expected the exact sealed cut and a fresh custody check")
+	}
+	crossed := f.from
+	crossed.End++
+	if err := readUpdateJournalPrefix(ctx, source, crossed, f.through, check, open); !errors.Is(err, ErrConflict) {
+		t.Fatalf("accepted a crossed receipt: %v", err)
+	}
+	source.Recheck = func(context.Context) error { return ErrConflict }
+	if err := readUpdateJournalPrefix(ctx, source, f.from, f.through, check, open); !errors.Is(err, ErrHeld) {
+		t.Fatalf("lost custody after read: %v", err)
+	}
+	if err := os.Rename(f.journal, filepath.Join(f.directory, "events.jsonl")); err != nil {
+		t.Fatal(err)
+	}
+	if err := readUpdateJournalPrefix(ctx, source, f.from, f.through, check, open); !errors.Is(err, ErrConflict) {
+		t.Fatalf("accepted large legacy journal: %v", err)
+	}
+}
+
 func TestEvidenceDeadlineReapsChild(t *testing.T) {
 	f := newEvidenceFixture(t)
 	pidPath := filepath.Join(f.root, "pid")
