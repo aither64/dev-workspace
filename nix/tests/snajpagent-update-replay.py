@@ -66,13 +66,17 @@ class TeamUpdate(native.ManagedTeamFallback):
             self.check_live_replay(owner)
         return super().assert_snapshot_ready(owner, status, **kwargs)
 
-    def check_live_replay(self, peer, direct=None):
+    def check_live_replay(self, peer, direct=None, initial=None):
         view, journal, *_ = peer
         witness = self.cold_owner_witness(peer)
         config = journal.parents[3] / "frozen.ini"
         launch = dict(prior=[], direct={}, config=str(config), auth=str(self.auth), goals=False,
                       digest=hashlib.sha256(config.read_bytes()).hexdigest(),
-                      startup=view.states[-1]["startup"])
+                      startup=view.states[-1].get("startup"))
+        if initial:
+            del launch["startup"]
+            launch.update(initial=initial, request=peer[5],
+                          goals=True)
         request = dict(operation="live_update", instance_id=witness["instance"], launch=launch)
         for key in ("directory", "lock", "journal"):
             request[key] = dict(device=int(witness[key]["dev"]), inode=int(witness[key]["ino"]))
@@ -85,6 +89,10 @@ class TeamUpdate(native.ManagedTeamFallback):
             return json.loads(result.stdout)
 
         before = journal.read_bytes()
+        if initial:
+            launch["initial"] += 1
+            self.assertEqual(probe()["type"], "error")
+            launch["initial"] = initial
         if direct:
             self.assertEqual(probe()["type"], "error")
             entry = dict(request=direct["id"], instance=witness["instance"])
@@ -101,8 +109,9 @@ class TeamUpdate(native.ManagedTeamFallback):
         request["operation"] = "team_update"
         self.assertEqual(probe()["type"], "error")
         request["operation"] = "live_update"
-        launch["startup"] = dict(launch["startup"], sha256="0" * 64)
-        self.assertEqual(probe()["type"], "error")
+        if not initial:
+            launch["startup"] = dict(launch["startup"], sha256="0" * 64)
+            self.assertEqual(probe()["type"], "error")
         self.assertEqual(journal.read_bytes(), before)
 
     def assert_snapshot_coverage_and_room(self, lead, peers):
@@ -154,6 +163,44 @@ class TeamUpdate(native.ManagedTeamFallback):
         self.assertEqual(cold[0].states[-1]["startup"], startup)
         self.assertTrue(journal.read_bytes().startswith(before))
 
+    def test_unprojected_first_turn(self):
+        def disconnect(handler, _packet, count):
+            if count == 1:
+                return handler.reply(native.response(partial=True))
+            handler.close_connection = True
+
+        self.server.fixed_primary = True
+        self.server.gateway_handler = disconnect
+        lead = self.owner("lead", fixed_primary=True, goal_policy=True)
+        peer = self.owner("peer", peer=True)
+        view, journal, *_ = lead
+        initial = view.result(view.submit(lead[6], request=lead[5]))["seq"]
+        self.attach(lead, peer, 1, 1)
+        self.joined_room(lead)
+        native.command(self, peer, native.RUN, native.CLIENT, 0, native.RUNNING)
+        native.command(self, lead, native.RUN, native.HOST, 0, native.RUNNING)
+        _, events = self.gateway_closed(lead, initial)
+        self.assertIn("turn_failed", [row["type"] for row in events])
+        self.assertFalse(list(self.turn_receipts(journal)))
+        self.server.gateway_handler = None
+        next_input = view.result(view.submit("Next synthetic request"))
+        self.completed(view, next_input["seq"])
+        self.check_live_replay(lead, initial=initial)
+
+        witness = self.cold_owner_witness(lead)
+        files = [witness[name][key] for name in ("directory", "lock", "journal")
+                 for key in ("dev", "ino")]
+        cut = (":".join(files) + ":{seq}:{end}:{sha256}".format(**native.read_boundary(journal))
+               + f":{initial}:{lead[5]}:" + witness["auth_revision"])
+        before = journal.read_bytes()
+        signal.pidfd_send_signal(view.fixture_pidfd, signal.SIGKILL)
+        self.assertTrue(select.select([view.fixture_pidfd], [], [], 5)[0])
+        resumed = self.launch("lead", root=journal.parents[3], auth_dir=self.auth,
+                              environment=self.environment, goal_policy=True, fixed_primary=True,
+                              resume=(journal.parent.name, cut), update_operation=native.uuid.uuid4().hex)
+        self.assertEqual(resumed[0].states[-1]["update_resume_v1"]["status"], "held")
+        self.assertEqual(journal.read_bytes(), before)
+
     def test_partial_projections(self):
         endpoint = b"team/0123456789abcdef0123456789abcdef".ljust(256, b"\0")
         with patch("test_managed_team_irc.ENDPOINT", endpoint):
@@ -161,4 +208,4 @@ class TeamUpdate(native.ManagedTeamFallback):
 
 
 if __name__ == "__main__":
-    unittest.main(argv=[sys.argv[0], "TeamUpdate.test_partial_projections"])
+    unittest.main(argv=[sys.argv[0], "TeamUpdate.test_unprojected_first_turn", "TeamUpdate.test_partial_projections"])

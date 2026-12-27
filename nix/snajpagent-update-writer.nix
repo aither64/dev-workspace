@@ -1,0 +1,6 @@
+# The existing primary is immutable. Only detached updates use this replay
+# repair and the bounded managed transport diagnostics.
+{ writer }:
+writer.overrideAttrs (old: {
+  patches = old.patches ++ [ ./patches/snajpagent-update-initial-gap.patch ];
+})

@@ -142,7 +142,7 @@ func (s *portalServingSelection) openHistoryReader(ctx context.Context, writer s
 	}
 	actual, err := filepath.EvalSymlinks(writer)
 	if s.isUpdateWriterLink(writer) {
-		if err != nil || actual != s.updateWriter || s.updateReader == "" || s.check() != nil {
+		if err != nil || actual != s.updateNative(filepath.Dir(filepath.Dir(writer))) || s.updateReader == "" || s.check() != nil {
 			return "", errPortalServingSelection
 		}
 		return s.updateReader, ctx.Err()
@@ -234,6 +234,18 @@ func (s *portalServingSelection) isUpdateWriterLink(writer string) bool {
 	return s.isUpdateApp(app) && writer == filepath.Join(app, "bin", "snajpagent")
 }
 
+// Only the latest target can use the repaired native executable. Prior
+// detached applications were qualified against the primary itself.
+func (s *portalServingSelection) updateNative(app string) string {
+	if app == s.updatePackage {
+		return s.updateWriter
+	}
+	if slices.Contains(s.retainedUpdates, app) {
+		return s.primaryWriter
+	}
+	return ""
+}
+
 func (s *portalServingSelection) isUpdateApp(app string) bool {
 	return app != "" && (app == s.updatePackage || slices.Contains(s.retainedUpdates, app))
 }
@@ -248,7 +260,7 @@ func (s *portalServingSelection) failedDirectReaderMode(writer, reader string) h
 	}
 	if s.isUpdateWriterLink(writer) {
 		if len(s.updateSources) > 0 && reader == s.boundFailedDirectReader && reader == s.updateReader &&
-			actual == s.primaryWriter && actual == s.updateWriter {
+			actual == s.updateNative(filepath.Dir(filepath.Dir(writer))) {
 			return history.FailedDirectBound
 		}
 		return 0

@@ -2474,7 +2474,12 @@ module DevWorkspaceHost
 
       viewer = update_portal_package(instance_runtime(entry).fetch(:portal))
       declaration, = portal_serving_declaration(viewer, allow_primary_package: true)
-      unless marker['schema'] == 3 && declaration.fetch('updatePackage', nil) == package_root &&
+      declared = declaration['updatePackage']
+      target = File.join(viewer, 'share/dev-workspace/snajpagent-update-target')
+      served = declared == package_root ||
+               (declared && marker['sources'].is_a?(Array) && marker['sources'].last == declared &&
+                File.symlink?(target) && File.readlink(target) == package_root)
+      unless marker['schema'] == 3 && served &&
              declaration.fetch('primaryPackage') == marker['primary'] &&
              entry.values_at('name', 'root') == declaration.values_at('workspaceName', 'workspaceRoot')
         raise Error, 'the selected portal does not serve this updated session'

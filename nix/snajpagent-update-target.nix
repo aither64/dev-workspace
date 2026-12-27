@@ -15,6 +15,7 @@
   modelProfiles ? null,
 }:
 let
+  writer = import ./snajpagent-update-writer.nix { inherit (primary.ordinaryNewReplay) writer; };
   roots = map toString sources;
   predecessors = map (pin: toString pin.package) primary.ordinaryNewPredecessors;
   offers = writeText "snajpagent-team-models.json" (builtins.toJSON (map (profile: {
@@ -38,6 +39,8 @@ application.overrideAttrs (old: {
   # Native auth revisions require real user xattrs outside the Nix sandbox.
   # Run this check on the host before enabling a new target.
   passthru = old.passthru // {
+    # Older workers check their own package against the viewer declaration.
+    retainedUpdateCLI = if previousUpdates == [ ] then null else lib.last previousUpdates;
     teamUpdateCheck = writeShellApplication {
       name = "check-snajpagent-team-update";
       runtimeInputs = [ coreutils openssl python3 ];
@@ -53,7 +56,7 @@ application.overrideAttrs (old: {
         for source in ${lib.escapeShellArgs roots}; do
           UPGRADE_SOURCE="$source/bin/snajpagent" \
             python3 ${./tests/snajpagent-update-replay.py} \
-              ${primary.ordinaryNewReplay.writer}/bin/snajpagent
+              ${writer}/bin/snajpagent
         done
       '';
     };
@@ -61,6 +64,7 @@ application.overrideAttrs (old: {
   postFixup = old.postFixup + ''
     share="$out/share/dev-workspace"
     test "$(readlink -f "$out/bin/snajpagent")" = "$(readlink -f "${primary}/bin/snajpagent")"
+    ln -sfn ${writer}/bin/snajpagent "$out/bin/snajpagent"
     cmp "$share/portal-serving.json" "${primary}/share/dev-workspace/portal-serving.json"
     cmp "$share/portal-serving-ordinary-predecessors.json" "${primary}/share/dev-workspace/portal-serving-ordinary-predecessors.json"
     rm "$share/portal-serving.json"

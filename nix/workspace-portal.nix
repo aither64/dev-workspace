@@ -62,6 +62,7 @@
 let
   aServiceWriter = if portalServing == null then null else portalServing.aServiceWriter or null;
   previousPrimary = if portalServing == null then null else portalServing.previousPrimaryPackage or null;
+  retainedUpdateCLI = if updatePackage == null then null else updatePackage.retainedUpdateCLI or null;
   updatePackage = if portalServing == null then null else portalServing.updatePackage or null;
   updateRoomVerifier = if portalServing == null then null else portalServing.updateRoomVerifier or null;
   recoveryPackage = if portalServing == null then null else portalServing.recoveryPackage or null;
@@ -371,7 +372,9 @@ let
       // lib.optionalAttrs ownWriter { useOwnWriter = true; }
       // lib.optionalAttrs (primary != null) { primaryPackage = toString primary; }
       // lib.optionalAttrs (recoveryPackage != null) { recoveryPackage = toString recoveryPackage; }
-      // lib.optionalAttrs (updatePackage != null) { updatePackage = toString updatePackage; }
+      // lib.optionalAttrs (updatePackage != null) {
+        updatePackage = toString (if retainedUpdateCLI == null then updatePackage else retainedUpdateCLI);
+      }
       // lib.optionalAttrs (portalServing ? updateHost) {
         updateHost = "${portalServing.updateHost}/bin/workspace-snajpagent-update-host";
       }
@@ -1944,6 +1947,9 @@ buildGoModule ({
         install -Dm444 ${ordinaryPredecessorPins} "$out/share/dev-workspace/portal-serving-ordinary-predecessors.json"
       ''}
       ${lib.optionalString (updatePackage != null) ''
+        ${lib.optionalString (retainedUpdateCLI != null) ''
+          ln -s ${updatePackage} "$out/share/dev-workspace/snajpagent-update-target"
+        ''}
         test ! -e "${updatePackage}/share/dev-workspace/portal-serving.json"
         test -f "${updatePackage}/share/dev-workspace/snajpagent-update.json"
         test -x "${updatePackage}/bin/workspace-portal"

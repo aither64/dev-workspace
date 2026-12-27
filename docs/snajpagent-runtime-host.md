@@ -482,8 +482,8 @@ It checks each selected source through an update, new work in the Room,
 a Direct request and a second restart using the same build.
 Supply the new supervisor application, the current primary, its qualified
 passive reader and the exact source applications that passed the drain
-and resume tests. The supervisor uses the primary's native executable
-and predecessor list. Workers use the
+and resume tests. The supervisor uses the primary's predecessor
+list and a separately qualified build of its native executable. Workers use the
 portal socket to locate the viewer that serves their updated session.
 The viewer checks both the original and current packages for worktree
 commands.
@@ -498,9 +498,18 @@ later resumes. Changing the workspace defaults leaves running workers alone.
 
 For a subsequent update, append the previous target to its ordered
 `sources` list and pass all the detached targets in that list as
-`previousUpdates`, oldest first. Each must use the same primary, writer
-and reader. The viewer can still serve teams on these earlier targets.
-Only the newest target is offered for installation.
+`previousUpdates`, oldest first. These predecessors use the same primary,
+native writer and reader. The viewer keeps the previous target in its
+declaration for running workers. Its compiled target and the
+`snajpagent-update-target` link must both identify the successor, which
+must list the declared target last. Only that successor is offered.
+
+A lead’s first request can fail before the writer publishes any chat
+rows. During an update the writer checks the original input sequence
+and its direct turn against the retained launch. It verifies every
+existing receipt and starts a fresh display interval after a gap.
+The portal tests this replay while the team is still running and again
+after it stops. A failed preflight leaves the current workers running.
 
 Use a viewer with `updatePackage`, `updateHost` and, for teams, a qualified
 `updateRoomVerifier`. Build the passive verifier with

@@ -352,7 +352,7 @@ func (s *Server) preflightSnajpagentArchive(ctx context.Context, request session
 		}
 	}
 	snapshot, err := verifySnajpagentArchiveIdle(ctx, services, lead, ref, settled, last, recheck, reopen, local, access.team, continuity, verifySettled, menu, forkOrigin, queueCut, model)
-	if services.restart && snajpagentRestartPreflightRace(err) && local(ctx) && files.recheck(ctx) == nil {
+	if services.restart && (snajpagentRestartPreflightRace(err) || errors.Is(err, errSnajpagentUpdateReplay)) && local(ctx) && files.recheck(ctx) == nil {
 		return sample, err
 	}
 	if err != nil || !local(ctx) || files.recheck(ctx) != nil || !composer.coveredBy(history.Watermark{

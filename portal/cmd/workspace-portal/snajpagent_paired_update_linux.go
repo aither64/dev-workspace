@@ -11,11 +11,44 @@ import (
 	portalweb "github.com/aither64/dev-workspace/portal/internal/web"
 )
 
+const (
+	updateBaseWriterSHA256 = "62eb97d31c57a14cfeddd0bfe0873673fc801ca8a0b697bc2c7790a6338a4fdc"
+	updateGapWriterSHA256  = "3751c86e8855c12979e9a378ba15977e788ae1e086c51df6a83872077ff73fc4"
+)
+
+// Old worker CLIs require their own package in portal-serving.json. Bind
+// the successor to the compiled target and that exact predecessor.
+func (s *portalServingSelection) selectUpdateTarget(executable, target string) error {
+	if target == s.updatePackage {
+		return nil
+	}
+	link, err := os.Readlink(filepath.Join(filepath.Dir(filepath.Dir(executable)), "share/dev-workspace/snajpagent-update-target"))
+	if err != nil || target == "" || link != target || s.updatePackage == "" || s.includesPairedPackage(target) {
+		return errPortalServingSelection
+	}
+	marker, err := supervisor.ReadGracefulUpdateMarker(target)
+	if err != nil || marker.Primary == "" || len(marker.Sources) == 0 || marker.Sources[len(marker.Sources)-1] != s.updatePackage {
+		return errPortalServingSelection
+	}
+	s.updatePackage = target
+	return nil
+}
+
+func (s *portalServingSelection) qualifiedUpdateWriter(app, digest string) bool {
+	writer := s.updateNative(app)
+	if writer == "" || s.primaryWriter == "" {
+		return false
+	}
+	if writer == s.primaryWriter {
+		return digest != "" && digest == portalServingOrdinaryWriterSHA256
+	}
+	return app == s.updatePackage && portalServingOrdinaryWriterSHA256 == updateBaseWriterSHA256 && digest == updateGapWriterSHA256
+}
+
 func (s *portalServingSelection) checkUpdateTarget() error {
 	// Only the detached application can acquire the Update role.
 	writer, marker, err := readSnajpagentUpdateTarget(s.updatePackage)
-	if err != nil || !s.matchesUpdateMarker(marker) || marker.Primary == "" && writer != s.savedRWriter ||
-		marker.Primary != "" && writer != s.primaryWriter {
+	if err != nil || !s.matchesUpdateMarker(marker) || marker.Primary == "" && writer != s.savedRWriter {
 		return errPortalServingSelection
 	}
 	if marker.Primary != "" {
@@ -43,10 +76,16 @@ func readSnajpagentUpdateTarget(app string) (string, supervisor.GracefulUpdateMa
 	expected := rebasedWriterSHA256
 	if marker.Primary != "" {
 		primary, err := snajpagentReadNative(marker.Primary)
-		if err != nil || primary != writer {
+		if err != nil {
 			return "", marker, errPortalServingSelection
 		}
 		expected = portalServingOrdinaryWriterSHA256
+		if primary != writer {
+			if expected != updateBaseWriterSHA256 || snajpagentDirectWriterDigest(primary) != expected {
+				return "", marker, errPortalServingSelection
+			}
+			expected = updateGapWriterSHA256
+		}
 	}
 	if expected == "" || snajpagentDirectWriterDigest(writer) != expected {
 		return "", marker, errPortalServingSelection

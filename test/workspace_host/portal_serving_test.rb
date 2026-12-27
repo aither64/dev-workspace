@@ -703,6 +703,14 @@ class WorkspaceHostTest < Minitest::Test
       host.define_singleton_method(:update_portal_package) { |_path| web }
       assert_equal(web, host.send(:update_owner_dispatch, entry))
       assert_raises(DevWorkspaceHost::Error) { host.send(:update_owner_dispatch, entry.merge('root' => '/crossed')) }
+      link = File.join(File.dirname(web_marker), 'snajpagent-update-target')
+      File.write(web_marker, JSON.generate(update_viewer.merge('updatePackage' => next_app)))
+      File.symlink(update_target, link)
+      assert_equal(web, host.send(:update_owner_dispatch, entry))
+      File.unlink(link)
+      File.symlink(newest, link)
+      assert_raises(DevWorkspaceHost::Error) { host.send(:update_owner_dispatch, entry) }
+      File.unlink(link)
       [update_viewer.merge('updatePackage' => next_app), update_viewer.merge('primaryPackage' => newest)].each do |bad|
         File.write(web_marker, JSON.generate(bad))
         assert_raises(DevWorkspaceHost::Error) { host.send(:update_owner_dispatch, entry) }

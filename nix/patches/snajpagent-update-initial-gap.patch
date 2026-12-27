@@ -1,0 +1,135 @@
+--- a/src/history_helper.c
++++ b/src/history_helper.c
+@@ -2236,4 +2236,5 @@
+     bool fork_seen, negotiated_turns, clean_possible, turn_possible;
+     bool startup_verified, startup_passive, collect_activity, collect_totals;
++    bool initial_gap;
+ };
+
+@@ -2560,5 +2561,6 @@
+     if (!number_is(input, "seq", start)) return false;
+     const char *request = protected_id(input, "request");
+-    bool first = !pager->interval && !pager->fork && !pager->startup && !pager->count;
++    bool first = !pager->interval && !pager->fork && !pager->startup && !pager->count &&
++        !pager->initial_gap;
+
+     if (string_is(input, "source", "submit")) {
+@@ -2753,5 +2755,5 @@
+     if (!turn->outcome || !pager->turn_possible ||
+         (!pager->interval && !pager->fork && !pager->startup && !pager->count &&
+-            turn->start != pager->first) ||
++            !pager->initial_gap && turn->start != pager->first) ||
+         !pager->turn_close || sequence != pager->turn_close + 1u ||
+         before->next_seq != sequence || after->next_seq != sequence + 1u ||
+@@ -2767,5 +2769,5 @@
+         (!failed || (!pager->fork && (!pager->read.restoring || turn->mixed) &&
+             (turn->input_irc ||
+-            (!pager->startup && pager->count && string_is(input, "source", "submit"))) &&
++            (!pager->startup && (pager->count || pager->initial_gap) && string_is(input, "source", "submit"))) &&
+             !json_object_get(input, "private_input_sha256"))) &&
+         turn_input_matches(pager, input, turn->kind, turn->start) &&
+@@ -3829,5 +3831,5 @@
+     const char *fixed_provider;
+     char fixed_model[SNAG_MODEL_MAX_BYTES], fixed_effort[SNAG_EFFORT_MAX_BYTES];
+-    bool completed, recovery_startup_verified, update, private_tail, missing;
++    bool completed, recovery_startup_verified, update, private_tail, missing, initial_started;
+ };
+
+@@ -3957,9 +3959,20 @@
+     if (restore->fork && seq == 2u && !json_equal(restore->fork, data))
+         return snag_errno(ENOTSUP);
++    /* The original request ID comes from the authenticated launch. A
++     * failed first turn may never have emitted a public receipt. Bind
++     * its first direct input and matching start independently. A real
++     * projection still has to verify, including the original request. */
++    if (restore->update && !pager->startup && !restore->initial_started &&
++        (record->kind == SNAG_BINARY_INPUT_RECEIVED || record->kind == SNAG_BINARY_IRC_ADMITTED ||
++            record->kind == SNAG_BINARY_INPUT_TIMER_RECEIVED)) {
++        if (record->kind != SNAG_BINARY_INPUT_RECEIVED || !pager->first || seq != pager->first)
++            return snag_errno(EBADMSG);
++    }
+     /* Detect a missing optional projection before the next record,
+      * which can itself be a model change. Keep the original Submit or
+      * peer startup proof and never reinterpret a bad public receipt. */
+     if (restore->update && type && pager->turn_close &&
+-        (pager->startup_verified || pager->count)) {
++        (pager->startup_verified || pager->count || restore->initial_started)) {
++        if (!pager->startup && !pager->count) pager->initial_gap = true;
+         restore->missing = true;
+         snag_protected_turn_advance(&pager->turn);
+@@ -4022,8 +4035,15 @@
+     if (!restore->private_tail) {
+         int rc = protected_pair_record(pager, record, seq, before, after, type, data);
++        if (!rc && restore->update && !pager->startup && !restore->initial_started &&
++            record->kind == SNAG_BINARY_TURN_STARTED) {
++            if (!pager->first || pager->turn.start != pager->first || pager->turn.input_irc ||
++                !snag_string_in(pager->turn.kind, "direct")) return snag_errno(EBADMSG);
++            restore->initial_started = true;
++        }
+         if (!rc || !restore->update || !type || errno != ENOTSUP ||
+-            !(pager->startup_verified || pager->count) ||
++            !(pager->startup_verified || pager->count || restore->initial_started) ||
+             snag_string_in(type, "context_recovery_boundary"))
+             return !rc && restore->recovery && pager->turn.unsettled_process ? snag_errno(ENOTSUP) : rc;
++        if (!pager->startup && !pager->count) pager->initial_gap = true;
+         restore->missing = restore->private_tail = true;
+         bool mixed = pager->turn.mixed, direct = pager->turn.direct_subscription;
+@@ -4189,5 +4209,6 @@
+         pager->count == writer->turn_count - turn_base + fork_rows;
+     bool gap = update && (restore.missing || pager->turn_close) &&
+-        (pager->startup_verified || pager->count) && pager->count < writer->turn_count;
++        (pager->startup_verified || pager->count || restore.initial_started) &&
++        pager->count < writer->turn_count;
+     bool closed = !rc && (projected || gap) && checked == cut->next_seq - 1u &&
+         at_restore_cut(writer, cut, update) && protected_pager_source(pager, &input, cut) &&
+--- a/src/provider.c
++++ b/src/provider.c
+@@ -129,4 +129,5 @@
+     bool repeated_rejection, check_reconnect;
+     bool private_mixed_diagnostics;
++    CURLcode last_transfer;
+     bool implicit_retry;
+     bool new_input;
+@@ -928,4 +929,5 @@
+         if (retry_count) *retry_count = retries;
+     }
++    ctx->last_transfer = code;
+     return code;
+ }
+@@ -1550,4 +1552,21 @@
+ }
+
++/* Persist only a fixed transport category. Never copy a URL, provider
++ * message or curl diagnostic into a private managed conversation. */
++static const char *
++private_failure(const struct provider_ctx *ctx)
++{
++    if (ctx->stream.failed) return "provider stream failed";
++    switch (ctx->last_transfer) {
++    case CURLE_OPERATION_TIMEDOUT: return "provider timeout";
++    case CURLE_COULDNT_RESOLVE_HOST: return "provider DNS failure";
++    case CURLE_COULDNT_CONNECT: return "provider connection failed";
++    case CURLE_PARTIAL_FILE: return "provider incomplete response";
++    case CURLE_RECV_ERROR: return "provider receive error";
++    case CURLE_GOT_NOTHING: return "provider empty response";
++    default: return "provider request failed";
++    }
++}
++
+ static int
+ provider_ctx_finish(struct provider_ctx *ctx, int rc, char *error, size_t error_size)
+@@ -1556,8 +1575,10 @@
+     unbind_preview(ctx);
+     if (rc != 0) {
+-        if (ctx->private_mixed_diagnostics && error && error_size)
+-            (void)snprintf(error, error_size, ctx->http_status >= 300
+-                    ? "provider HTTP %ld" : "provider request failed", ctx->http_status);
+-        else
++        if (ctx->private_mixed_diagnostics && error && error_size) {
++            if (ctx->http_status >= 300)
++                (void)snprintf(error, error_size, "provider HTTP %ld", ctx->http_status);
++            else
++                (void)snprintf(error, error_size, "%s", private_failure(ctx));
++        } else
+             redact_diagnostic(&ctx->secrets, error, error_size);
+     }

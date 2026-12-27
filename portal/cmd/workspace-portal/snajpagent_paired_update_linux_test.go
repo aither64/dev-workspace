@@ -140,6 +140,21 @@ func TestPortalServingUpdateKeepsDurableComposer(t *testing.T) {
 			t.Fatal("unqualified composer writer")
 		}
 	}
+	mixed := s
+	mixed.updateWriter = "repaired"
+	mixed.retainedUpdates = []string{"previous"}
+	for _, tc := range []struct {
+		app, digest string
+		want        bool
+	}{
+		{"previous", digest, true}, {"previous", updateGapWriterSHA256, false},
+		{"update", digest, false}, {"update", updateGapWriterSHA256, true},
+	} {
+		direct, _, err := mixed.pairedWriterDirectCapabilities(tc.app, tc.digest)
+		if mixed.pairedWriterAllowsFreshDurableComposer(tc.app, tc.digest) != tc.want || (err == nil && direct) != tc.want {
+			t.Fatalf("unexpected detached privileges for %v", tc)
+		}
+	}
 	portalServingBoundFailedDirectReaderSHA256 = ""
 	if s.pairedWriterAllowsFreshDurableComposer("update", digest) {
 		t.Fatal("lost proof")

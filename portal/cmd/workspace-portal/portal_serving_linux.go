@@ -119,7 +119,7 @@ func readPortalServingPair(options serveOptions, allowServeOnly bool) (*portalSe
 	if err != nil {
 		return nil, err
 	}
-	if selection.recoveryPackage != portalServingRecoveryPackage || selection.updatePackage != portalServingUpdatePackage {
+	if selection.recoveryPackage != portalServingRecoveryPackage || selection.selectUpdateTarget(executable, portalServingUpdatePackage) != nil {
 		return nil, errPortalServingSelection
 	}
 	if selection.recoveryPackage == "" && (portalServingRecoveryIntervalReader != "" ||
@@ -872,7 +872,7 @@ func preparePairedSnajpagentWriter(ctx context.Context, options serveOptions, au
 		case ordinary != nil:
 			expected = ordinary.writer
 		case update:
-			expected = selection.updateWriter
+			expected = selection.updateNative(app)
 		case savedR:
 			expected = selection.savedRWriter
 		case savedN:
@@ -1007,9 +1007,9 @@ func (s *portalServingSelection) pairedWriterAllowsFreshDurableComposer(app, dig
 	// A detached target is outside the New chain. Keep Steer and Queue
 	// only for the measured peer-selection build with its checked reader.
 	if s.isUpdateApp(app) {
-		return len(s.updateSources) != 0 && s.updateWriter != "" && s.updateWriter == s.primaryWriter &&
+		return len(s.updateSources) != 0 && s.qualifiedUpdateWriter(app, digest) &&
 			s.updateReader != "" && s.updateReader == s.primaryReader && ordinaryBoundDirectProof() &&
-			digest == portalServingOrdinaryWriterSHA256 && digest == "62eb97d31c57a14cfeddd0bfe0873673fc801ca8a0b697bc2c7790a6338a4fdc"
+			portalServingOrdinaryWriterSHA256 == updateBaseWriterSHA256
 	}
 	ordinaryPrimary := s.hasSeparatePrimary() && s.savedR != "" && app == s.primaryPackage()
 	// Only qualified writers with their exact predecessor chain may use
@@ -1044,7 +1044,7 @@ func (s *portalServingSelection) pairedWriterAllowsFreshDurableComposer(app, dig
 func (s *portalServingSelection) pairedWriterDirectCapabilities(app, digest string) (bool, bool, error) {
 	if s.isUpdateApp(app) {
 		if len(s.updateSources) > 0 {
-			if s.updateWriter == "" || s.updateWriter != s.primaryWriter || digest != portalServingOrdinaryWriterSHA256 {
+			if !s.qualifiedUpdateWriter(app, digest) {
 				return false, false, errPortalServingSelection
 			}
 			return ordinaryBoundDirectProof(), false, nil
