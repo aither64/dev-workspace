@@ -508,15 +508,31 @@ func PendingLifecycleProgress(workspace, slug string) (*LifecycleProgress, error
 // ReadManagedDrainProgress returns the private managed record from the same
 // validated observation that selected the sole local lifecycle operation.
 func ReadManagedDrainProgress(workspace, slug string) (*LifecycleProgress, json.RawMessage, error) {
-	var record json.RawMessage
-	progress, err := pendingLifecycleProgress(workspace, slug, &record)
+	var drain managedDrainRead
+	progress, err := pendingLifecycleProgress(workspace, slug, &drain)
 	if err != nil {
 		return nil, nil, err
 	}
-	return progress, record, nil
+	return progress, drain.record, nil
 }
 
-func pendingLifecycleProgress(workspace, slug string, drain *json.RawMessage) (*LifecycleProgress, error) {
+type managedDrainRead struct {
+	record   json.RawMessage
+	original any
+	legacy   string
+}
+
+// MatchesLegacyDrainEvidence checks receipts saved before the first shutdown
+// write reordered nested object keys. Recreate the original typed encoding
+// only if it preserves every frozen field, including large integer values.
+func MatchesLegacyDrainEvidence(workspace, slug string, progress LifecycleProgress, expected string, original any) bool {
+	drain := managedDrainRead{original: original}
+	current, err := pendingLifecycleProgress(workspace, slug, &drain)
+	return err == nil && current != nil && current.ManagedDrain && current.Operation == progress.Operation &&
+		current.JournalID == progress.JournalID && current.Evidence == progress.Evidence && expected != "" && drain.legacy == expected
+}
+
+func pendingLifecycleProgress(workspace, slug string, drain *managedDrainRead) (*LifecycleProgress, error) {
 	if !ValidSlug(slug) {
 		return nil, errors.New("invalid session slug")
 	}
@@ -556,7 +572,7 @@ func pendingLifecycleProgress(workspace, slug string, drain *json.RawMessage) (*
 }
 
 func readLifecycleProgressFile(
-	path, slug, workspace, operation string, drain *json.RawMessage,
+	path, slug, workspace, operation string, drain *managedDrainRead,
 ) (*LifecycleProgress, bool, error) {
 	fd, err := unix.Open(path, unix.O_RDONLY|unix.O_CLOEXEC|unix.O_NOFOLLOW|unix.O_NONBLOCK, 0)
 	if err != nil {
@@ -685,13 +701,19 @@ func readLifecycleProgressFile(
 	managedDrain := record != nil && (operation == "archive" && payload.Schema == 6 || operation == "delete" && payload.Schema == 3)
 	if managedDrain {
 		if drain != nil {
-			*drain = record
+			drain.record = record
 		}
 		evidence, err := managedDrainEvidence(record)
 		if err != nil {
 			return nil, false, err
 		}
-		immutable["snajpagent"] = evidence
+		// The CLI initially stores a typed record. Later Go writes use maps.
+		// Sort nested object keys too, without rounding inode or sequence IDs.
+		canonical, err := canonicalDrainJSON(evidence)
+		if err != nil {
+			return nil, false, err
+		}
+		immutable["snajpagent"] = canonical
 	}
 	if pi, ok := immutable["pi"].(map[string]any); ok {
 		encoded, _ := json.Marshal(pi)
@@ -709,6 +731,29 @@ func readLifecycleProgressFile(
 	if err != nil {
 		return nil, false, err
 	}
+	if managedDrain && drain != nil && drain.original != nil {
+		if err := json.Unmarshal(record, drain.original); err != nil {
+			return nil, false, err
+		}
+		original, err := json.Marshal(drain.original)
+		if err != nil {
+			return nil, false, err
+		}
+		frozen, err := managedDrainEvidence(original)
+		if err != nil {
+			return nil, false, err
+		}
+		ordered, err := canonicalDrainJSON(frozen)
+		if err != nil || !bytes.Equal(ordered, immutable["snajpagent"].(json.RawMessage)) {
+			return nil, false, errors.New("managed drain original record changed")
+		}
+		immutable["snajpagent"] = frozen
+		legacy, err := json.Marshal(immutable)
+		if err != nil {
+			return nil, false, err
+		}
+		drain.legacy = fmt.Sprintf("%x", sha256.Sum256(legacy))
+	}
 	var retained *string
 	root, rootRecorded := immutable["retained_thread_id"]
 	if rootRecorded && root != nil {
@@ -724,6 +769,16 @@ func readLifecycleProgressFile(
 		Evidence: fmt.Sprintf("%x", sha256.Sum256(encoded)), RetainedThreadID: retained, RootRecorded: rootRecorded,
 		ManagedDrain: managedDrain, ManagedRevive: managedRevive,
 	}, true, nil
+}
+
+func canonicalDrainJSON(data json.RawMessage) (json.RawMessage, error) {
+	decoder := json.NewDecoder(bytes.NewReader(data))
+	decoder.UseNumber()
+	var value any
+	if err := decoder.Decode(&value); err != nil {
+		return nil, err
+	}
+	return json.Marshal(value)
 }
 
 func managedDrainEvidence(data json.RawMessage) (json.RawMessage, error) {

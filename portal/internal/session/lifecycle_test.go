@@ -60,6 +60,32 @@ func TestManagedDrainCohortRetryFencesTheOriginalSample(t *testing.T) {
 				return progress.Evidence
 			}
 			legacy := read(frozen)
+			typed := strings.Replace(frozen, `"sequence":4`, `"sequence":4,"inode":9007199254740993`, 1)
+			sorted := strings.Replace(current, `"sequence":4`, `"inode":9007199254740993,"sequence":4`, 1)
+			original := read(typed)
+			if read(sorted) != original || read(strings.Replace(sorted, "9007199254740993", "9007199254740992", 1)) == original {
+				t.Fatal("nested object order or large inode changed retry identity")
+			}
+			write(sorted)
+			var typedRecord struct {
+				Schema int    `json:"schema"`
+				Phase  string `json:"phase"`
+				Sample struct {
+					Sequence int    `json:"sequence"`
+					Inode    uint64 `json:"inode"`
+				} `json:"sample"`
+				Prepare json.RawMessage `json:"prepare"`
+				Cohort  json.RawMessage `json:"cohort"`
+			}
+			drain := managedDrainRead{original: &typedRecord}
+			progress, err := pendingLifecycleProgress(workspace, slug, &drain)
+			if err != nil || drain.legacy == "" || drain.legacy == original || !MatchesLegacyDrainEvidence(workspace, slug, *progress, drain.legacy, &typedRecord) {
+				t.Fatal("typed order was lost", err)
+			}
+			write(strings.Replace(sorted, "9007199254740993", "9007199254740992", 1))
+			if MatchesLegacyDrainEvidence(workspace, slug, *progress, drain.legacy, &typedRecord) {
+				t.Fatal("legacy upgrade accepted a changed inode")
+			}
 			if got := read(current); got != legacy {
 				t.Fatal("recording the legacy final cut changed retry evidence")
 			}

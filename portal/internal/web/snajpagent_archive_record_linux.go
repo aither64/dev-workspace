@@ -609,3 +609,8 @@ func (s *Server) openSnajpagentArchivedHistoryLocked(ctx context.Context, scope 
 	archived.recheck = checkFrozen
 	return archived, nil
 }
+
+func matchesLegacyDrainEvidence(workspace, slug string, progress session.LifecycleProgress, expected string) bool {
+	var record SnajpagentArchiveRecord
+	return session.MatchesLegacyDrainEvidence(workspace, slug, progress, expected, &record) && record.Valid(progress.JournalID, workspace, slug)
+}

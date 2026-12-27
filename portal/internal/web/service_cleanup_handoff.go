@@ -21,7 +21,7 @@ func lifecycleJournalEvidenceMatches(workspace string, operation lifecycleOperat
 		return true
 	}
 	if !servicePreludePhase(operation.Phase) {
-		return expected == ""
+		return expected == "" || progress.ManagedDrain && operation.Kind == progress.Operation && operation.Options.JournalID == progress.JournalID && matchesLegacyDrainEvidence(workspace, operation.Slug, progress, expected)
 	}
 	if expected == "" || progress.ServicePrelude || servicePreludePhase(progress.Phase) || operation.Kind != "archive" || progress.Operation != "archive" || operation.Options.JournalID == "" || operation.Options.JournalID != progress.JournalID || operation.Options.Mode != progress.Mode || !progress.RootRecorded {
 		return false
