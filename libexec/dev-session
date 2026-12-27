@@ -2762,7 +2762,8 @@ module DevSession
       raise Error, 'workspace-portal is required to join monitor observation' unless @portal_command && !@portal_command.empty?
 
       lock_file = lock.fetch(:file)
-      base = [*@portal_command, 'monitor-lifecycle', '--workspace', workspace,
+      helper = archive_monitor_command(slug)
+      base = [*helper, 'monitor-lifecycle', '--workspace', workspace,
               '--user-state-root', @workspace_state_root, '--authority-dir', @authority_dir.to_s,
               '--session-slug', slug, '--root-thread-id', root, '--socket', @codex_socket.to_s,
               '--receipt-id', expected.fetch('receiptId'), '--target-id', target, '--archive-mode', mode]
@@ -2770,7 +2771,7 @@ module DevSession
                                'DEV_SESSION_LIFECYCLE_LOCK_FD' => lock_file.fileno.to_s,
                                'DEV_SESSION_LIFECYCLE_LOCK_PATH' => lock.fetch(:path))
       call = lambda do |action, selected|
-        command = base.dup.insert(@portal_command.length + 1, action)
+        command = base.dup.insert(helper.length + 1, action)
         command.concat(['--archive-operation-id', selected]) if selected
         output, = @command_runner.capture(command, env: environment, pass_fds: [lock_file])
         raise Error, 'monitor shutdown response exceeds its bound' if output.bytesize > 512 * 1024
@@ -2809,6 +2810,16 @@ module DevSession
       raise Error, 'monitor shutdown returned invalid output'
     end
 
+    # The viewer can be newer than the profile. Use its monitor helper
+    # only for this admitted archive. Leave the other commands on the profile.
+    def archive_monitor_command(slug)
+      request = @lifecycle_access
+      return @portal_command unless request && request[:operation] == 'archive' && request[:slug] == slug && request[:admitted]
+
+      helper = DevSession.installed_portal_helper
+      helper ? [helper] : @portal_command
+    end
+
     def sync_monitor_lifecycle!(slug, action)
       directory = File.join(@workspace_state_root, 'monitor-operations', Digest::SHA256.hexdigest(workspace))
       return unless path_exists?(directory)
@@ -2840,7 +2851,7 @@ module DevSession
       unless root.nil? || root.is_a?(String) && root.match?(/\A[0-9A-Za-z-]{1,128}\z/)
         raise Error, 'monitor operation state requires its exact retained lead'
       end
-      @command_runner.capture([*@portal_command, 'monitor-lifecycle', action,
+      @command_runner.capture([*archive_monitor_command(slug), 'monitor-lifecycle', action,
                                '--workspace', workspace, '--user-state-root', @workspace_state_root,
                                '--session-slug', slug, '--root-thread-id', root.to_s, '--socket', @codex_socket.to_s])
     end

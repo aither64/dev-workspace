@@ -211,6 +211,27 @@ func TestArchiveWorkerCommandKeepsOrdinaryProfile(t *testing.T) {
 			t.Fatalf("%s archive entry = %q, %v", tc.slug, got, err)
 		}
 	}
+	server.config.CodexViewerCLI = func() string {
+		if stale {
+			return ""
+		}
+		return "/fixture/viewer/bin/dev-session"
+	}
+	if got, err := server.supervisedArchiveCommand(t.Context(), "ordinary"); err != nil || got != "/fixture/a/bin/dev-session" {
+		t.Fatalf("threadless archive selection = %q, %v", got, err)
+	}
+	if err := os.WriteFile(filepath.Join(ordinary, "portal.yml"),
+		[]byte("schema: 1\nslug: ordinary\ncreation:\n  state: ready\ncodex:\n  thread_id: test-root\nrepositories: []\n"), 0644); err != nil {
+		t.Fatal(err)
+	}
+	if got, err := server.supervisedArchiveCommand(t.Context(), "ordinary"); err != nil || got != "/fixture/viewer/bin/dev-session" {
+		t.Fatalf("paired Codex archive selection = %q, %v", got, err)
+	}
+	stale = true
+	if _, err := server.supervisedArchiveCommand(t.Context(), "ordinary"); err == nil {
+		t.Fatal("paired Codex archive fell back after selection changed")
+	}
+	stale = false
 	server.config.SnajpagentNew.PairedLifecycleCLI = "/fixture/image9/bin/dev-session"
 	for _, tc := range []struct {
 		slug     string

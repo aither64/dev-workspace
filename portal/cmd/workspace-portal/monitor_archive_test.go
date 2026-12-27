@@ -373,3 +373,12 @@ func TestMonitorThreadlessIdleRefusesOwnedObserverWithoutMutation(t *testing.T) 
 		}
 	}
 }
+
+func TestMonitorBatchLimitIncludesAdmissionAndRetirement(t *testing.T) {
+	for _, action := range []string{"begin-archive", "complete-archive", "require-idle", "assess-local", "require-archived", "archive"} {
+		small, large := monitorBatchLimit(action, 0), monitorBatchLimit(action, 178)
+		if small < 30*time.Second || large < small+178*time.Second || action == "archive" && small < 3*time.Minute {
+			t.Fatalf("%s deadlines = %s, %s", action, small, large)
+		}
+	}
+}

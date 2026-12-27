@@ -480,7 +480,7 @@ func TestCodexDaybreakBlueBrowser(t *testing.T) {
 	}
 	s, _, helper, _ := bluePresetTestServer(t)
 	s.config.WorkspaceName = "fixture"
-	s.config.CodexDaybreakViewerCLI = func() string { return "/nix/store/fixture-viewer/bin/dev-session" }
+	s.config.CodexViewerCLI = func() string { return "/nix/store/fixture-viewer/bin/dev-session" }
 	server := httptest.NewUnstartedServer(nil)
 	s.config.BaseURL = "https://" + server.Listener.Addr().String()
 	s.trustedOrigins = []string{s.config.BaseURL}

@@ -76,12 +76,22 @@ func archiveFinishTime(value string) string {
 }
 
 func (s *Server) supervisedArchiveCommand(ctx context.Context, slug string) (string, error) {
-	if installed := s.config.SnajpagentNew; installed != nil && installed.PairedWriter != nil {
+	installed := s.config.SnajpagentNew
+	if s.config.CodexViewerCLI != nil || installed != nil && installed.PairedWriter != nil {
 		summary, err := session.FindDeletionTracking(s.config.Workspace, slug)
 		if err != nil && !errors.Is(err, os.ErrNotExist) {
 			return "", err
 		}
-		if summary != nil && summary.Schema == 8 && summary.Backend != nil && summary.Backend.Kind == snajpagentNewBackend {
+		// Keep the archive helper on the same version as the portal that
+		// admitted the operation, even with an older runtime profile.
+		if summary != nil && summary.Codex.ThreadID != "" && s.config.CodexViewerCLI != nil {
+			command := s.config.CodexViewerCLI()
+			if command == "" {
+				return "", errors.New("Codex archive command selection changed")
+			}
+			return command, nil
+		}
+		if installed != nil && installed.PairedWriter != nil && summary != nil && summary.Schema == 8 && summary.Backend != nil && summary.Backend.Kind == snajpagentNewBackend {
 			return s.snajpagentArchiveCommand(ctx)
 		}
 	}

@@ -1116,12 +1116,12 @@ func serve(args []string) error {
 	}
 	options.serving = selection
 	var codexDaybreakPolicyRoot string
-	var codexDaybreakViewerCLI func() string
+	var codexViewerCLI func() string
 	if selection != nil {
 		// In nested pairing, selection.packageRoot may name the incumbent.
 		codexDaybreakPolicyRoot = filepath.Dir(filepath.Dir(selection.executable))
 		if selection.declaredPrimary != "" && selection.freshManagedNew {
-			codexDaybreakViewerCLI = func() string {
+			codexViewerCLI = func() string {
 				if selection.check() != nil {
 					return ""
 				}
@@ -1271,7 +1271,7 @@ func serve(args []string) error {
 		PiHostStateRoot: options.piHostStateRoot,
 		RecoverSessions: true,
 		PackageRoot:     options.packageRoot, WorkspaceName: options.workspaceName, RegistrationMarker: options.registrationMarker,
-		CodexDaybreakPolicyRoot: codexDaybreakPolicyRoot, CodexDaybreakViewerCLI: codexDaybreakViewerCLI,
+		CodexDaybreakPolicyRoot: codexDaybreakPolicyRoot, CodexViewerCLI: codexViewerCLI,
 		CodexSocket: options.codexSocket, CodexVersion: options.codexVersion,
 		NamingSocket: namingSocket, NamingModelCatalogFile: namingCatalog,
 		ClusterProviders: options.clusterProviders,

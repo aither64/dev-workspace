@@ -169,8 +169,34 @@ func selectMonitorArchiveAuthority(ctx context.Context, store *monitoroperation.
 	return a, nil
 }
 
+// The selected viewer can run the archive CLI while the runtime profile
+// still points to an earlier package. Reuse its workspace and profile checks.
+// Other monitor actions retain the ordinary generation requirement.
+func monitorArchiveExecutor(state, workspace string) (func() error, error) {
+	if monitorArchiveGeneration(state) == nil {
+		return func() error { return monitorArchiveGeneration(state) }, nil
+	}
+	profile := os.Getenv("DEV_WORKSPACES_PROFILE")
+	if profile == "" {
+		profile = filepath.Join(state, "profile")
+	}
+	root, err := filepath.EvalSymlinks(profile)
+	if err != nil {
+		return nil, err
+	}
+	selection, err := openPortalServingSelection(serveOptions{
+		workspace: workspace, workspaceName: os.Getenv("DEV_WORKSPACE_NAME"),
+		packageRoot: root, hostProfile: profile, compatibleServing: true,
+	}, false)
+	if err != nil || selection == nil || selection.declaredPrimary == "" || !selection.freshManagedNew {
+		return nil, errors.New("monitor archive executor is not the selected profile or its paired viewer")
+	}
+	return selection.check, nil
+}
+
 func monitorAcceptedArchive(ctx context.Context, action, workspace, state, authorityDir, slug, root, socket string, a monitoroperation.ArchiveAuthority, client monitoroperation.LifecycleClient) error {
-	if err := monitorArchiveGeneration(state); err != nil {
+	checkGeneration, err := monitorArchiveExecutor(state, workspace)
+	if err != nil {
 		return err
 	}
 	var inherited *os.File
@@ -195,7 +221,7 @@ func monitorAcceptedArchive(ctx context.Context, action, workspace, state, autho
 		if got != a {
 			return errors.New("accepted monitor archive binding changed")
 		}
-		if err := monitorArchiveGeneration(state); err != nil {
+		if err := checkGeneration(); err != nil {
 			return err
 		}
 		if err := web.ValidateMonitorArchiveAuthority(workspace, state, got); err != nil {

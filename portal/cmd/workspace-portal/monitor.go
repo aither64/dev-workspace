@@ -241,6 +241,17 @@ func monitorCommand(args []string) error {
 	return json.NewEncoder(os.Stdout).Encode(result)
 }
 
+// Each retained utility needs several native reads. Retirement also checks
+// the result of each native archive. Keep the existing minimums for small
+// sessions without imposing one status timeout on hundreds of RPCs.
+func monitorBatchLimit(action string, count int) time.Duration {
+	base, perOperation := 30*time.Second, time.Second
+	if action == "archive" {
+		base, perOperation = 3*time.Minute, 3*time.Second
+	}
+	return base + time.Duration(count)*perOperation
+}
+
 // The existing Ruby lifecycle owner calls this while retaining its exclusive
 // session lock. Native tools cannot request these internal lifecycle actions.
 func monitorLifecycleCommand(args []string) error {
@@ -298,10 +309,17 @@ func monitorLifecycleCommand(args []string) error {
 	defer client.Close()
 	lifecycle := monitoroperation.Lifecycle{Store: store, Client: client}
 	limit := 30 * time.Second
-	if action == "archive" {
-		// Retirement proves and archives every retained utility. Large sessions
-		// need the native retirement budget, not the short status-read budget.
-		limit = 3 * time.Minute
+	switch action {
+	case "begin-archive", "complete-archive", "archive", "assess-local", "require-idle", "require-archived":
+		// Size the deadline only. Each phase still reads its own fresh inventory
+		// and retirement checks the individual operation again under its lock.
+		inventory, stop := context.WithTimeout(context.Background(), limit)
+		ops, err := store.List(inventory, *slug)
+		stop()
+		if err != nil {
+			return err
+		}
+		limit = monitorBatchLimit(action, len(ops))
 	}
 	ctx, cancel := context.WithTimeout(context.Background(), limit)
 	defer cancel()

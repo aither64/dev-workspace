@@ -117,7 +117,7 @@ type Config struct {
 	// applicable. PackageRoot continues to own the catalog and legacy policy.
 	CodexDaybreakPolicyRoot string
 	// The paired viewer supplies this public command while its selection is current.
-	CodexDaybreakViewerCLI func() string
+	CodexViewerCLI func() string
 	// MonitorLaunchProof joins one isolated receipt lookup within the item budget.
 	MonitorLaunchProof monitoroperation.LaunchReceiptProof
 	// SessionNamer injects the isolated naming boundary in tests. Normal server
@@ -1581,8 +1581,8 @@ func (s *Server) index(w http.ResponseWriter, r *http.Request) {
 	data.DirectDaybreakPolicy = directPolicy.SnajpagentPolicy
 	if daybreak.OffersBlue() && data.AgentTeams.Managed {
 		data.CodexDaybreakPolicy = daybreak.CodexPolicy
-		if s.config.CodexDaybreakViewerCLI != nil {
-			data.CodexDaybreakCLI = s.config.CodexDaybreakViewerCLI()
+		if s.config.CodexViewerCLI != nil {
+			data.CodexDaybreakCLI = s.config.CodexViewerCLI()
 			data.CodexDaybreakCLIWorkspace = s.config.WorkspaceName
 		}
 	}

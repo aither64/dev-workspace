@@ -201,9 +201,10 @@ catch children spawned during shutdown, then retires children before parents.
 Threadless sessions still require proof that no conversations or retained team
 contradict their recorded ownership.
 
-Native monitor retirement has a three-minute budget for the retained utility
-batch. It preserves partial retirement on timeout; retry the original archive
-to reconcile uncertain outcomes and continue the remaining retirement.
+Archive allows more time for native checks and retirement when a session
+has many monitors. If a check times out, retry the original archive.
+The worker verifies which monitors it has already retired and continues
+with the remaining ones.
 
 A threadless session can retain its verified shell until tracking is saved.
 Archive preparation checks for conversations before stopping registered
