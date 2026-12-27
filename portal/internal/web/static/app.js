@@ -5769,9 +5769,18 @@
           if (active() && read === catalogRead) status.textContent = "Models could not be loaded. Close settings and try again.";
         }
       };
-      const providerClient = assets.createConversationClient({id: slug, basePath: "/codex", fetch: (path, init) => {
-        if (!current()) return Promise.reject(new Error("Conversation backend is unavailable"));
-        return fetchRequest(path, options(init));
+      const providerClient = assets.createConversationClient({id: slug, basePath: "/codex", fetch: async (path, init) => {
+        if (!current()) throw new Error("Conversation backend is unavailable");
+        const request = options(init), generation = openGeneration, read = catalogRead;
+        const response = await fetchRequest(path, request);
+        // Simultaneous landings can briefly withhold the settings snapshot.
+        // Retry only the two display reads, never Save or operation recovery.
+        if (response.status !== 503 || (request.method ?? "GET") !== "GET" ||
+            !/\/worker-provider(?:\/models)?$/.test(path.split("?")[0])) return response;
+        await new Promise(resolve => browser.setTimeout(resolve, 500));
+        if (!available() || request.signal?.aborted || generation !== openGeneration || read !== catalogRead ||
+            request.headers.get("X-Workspace-Conversation-Scope") !== getScope()) return response;
+        return fetchRequest(path, request);
       }});
       const renderSummary = value => {
         if (!summary || !available() || !value?.providerId || !value.model || !value.reasoningEffort ||

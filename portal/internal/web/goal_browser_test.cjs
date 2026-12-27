@@ -1299,6 +1299,7 @@ test("protected Settings and goal placement matches the session workflow", {skip
           case "worker-provider":
             if (method === "GET") {
               providerReads++;
+              if (width === 1100 && providerReads === 1) return route.fulfill({status: 503, json: {code: "provider_unavailable"}});
               return route.fulfill({json: selection});
             }
             operations.push(request.postDataJSON());
@@ -1307,6 +1308,7 @@ test("protected Settings and goal placement matches the session workflow", {skip
           case "worker-provider/models":
             modelReads++;
             assert.equal(url.searchParams.get("providerId"), "pool");
+            if (width === 360 && modelReads === 1) return route.fulfill({status: 503, json: {code: "provider_unavailable"}});
             return route.fulfill({json: [
               {model: "primary-model", supportedReasoningEfforts: [{reasoningEffort: "high"}]},
               {model: "other-model", supportedReasoningEfforts: [{reasoningEffort: "xhigh"}]},
@@ -1383,13 +1385,14 @@ test("protected Settings and goal placement matches the session workflow", {skip
       });
       await expect(page.locator("#message-form .composer-controls #codex-settings-open")).toBeEnabled();
       await expect(summary).toHaveText("Gateway · primary-model · high");
-      assert.equal(providerReads, 1);
+      assert.equal(providerReads, width === 1100 ? 2 : 1);
       assert.equal(modelReads, 0);
       assert.equal(policyReads, 0);
       await page.locator("#codex-settings-open").click();
       const settings = page.getByRole("dialog", {name: "Snajpagent settings"});
       await expect(settings).toBeVisible();
       await settings.getByLabel("Model").selectOption("other-model");
+      assert.equal(modelReads, width === 360 ? 2 : 1);
       await settings.getByLabel("Reasoning").selectOption("xhigh");
       await settings.getByRole("button", {name: "Save", exact: true}).click();
       await expect(settings.getByRole("status").last()).toHaveText("Settings change confirmed.");
