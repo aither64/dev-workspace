@@ -329,6 +329,7 @@ func selectionLaunch(live LiveLead, origin Origin) (*SelectionLaunch, error) {
 		HostContextSHA256: request.HostContextSHA256, NativeTeamFallback: request.NativeTeamFallback,
 		NativeDirect: request.NativeDirect, PrimaryDaybreak: request.PrimaryDaybreak,
 		SessionID: request.SessionID, ResumeCut: request.ManagedResume.Cut,
+		UpdateOperationID: request.ManagedResume.NativeUpdateOperationID(),
 	}
 	if native.Environment != nil || !absolute(native.AuthDirectory) || !reflect.DeepEqual(native, expected) ||
 		launch.Catalog.Owner != origin.Owner || launch.Catalog.SettingsRevision != "" ||
@@ -425,6 +426,19 @@ func (l SelectionLaunch) permitsRecord(saved record) bool {
 }
 
 func validateManagedState(state sessionview.State, launch *SelectionLaunch, issue bool) error {
+	if launch != nil && launch.Request.UpdateOperationID != "" {
+		owner := launch.Catalog.Owner
+		target := sessionview.UpdateResumeTarget{
+			Owner:       sessionview.Identity{SessionID: owner.SessionID, InstanceID: owner.InstanceID},
+			OperationID: launch.Request.UpdateOperationID,
+			Cut:         ownerlaunch.ResumeCutWatermark(launch.Request.ResumeCut),
+		}
+		if state.UpdateResume.Status != sessionview.UpdateResumeReleased || !state.UpdateResume.Matches(target) {
+			return errEvidence
+		}
+	} else if state.UpdateResume.Status != "" {
+		return errEvidence
+	}
 	if launch != nil {
 		if launch.Request.GoalPolicyV1 {
 			if state.GoalPolicy.Present() && state.GoalPolicy.Selectable == launch.Request.AllowPrimarySelection &&

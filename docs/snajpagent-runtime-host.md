@@ -639,6 +639,12 @@ After a restart or cold recovery, the lead uses the last saved provider
 for its next turn. Switching providers leaves the team's original Room
 reconnect permissions in place.
 
+After **Update and restart**, Settings checks that the current lead has
+finished the same update at the saved journal boundary. Send checks each
+earlier model change against the worker that recorded it and the journal
+range that worker owned. The latest confirmed change must match the
+running lead before the portal delivers a new message.
+
 Deploy the matching writer and History reader together. Both replay
 provider changes in journal order, starting with the launch provider.
 An older reader can refuse a journal after the first switch. Keep the

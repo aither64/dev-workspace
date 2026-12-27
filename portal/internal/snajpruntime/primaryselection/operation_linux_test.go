@@ -168,7 +168,7 @@ func newManagedSelectionFixture(t *testing.T, mode string, managed bool, policy 
 		workerRequest.ManagedNewV1 = strings.Repeat("7", 64)
 		workerRequest.AllowPrimarySelection = true
 	}
-	if policy == "fixed-full" {
+	if policy == "fixed-full" || policy == "fixed-full-update" {
 		workerRequest.AllowPrimarySelection = false
 		workerRequest.FixedPrimarySelection = true
 		workerRequest.NativeTeamFallback = true
@@ -179,6 +179,31 @@ func newManagedSelectionFixture(t *testing.T, mode string, managed bool, policy 
 			supervisor.TeamHostContext("Lead the synthetic team.", []string{"lead", "implementer0"})
 		if err != nil {
 			t.Fatal(err)
+		}
+	}
+	var previousOwner ownerlaunch.Owner
+	if policy == "fixed-full-update" {
+		previous := super
+		previous.Descriptor.RequestID = "71234567-89ab-cdef-0123-456789abcdef"
+		previous.Descriptor.AppStorePath = "/nix/store/" + strings.Repeat("a", 32) + "-managed-fixture"
+		previous.InvocationID = strings.Repeat("7", 32)
+		previousOwner = owner
+		previousOwner.InstanceID = strings.Repeat("8", 32)
+		previousOwner.PID++
+		descriptor.ReplacesRequestID = previous.Descriptor.RequestID
+		super.Descriptor = descriptor
+		prior := workerRequest
+		prior.ID = "81234567-89ab-cdef-0123-456789abcdef"
+		ref, err := supervisor.LeadStageRef(previous, prior)
+		if err != nil {
+			t.Fatal(err)
+		}
+		workerRequest.Action, workerRequest.Name = supervisor.WorkerResume, ""
+		workerRequest.SessionID, workerRequest.PreviousRequestID = nativeRoot, prior.ID
+		workerRequest.ManagedResume = supervisor.ManagedResumeProjection{
+			Predecessor: supervisor.ManagedResumePredecessor{Host: previous, Worker: ref, EnvironmentDigest: strings.Repeat("a", 64)},
+			Owner:       previousOwner, ReadySHA256: strings.Repeat("b", 64), UpdateOperationID: strings.Repeat("c", 64),
+			Cut: "1:2:1:3:1:4:3:600:" + strings.Repeat("a", 64) + ":1:" + strings.Repeat("d", 32) + ":" + strings.Repeat("b", 32) + ".1.2.3.4",
 		}
 	}
 	worker, err := supervisor.LeadStageRef(super, workerRequest)
@@ -200,7 +225,7 @@ func newManagedSelectionFixture(t *testing.T, mode string, managed bool, policy 
 		live: LiveLead{Custody: custody, Host: host, Supervisor: super, Worker: supervisor.WorkerWireReply{
 			Outcome: supervisor.WorkerFound, Request: supervisor.WorkerWireRequest{Version: supervisor.WorkerWireVersion,
 				Operation: supervisor.WorkerWireInspect, Host: super.WorkerHost(), Worker: worker},
-			Receipt: &supervisor.WorkerReceipt{RequestID: workerID, State: supervisor.WorkerReady, Owner: owner}}},
+			Receipt: &supervisor.WorkerReceipt{RequestID: workerID, State: supervisor.WorkerReady, Owner: owner, PreviousOwner: previousOwner}}},
 	}
 	source := Source{Provider: "gateway", EndpointSHA256: strings.Repeat("f", 64), Protocol: "responses"}
 	model := func(name string, efforts ...string) backend.Model {
@@ -220,7 +245,9 @@ func newManagedSelectionFixture(t *testing.T, mode string, managed bool, policy 
 		f.live.Selection = &SelectionLaunch{Request: ownerlaunch.Request{
 			Executable: filepath.Join(app, "bin", "snajpagent"), WorkingDirectory: working,
 			Dotdir: dotdir, ConfigPath: configPath, AuthDirectory: auth, Name: workerRequest.Name,
-			ManagedNewV1: workerRequest.ManagedNewV1, ConfigDigest: configDigest, Cgroup: group,
+			SessionID: workerRequest.SessionID, ResumeCut: workerRequest.ManagedResume.Cut,
+			UpdateOperationID: workerRequest.ManagedResume.NativeUpdateOperationID(),
+			ManagedNewV1:      workerRequest.ManagedNewV1, ConfigDigest: configDigest, Cgroup: group,
 			AllowPrimarySelection: workerRequest.AllowPrimarySelection,
 			FixedPrimarySelection: workerRequest.FixedPrimarySelection,
 			GoalPolicyV1:          workerRequest.GoalPolicyV1,
@@ -721,8 +748,139 @@ func TestManagedPrimarySharedProviderHandler(t *testing.T) {
 	})
 }
 
+func TestManagedPrimaryUpdateDeliverySelection(t *testing.T) {
+	f := newSelectableManagedFixture(t, "noop", "fixed-full")
+	f.useProvisionedSelectionStore(t)
+	f.withPreflight(t, func(context.Context, Scope, Origin, string, *inputdelivery.ManagedStore) error { return nil })
+	ctx := t.Context()
+	model, effort := "second", "high"
+	for _, id := range []string{browserID, browserNext} {
+		result, err := f.ChangeWorkerProvider(ctx, f.id, f.intent(t, id, &model, &effort))
+		if err != nil || result.State != "completed" {
+			t.Fatalf("Save failed: %v, %s", err, result.State)
+		}
+		model, effort = "first", "low"
+	}
+	insideGate := false
+	store, err := inputdelivery.OpenProvisionedManaged(ctx, f.Store.Root, inputdelivery.ManagedProvisionScope{
+		WorkspaceName: f.Store.Managed.WorkspaceName, Workspace: f.scope.Session.Workspace, StoreVersion: 2,
+	}, func(_ context.Context, run func() error) error {
+		insideGate = true
+		defer func() { insideGate = false }()
+		return run()
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer store.Close(ctx)
+	previous := f.live.Custody
+	unexpected := func() (sessionlaunch.WriterContinuity, error) {
+		t.Fatal("current settings read opened a resume chain")
+		return sessionlaunch.WriterContinuity{}, errEvidence
+	}
+	want, err := ReadAppliedSelection(ctx, store, f.scope, previous, unexpected)
+	if err != nil || want.OperationID != browserNext || want.Settings.Model != "first" {
+		t.Fatal("failed to read the latest selection before replacement", err)
+	}
+	current := previous
+	current.Owner.InstanceID = strings.Repeat("3", 32)
+	current.Spec.Worker.ManagedResume = supervisor.ManagedResumeProjection{
+		Owner: previous.Owner, UpdateOperationID: strings.Repeat("a", 64),
+		Cut: "1:2:1:3:1:4:10:2000:" + strings.Repeat("a", 64) + ":1:" + previous.Spec.InitialOperationID,
+	}
+	seal := ownerlaunch.StoppedJournalSnapshot{JournalSnapshot: ownerlaunch.JournalSnapshot{
+		Owner: previous.Owner, Sequence: 10, End: 2000, SHA256: strings.Repeat("a", 64),
+	}}
+	binding := previous.Binding
+	binding.Revision = 5
+	binding.Conversations = append(slices.Clone(binding.Conversations), session.BackendConversation{Address: "implementer0"})
+	issuer := sessionlaunch.WriterInterval{Owner: previous.Owner, Worker: previous.Worker, Supervisor: previous.Supervisor,
+		ControlGroup: previous.Supervisor.ControlGroup, Binding: binding, Outgoing: &seal}
+	chain := func() sessionlaunch.WriterContinuity {
+		return sessionlaunch.WriterContinuity{Owner: current.Owner, Intervals: []sessionlaunch.WriterInterval{
+			issuer, {Owner: current.Owner, Incoming: &seal},
+		}}
+	}
+	reads := 0
+	got, err := ReadAppliedSelection(ctx, store, f.scope, current, func() (sessionlaunch.WriterContinuity, error) {
+		if insideGate {
+			t.Fatal("read the resume chain under the selection store gate")
+		}
+		reads++
+		return chain(), nil
+	})
+	if err != nil || got != want || reads != 1 {
+		t.Fatalf("after replacement got %+v, %v with %d chain reads", got, err, reads)
+	}
+	for name, change := range map[string]func(*sessionlaunch.WriterContinuity){
+		"wrong successor": func(c *sessionlaunch.WriterContinuity) { c.Owner = previous.Owner },
+		"wrong worker":    func(c *sessionlaunch.WriterContinuity) { c.Intervals[0].Worker.Digest = "" },
+		"wrong host":      func(c *sessionlaunch.WriterContinuity) { c.Intervals[0].Supervisor.InvocationID = "" },
+		"wrong receipt":   func(c *sessionlaunch.WriterContinuity) { c.Intervals[0].Binding.CreationReceiptID = "" },
+		"unsealed":        func(c *sessionlaunch.WriterContinuity) { c.Intervals[0].Outgoing = nil },
+		"before issuer":   func(c *sessionlaunch.WriterContinuity) { c.Intervals[0].Incoming = &seal },
+		"after issuer": func(c *sessionlaunch.WriterContinuity) {
+			short := seal
+			short.Sequence = want.Sequence - 1
+			c.Intervals[0].Outgoing = &short
+		},
+	} {
+		bad := chain()
+		change(&bad)
+		if _, err := ReadAppliedSelection(ctx, store, f.scope, current,
+			func() (sessionlaunch.WriterContinuity, error) { return bad, nil }); err == nil {
+			t.Errorf("accepted %s", name)
+		}
+	}
+}
+
+func TestManagedPrimaryUpdateRequiresExactRelease(t *testing.T) {
+	f := newSelectableManagedFixture(t, "noop", "fixed-full-update")
+	launch := f.live.Selection
+	release := sessionview.UpdateResumeState{
+		Status: sessionview.UpdateResumeReleased,
+		UpdateResumeTarget: sessionview.UpdateResumeTarget{
+			Owner:       sessionview.Identity{SessionID: nativeRoot, InstanceID: nativeOwner},
+			OperationID: strings.Repeat("c", 32),
+			Cut:         ownerlaunch.ResumeCutWatermark(launch.Request.ResumeCut),
+		},
+	}
+	state := sessionview.State{UpdateResume: release, GoalPolicy: sessionview.ManagedGoalPolicy{Phase: sessionview.GoalPolicyActive}}
+	if err := validateManagedState(state, launch, true); err != nil {
+		t.Fatal(err)
+	}
+	for name, change := range map[string]func(*sessionview.UpdateResumeState){
+		"missing":   func(r *sessionview.UpdateResumeState) { *r = sessionview.UpdateResumeState{} },
+		"held":      func(r *sessionview.UpdateResumeState) { r.Status = sessionview.UpdateResumeHeld },
+		"joining":   func(r *sessionview.UpdateResumeState) { r.Status = sessionview.UpdateResumeJoining },
+		"owner":     func(r *sessionview.UpdateResumeState) { r.Owner.InstanceID = nativeRoot },
+		"operation": func(r *sessionview.UpdateResumeState) { r.OperationID = nativeRoot },
+		"cut":       func(r *sessionview.UpdateResumeState) { r.Cut.End++ },
+	} {
+		bad := state
+		change(&bad.UpdateResume)
+		if validateManagedState(bad, launch, false) == nil || validateManagedState(bad, launch, true) == nil {
+			t.Errorf("accepted %s release evidence", name)
+		}
+	}
+	origin, err := originalLead(f.scope, f.live)
+	if err != nil {
+		t.Fatal(err)
+	}
+	launch.Request.UpdateOperationID = ""
+	if _, err := selectionLaunch(f.live, origin); err == nil || validateManagedState(state, launch, false) == nil {
+		t.Fatal("accepted unstaged release")
+	}
+}
+
 func TestManagedFixedFullProviderHTTP(t *testing.T) {
-	f := newSelectableManagedFixture(t, "loss", "fixed-full")
+	for _, policy := range []string{"fixed-full", "fixed-full-update"} {
+		t.Run(policy, func(t *testing.T) { testManagedFixedFullProviderHTTP(t, policy) })
+	}
+}
+
+func testManagedFixedFullProviderHTTP(t *testing.T, policy string) {
+	f := newSelectableManagedFixture(t, "loss", policy)
 	f.live.OriginalBinding = f.live.Custody.Binding
 	full := f.live.OriginalBinding
 	full.Revision = 5
@@ -2660,7 +2818,7 @@ func TestManagedPrimaryProvisionedSelectionStore(t *testing.T) {
 				t.Fatal(err)
 			}
 			defer opened.Close(t.Context())
-			projected, err := ReadAppliedSelection(t.Context(), opened.managed, f.scope, f.live.Custody)
+			projected, err := ReadAppliedSelection(t.Context(), opened.managed, f.scope, f.live.Custody, nil)
 			if err != nil || projected.Sequence <= after || projected.OperationID != id ||
 				projected.Choice != hostProvider || projected.Settings != settings {
 				t.Fatalf("retained applied choice = %+v, %v", projected, err)
@@ -3012,8 +3170,11 @@ func (p *fixturePeer) serve(t *testing.T, conn *net.UnixConn) {
 	if p.mode != "old owner" {
 		features = append(features, "select_primary")
 	}
-	if p.policy == "fixed-full" {
+	if p.policy == "fixed-full" || p.policy == "fixed-full-update" {
 		features = append(features, sessionview.GoalReadCapability, sessionview.GoalMutateCapability, sessionview.GoalPolicyCapability)
+	}
+	if p.policy == "fixed-full-update" {
+		features = append(features, sessionview.UpdateResumeCapability)
 	}
 	if !writeFixture(t, conn, wire{"type": "capabilities", "version": 1, "session": nativeRoot, "instance": nativeOwner, "features": features}) {
 		return
@@ -3031,9 +3192,13 @@ func (p *fixturePeer) serve(t *testing.T, conn *net.UnixConn) {
 		state["managed_new_select_v1"] = 1
 	case "off":
 		state["managed_new_off_v1"] = 1
-	case "fixed-full":
+	case "fixed-full", "fixed-full-update":
 		state["active_turn_id"], state["active_goal_count"], state["goal_set_revision"] = nil, 0, 0
 		state[sessionview.GoalPolicyMarker] = wire{"selectable": false, "policy_generation": 0, "enabled": false, "phase": "active"}
+		if p.policy == "fixed-full-update" {
+			state[sessionview.UpdateResumeCapability] = wire{"operation_id": strings.Repeat("c", 32), "status": "released",
+				"cut": sessionview.DirectWatermark{Sequence: 3, End: 600, SHA256: strings.Repeat("a", 64)}}
+		}
 	case "both":
 		state["managed_new_select_v1"], state["managed_new_off_v1"] = 1, 1
 	}

@@ -767,7 +767,9 @@ func (s *Server) snajpagentDurableLeadFingerprints(ctx context.Context, lead *sn
 			ReceiptSHA256: lead.audience.receiptSHA256, LeadIncarnation: lead.custody.Spec.LeadIncarnation,
 			NativeSessionID: lead.custody.Owner.SessionID, BindingRevision: lead.originalBinding.Revision,
 		}
-		applied, err = primaryselection.ReadAppliedSelection(ctx, store, scope, lead.writerCustody())
+		applied, err = primaryselection.ReadAppliedSelection(ctx, store, scope, lead.writerCustody(), func() (sessionlaunch.WriterContinuity, error) {
+			return loadSnajpagentLeadWriterContinuity(ctx, lead.audience.receipt, lead.custody, nil)
+		})
 		if err != nil {
 			return "", "", snajpagentDurablePrimary{}, err
 		}
