@@ -462,7 +462,7 @@ func (source *helperSource) recheckPagingPin(ctx context.Context) error {
 		return nil
 	}
 	err := source.checkPagingPin(ctx)
-	if errors.Is(err, ownerlaunch.ErrJournalBoundaryChanged) {
+	if errors.Is(err, ownerlaunch.ErrJournalBoundaryChanged) || errors.Is(err, ownerlaunch.ErrRoomBoundaryAdvanced) {
 		return errors.Join(ErrSourceLost, err)
 	}
 	if err != nil {

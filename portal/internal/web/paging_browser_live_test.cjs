@@ -7522,6 +7522,15 @@ async function checkProtectedTabRetention(page, baseURL, slug, scenario) {
       const response = await route.fetch({headers});
       return route.fulfill({response, json: {...await response.json(), boundary: "0".repeat(64)}});
     }
+    if (input.action === "irc-read" && mode === "journal") {
+      const response = await route.fetch({headers});
+      if (!response.ok()) return route.fulfill({response});
+      const result = await response.json();
+      const rows = result.rows.map(row => row.seq <= 35 ? row :
+        {...row, stream: "7".repeat(32), sequence: row.seq - 35});
+      if (input.irc.before === 21) rows[0] = {kind: "history_ready", seq: rows[0].seq, gap: true};
+      return route.fulfill({response, json: {...result, rows, journalOrder: true, streamReset: !input.irc.before}});
+    }
     if (input.action === "irc-read" && holdRoomRead) {
       const held = holdRoomRead;
       holdRoomRead = null;
@@ -8223,6 +8232,8 @@ async function checkProtectedTabRetention(page, baseURL, slug, scenario) {
   const top = await page.evaluate(async () => {
     const transcript = document.getElementById("transcript");
     window.retainedRow = transcript.querySelector(".message");
+    // Layout changes can set scrollTop too. Mark this as user scrolling.
+    transcript.dispatchEvent(new WheelEvent("wheel", {deltaY: -1}));
     transcript.scrollTop = 90;
     await new Promise(requestAnimationFrame);
     return transcript.scrollTop;
@@ -8264,6 +8275,7 @@ async function checkProtectedTabRetention(page, baseURL, slug, scenario) {
   const staleRoom = {code: "irc_boundary_stale", error: "Team roster is unavailable."};
   const captureAnchor = async index => roomMessages.nth(index).evaluate(async node => {
     const transcript = document.getElementById("transcript");
+    transcript.dispatchEvent(new WheelEvent("wheel", {deltaY: -1}));
     transcript.scrollTop += node.getBoundingClientRect().top - transcript.getBoundingClientRect().top - 12;
     await new Promise(requestAnimationFrame);
     window.roomAnchor = node;
@@ -8307,7 +8319,10 @@ async function checkProtectedTabRetention(page, baseURL, slug, scenario) {
   roomRaces = 1;
   const oneRace = irc.length;
   const staleOlder = page.waitForResponse(response => response.url().endsWith("/team") && response.status() === 409);
-  const olderBound = await roomRead(21, () => older.click());
+  // Load older scrolls with the transcript. A pointer click would first
+  // move the viewport away from the anchor under test.
+  const loadAtAnchor = () => older.evaluate(button => button.click());
+  const olderBound = await roomRead(21, loadAtAnchor);
   assert.deepEqual(await (await staleOlder).json(), staleRoom);
   assert.equal(olderBound.route, rotated.route);
   assert.notEqual(olderBound.boundary, rotated.boundary);
@@ -8319,13 +8334,13 @@ async function checkProtectedTabRetention(page, baseURL, slug, scenario) {
 
   roomRaces = 2;
   const repeatedRace = irc.length;
-  assert.deepEqual(await (await roomResponse(11, 409, () => older.click())).json(), staleRoom);
+  assert.deepEqual(await (await roomResponse(11, 409, loadAtAnchor)).json(), staleRoom);
   await expect(older).toBeEnabled();
   assert.deepEqual(irc.slice(repeatedRace).map(input => input.action), ["irc-status", "irc-read", "irc-status", "irc-read"]);
   assert.deepEqual(irc.slice(repeatedRace).filter(input => input.action === "irc-read").map(input => input.irc.before), [11, 11]);
   await expect(rows).toHaveCount(30);
   await assertAnchor(teamOffset);
-  await roomRead(11, () => older.click());
+  await roomRead(11, loadAtAnchor);
   await expect(rows).toHaveCount(40);
   await assertAnchor(teamOffset);
 
@@ -8415,7 +8430,7 @@ async function checkProtectedTabRetention(page, baseURL, slug, scenario) {
   const recovering = {ready: Promise.withResolvers(), release: Promise.withResolvers()};
   holdRoomRead = recovering;
   const recoveryStart = irc.length;
-  const recoveredRead = roomRead(0, () => older.click());
+  const recoveredRead = roomRead(0, loadAtAnchor);
   try {
     assert.equal((await recovering.ready.promise).rows.length, 10);
     assert.deepEqual(irc.slice(recoveryStart).map(input => input.action), ["irc-status", "irc-read", "irc-status", "irc-read"]);
@@ -8563,6 +8578,27 @@ async function checkProtectedTabRetention(page, baseURL, slug, scenario) {
   assert.equal(await roomMessages.evaluateAll(nodes => new Set(nodes.map(node => node.dataset.transcriptEntryKey)).size), 10);
   assert.equal(await page.evaluate(() => window.roomWarnings), 0);
 
+  // The new connection and the prior one share a single journal.
+  // Load an older page, refresh across the join, then meet an actual gap.
+  roomMode = "journal";
+  await page.reload();
+  await expect(rows).toHaveCount(entries.length);
+  const journalStart = irc.length;
+  await roomRead(0, () => filter("Team").click());
+  await expect(rows).toHaveCount(10);
+  await expect(sourceNotice).toBeHidden();
+  roomRaces = 1;
+  await roomRead(31, () => older.click());
+  await expect(rows).toHaveCount(20);
+  await roomRead(0, refreshRoom);
+  await expect(rows).toHaveCount(20);
+  await expect(sourceNotice).toBeHidden();
+  await roomRead(21, () => older.click());
+  await expect(rows).toHaveCount(0);
+  await expect(sourceNotice).toHaveText("Message or tool history is incomplete.");
+  assert.deepEqual(irc.slice(journalStart).map(input => input.action), Array(5).fill(["irc-status", "irc-read"]).flat());
+  assert.deepEqual(irc.slice(journalStart).filter(input => input.action === "irc-read").map(input => input.irc.before),
+    [0, 31, 31, 0, 21]);
   assert.deepEqual(errors, []);
   console.log("Mounted section/BFCache/visibility retention and scoped transcript filters passed");
 }

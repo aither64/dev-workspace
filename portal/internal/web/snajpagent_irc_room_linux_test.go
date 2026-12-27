@@ -260,15 +260,20 @@ func TestIRCRoomStaleBoundaryRechecksPublication(t *testing.T) {
 			t.Fatalf("malformed boundary produced a response: %q, %v", rec.Body, err)
 		}
 	}
-	t.Run("current authority", func(t *testing.T) {
-		rec := &protectedHistoryResponse{ResponseRecorder: httptest.NewRecorder()}
-		if err := s.snajpagentRoomReadResult(t.Context(), rec, boundary, func(ctx context.Context) error {
-			return ctx.Err()
-		}, ownerlaunch.ErrRoomBoundaryAdvanced); err != nil || rec.Code != http.StatusConflict || rec.flushes != 1 ||
-			rec.Body.String() != "{\"code\":\"irc_boundary_stale\",\"error\":\"Team roster is unavailable.\"}\n" {
-			t.Fatalf("stale response = %d %q, %v", rec.Code, rec.Body, err)
-		}
-	})
+	for name, advanced := range map[string]error{
+		"live route":     ownerlaunch.ErrRoomBoundaryAdvanced,
+		"passive helper": errors.Join(history.ErrSourceLost, ownerlaunch.ErrRoomBoundaryAdvanced),
+	} {
+		t.Run(name, func(t *testing.T) {
+			rec := &protectedHistoryResponse{ResponseRecorder: httptest.NewRecorder()}
+			if err := s.snajpagentRoomReadResult(t.Context(), rec, boundary, func(ctx context.Context) error {
+				return ctx.Err()
+			}, advanced); err != nil || rec.Code != http.StatusConflict || rec.flushes != 1 ||
+				rec.Body.String() != "{\"code\":\"irc_boundary_stale\",\"error\":\"Team roster is unavailable.\"}\n" {
+				t.Fatalf("stale response = %d %q, %v", rec.Code, rec.Body, err)
+			}
+		})
+	}
 	t.Run("lost before publication", func(t *testing.T) {
 		rec := &protectedHistoryResponse{ResponseRecorder: httptest.NewRecorder()}
 		checks := 0
@@ -285,7 +290,7 @@ func TestIRCRoomStaleBoundaryRechecksPublication(t *testing.T) {
 			return context.Canceled
 		}, ownerlaunch.ErrRoomBoundaryAdvanced)
 	})
-	for _, failure := range []error{os.ErrPermission, os.ErrNotExist, context.DeadlineExceeded, sessionview.ErrIRCHistoryUnavailable} {
+	for _, failure := range []error{os.ErrPermission, os.ErrNotExist, context.DeadlineExceeded, sessionview.ErrIRCHistoryUnavailable, history.ErrSourceLost} {
 		t.Run(failure.Error(), func(t *testing.T) {
 			rec := &protectedHistoryResponse{ResponseRecorder: httptest.NewRecorder()}
 			got := s.snajpagentRoomReadResult(t.Context(), rec, boundary, func(context.Context) error {
@@ -296,6 +301,26 @@ func TestIRCRoomStaleBoundaryRechecksPublication(t *testing.T) {
 				t.Fatalf("read failure became a stale response: %q, %v", rec.Body, got)
 			}
 		})
+	}
+}
+
+func TestIRCRoomUpdateDisplayRequiresPublicGatewayOrigin(t *testing.T) {
+	f, _, _, _, _ := fullNewLeadRetirementFixtureWithTeam(t, 5)
+	a, err := openSnajpagentColdAdmission(t.Context(), f.audience.receipt, context.Context.Err)
+	if err != nil {
+		t.Fatal(err)
+	}
+	worker, receipt := a.original.Spec.Worker, a.receipt
+	if !snajpagentUpdateRoomDisplay(worker, receipt) {
+		t.Fatal("updated gateway Room would read only the new connection")
+	}
+	receipt.Request.InitialInput.PrivateInputSHA256 = strings.Repeat("a", 64)
+	if snajpagentUpdateRoomDisplay(worker, receipt) {
+		t.Fatal("private initial input selected public display")
+	}
+	worker.NativeTeamFallback = false
+	if snajpagentUpdateRoomDisplay(worker, a.receipt) {
+		t.Fatal("unqualified worker selected public display")
 	}
 }
 
@@ -420,7 +445,7 @@ func TestIRCRoomStepHeaderIsOnlyForTypedRoomRead(t *testing.T) {
 func TestIRCRoomStepPublishesProgressAndFrozenTerminalThroughGuard(t *testing.T) {
 	token, boundary := strings.Repeat("a", 64), strings.Repeat("b", 64)
 	for _, mode := range []string{
-		"advance", "terminal", "changed grant", "changed route before write",
+		"advance", "terminal", "journal", "changed grant", "changed route before write",
 		"lost route before flush", "lost terminal route before flush", "canceled",
 	} {
 		t.Run(mode, func(t *testing.T) {
@@ -434,7 +459,7 @@ func TestIRCRoomStepPublishesProgressAndFrozenTerminalThroughGuard(t *testing.T)
 				{Seq: 4, Sequence: 1, Stream: strings.Repeat("d", 32), Kind: "notice", Direction: "incoming", Text: "Historical stream changed"},
 			}, StreamReset: true}
 			var progress *history.ReadProgress
-			if mode != "terminal" && mode != "lost terminal route before flush" {
+			if mode != "terminal" && mode != "journal" && mode != "lost terminal route before flush" {
 				progress = &history.ReadProgress{Continuation: token}
 			}
 			joined := mode != "changed route before write"
@@ -452,7 +477,7 @@ func TestIRCRoomStepPublishesProgressAndFrozenTerminalThroughGuard(t *testing.T)
 				delete(s.snajpagentHistory.grants, scope)
 			}
 			handler := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-				err := s.publishSnajpagentRoomReadResult(r.Context(), w, grant, page, boundary, progress,
+				err := s.publishSnajpagentRoomReadResult(r.Context(), w, grant, page, boundary, mode == "journal", progress,
 					func(ctx context.Context) error {
 						if !joined {
 							return ownerlaunch.ErrRoomBoundaryAdvanced
@@ -472,13 +497,15 @@ func TestIRCRoomStepPublishesProgressAndFrozenTerminalThroughGuard(t *testing.T)
 					w.Header().Get("X-Workspace-Send-Frontier") != "" {
 					t.Fatal("Room progress carried terminal data or missed its guarded flush")
 				}
-			case "terminal":
+			case "terminal", "journal":
 				var result struct {
-					Boundary    string
-					Rows        []sessionview.IRCRow
-					StreamReset bool
+					Boundary     string
+					Rows         []sessionview.IRCRow
+					StreamReset  bool
+					JournalOrder bool
 				}
 				if aborted || w.Code != http.StatusOK || w.flushes != 1 || json.Unmarshal(w.Body.Bytes(), &result) != nil ||
+					result.JournalOrder != (mode == "journal") ||
 					result.Boundary != boundary || !result.StreamReset || !reflect.DeepEqual(result.Rows, page.Rows) {
 					t.Fatal("terminal Room page changed the frozen boundary or historical stream rows")
 				}

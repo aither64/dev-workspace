@@ -294,11 +294,18 @@ func (s *Server) snajpagentIRCAction(ctx context.Context, w http.ResponseWriter,
 			}
 			recheckPin = pin.Recheck
 		}
-		step("native_read")
-		page, err := client.ReadIRC(ctx, selected, watermark, request.IRC.Before)
-		fallback := useSnajpagentPublicRoom(err, roomPin != nil, selected, grant.Endpoint)
-		if err != nil && !fallback {
-			return err
+		// The new connection's native page can contain only joins.
+		// Skip that read, but keep the same authority and prefix checks
+		// so an intervening append still gives the browser a fresh boundary.
+		var page sessionview.IRCPage
+		publicRoom := op.journalRoom && roomPin != nil && readStep != nil && isSnajpagentRoomOperatorRoute(selected, grant.Endpoint)
+		if !publicRoom {
+			step("native_read")
+			page, err = client.ReadIRC(ctx, selected, watermark, request.IRC.Before)
+			publicRoom = useSnajpagentPublicRoom(err, roomPin != nil, selected, grant.Endpoint)
+			if err != nil && !publicRoom {
+				return err
+			}
 		}
 		step("publication_authority")
 		if check(ctx) != nil {
@@ -308,11 +315,11 @@ func (s *Server) snajpagentIRCAction(ctx context.Context, w http.ResponseWriter,
 		if err := recheckPin(ctx); err != nil {
 			return s.snajpagentRoomReadResult(ctx, w, request.IRC.Boundary, check, err)
 		}
-		if fallback {
+		if publicRoom {
 			return s.publishSnajpagentPublicRoom(ctx, w, op, roomPin, executable, selected, boundary, request.IRC.Before, check, step, readStep)
 		}
 		if readStep != nil {
-			return s.publishSnajpagentRoomReadResult(ctx, w, readStep.grant, page, boundary, nil,
+			return s.publishSnajpagentRoomReadResult(ctx, w, readStep.grant, page, boundary, false, nil,
 				func(ctx context.Context) error {
 					return errors.Join(check(ctx), recheckPin(ctx), s.checkSnajpagentRoomStepReader(ctx, executable, readStep))
 				})

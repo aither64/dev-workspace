@@ -7999,12 +7999,15 @@
             result.more && (!Number.isSafeInteger(result.before) || result.before <= 0 ||
               before && result.before >= before)) throw new Error();
         const streams = new Set(result.rows.map(row => row.stream).filter(Boolean));
-        const stream = streams.size === 1 ? streams.values().next().value : "";
-        const incompletePage = result.streamReset || streams.size > 1 || result.rows.some(row => row.gap);
-        const changedStream = sameRoom && roomPage.stream && stream && roomPage.stream !== stream;
-        const interrupted = incompletePage || changedStream;
+        // A verified journal can span transport streams on this route.
+        // Message identities still include the individual stream below.
+        const journal = result.journalOrder === true;
+        const order = journal ? "journal" : streams.size === 1 ? streams.values().next().value : "";
+        const incompletePage = result.rows.some(row => row.gap) || !journal && (result.streamReset || streams.size > 1);
+        const changedOrder = sameRoom && roomPage.order && order && roomPage.order !== order;
+        const interrupted = incompletePage || changedOrder;
         const replacingPage = roomRechecking;
-        const continuing = sameRoom && !replacingPage && !interrupted && (roomPage.stream !== "" || !roomRows.length);
+        const continuing = sameRoom && !replacingPage && !interrupted && (roomPage.order !== "" || !roomRows.length);
         const incomplete = "Message or tool history is incomplete.";
         if (before && !continuing) {
           withdrawRoomPage(paint);
@@ -8034,7 +8037,8 @@
         const gapFloor = (continuing ? roomPage.gapFloor : 0) || (disjoint ? lastSeen : 0);
         const cursor = continuing && !before && !disjoint && roomPage.before !== undefined ?
           Math.min(roomPage.before, nextBefore) : nextBefore;
-        roomPage = {route, boundary: before ? roomPage.boundary : boundary, before: cursor, stream: incompletePage ? "" : stream || (continuing ? roomPage.stream : ""),
+        roomPage = {route, boundary: before ? roomPage.boundary : boundary, before: cursor,
+          order: incompletePage ? "" : order || (continuing ? roomPage.order : ""),
           gapFloor: cursor > gapFloor ? gapFloor : 0};
         roomRows = next;
         roomLossWake = false;

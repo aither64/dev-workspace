@@ -14,12 +14,21 @@ import (
 	"github.com/aither64/dev-workspace/portal/internal/snajpruntime/ownerlaunch"
 	"github.com/aither64/dev-workspace/portal/internal/snajpruntime/providerconfig"
 	"github.com/aither64/dev-workspace/portal/internal/snajpruntime/sessionview"
+	"github.com/aither64/dev-workspace/portal/internal/snajpruntime/supervisor"
 
 	"github.com/aither64/dev-workspace/portal/internal/teamruntime"
 )
 
 func useSnajpagentPublicRoom(err error, automatic bool, route sessionview.IRCObservation, endpoint string) bool {
 	return err == sessionview.ErrIRCHistoryUnavailable && automatic && isSnajpagentRoomOperatorRoute(route, endpoint)
+}
+
+// Pick a reader using the creation already opened under the Team guard.
+// The display grant must independently prove the handoff on each read.
+func snajpagentUpdateRoomDisplay(worker supervisor.WorkerRequest, receipt snajpagentCreationReceipt) bool {
+	request := receipt.Request
+	return request.Kind == "new" && request.WholeFork == nil && len(request.InitialInput.AttachmentIDs) == 0 &&
+		request.InitialInput.PrivateInputSHA256 == "" && !worker.PrimaryDaybreak && snajpagentFixedGatewayFallback(worker, receipt)
 }
 
 type snajpagentRoomReadStep struct {
@@ -109,8 +118,8 @@ func (s *Server) publishSnajpagentPublicRoom(ctx context.Context, w http.Respons
 		}
 		return recheckRoom(ctx)
 	}
-	// The caller just rechecked the pinned prefix after the native refusal.
-	// The helper and publication still recheck it under the display grant.
+	// Both direct selection and native fallback recheck the pinned prefix
+	// under the display grant at the helper and at publication.
 	if err := checkAuthority(ctx); err != nil {
 		return err
 	}
@@ -229,14 +238,14 @@ func (s *Server) publishSnajpagentPublicRoom(ctx context.Context, w http.Respons
 	}
 	var progress *history.ReadProgress
 	if err != nil && (readStep == nil || !errors.As(err, &progress)) {
-		return err
+		return s.snajpagentRoomReadResult(ctx, w, boundary, checkAuthority, err)
 	}
 	step("paired_publication")
-	return s.publishSnajpagentRoomReadResult(ctx, w, grant, page, boundary, progress, recheck)
+	return s.publishSnajpagentRoomReadResult(ctx, w, grant, page, boundary, lead.publicWriters != nil, progress, recheck)
 }
 
 func (s *Server) publishSnajpagentRoomReadResult(ctx context.Context, w http.ResponseWriter, grant *snajpagentHistoryGrant,
-	page sessionview.IRCPage, boundary string, progress *history.ReadProgress, recheck func(context.Context) error,
+	page sessionview.IRCPage, boundary string, journalOrder bool, progress *history.ReadProgress, recheck func(context.Context) error,
 ) error {
 	if progress != nil {
 		return s.publishSnajpagentTeamReadProgress(ctx, w, grant, progress, recheck)
@@ -247,6 +256,10 @@ func (s *Server) publishSnajpagentRoomReadResult(ctx context.Context, w http.Res
 	if runtime.grants[grant.audience.receipt] != grant || grant.ctx.Err() != nil || ctx.Err() != nil {
 		return teamruntime.ErrSnajpagentTeamHeld
 	}
-	s.publishSnajpagentTeamJSON(ctx, w, snajpagentLiveIRCPage(page, boundary, true), recheck)
+	result := snajpagentLiveIRCPage(page, boundary, true)
+	if journalOrder {
+		result["journalOrder"] = true
+	}
+	s.publishSnajpagentTeamJSON(ctx, w, result, recheck)
 	return nil
 }

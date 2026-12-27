@@ -152,6 +152,7 @@ type SnajpagentTeamScope struct {
 	bindings           session.BackendBindingStore
 	store              *inputdelivery.ManagedStore
 	roomEnrollment     *SnajpagentEnrollmentPin
+	journalRoom        bool
 	Roster             *teamruntime.SnajpagentRoster
 	Original           session.BackendBinding
 	Custody            sessionlaunch.LeadCustody
@@ -325,11 +326,10 @@ func openSnajpagentTeamScopeLocked(ctx context.Context, config SnajpagentTeamCon
 		}
 		return teamruntime.ErrSnajpagentTeamHeld
 	}
-	var qualifyReceipt func(snajpagentCreationReceipt) bool
-	if config.requireSavedFullRoster {
-		qualifyReceipt = func(receipt snajpagentCreationReceipt) bool {
-			return operation.Roster != nil && matchesSnajpagentFullLifecycleRoster(receipt, *operation.Roster)
-		}
+	var creation snajpagentCreationReceipt
+	qualifyReceipt := func(receipt snajpagentCreationReceipt) bool {
+		creation = receipt
+		return !config.requireSavedFullRoster || operation.Roster != nil && matchesSnajpagentFullLifecycleRoster(receipt, *operation.Roster)
 	}
 	startup := snajpagentForkPeerStartup{roster: operation.Roster, address: startupAddress, addID: addID}
 	operation.Custody, _, err = openSnajpagentLeadCustodyWithResume(ctx, scope, binding, operation.admitReceipt, false,
@@ -351,6 +351,9 @@ func openSnajpagentTeamScopeLocked(ctx context.Context, config SnajpagentTeamCon
 		return nil, err
 	}
 	operation.config.PackageRoot = spec.Descriptor.AppStorePath
+	if _, adopted := operation.Custody.AdoptedUpdate(); adopted {
+		operation.journalRoom = snajpagentUpdateRoomDisplay(spec.Worker, creation)
+	}
 	return operation, nil
 }
 

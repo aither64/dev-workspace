@@ -93,6 +93,14 @@ successor to settle its predecessor's pending input. The same checks apply
 to the Room's passive display. Strict history still requires the original
 turn receipts.
 
+On an updated gateway team, stepped Room reads use the passive reader
+even when the current connection has a native page. That page may
+contain only the new joins. A terminal reply with `journalOrder: true`
+orders messages from the same endpoint by journal position across
+transport streams. Stream and sequence still identify each message.
+An explicit gap still interrupts paging. A change of operator route
+discards the window. Only the current joined route can send.
+
 The patched gateway display reader follows committed model and effort changes
 between turns. Each scan starts with the launch configuration, checks the
 recorded previous selection and verifies the new pair against that provider's

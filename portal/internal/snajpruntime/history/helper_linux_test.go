@@ -16,7 +16,18 @@ import (
 	"time"
 
 	"github.com/aither64/codex-web/conversation/backend"
+	"github.com/aither64/dev-workspace/portal/internal/snajpruntime/ownerlaunch"
 )
+
+func TestRoomPagingPinPreservesOnlyProvedAdvance(t *testing.T) {
+	for _, cause := range []error{ownerlaunch.ErrRoomBoundaryAdvanced, os.ErrPermission, context.Canceled} {
+		source := helperSource{checkPagingPin: func(context.Context) error { return cause }}
+		err := source.recheckPagingPin(t.Context())
+		if !errors.Is(err, ErrSourceLost) || errors.Is(err, ownerlaunch.ErrRoomBoundaryAdvanced) != (cause == ownerlaunch.ErrRoomBoundaryAdvanced) {
+			t.Fatalf("Room recheck for %v returned %v", cause, err)
+		}
+	}
+}
 
 func TestMain(m *testing.M) {
 	if len(os.Args) > 1 && os.Args[1] == "--internal-history-v1" {
