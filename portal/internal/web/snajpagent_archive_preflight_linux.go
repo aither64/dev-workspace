@@ -346,6 +346,9 @@ func preflightSnajpagentArchiveCommand(ctx context.Context, options SnajpagentAr
 			}
 			services.running = &fresh
 			services.holdLastTurnFailed = options.Operation == "archive" && previous == nil
+			if previous != nil && previous.NeedsArchiveVerifier() && !options.useNativeRoomArchive(installed, receipt, lead) {
+				return zero, sessionlaunch.ErrHeld
+			}
 			if options.useNativeRoomArchive(installed, receipt, lead) {
 				services.verifyArchive = func(ctx context.Context, snapshot ownerlaunch.StoppedJournalSnapshot) error {
 					return stop.VerifyArchiveEOF(ctx, snapshot, options.ArchiveVerifier, true)

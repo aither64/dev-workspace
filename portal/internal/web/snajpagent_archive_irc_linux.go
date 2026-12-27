@@ -11,6 +11,7 @@ import (
 	"os"
 	"path/filepath"
 	"reflect"
+	"time"
 
 	"github.com/aither64/dev-workspace/portal/internal/inputdelivery"
 	"github.com/aither64/dev-workspace/portal/internal/session"
@@ -236,7 +237,12 @@ func revokeSnajpagentArchiveIRC(ctx context.Context, options SnajpagentArchivePr
 		return zero, errors.Join(err, sessionlaunch.ErrHeld)
 	}
 	wire := supervisor.IRCWireRequest{Version: version, Operation: operation, Host: ready.WorkerHost(), Member: member, Generation: c.ReleaseGeneration()}
-	reply, err := host.ExchangeIRC(ctx, observed, ready, uint32(os.Geteuid()), wire)
+	reply, err := releaseArchiveIRC(ctx, wire, func() (supervisor.IRCWireReply, error) {
+		if err := check(ctx); err != nil {
+			return supervisor.IRCWireReply{}, err
+		}
+		return host.ExchangeIRC(ctx, observed, ready, uint32(os.Geteuid()), wire)
+	})
 	if err != nil || reply.Request != wire || reply.Outcome != "released" || check(ctx) != nil {
 		return zero, errors.Join(err, sessionlaunch.ErrHeld)
 	}
@@ -304,4 +310,22 @@ func readSnajpagentManagedDrain(workspace, slug string) (*session.LifecycleProgr
 		return nil, SnajpagentArchiveRecord{}, sessionlaunch.ErrHeld
 	}
 	return progress, record, nil
+}
+
+// A lifecycle fence can contend with the first Release. Older supervisors
+// also bound each request to 15 seconds and retain per-writer progress.
+// Repeat only the same acknowledged, held Room request. Each exchange
+// rechecks the exact owner and generation under the original archive budget.
+func releaseArchiveIRC(ctx context.Context, wire supervisor.IRCWireRequest, exchange func() (supervisor.IRCWireReply, error)) (supervisor.IRCWireReply, error) {
+	for attempt := 1; ; attempt++ {
+		reply, err := exchange()
+		if err != nil || wire.Operation != supervisor.IRCRoomRelease || reply.Request != wire || reply.Outcome != "held" || attempt >= 4 {
+			return reply, err
+		}
+		select {
+		case <-ctx.Done():
+			return supervisor.IRCWireReply{}, ctx.Err()
+		case <-time.After(time.Duration(attempt) * 250 * time.Millisecond):
+		}
+	}
 }

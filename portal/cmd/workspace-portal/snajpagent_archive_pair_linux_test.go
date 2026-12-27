@@ -374,7 +374,7 @@ func TestSnajpagentArchivePairPersistsOnlyForwardReceiptTransitions(t *testing.T
 			Proof: sessionview.PrepareShutdownProof{Watermark: request.Watermark, DirectCovered: true,
 				InitialSequence: 1, InitialRequestID: initial}}, nil
 	}
-	if err := prepareSnajpagentCohort(t.Context(), teamPair, check, prepare); err == nil {
+	if err := prepareSnajpagentCohort(t.Context(), teamPair, check, prepare, false); err == nil {
 		t.Fatal("lost lead acknowledgement was reported prepared")
 	}
 	teamPair, err = readSnajpagentArchivePair(options)
@@ -383,7 +383,7 @@ func TestSnajpagentArchivePairPersistsOnlyForwardReceiptTransitions(t *testing.T
 		issuedLead != 1 || issuedMember != 0 {
 		t.Fatal("interrupted lead prepare touched an unissued member", err)
 	}
-	if err := prepareSnajpagentCohort(t.Context(), teamPair, check, prepare); err == nil {
+	if err := prepareSnajpagentCohort(t.Context(), teamPair, check, prepare, false); err == nil {
 		t.Fatal("lost member acknowledgement was reported prepared")
 	}
 	teamPair, err = readSnajpagentArchivePair(options)
@@ -391,7 +391,7 @@ func TestSnajpagentArchivePairPersistsOnlyForwardReceiptTransitions(t *testing.T
 		teamPair.journal.record.Cohort.Members[0].Request.Generation == 0 || teamPair.journal.record.Cohort.Members[0].Receipt != nil {
 		t.Fatal("interrupted cohort did not retain the exact per-owner issue boundary", err)
 	}
-	if err := prepareSnajpagentCohort(t.Context(), teamPair, check, prepare); err != nil || issuedLead != 1 || issuedMember != 1 ||
+	if err := prepareSnajpagentCohort(t.Context(), teamPair, check, prepare, false); err != nil || issuedLead != 1 || issuedMember != 1 ||
 		lookedUpLead != 1 || lookedUpMember != 1 || teamPair.journal.record.Phase != "prepared" ||
 		!reflect.DeepEqual(teamPair.journal.record, teamPair.sidecar.record) {
 		t.Fatal("cohort recovery did not use one exact passive member lookup", err)

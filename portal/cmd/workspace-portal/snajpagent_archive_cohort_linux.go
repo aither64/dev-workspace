@@ -23,7 +23,7 @@ type prepareSnajpagentWriter func(context.Context, ownerlaunch.JournalSnapshot, 
 // prepareSnajpagentCohort proceeds in frozen order. A bound request is always
 // looked up on its original writer. Only the first issue can bind a generation.
 // The caller rechecks the entire final cut before entering this stage.
-func prepareSnajpagentCohort(ctx context.Context, pair *snajpagentArchivePair, check func(context.Context) error, prepare prepareSnajpagentWriter) error {
+func prepareSnajpagentCohort(ctx context.Context, pair *snajpagentArchivePair, check func(context.Context) error, prepare prepareSnajpagentWriter, verifyProjection bool) error {
 	record := pair.journal.record
 	if record.Cohort == nil || !record.Valid(record.OperationID, record.Sample.Target.Session.Workspace, record.Sample.Target.Session.Slug) ||
 		record.Phase != "quiescing" && record.Phase != "bound" || record.Cohort.ReleaseGeneration() != "" && record.Cohort.Final == nil || check(ctx) != nil {
@@ -40,7 +40,7 @@ func prepareSnajpagentCohort(ctx context.Context, pair *snajpagentArchivePair, c
 			}
 		}
 		if receipt != nil {
-			if receipt.Status != sessionview.Prepared {
+			if receipt.Status != sessionview.Prepared && !(verifyProjection && record.ProjectionRefusal(receipt)) {
 				return errSnajpagentArchive
 			}
 			continue
@@ -60,7 +60,7 @@ func prepareSnajpagentCohort(ctx context.Context, pair *snajpagentArchivePair, c
 				cohort.Members[i-1].Request, cohort.Members[i-1].Receipt = request, receipt
 				next.Cohort = &cohort
 			}
-			if receipt != nil && receipt.Status == sessionview.Rejected {
+			if receipt != nil && receipt.Status == sessionview.Rejected && !(verifyProjection && record.ProjectionRefusal(receipt)) {
 				next.Phase = "rejected"
 			}
 			return pair.persist(next)
@@ -86,7 +86,7 @@ func prepareSnajpagentCohort(ctx context.Context, pair *snajpagentArchivePair, c
 		if err := save(bound, &prepared); err != nil {
 			return err
 		}
-		if prepared.Status == sessionview.Rejected {
+		if prepared.Status == sessionview.Rejected && !(verifyProjection && record.ProjectionRefusal(&prepared)) {
 			return errSnajpagentArchive
 		}
 	}
@@ -106,6 +106,15 @@ func continueSnajpagentCohortShutdown(scope *snajpagentArchiveCommandScope, pair
 			return errSnajpagentArchive
 		}
 		return json.NewEncoder(os.Stdout).Encode(record)
+	}
+	// Retain the original refusal and request. The bound phase repeats the
+	// full live check before touching another writer, and again before Stop.
+	verifyProjection := options.Operation == "archive" && options.ArchiveVerifier != ""
+	if record.Phase == "rejected" && verifyProjection && record.NeedsArchiveVerifier() {
+		record.Phase = "bound"
+		if scope.check(scope.ctx) != nil || pair.persist(record) != nil {
+			return errSnajpagentArchive
+		}
 	}
 	if record.Phase == "sampled" {
 		if !archiveCohortFitsTerminalPair(pair) || scope.check(scope.ctx) != nil {
@@ -130,7 +139,7 @@ func continueSnajpagentCohortShutdown(scope *snajpagentArchiveCommandScope, pair
 			}
 			record = next
 		}
-		if err := prepareSnajpagentCohort(scope.ctx, pair, scope.check, ownerlaunch.PrepareShutdown); err != nil {
+		if err := prepareSnajpagentCohort(scope.ctx, pair, scope.check, ownerlaunch.PrepareShutdown, verifyProjection); err != nil {
 			return err
 		}
 		record = pair.journal.record

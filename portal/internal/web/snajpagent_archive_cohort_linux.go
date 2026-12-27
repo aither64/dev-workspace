@@ -64,6 +64,38 @@ type SnajpagentArchiveCohortCut struct {
 	Members            []ownerlaunch.StoppedJournalSnapshot `json:"members"`
 }
 
+// A legacy mixed Room can refuse the protected history projection after
+// the native idle, owner and watermark checks. Keep the actual refusal.
+// It never proves direct coverage or authorizes Resume.
+func (r SnajpagentArchiveRecord) ProjectionRefusal(receipt *sessionview.PrepareShutdownReceipt) bool {
+	return r.Cohort != nil && r.Cohort.RoomIRC != nil && r.authBound() && receipt != nil &&
+		receipt.Status == sessionview.Rejected && receipt.ScopedFor(receipt.Request) &&
+		receipt.Detail == "protected Team history is unavailable"
+}
+
+func (r SnajpagentArchiveRecord) NeedsArchiveVerifier() bool {
+	if r.Cohort == nil {
+		return false
+	}
+	needed := r.ProjectionRefusal(r.Receipt)
+	if r.Receipt != nil && r.Receipt.Status == sessionview.Rejected && !needed {
+		return false
+	}
+	for _, member := range r.Cohort.Members {
+		if member.Receipt != nil && member.Receipt.Status == sessionview.Rejected {
+			if !r.ProjectionRefusal(member.Receipt) {
+				return false
+			}
+			needed = true
+		}
+	}
+	return needed
+}
+
+func (r SnajpagentArchiveRecord) leadShutdownRecorded() bool {
+	return r.Receipt != nil && r.Receipt.ScopedFor(r.Request) && (r.Receipt.Status == sessionview.Prepared || r.ProjectionRefusal(r.Receipt))
+}
+
 // ReleaseGeneration names the retained live transport that requires a final cut.
 func (c SnajpagentArchiveCohort) ReleaseGeneration() string {
 	if c.RoomIRC != nil && c.RoomIRC.State != "revoked" {
@@ -163,7 +195,7 @@ func (c SnajpagentArchiveCohort) valid(record SnajpagentArchiveRecord) bool {
 	files := map[ownerlaunch.JournalFileID]bool{record.Sample.Journal.Directory: true, record.Sample.Journal.Journal: true, record.Sample.Journal.Lock: true}
 	grantMatched := c.IRC == nil
 	readyCount, refusalCount := 0, 0
-	unfinished := record.Receipt == nil || record.Receipt.Status != sessionview.Prepared
+	unfinished := !record.leadShutdownRecorded()
 	for i, m := range c.Members {
 		ref, owner := m.Worker.Worker, m.Sampled.Owner
 		if !m.Worker.Valid() || ref.Member == "lead" || m.Worker.Host != record.Sample.Worker.Host || owner.BootID != m.Worker.Host.BootID ||
@@ -209,6 +241,13 @@ func (c SnajpagentArchiveCohort) valid(record SnajpagentArchiveRecord) bool {
 			}
 			readyCount++
 		case sessionview.Rejected:
+			// Only the last issued request can be the terminal refusal.
+			// Earlier projection refusals still belong to this same attempt.
+			later := i+1 < len(c.Members) && c.Members[i+1].Request.Generation != 0
+			if record.ProjectionRefusal(m.Receipt) && (record.Phase != "rejected" || later) {
+				readyCount++
+				continue
+			}
 			refusalCount++
 			unfinished = true
 		default:
@@ -222,7 +261,7 @@ func (c SnajpagentArchiveCohort) valid(record SnajpagentArchiveRecord) bool {
 	case "prepared", "draining", "drained":
 		return readyCount == len(c.Members)
 	case "rejected":
-		return record.Receipt != nil && (record.Receipt.Status == sessionview.Prepared && refusalCount == 1 ||
+		return record.Receipt != nil && (record.leadShutdownRecorded() && refusalCount == 1 ||
 			record.Receipt.Status == sessionview.Rejected && refusalCount == 0)
 	default:
 		return refusalCount == 0
@@ -305,6 +344,8 @@ func (r SnajpagentArchiveRecord) AdvancesCohort(previous SnajpagentArchiveRecord
 		return previous.Phase == "quiescing" && r.Phase == "quiescing" && changes == 0
 	}
 	switch previous.Phase {
+	case "rejected":
+		return previous.NeedsArchiveVerifier() && r.Phase == "bound" && changes == 0
 	case "sampled":
 		return r.Phase == "quiescing" && changes == 0
 	case "quiescing":

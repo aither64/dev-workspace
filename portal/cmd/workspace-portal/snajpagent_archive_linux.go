@@ -529,6 +529,9 @@ func snajpagentArchiveBudget(options snajpagentArchiveOptions, record *snajpagen
 				fullWriters = time.Duration(writers)
 			}
 		}
+		if fullWriters != 0 && record.Phase == "rejected" && record.NeedsArchiveVerifier() {
+			return fullWriters * 30 * time.Second
+		}
 		switch record.Phase {
 		case "sampled", "quiescing", "bound", "prepared", "draining":
 			if fullWriters != 0 {

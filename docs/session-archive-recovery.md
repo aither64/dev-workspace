@@ -180,6 +180,15 @@ each worker's journal even when the portal cannot display its history.
 It verifies the last entry before and after shutdown. Active work or
 pending messages can still prevent shutdown.
 
+An older Full Team worker can refuse to prepare for shutdown because
+it cannot read protected Team history. If Archive verifies every idle
+worker and its sealed journal independently, it can still finish. It
+keeps the original refusal and the journals. **Revive cannot restart
+that team** because the worker did not confirm a recovery point.
+Keep the original application, the compatible verifier and the session
+directory together for recovery. Never replace the refusal with a
+successful shutdown receipt.
+
 Pi runtime retirement waits for the exact asynchronous host stop to finish.
 It observes the original runtime, boot, invocation and cgroup without issuing
 another stop while that request is pending. A three-minute native wait deadline,

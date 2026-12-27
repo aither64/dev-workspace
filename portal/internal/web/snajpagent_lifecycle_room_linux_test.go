@@ -561,3 +561,106 @@ func TestArchiveAdoptsAutomaticallyRetiredRoom(t *testing.T) {
 		})
 	}
 }
+
+func TestArchiveRoomReleaseRetainsRequestAcrossHeldReplies(t *testing.T) {
+	wire := supervisor.IRCWireRequest{Operation: supervisor.IRCRoomRelease, Generation: "generation"}
+	calls := 0
+	got, err := releaseArchiveIRC(t.Context(), wire, func() (supervisor.IRCWireReply, error) {
+		calls++
+		outcome := "held"
+		if calls == 2 {
+			outcome = "released"
+		}
+		return supervisor.IRCWireReply{Request: wire, Outcome: outcome}, nil
+	})
+	if err != nil || calls != 2 || got.Outcome != "released" {
+		t.Fatal(calls, got.Outcome, err)
+	}
+	calls = 0
+	_, err = releaseArchiveIRC(t.Context(), wire, func() (supervisor.IRCWireReply, error) {
+		calls++
+		return supervisor.IRCWireReply{Request: wire, Outcome: "held"}, context.DeadlineExceeded
+	})
+	if calls != 1 || err == nil {
+		t.Fatal("retried uncertain response", err)
+	}
+}
+
+func TestArchiveRoomProjectionRefusalPreservesNativeEvidence(t *testing.T) {
+	f := newArchiveFixture(t)
+	record, _, _ := writeDrainedMixedRoomFixture(t, f)
+	scope := record.Sample.Target.Session
+	refuse := func(req sessionview.PrepareShutdownRequest) *sessionview.PrepareShutdownReceipt {
+		return &sessionview.PrepareShutdownReceipt{Request: req, Scoped: true, Status: sessionview.Rejected, Detail: "protected Team history is unavailable"}
+	}
+	record.Receipt = refuse(record.Request)
+	member := &record.Cohort.Members[0]
+	member.Receipt = refuse(member.Request)
+	if !record.Valid(record.OperationID, scope.Workspace, scope.Slug) || !record.NeedsArchiveVerifier() {
+		t.Fatal("missing terminal proof")
+	}
+	if _, err := snajpagentManagedResumeCut(record, supervisor.WorkerRequest{NativeTeamFallback: true}); err == nil {
+		t.Fatal("refusal was treated as direct coverage")
+	}
+	member.Receipt.Detail = "worker is busy"
+	if record.Valid(record.OperationID, scope.Workspace, scope.Slug) {
+		t.Fatal("unrelated refusal admitted")
+	}
+	member.Request.Generation = 0
+	member.Receipt = nil
+	record.Phase, record.Drained = "rejected", nil
+	bound := record
+	bound.Phase = "bound"
+	if !bound.AdvancesCohort(record) {
+		t.Fatal("could not resume original rejected lead")
+	}
+	bound.Receipt = refuse(record.Request)
+	bound.Receipt.Request.RequestID = strings.Repeat("7", 32)
+	if bound.AdvancesCohort(record) {
+		t.Fatal("crossed receipt")
+	}
+	record.Receipt.Detail = "active turn"
+	if record.NeedsArchiveVerifier() {
+		t.Fatal("accepted active turn")
+	}
+}
+
+func TestArchiveRoomLaterRefusalIsTerminal(t *testing.T) {
+	f := newArchiveFixture(t)
+	record, _, _ := writeDrainedMixedRoomFixture(t, f)
+	record.Phase, record.Drained = "bound", nil
+	record.Receipt.Proof.DirectCovered = false
+	record.Sample.Target.BindingRevision += 2
+	cohort := record.Cohort
+	first := &cohort.Members[0]
+	first.Receipt = &sessionview.PrepareShutdownReceipt{Request: first.Request, Scoped: true, Status: sessionview.Rejected, Detail: "protected Team history is unavailable"}
+	second := *first
+	ref, owner := &second.Worker.Worker, &second.Sampled.Owner
+	ref.Member, ref.AddID, ref.MemberIncarnation = "implementer1", "88888888-8888-4888-8888-888888888888", strings.Repeat("5", 64)
+	owner.SessionID, owner.InstanceID = strings.Repeat("ab", 16), strings.Repeat("cd", 16)
+	second.Sampled.Dotdir = filepath.Join(filepath.Dir(record.Sample.Socket), "members", ref.Member, "dotdir")
+	second.Sampled.Directory.Inode, second.Sampled.Journal.Inode, second.Sampled.Lock.Inode = 41, 42, 43
+	second.Request.Owner = sessionview.Identity{SessionID: owner.SessionID, InstanceID: owner.InstanceID}
+	second.Request.RequestID, second.Receipt = strings.Repeat("ef", 16), nil
+	cohort.RoomIRC.RosterRevision += 2
+	cohort.RoomIRC.Owners = append(cohort.RoomIRC.Owners, teamruntime.SnajpagentIRCRoomOwner{Address: ref.Member,
+		WorkerSHA256: inputdelivery.Digest(*ref), Session: owner.SessionID, Instance: owner.InstanceID})
+	cohort.Members = append(cohort.Members, second)
+	rejected := record
+	next := *cohort
+	next.Members = append([]SnajpagentArchiveMemberSeal(nil), cohort.Members...)
+	next.Members[1].Receipt = &sessionview.PrepareShutdownReceipt{Request: second.Request, Scoped: true, Status: sessionview.Rejected, Detail: "worker is busy"}
+	rejected.Phase, rejected.Cohort = "rejected", &next
+	if !rejected.AdvancesCohort(record) || rejected.NeedsArchiveVerifier() {
+		t.Fatal("later refusal was lost or allowed to continue")
+	}
+	retry := rejected
+	retry.Phase = "bound"
+	if retry.AdvancesCohort(rejected) {
+		t.Fatal("retried a hard refusal")
+	}
+	next.Members[1].Receipt.Detail = "protected Team history is unavailable"
+	if !rejected.AdvancesCohort(record) || !retry.AdvancesCohort(rejected) {
+		t.Fatal("legacy projection refusal could not resume")
+	}
+}

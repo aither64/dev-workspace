@@ -183,19 +183,16 @@ func (r SnajpagentArchiveRecord) Valid(operation, workspace, slug string) bool {
 		return (r.Phase == "sampled" || communication != "" || r.Cohort != nil) && r.Request.Generation == 0 && r.Receipt == nil && r.Drained == nil
 	case "bound":
 		return r.Request.Generation > 0 && r.Request.Generation <= math.MaxInt64 && r.Drained == nil &&
-			(r.Receipt == nil || r.Cohort != nil && r.Receipt.Status == sessionview.Prepared && r.Receipt.ScopedFor(r.Request))
+			(r.Receipt == nil || r.Cohort != nil && r.leadShutdownRecorded())
 	case "prepared":
-		return r.Request.Generation > 0 && r.Receipt != nil && r.Receipt.Status == sessionview.Prepared &&
-			r.Receipt.ScopedFor(r.Request) && r.Drained == nil
+		return r.Request.Generation > 0 && r.leadShutdownRecorded() && r.Drained == nil
 	case "draining":
-		return r.Cohort != nil && r.Request.Generation > 0 && r.Receipt != nil && r.Receipt.Status == sessionview.Prepared &&
-			r.Receipt.ScopedFor(r.Request) && r.Drained == nil
+		return r.Cohort != nil && r.Request.Generation > 0 && r.leadShutdownRecorded() && r.Drained == nil
 	case "rejected":
 		return r.Request.Generation > 0 && r.Receipt != nil && (r.Receipt.Status == sessionview.Rejected || r.Cohort != nil && r.Receipt.Status == sessionview.Prepared) &&
 			r.Receipt.ScopedFor(r.Request) && r.Drained == nil
 	case "drained":
-		return r.Request.Generation > 0 && r.Receipt != nil && r.Receipt.Status == sessionview.Prepared &&
-			r.Receipt.ScopedFor(r.Request) && r.Drained != nil && *r.Drained == r.Sample.Target
+		return r.Request.Generation > 0 && r.leadShutdownRecorded() && r.Drained != nil && *r.Drained == r.Sample.Target
 	default:
 		return false
 	}

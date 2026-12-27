@@ -143,6 +143,9 @@ func proveSnajpagentCohortDrain(ctx context.Context, options SnajpagentArchivePr
 		lead.Spec.Descriptor.AppStorePath != config.PackageRoot || !record.matchesProvider(lead.Spec.Worker) {
 		return sessionlaunch.ErrHeld
 	}
+	if record.NeedsArchiveVerifier() && !coldRead && !options.useNativeRoomArchive(installed, receipt, lead) {
+		return sessionlaunch.ErrHeld
+	}
 	if !snajpagentArchiveOriginSupported(receipt, installed.ManagedSessionV1) ||
 		receipt.Request.Team != nil && lead.Spec.Worker.GoalPolicyV1 && installed.checkNativeTeamGoals(ctx) != nil ||
 		verifySnajpagentLifecycleOrigin(scope, receipt, lead, team.original) != nil {
