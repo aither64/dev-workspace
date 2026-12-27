@@ -1109,6 +1109,79 @@ class DevSessionTest < Minitest::Test
     end
   end
 
+  def test_archive_cleanup_removal_cost_across_the_whole_inventory
+    [1, 6].each do |count|
+      with_archive_cleanup_fixture do |runner, workspace, slug, common, feature|
+        (1...count).each do |index|
+          extra = File.join(File.dirname(feature), "extra-#{index}", 'checkout')
+          assert_git_success('git', "--git-dir=#{common}", 'worktree', 'add', '--detach', extra, 'master')
+        end
+        cleanup, journal = prepare_abandoned_cleanup(runner, slug)
+        sidecar = cleanup.load(journal:)
+        calls = Hash.new(0)
+        runner.define_singleton_method(:archive_cleanup_capture) do |argv, **options|
+          calls[:listing] += 1 if argv.include?('list')
+          calls[:status] += 1 if argv.include?('status')
+          calls[:syntax] += 1 if argv.include?('check-ref-format')
+          super(argv, **options)
+        end
+        runner.define_singleton_method(:archive_cleanup_check_tracking!) do |*args|
+          calls[:tracking] += 1
+          super(*args)
+        end
+        cleanup.define_singleton_method(:reprove!) do |*args|
+          calls[:proof] += 1
+          super(*args)
+        end
+
+        cleanup.remove!(sidecar, journal)
+
+        refute_path_exists(File.join(workspace, 'worktrees', slug))
+        saved = cleanup.load(journal:).fetch('inventory')
+        assert(saved.values_at('worktrees', 'containers').flatten.all? { |record| record.fetch('removed') })
+        # Admission, post-Git reconciliation and final inspection, regardless
+        # of checkout count. Every target also gets a fresh check of its own.
+        assert_equal(3, calls[:tracking], calls.inspect)
+        assert_equal(6, calls[:listing], calls.inspect)
+        assert_equal(count * 2, calls[:status], calls.inspect)
+        assert_equal(count * 4, calls[:proof], calls.inspect)
+        assert_equal(0, calls[:syntax], calls.inspect)
+      end
+    end
+  end
+
+  def test_archive_cleanup_rechecks_the_next_target_during_removal
+    %i[checkout ref container].each do |change|
+      with_archive_cleanup_fixture do |runner, _workspace, slug, common, feature|
+        other = File.join(File.dirname(feature), 'second')
+        container = File.join(File.dirname(feature), 'empty')
+        Dir.mkdir(container)
+        assert_git_success('git', "--git-dir=#{common}", 'worktree', 'add', '--detach', other, 'master')
+        cleanup = DevSession::ArchiveCleanup.new(runner, slug)
+        runner.define_singleton_method(:archive_cleanup_remove!) do |repository, path, **options|
+          super(repository, path, **options)
+          next unless path == feature
+
+          case change
+          when :checkout
+            File.write(File.join(other, 'keep'), 'later edit')
+          when :ref
+            proof = cleanup.load.fetch('inventory').fetch('proofs').find { |p| p.fetch('name') == 'second' }
+            archive_cleanup_capture(['git', "--git-dir=#{common}", 'update-ref', '-d', proof.fetch('ref')])
+          when :container
+            File.rename(container, container + '-original')
+            Dir.mkdir(container)
+          end
+        end
+
+        assert_raises(DevSession::Error) { runner.archive(slug, as_is: true, explicit: true) }
+        refute_path_exists(feature)
+        assert_path_exists(change == :container ? container : other)
+        assert_path_exists(cleanup.path)
+      end
+    end
+  end
+
   def test_archive_cleanup_lists_each_common_once_per_validation_pass
     counts = {}
     [1, 100].each do |count|

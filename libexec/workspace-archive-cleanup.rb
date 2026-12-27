@@ -411,38 +411,49 @@ module DevSession
     end
 
     def remove_entries!(sidecar, journal)
-      sidecar.fetch('inventory').fetch('worktrees').each do |record|
-        next if record.fetch('removed')
+      inventory = sidecar.fetch('inventory')
+      mode = sidecar.fetch('mode')
+      proofs = inventory.fetch('proofs').to_h { |proof| [proof.fetch('name'), proof] }
+      worktrees = inventory.fetch('worktrees').reject { |record| record.fetch('removed') }
+      worktrees.each do |record|
+        name = record.fetch('path')
+        checkout = absolute(name)
+        # Recheck the target under the session lock. Repeating discovery,
+        # tracking projection and every Git proof here makes removal quadratic.
+        current = inspect_checkout(record.merge('path' => checkout), clean: mode != 'archived')
+        raise Error, "archive cleanup identity changed: #{checkout}" unless current == record
 
-        revalidate!(sidecar, journal:)
-        next if record.fetch('removed')
-        if sidecar.fetch('mode') == 'archived'
+        reprove!(proofs.fetch(name), mode)
+        if mode == 'archived'
           @runner.archive_cleanup_recovery(@slug, sidecar.fetch('operation_id')).verify_checkout!(record)
-          @runner.archive_progress!(@slug, 'removing checkout', record.fetch('path'))
+          @runner.archive_progress!(@slug, 'removing checkout', name)
         end
-        WorkspaceCleanupPermissions.with_writable_directories([absolute(record.fetch('path'))], recursive: true) do
-          if sidecar.fetch('mode') == 'archived'
-            @runner.archive_cleanup_remove!(record.fetch('common_dir'), absolute(record.fetch('path')), force: true)
+        WorkspaceCleanupPermissions.with_writable_directories([checkout], recursive: true) do
+          if mode == 'archived'
+            @runner.archive_cleanup_remove!(record.fetch('common_dir'), checkout, force: true)
           else
-            @runner.archive_cleanup_remove!(record.fetch('common_dir'), absolute(record.fetch('path')))
+            @runner.archive_cleanup_remove!(record.fetch('common_dir'), checkout)
           end
         end
-        # The pre-removal listing is no longer evidence after Git changes it.
-        registrations = list_worktree_registrations
-        group_registrations(registrations, allow_locked: true)
-        prove_absent!(record, registrations:)
-        record['removed'] = true
-        write(sidecar)
       end
-      sidecar.fetch('inventory').fetch('containers').sort_by { |record| -record.fetch('path').count('/') - (record.fetch('path').empty? ? 0 : 1) }.each do |record|
+
+      # Publish progress only after a fresh listing proves every absence.
+      # On interruption the same reconciliation runs at the start of retry.
+      revalidate!(sidecar, journal:) unless worktrees.empty?
+      unless worktrees.all? { |record| record.fetch('removed') }
+        raise Error, "archive worktree removal incomplete: #{@slug}"
+      end
+
+      inventory.fetch('containers').sort_by { |record| -record.fetch('path').count('/') - (record.fetch('path').empty? ? 0 : 1) }.each do |record|
         next if record.fetch('removed')
 
-        revalidate!(sidecar, journal:)
-        next if record.fetch('removed')
-        Dir.rmdir(absolute(record.fetch('path')))
-        fsync_directory(File.dirname(absolute(record.fetch('path'))))
-        record['removed'] = true
-        write(sidecar)
+        directory = absolute(record.fetch('path'))
+        reject_symlink_components!(directory)
+        unless directory_identity(directory) == record.fetch('identity')
+          raise Error, "archive cleanup container changed: #{directory}"
+        end
+        Dir.rmdir(directory)
+        fsync_directory(File.dirname(directory))
       end
       revalidate!(sidecar, journal:)
     rescue Errno::ENOTEMPTY, Errno::EEXIST => e
@@ -940,9 +951,10 @@ module DevSession
       @runner.archive_cleanup_validate_pi!(sidecar.fetch('pi'), @slug) if valid && sidecar.key?('pi')
       @runner.archive_cleanup_validate_snajpagent!(sidecar.fetch('snajpagent'), sidecar.fetch('operation_id')) if valid && snajpagent
       if valid
+        repositories = Hash.new { |dirs, project| dirs[project] = @runner.archive_cleanup_repository(project) }
         valid &&= inventory['worktrees'].all? do |record|
           keys?(record, WORKTREE_KEYS) && valid_relative?(record['path']) && valid_part?(record['project']) &&
-            record['common_dir'] == @runner.archive_cleanup_repository(record['project']) &&
+            record['common_dir'] == repositories[record['project']] &&
             record['admin_dir'].is_a?(String) && File.dirname(record['admin_dir']) == File.join(record['common_dir'], 'worktrees') &&
             %w[identity admin_identity common_identity].all? { |key| identity?(record[key]) } &&
             record['head'].is_a?(String) && record['head'].match?(SHA) &&
@@ -953,7 +965,7 @@ module DevSession
         valid &&= inventory['proofs'].all? do |proof|
           keys?(proof, PROOF_KEYS) && %w[registered additional default detached].include?(proof['kind']) &&
             valid_relative?(proof['name']) && valid_part?(proof['project']) &&
-            proof['common_dir'] == @runner.archive_cleanup_repository(proof['project']) && identity?(proof['common_identity']) &&
+            proof['common_dir'] == repositories[proof['project']] && identity?(proof['common_identity']) &&
             proof['origin'].is_a?(String) && (sidecar['mode'] == 'archived' || !proof['origin'].empty?) && !proof['origin'].include?("\0") &&
             (proof['branch'].nil? || valid_branch?(proof['branch'])) &&
             (proof['default_branch'].nil? || valid_branch?(proof['default_branch'])) &&
@@ -967,12 +979,12 @@ module DevSession
         raise Error, "invalid archive cleanup sidecar: #{path}" unless valid
 
         valid &&= %w[worktrees containers].all? { |kind| inventory[kind].map { |record| record['path'] }.uniq.length == inventory[kind].length }
-        proof_names = inventory['proofs'].map { |proof| proof['name'] }
+        proofs = inventory['proofs'].to_h { |proof| [proof['name'], proof] }
         registered = inventory['proofs'].select { |proof| proof['kind'] == 'registered' }
-        valid &&= proof_names.uniq.length == proof_names.length &&
+        valid &&= proofs.length == inventory['proofs'].length &&
           registered.to_h { |proof| [proof['name'], proof['head']] } == inventory['registered_heads']
         valid &&= inventory['worktrees'].all? do |record|
-          proof = inventory['proofs'].find { |item| item['name'] == record['path'] }
+          proof = proofs[record['path']]
           proof && %w[common_dir head branch].all? { |key| proof[key] == record[key] }
         end
         valid &&= inventory['proofs'].all? do |proof|
@@ -993,19 +1005,24 @@ module DevSession
     def valid_branch?(value)
       return false unless value.is_a?(String) && !value.empty?
 
-      _stdout, _stderr, status = @runner.archive_cleanup_capture(
-        ['git', 'check-ref-format', "refs/heads/#{value}"], allow_failure: true
-      )
-      status.success? && value != 'HEAD' && !value.start_with?('-')
+      value != 'HEAD' && !value.start_with?('-') && valid_ref_syntax?("refs/heads/#{value}")
     end
 
     def valid_retained_ref?(value)
-      return false unless value.is_a?(String) && value.match?(%r{\Arefs/(?:heads/|tags/|remotes/origin/|dev-session-archives/)})
+      value.is_a?(String) && value.match?(%r{\Arefs/(?:heads/|tags/|remotes/origin/|dev-session-archives/)}) &&
+        valid_ref_syntax?(value)
+    end
+
+    # Only Git's syntax rule is constant across this cleanup. Ref targets,
+    # repository ownership and retention are always checked against Git.
+    def valid_ref_syntax?(ref)
+      @valid_refs ||= {}
+      return true if @valid_refs.key?(ref)
 
       _stdout, _stderr, status = @runner.archive_cleanup_capture(
-        ['git', 'check-ref-format', value], allow_failure: true
+        ['git', 'check-ref-format', ref], allow_failure: true
       )
-      status.success?
+      status.success? && (@valid_refs[ref] = true)
     end
 
     def write(sidecar, create: false)

@@ -436,8 +436,12 @@ keep their existing head checks.
 
 Before cleanup, the operation records checkout, Git administration, common
 repository and container identities, exact heads and selected retention refs in
-a sealed inventory. It checks that inventory, cleanliness, tracking projection
-and retained-head proof before removal and each remaining destructive phase.
+a sealed inventory. Cleanup checks the full inventory, tracking and retained
+heads before removal, after Git removes the checkouts and after it removes
+the empty containers. It verifies each checkout and its retention proof
+again immediately before removal. If cleanup stops before it records a
+batch of removals, retry the same archive. The retry checks each missing
+path and its Git registration before it records progress.
 Completion and abandoned cleanup use non-force `git worktree remove` and `rmdir` for verified empty
 containers. Stop external writers first; helper locks do not serialize arbitrary
 Git commands, editors or native clients.
