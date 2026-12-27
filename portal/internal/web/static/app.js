@@ -2017,9 +2017,9 @@
       const error = goalNotice && operation.error === "The update may have interrupted work. Commands may already have taken effect. Active goals that were paused stay paused."
         ? "The update may have interrupted work. Commands may already have taken effect." : operation.error;
       if (operation.state === "complete") {
-        const version = operation.options?.targetVersion;
-        return {title: version ? `This session is now running Snajpagent ${version}.` : "Update complete", detail: [error, goalNotice].filter(Boolean).join(" "),
-          retry: false, tone: "complete"};
+        const detail = [error, goalNotice].filter(Boolean).join(" ");
+        if (!detail) return {title: "", detail, retry: false, tone: "idle"};
+        return {title: "Update complete", detail, retry: false, tone: "complete"};
       }
       let outcome = "";
       if (operation.state === "failed" && operation.phase === "not_started" && beforeShutdown) {
@@ -9980,7 +9980,7 @@
           if (outcome) rememberGoalNotice(operation, outcome);
           location.reload();
         }
-        else showLifecycle(operation);
+        else showLifecycle({...operation, error: [operation.error, "Your draft could not be saved in this tab."].filter(Boolean).join(" ")});
         return;
       }
       if (operation.kind === "revive") {

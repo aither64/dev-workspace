@@ -1233,12 +1233,13 @@ test("restart goal notice survives the existing reload for the exact receipt", a
   crossed.initialRead.resolve({...success, receiptId: "different", goalResumeOutcome: undefined});
   await tick();
   assert.doesNotMatch(crossed.detail.textContent, /goal resumed|could not confirm/);
+  assert.equal(crossed.elements.get("lifecycle-operation-status").hidden, true);
 
   const reloaded = lifecycleDetails("", true, true, storage);
   t.after(() => reloaded.context.pageReads.pause());
   reloaded.initialRead.resolve({...success, goalResumeOutcome: "unconfirmed"});
   await tick();
-  assert.equal(reloaded.title.textContent, "This session is now running Snajpagent 2.0.");
+  assert.equal(reloaded.title.textContent, "Update complete");
   assert.equal(reloaded.detail.textContent, "The goal resumed.");
   assert.equal(values.size, 0);
 });
@@ -1246,7 +1247,7 @@ test("restart goal notice survives the existing reload for the exact receipt", a
 test("fresh restart status reports possible effects and unconfirmed continuation", async t => {
   for (const [state, phase, title] of [
     ["paused", "stopping", "Update and restart"],
-    ["complete", "complete", "This session is now running Snajpagent 2.0."],
+    ["complete", "complete", "Update complete"],
   ]) {
     const h = lifecycleDetails("", true, true);
     t.after(() => h.context.pageReads.pause());
@@ -1272,7 +1273,8 @@ test("restart disposition and observed goal outcome are separate", () => {
     [undefined, ""],
   ]) {
     const presentation = lifecyclePresentation({...operation, goalResumeOutcome: outcome});
-    assert.equal(presentation.title, "This session is now running Snajpagent 2.0.");
+    assert.equal(presentation.title, detail ? "Update complete" : "");
+    assert.equal(presentation.tone, detail ? "complete" : "idle");
     assert.equal(presentation.detail, detail);
     assert.equal(presentation.retry, false);
   }
