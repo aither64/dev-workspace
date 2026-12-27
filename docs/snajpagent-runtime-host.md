@@ -366,6 +366,17 @@ one, the update leaves the team running. It also requires a record of
 admission for every incoming Room input. This check never resends a
 message or changes a delivery receipt.
 
+For a team with automatic Room recovery, the portal also checks the
+saved Room generation and whether the team still wants to be joined.
+It checks again after Stop. The portal retires the old grant and
+reconnects the same members to the same Room before releasing them.
+The detached update supervisor uses the ordinary Room protocol. It
+does not automatically recover a later loss of the Room connection.
+If the handoff is interrupted, use Retry on the original update.
+The verifier accepts a checkpoint receipt written after a complete
+Room disconnect only when it matches the exact preceding journal
+boundary. It still rejects new work in that interval.
+
 The scheduling reservation itself leaves policy, goals and
 Queue state intact. The current Full lead can send a Report to Codex
 during grace from its active turn using an approval recorded before the

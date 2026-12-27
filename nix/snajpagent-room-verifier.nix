@@ -6,7 +6,8 @@ writer.overrideAttrs (old: {
   patches = old.patches ++ [ ./patches/snajpagent-room-relay.patch ];
   postBuild = (old.postBuild or "") + ''
     $CC -UNDEBUG -Isrc -ffunction-sections -Wl,--gc-sections \
-      ${./tests/snajpagent-room-relay.c} src/base.c src/json.c -ljansson -lnettle -o relay-test
+      ${./tests/snajpagent-room-relay.c} src/base.c src/json.c src/store_binary.c \
+      -ljansson -lnettle -o relay-test
     ./relay-test
   '';
 })

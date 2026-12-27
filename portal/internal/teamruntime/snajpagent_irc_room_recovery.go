@@ -92,6 +92,34 @@ func (s *Store) WriteInitialSnajpagentIRCRoomRecovery(ctx context.Context, roste
 	return s.compareSnajpagentIRCRoom(ctx, roster, grant, check)
 }
 
+// SnajpagentOrdinaryRoomGeneration binds a non-epoch Room to its creator.
+func SnajpagentOrdinaryRoomGeneration(creation, host string) string {
+	return inputdelivery.Digest([]string{"full-team-irc-v2", creation, host})[:32]
+}
+
+// ReplaceSnajpagentUpdateRoom hands a retired epoch to the detached
+// Update supervisor. Its managed resume protocol uses an ordinary grant.
+// The caller proves the stopped source and the successor's exact owners
+// under Team exclusion. Keep both bindings until the roster commits.
+func (s *Store) ReplaceSnajpagentUpdateRoom(ctx context.Context, roster SnajpagentRoster, next SnajpagentIRCRoom, check func(context.Context) error) (SnajpagentRoster, error) {
+	old := roster.RoomIRC
+	if check == nil || roster.Workspace != s.workspace || roster.Validate() != nil || roster.IRC != nil ||
+		old == nil || old.State != "revoked" || old.Recovery == nil || old.Recovery.Desired != SnajpagentRoomDesired ||
+		next.State != "enabled" || next.Recovery != nil || !next.valid(roster) || next.Endpoint != old.Endpoint ||
+		next.SupervisorSHA256 == old.SupervisorSHA256 || next.Generation == old.Generation ||
+		next.Generation != SnajpagentOrdinaryRoomGeneration(roster.RootCreationID, next.SupervisorSHA256) {
+		return SnajpagentRoster{}, errSnajpagentRosterConflict
+	}
+	for i, owner := range next.Owners {
+		previous := old.Owners[i]
+		if owner.Address != previous.Address || owner.Session != previous.Session ||
+			owner.Instance == previous.Instance || owner.WorkerSHA256 == previous.WorkerSHA256 {
+			return SnajpagentRoster{}, errSnajpagentRosterConflict
+		}
+	}
+	return s.compareSnajpagentIRCRoom(ctx, roster, next, check)
+}
+
 // WriteSnajpagentIRCRoomRecovery is separate from ordinary replacement.
 // Callers hold the Team operation lock. The verifier binds the negotiated
 // launch for the initial grant, authenticated joint Release for retirement,

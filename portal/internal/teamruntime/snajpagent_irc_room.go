@@ -110,7 +110,7 @@ func (s *Store) compareSnajpagentIRCRoom(ctx context.Context, roster SnajpagentR
 	}
 	before := roster
 	roster.RoomIRC = &next
-	if next.Recovery != nil {
+	if next.Recovery != nil || before.RoomIRC != nil && before.RoomIRC.Recovery != nil {
 		if err := s.stageSnajpagentRoomRecovery(before, roster); err != nil {
 			return zero, err
 		}

@@ -16,6 +16,29 @@ snag_irc_event_record_read(const char *type, const json_t *data, struct snag_irc
 int
 main(void)
 {
+    struct snag_binary_checkpoint_receipt receipt = {
+        .generation = 1u, .image_size = 512u,
+        .boundary = {.end = 512u, .previous = 96u, .next_seq = 6u}};
+    struct snag_buf payload = {.max = 512u};
+    assert(!snag_binary_checkpoint_receipt_encode(&payload, &receipt));
+    struct snag_binary_record record = {.kind = SNAG_BINARY_CHECKPOINT_RECEIPT,
+        .version = SNAG_BINARY_CHECKPOINT_RECEIPT_VERSION, .flags = SNAG_BINARY_RECORD_OPTIONAL,
+        .payload = payload.data, .size = payload.len};
+    struct snag_binary_anchor at = receipt.boundary;
+    assert(room_close_checkpoint(&record, &at));
+    at.digest[0]++;
+    assert(!room_close_checkpoint(&record, &at));
+    at = receipt.boundary;
+    record.active_time = true;
+    assert(!room_close_checkpoint(&record, &at));
+    record.active_time = false;
+    record.kind++;
+    assert(!room_close_checkpoint(&record, &at));
+    record.kind--;
+    record.size--;
+    assert(!room_close_checkpoint(&record, &at));
+    snag_buf_free(&payload);
+
     struct relay_scan scan = {.outgoing = true, .endpoint = "team/test", .count = 1u,
         .peers = {{.nick = "peer"}}, .pending = json_object()};
     assert(scan.pending);

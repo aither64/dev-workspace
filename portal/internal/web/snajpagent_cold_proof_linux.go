@@ -402,6 +402,14 @@ func (s *Server) proveSnajpagentColdMembers(ctx context.Context, a *snajpagentCo
 	room, err := newSnajpagentIRCRoom(roster, prior.Supervisor, grant)
 	if p.released != nil && err == nil {
 		room.State, room.Generation = p.released.room.State, p.released.room.Generation
+	} else if p.source.Update != nil && err == nil {
+		// The receipt freezes the enabled projection even if the outgoing
+		// supervisor reached closing during Stop.
+		current, err := snajpagentUpdateRoomBinding(a.teams, *a.roster)
+		if err != nil || current.RoomIRC.State == "revoked" || current.RoomIRC.Generation != roster.RoomIRC.Generation {
+			return sessionlaunch.ErrHeld
+		}
+		room.Generation = current.RoomIRC.Generation
 	}
 	if err != nil || inputdelivery.Digest(room) != inputdelivery.Digest(roster.RoomIRC) {
 		return sessionlaunch.ErrHeld

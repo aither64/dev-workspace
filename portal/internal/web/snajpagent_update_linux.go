@@ -615,6 +615,9 @@ func (s *Server) preflightSnajpagentUpdate(ctx context.Context, a *snajpagentCol
 		if a.roster.RoomIRC == nil || a.roster.RoomIRC.State != "enabled" {
 			return nil, sessionlaunch.ErrHeld
 		}
+		if _, err := snajpagentUpdateRoomBinding(a.teams, *a.roster); err != nil {
+			return nil, err
+		}
 		team = &snajpagentArchiveCohortPreflight{}
 	}
 	sample, err := preflightSnajpagentArchiveCommand(ctx, options, team, nil)

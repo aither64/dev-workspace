@@ -214,7 +214,7 @@ func newSnajpagentIRCRoom(roster teamruntime.SnajpagentRoster, host supervisor.O
 }
 
 func snajpagentLegacyRoomGeneration(creation, host string) string {
-	return inputdelivery.Digest([]string{"full-team-irc-v2", creation, host})[:32]
+	return teamruntime.SnajpagentOrdinaryRoomGeneration(creation, host)
 }
 
 func (op *SnajpagentTeamScope) fullIRCTeam(ctx context.Context) (*snajpagentNewTeam, error) {

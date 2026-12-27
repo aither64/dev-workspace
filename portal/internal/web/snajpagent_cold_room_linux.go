@@ -92,6 +92,9 @@ func (s *Server) finishSnajpagentTransferRoom(ctx context.Context, transition *o
 			}
 			return next, nil
 		}
+		if source.Update != nil {
+			return next, publishSnajpagentUpdateRoom(ctx, a.teams, a.roster, *source.Room, next, authority)
+		}
 		return next, publishSnajpagentColdRoom(ctx, a.teams, a.roster, *source.Room, next, authority)
 	}()
 	if err != nil {

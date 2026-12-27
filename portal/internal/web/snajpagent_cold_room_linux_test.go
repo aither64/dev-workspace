@@ -161,6 +161,107 @@ func TestColdRoomCASResumesOnlyFrozenPredecessor(t *testing.T) {
 	}
 }
 
+func TestUpdateRoomRetiresExactJoinedEpochAcrossRetries(t *testing.T) {
+	ctx := t.Context()
+	state := t.TempDir()
+	receipt := snajpagentNewFixture()
+	receipt.Workspace = t.TempDir()
+	preset, err := freezeSnajpagentNewTeam(managedFullTeamFixture(5), nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	receipt.Request.Team = preset
+	roster := fullRoomRetryRoster(receipt, "/nix/store/aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa-fixture")
+	store, err := teamruntime.NewStore(state, roster.Workspace)
+	if err != nil {
+		t.Fatal(err)
+	}
+	unlock, err := store.LockOperation(ctx, roster.Slug)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer unlock()
+	locator := filepath.Join(userstate.WorkspaceDirectory(state, "codex-teams", roster.Workspace), roster.Slug+".json")
+	grant := *roster.RoomIRC
+	roster.RoomIRC = nil
+	raw, err := json.Marshal(roster)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(locator, raw, 0600); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := store.WriteInitialSnajpagentIRCRoomRecovery(ctx, roster, grant, context.Context.Err); err != nil {
+		t.Fatal(err)
+	}
+	roster, err = store.LoadSnajpagent(roster.Slug)
+	if err != nil {
+		t.Fatal(err)
+	}
+	old := *roster.RoomIRC
+	binding := filepath.Join(userstate.WorkspaceDirectory(state, "snajpagent-room-recovery", roster.Workspace), roster.Slug+"."+roster.RootCreationID+".json")
+	if err := os.Rename(binding, binding+".saved"); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := snajpagentUpdateRoomBinding(store, roster); err == nil {
+		t.Fatal("accepted a missing epoch binding")
+	}
+	if err := os.Rename(binding+".saved", binding); err != nil {
+		t.Fatal(err)
+	}
+	next := old
+	next.SupervisorSHA256 = planDigest("replacement update supervisor")
+	next.Generation = snajpagentLegacyRoomGeneration(roster.RootCreationID, next.SupervisorSHA256)
+	next.Owners = slices.Clone(old.Owners)
+	for i := range next.Owners {
+		next.Owners[i].Instance = fmt.Sprintf("%032x", i+100)
+		next.Owners[i].WorkerSHA256 = planDigest("replacement " + next.Owners[i].Address)
+	}
+	check := func(ctx context.Context) error {
+		actual, err := store.LoadSnajpagent(roster.Slug)
+		if err != nil || !reflect.DeepEqual(actual, roster) {
+			t.Fatalf("canonical roster changed: %v", err)
+		}
+		return ctx.Err()
+	}
+	foreign := old
+	foreign.Generation = planDigest("another generation")[:32]
+	if err := publishSnajpagentUpdateRoom(ctx, store, &roster, foreign, next, check); err == nil {
+		t.Fatal("accepted a crossed source")
+	}
+	for _, phase := range []string{"closing", "revoked"} {
+		lost := errors.New("interrupted before next write")
+		err := publishSnajpagentUpdateRoom(ctx, store, &roster, old, next, func(ctx context.Context) error {
+			if roster.RoomIRC.State == phase {
+				return lost
+			}
+			return check(ctx)
+		})
+		if !errors.Is(err, lost) || roster.RoomIRC.State != phase {
+			t.Fatalf("interrupted at %s: %v", phase, err)
+		}
+		current, err := snajpagentUpdateRoomBinding(store, roster)
+		if err != nil || current.RoomIRC.Recovery == nil {
+			t.Fatalf("lost epoch after %s: %v", phase, err)
+		}
+	}
+	stale := next
+	stale.Owners = slices.Clone(next.Owners)
+	stale.Owners[1] = old.Owners[1]
+	if err := publishSnajpagentUpdateRoom(ctx, store, &roster, old, stale, check); err == nil {
+		t.Fatal("accepted an old peer")
+	}
+	for range 2 {
+		if err := publishSnajpagentUpdateRoom(ctx, store, &roster, old, next, check); err != nil {
+			t.Fatal(err)
+		}
+		current, err := snajpagentUpdateRoomBinding(store, roster)
+		if err != nil || !reflect.DeepEqual(*current.RoomIRC, next) {
+			t.Fatalf("successor mismatch: %v", err)
+		}
+	}
+}
+
 func TestColdRoomOnlyIssuesOnceBeforeStatusReconciliation(t *testing.T) {
 	held := errors.New("room held")
 	lost := errors.New("RUN reply lost")
