@@ -14,6 +14,16 @@ snag_irc_event_record_read(const char *type, const json_t *data, struct snag_irc
 }
 
 int
+snag_binary_legacy_decode(const struct snag_binary_record *record, const char **type,
+    json_t **data)
+{
+    (void)record;
+    *type = "irc_event_v2";
+    *data = NULL;
+    return 0;
+}
+
+int
 main(void)
 {
     struct snag_binary_checkpoint_receipt receipt = {
@@ -25,7 +35,23 @@ main(void)
         .version = SNAG_BINARY_CHECKPOINT_RECEIPT_VERSION, .flags = SNAG_BINARY_RECORD_OPTIONAL,
         .payload = payload.data, .size = payload.len};
     struct snag_binary_anchor at = receipt.boundary;
-    assert(room_close_checkpoint(&record, &at));
+    struct room_close_scope room = {.lead = true, .endpoint = "team/test",
+        .connection = "test", .generation = 1u};
+    struct room_close_scan closing = {0};
+    struct snag_binary_record quit = {.kind = SNAG_BINARY_IRC_EVENT_V2};
+    next = (struct snag_irc_event){.routed = true, .classified = true,
+        .kind = SNAG_IRC_QUIT, .endpoint = "team/test", .room = "#team",
+        .route = {.kind = SNAG_IRC_CHANNEL, .identity = SNAG_IRC_AGENT,
+            .direction = SNAG_IRC_INCOMING, .connection = "test", .generation = 1u}};
+    assert(room_close_record(&room, &closing, &quit, 1u, &at));
+    assert(room_close_record(&room, &closing, &record, 1u, &at));
+    assert(!closing.ended && !closing.disconnected);
+    assert(room_close_record(&room, &closing, &quit, 1u, &at));
+    assert(!room_close_record(&room, &closing, &record, 2u, &at));
+    next.input = true;
+    assert(!room_close_record(&room, &closing, &quit, 1u, &at));
+    closing.ended = true;
+    assert(room_close_record(&room, &closing, &record, 1u, &at));
     at.digest[0]++;
     assert(!room_close_checkpoint(&record, &at));
     at = receipt.boundary;

@@ -405,6 +405,9 @@ missing evidence keeps the session running. If the boundary changes
 during shutdown, recovery checks the final cut and holds when it cannot
 prove that cut. After Stop the target repeats the replay under the stopped lock.
 Only the verified Room shutdown records may follow the admitted cut.
+A checkpoint can occur between peer departures or after the last
+disconnect. It must occupy its own batch and match the preceding
+verified boundary. It cannot replace a required disconnect.
 Before releasing the new owners it verifies the Room join and saved
 history again.
 
