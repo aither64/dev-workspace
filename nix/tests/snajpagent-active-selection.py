@@ -56,10 +56,12 @@ class ActiveSelection(native.ManagedTeamFallback):
             self.assertEqual(protected["type"], "protected_turns_page", protected.get("reason"))
             # The public display protocol starts from a mixed gateway launch.
             if not direct:
-                page = self.public_display(journal, setup, inputs, bound)
+                page = self.public_display(journal, setup, inputs, bound, activity=True,
+                                           session_timing=True, timer_wakes=True)
                 self.assertEqual(page["type"], "protected_public_page")
                 if not state["active"]:
                     self.assertIn("After the tool call", [row.get("text") for row in page["rows"]])
+                return page
 
         def change(target, requested=effort):
             return view.result(self.send_primary_selection(
@@ -105,7 +107,7 @@ class ActiveSelection(native.ManagedTeamFallback):
                 self.assertNotEqual(result["settings_revision"], old)
                 revision = old
                 self.assertEqual(change(provider, "high")["status"], "rejected")
-            check_page(active)
+            active_page = check_page(active)
         finally:
             release.set()
         final = view.until("state", lambda row: not row["state"]["active"] and
@@ -119,7 +121,25 @@ class ActiveSelection(native.ManagedTeamFallback):
         self.assertNotIn("previous_response_id", calls[1][1])
         self.assertEqual(final["settings_revision"], result["settings_revision"])
         self.assertEqual(final["last_completed_response"]["model"], model)
-        check_page(final)
+        final_page = check_page(final)
+        # Detached update targets still qualify their original reader.
+        # Pass --incremental when testing the new passive viewer.
+        if not direct and "--incremental" in sys.argv:
+            # Read two real cuts in one stepped reader. Repeating an active
+            # page and extending it must skip the old record walk, while
+            # producing the same rows, activity and timing as cold reads.
+            costs = []
+            with self.public_display_connection(journal, dict(setup, read_steps=1),
+                                                read_costs=costs) as (_, read):
+                self.assertEqual(read(active_page["request"]), active_page)
+                self.assertEqual(read(active_page["request"]), active_page)
+                self.assertEqual(read(final_page["request"]), final_page)
+                changed = dict(final_page["request"], input_sha256="0" * 64)
+                self.assertEqual(read(changed)["type"], "coverage_hold")
+                self.assertEqual(read(final_page["request"]), final_page)
+            _, cold, repeat, appended, _, fresh = costs
+            self.assertLess(repeat, cold)
+            self.assertLess(appended, fresh)
         # A later update must also be able to verify this journal passively.
         witness = self.cold_owner_witness(lead)
         config = journal.parents[3] / "frozen.ini"

@@ -15,6 +15,7 @@ const (
 	updateProviderWriterSHA256 = "78f2f3380463a03cc4da9c718a94bfa8bc36a5f03a7703bf40b5e01073eb5b61"
 	updateCompactWriterSHA256  = "c98d20d2a46b88271a91bfbad31c9323b4de7f0c5359fc7b4b4d65a737b2eb37"
 	updateActiveWriterSHA256   = "310bd96fb925b95f223bcbc09f3b70082fceb7b8eaaa785851c2a0116d4fe082"
+	updatePrefixReaderSHA256   = "295c65c80b2ea19c2d87e7403da6fad0b346dc76523d47517fad0c074511f102"
 	updateActiveReaderSHA256   = "249a925895b7bc1ab30e607d5485e6630325fcfeaaa830918a2a8b8a0f924b6e"
 	updatePeerReaderSHA256     = "d66559a713c11539de07d193fd5ff7d6cd573d32c82b82448ab83f57266f02a7"
 	updateBaseWriterSHA256     = "62eb97d31c57a14cfeddd0bfe0873673fc801ca8a0b697bc2c7790a6338a4fdc"
@@ -64,7 +65,7 @@ func (s *portalServingSelection) qualifiedUpdateWriter(app, digest string) bool 
 	if app != s.updatePackage {
 		return digest != "" && digest == s.retainedNatives[app].digest
 	}
-	if portalServingOrdinaryViewerReaderSHA256 == updateActiveReaderSHA256 {
+	if portalServingOrdinaryViewerReaderSHA256 == updateActiveReaderSHA256 || portalServingOrdinaryViewerReaderSHA256 == updatePrefixReaderSHA256 {
 		return digest == updateProviderWriterSHA256
 	}
 	return digest == updateGapWriterSHA256
@@ -86,6 +87,11 @@ func (s *portalServingSelection) checkUpdateTarget() error {
 		}
 	}
 	s.updateWriter, s.updateReader = writer, marker.Reader
+	if marker.Primary != "" {
+		// The detached worker keeps its original marker and update chain.
+		// Only the portal reads history with the qualified viewer.
+		s.updateReader = s.primaryReader
+	}
 	return nil
 }
 
@@ -147,14 +153,17 @@ func readSnajpagentUpdateTarget(app string) (string, supervisor.GracefulUpdateMa
 
 func (s *portalServingSelection) matchesUpdateMarker(marker supervisor.GracefulUpdateMarker) bool {
 	if marker.Primary != "" {
-		return marker.Primary == s.primaryPackage() && marker.Reader != "" && marker.Reader == s.primaryReader && s.qualifiedUpdateSources(marker.Sources)
+		if marker.Primary != s.primaryPackage() || marker.Reader == "" || s.primaryReader == "" {
+			return false
+		}
+		if marker.Reader != s.primaryReader && (portalServingOrdinaryViewerReaderSHA256 != updatePrefixReaderSHA256 ||
+			snajpagentDirectWriterDigest(marker.Reader) != updateActiveReaderSHA256) {
+			return false
+		}
+		return s.qualifiedUpdateChain(marker.Sources, s.primaryWriter, marker.Reader)
 	}
 	return s.savedN != "" && marker.Reader != "" && marker.Reader == s.savedRReader &&
 		slices.Equal(marker.Sources, []string{s.savedN})
-}
-
-func (s *portalServingSelection) qualifiedUpdateSources(sources []string) bool {
-	return s.qualifiedUpdateChain(sources, s.primaryWriter, s.primaryReader)
 }
 
 func (s *portalServingSelection) qualifiedUpdateChain(sources []string, native, reader string) bool {

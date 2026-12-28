@@ -183,6 +183,12 @@ func TestPortalServingUpdateKeepsDurableComposer(t *testing.T) {
 			t.Fatalf("unexpected retained writer privileges for %v", tc)
 		}
 	}
+	portalServingOrdinaryViewerReaderSHA256 = updatePrefixReaderSHA256
+	portalServingBoundFailedDirectReaderSHA256 = updatePrefixReaderSHA256
+	if !mixed.pairedWriterAllowsFreshDurableComposer("update", updateProviderWriterSHA256) ||
+		mixed.pairedWriterAllowsFreshDurableComposer("update", updateGapWriterSHA256) {
+		t.Fatal("wrong detached writer with incremental history reader")
+	}
 	portalServingBoundFailedDirectReaderSHA256 = ""
 	if s.pairedWriterAllowsFreshDurableComposer("update", digest) {
 		t.Fatal("lost proof")

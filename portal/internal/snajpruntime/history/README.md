@@ -204,6 +204,17 @@ portal validates progress against the previous frame and rechecks the
 pin before each extra exchange. It yields the usual continuation when
 fewer than six seconds remain in the helper or caller budget.
 
+The incremental display reader can reuse a stepped, timed lead page
+during a turn. It keeps one reducer in the warm child. Every read
+still verifies the journal and index. An unchanged request can reuse
+the masked page. After an append the reader can resume at the previous
+batch if the sequence, offset and digest match and all other request
+fields are unchanged. It renders previews and tool details on a copy
+so later records can replace partial output. A different input inventory,
+a windowed setup or an unverified prefix requires a fresh projection.
+The portal can use this reader with the previous active reader's
+detached target. The original target still owns update verification.
+
 Each active read keeps one single-use continuation in its existing helper
 slot. The grant, child, route, request and cut must match when the lane
 atomically consumes it. A competing request cannot replace a pending scan.
