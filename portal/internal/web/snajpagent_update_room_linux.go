@@ -32,6 +32,20 @@ func snajpagentUpdateRoomBinding(store *teamruntime.Store, roster teamruntime.Sn
 	return current, nil
 }
 
+// A closing automatic Room is still owned by its recovery loop.
+// Exclude it before offering a restart or allowing a drain or interrupt.
+func checkSnajpagentRestartRoom(store *teamruntime.Store, roster teamruntime.SnajpagentRoster) error {
+	current, err := snajpagentUpdateRoomBinding(store, roster)
+	if err != nil {
+		return err
+	}
+	room := current.RoomIRC
+	if room.State == "enabled" || room.State == "closing" && room.Recovery == nil {
+		return nil
+	}
+	return sessionlaunch.ErrHeld
+}
+
 func publishSnajpagentUpdateRoom(ctx context.Context, store *teamruntime.Store, roster *teamruntime.SnajpagentRoster,
 	old, next teamruntime.SnajpagentIRCRoom, check func(context.Context) error,
 ) error {

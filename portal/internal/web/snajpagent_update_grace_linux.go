@@ -111,10 +111,15 @@ func (s *Server) withSnajpagentUpdateRead(ctx context.Context, slug string,
 func proveSnajpagentRestartLive(ctx context.Context, a *snajpagentColdAdmission, lead sessionlaunch.LeadCustody, host *hostcontroller.Controller) error {
 	if a.roster != nil {
 		room := a.roster.RoomIRC
-		if room == nil || room.State != "enabled" && room.State != "closing" || len(room.Owners) != len(a.roster.Members)+1 ||
+		if room == nil || len(room.Owners) != len(a.roster.Members)+1 ||
 			room.SupervisorSHA256 != inputdelivery.Digest(lead.Supervisor.WorkerHost()) ||
 			!archiveRoomOwner(room.Owners[0], lead.Worker, lead.Owner) {
 			return sessionlaunch.ErrHeld
+		}
+		if room.State != "enabled" {
+			if err := checkSnajpagentRestartRoom(a.teams, *a.roster); err != nil {
+				return err
+			}
 		}
 	}
 	_, err := inspectSnajpagentArchiveBoundary(ctx, host, lead, a.check)

@@ -224,6 +224,9 @@ func TestUpdateRoomRetiresExactJoinedEpochAcrossRetries(t *testing.T) {
 		}
 		return ctx.Err()
 	}
+	if err := checkSnajpagentRestartRoom(store, roster); err != nil {
+		t.Fatalf("joined recovery Room: %v", err)
+	}
 	foreign := old
 	foreign.Generation = planDigest("another generation")[:32]
 	if err := publishSnajpagentUpdateRoom(ctx, store, &roster, foreign, next, check); err == nil {
@@ -244,6 +247,9 @@ func TestUpdateRoomRetiresExactJoinedEpochAcrossRetries(t *testing.T) {
 		if err != nil || current.RoomIRC.Recovery == nil {
 			t.Fatalf("lost epoch after %s: %v", phase, err)
 		}
+		if err := checkSnajpagentRestartRoom(store, roster); err == nil {
+			t.Fatalf("offered restart during automatic recovery at %s", phase)
+		}
 	}
 	stale := next
 	stale.Owners = slices.Clone(next.Owners)
@@ -259,6 +265,15 @@ func TestUpdateRoomRetiresExactJoinedEpochAcrossRetries(t *testing.T) {
 		if err != nil || !reflect.DeepEqual(*current.RoomIRC, next) {
 			t.Fatalf("successor mismatch: %v", err)
 		}
+	}
+	closing := next
+	closing.State = "closing"
+	roster, err = store.WriteSnajpagentIRCRoom(ctx, roster, closing, check)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := checkSnajpagentRestartRoom(store, roster); err != nil {
+		t.Fatalf("disconnected ordinary Room: %v", err)
 	}
 }
 
