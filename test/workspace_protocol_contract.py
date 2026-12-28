@@ -40,7 +40,9 @@ def validate(schema_directory):
         if field not in resume.get("required", []):
             raise ValueError(f"provider transition requires effective resume field {field}")
     turn_ref = response_schema["properties"]["data"]["items"]["$ref"]
-    if turn_ref not in ("#/definitions/Turn", "#/definitions/ThreadTurnsListTurn"):
+    # codex-web checks the versioned definition names. Verify the local
+    # semantic fields on the referenced entry in this response.
+    if not turn_ref.startswith("#/definitions/") or turn_ref.count("/") != 2:
         raise ValueError(f"unexpected thread/turns/list entry: {turn_ref}")
     turn_properties = response_schema["definitions"][turn_ref.rsplit("/", 1)[1]]["properties"]
     for field in ("id", "status", "startedAt", "completedAt"):

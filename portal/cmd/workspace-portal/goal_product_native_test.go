@@ -156,7 +156,7 @@ func TestGoalProductNativeStartupConfig(t *testing.T) {
 		t.Skip("set DEV_WORKSPACE_GOAL_NATIVE for pinned config-only validation")
 	}
 	data, err := os.ReadFile(native)
-	if err != nil || fmt.Sprintf("%x", sha256.Sum256(data)) != "a7a026cc54e2270db709f2e2f4420eb62c3e2fc3000c077b3044127e49abcfd8" {
+	if err != nil || fmt.Sprintf("%x", sha256.Sum256(data)) != "6c6ce675ad79835782c8fc18ec73e381977859a5ecc02b3d15b8d5fe1212e813" {
 		t.Fatal("config validation requires the exact pinned raw native", err)
 	}
 	cwd, args, environment := goalProductPreflight(t)
@@ -349,9 +349,9 @@ func TestGoalProductMCPStartup(t *testing.T) {
 func TestNativeGoalProductComposition(t *testing.T) {
 	native := os.Getenv("DEV_WORKSPACE_GOAL_NATIVE")
 	if native == "" {
-		t.Skip("set DEV_WORKSPACE_GOAL_NATIVE to the pinned raw 0.177.3 binary")
+		t.Skip("set DEV_WORKSPACE_GOAL_NATIVE to the pinned raw 0.180.0 binary")
 	}
-	nativeReportingRequireBinary(t, native, "0.177.3", "a7a026cc54e2270db709f2e2f4420eb62c3e2fc3000c077b3044127e49abcfd8")
+	nativeReportingRequireBinary(t, native, "0.180.0", "6c6ce675ad79835782c8fc18ec73e381977859a5ecc02b3d15b8d5fe1212e813")
 	// Keep the Unix socket below sockaddr_un's bound regardless of -test.tmpdir.
 	root, err := os.MkdirTemp("/tmp", "goal-product-")
 	if err != nil {
@@ -658,7 +658,7 @@ func TestNativeGoalProductComposition(t *testing.T) {
 	// These are disposable runtime/accepted-ID fixture records, not effective
 	// policy or goal state. An accepted empty root has no initial-input receipt.
 	manifest := func(phase string) []byte {
-		return []byte(fmt.Sprintf("schema: 1\nslug: %s\nrepositories: []\nartifacts: []\ncodex:\n  thread_id: %s\n  socket_path: %s\n  client_version: 0.177.3\ncreation:\n  state: %s\n", slug, thread, socket, phase))
+		return []byte(fmt.Sprintf("schema: 1\nslug: %s\nrepositories: []\nartifacts: []\ncodex:\n  thread_id: %s\n  socket_path: %s\n  client_version: 0.180.0\ncreation:\n  state: %s\n", slug, thread, socket, phase))
 	}
 	write(filepath.Join(cwd, "portal.yml"), manifest("creating"), 0600)
 	write(filepath.Join(cwd, "state.md"), []byte("---\nlifecycle: active\n---\n"), 0600)
@@ -722,10 +722,10 @@ func TestNativeGoalProductComposition(t *testing.T) {
 		t.Fatal("preparation started a native turn", initialTurns, err)
 	}
 	write(filepath.Join(cwd, "portal.yml"), manifest("ready"), 0600)
-	authority := session.RuntimeAuthority{Schema: 1, State: "ready", Slug: slug, Workspace: workspace, TmuxSocket: filepath.Join(root, "tmux.sock"), TmuxSessionID: "$1", TmuxIdentity: incarnation, CodexThreadID: thread, CodexSocketPath: socket, CodexClientVersion: "0.177.3"}
+	authority := session.RuntimeAuthority{Schema: 1, State: "ready", Slug: slug, Workspace: workspace, TmuxSocket: filepath.Join(root, "tmux.sock"), TmuxSessionID: "$1", TmuxIdentity: incarnation, CodexThreadID: thread, CodexSocketPath: socket, CodexClientVersion: "0.180.0"}
 	writeJSON(filepath.Join(authorityDir, slug+".json"), authority)
 	tmux := filepath.Join(root, "tmux")
-	line := strings.Join([]string{"$1", slug, "1", slug, workspace, slug, authority.TmuxSocket, thread, socket, "0.177.3", "%1", incarnation}, "\t")
+	line := strings.Join([]string{"$1", slug, "1", slug, workspace, slug, authority.TmuxSocket, thread, socket, "0.180.0", "%1", incarnation}, "\t")
 	write(tmux, []byte("#!/bin/sh\ncase \"$*\" in\n*'pane_dead'*) printf '%s\\n' '%1\t$1\t1\tsh\t/bin/sh';;\n*) printf '%s\\n' '"+line+"';;\nesac\n"), 0700)
 	noLifecycle := filepath.Join(root, "no-lifecycle")
 	write(noLifecycle, []byte("#!/bin/sh\nexit 1\n"), 0700)
@@ -739,7 +739,7 @@ func TestNativeGoalProductComposition(t *testing.T) {
 		server, err = portalweb.New(portalweb.Config{
 			Workspace: workspace, BaseURL: "https://fixture.local", UserStateRoot: stateRoot, AuthorityDir: authorityDir,
 			HostProfile: profile, TransitionLock: filepath.Join(stateRoot, "transition.lock"), DevSession: noLifecycle,
-			Tmux: tmux, Codex: client, CodexSocket: socket, CodexVersion: "0.177.3", PackageRoot: packageRoot,
+			Tmux: tmux, Codex: client, CodexSocket: socket, CodexVersion: "0.180.0", PackageRoot: packageRoot,
 			WorkspaceName: registered, RegistrationMarker: marker, VerifyThread: client.VerifyThread,
 			RecoverSessions: true, Logger: log.New(logFile, "portal ", 0),
 		})
@@ -993,7 +993,7 @@ type goalProductRequest struct {
 	body   []byte
 }
 
-// Match the pinned native's client-side discovery wire shape (58a34cde,
+// Match the pinned native's client-side discovery wire shape (cc8ab2ea,
 // protocol/src/models.rs tool_search_call), without inventing an MCP tool.
 func goalProductDiscoveryCall(tools any, query, callID string) (map[string]any, error) {
 	specs, _ := tools.([]any)

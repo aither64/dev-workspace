@@ -300,9 +300,9 @@ func nativeReportingRequireBinary(t *testing.T, path, version, digest string) {
 func TestNativeWorkspaceReportingStateUpgrade(t *testing.T) {
 	native := os.Getenv("LIVE_SWITCH_CODEX")
 	previousNative := os.Getenv("LIVE_SWITCH_PREVIOUS_CODEX")
-	nativeReportingRequireBinary(t, native, "0.177.3", "a7a026cc54e2270db709f2e2f4420eb62c3e2fc3000c077b3044127e49abcfd8")
-	nativeReportingRequireBinary(t, previousNative, "0.175.0", "27c5550bc39d2f4a424cc5ab9220392c2e54bca4f0ebe56dc06b9fe802e87b59")
-	t.Log("native state upgrade 0.175.0 -> 0.177.3")
+	nativeReportingRequireBinary(t, native, "0.180.0", "6c6ce675ad79835782c8fc18ec73e381977859a5ecc02b3d15b8d5fe1212e813")
+	nativeReportingRequireBinary(t, previousNative, "0.177.3", "a7a026cc54e2270db709f2e2f4420eb62c3e2fc3000c077b3044127e49abcfd8")
+	t.Log("native state upgrade 0.177.3 -> 0.180.0")
 	root := t.TempDir()
 	home := filepath.Join(root, "home")
 	state := filepath.Join(root, "state")
@@ -779,7 +779,7 @@ func TestNativeWorkspaceReportingStateUpgrade(t *testing.T) {
 	}
 	check(4)
 	// Prove the fork, predecessor receipts/history/settings and held queue again
-	// after a second 0.177.3 process start, before supplying any saved settings.
+	// after a second 0.180.0 process start, before supplying any saved settings.
 	stop()
 	start(native, home, true)
 	for _, predecessor := range predecessors {
@@ -789,7 +789,7 @@ func TestNativeWorkspaceReportingStateUpgrade(t *testing.T) {
 	requireFork(fork, predecessors[0])
 
 	// An old-reader probe uses a full disposable snapshot. It can establish
-	// readability only; the upgraded writer's home is never reopened by 0.175.0.
+	// readability only; the upgraded writer's home is never reopened by 0.177.3.
 	stop()
 	readerHome := filepath.Join(root, "old-reader-snapshot")
 	if err := os.Mkdir(readerHome, 0700); err != nil {
@@ -810,10 +810,10 @@ func TestNativeWorkspaceReportingStateUpgrade(t *testing.T) {
 	clientReceiptRoot = readerReceipts
 	start(previousNative, readerHome, false)
 	if _, err := client.ResumeThreadWithSettings(ctx, ids[0], root, map[string]string{}, resumeSettings); err != nil {
-		t.Fatal("retained 0.175.0 reader could not resume the upgraded snapshot", err)
+		t.Fatal("retained 0.177.3 reader could not resume the upgraded snapshot", err)
 	}
 	if state, err := client.ReadTurnState(ctx, ids[0]); err != nil || state.Status == "" {
-		t.Fatal("retained 0.175.0 reader could not read the upgraded snapshot", state, err)
+		t.Fatal("retained 0.177.3 reader could not read the upgraded snapshot", state, err)
 	}
 	stop()
 }

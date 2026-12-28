@@ -1077,6 +1077,15 @@ func configurePortalParallelism() {
 	}
 }
 
+// Naming runs a private child with the serving application's bundled Codex.
+// A paired runtime can retain an earlier CLI for its other backends.
+func (options *serveOptions) namingPackageRoot() string {
+	if options.serving != nil {
+		return filepath.Dir(filepath.Dir(options.serving.executable))
+	}
+	return options.packageRoot
+}
+
 func newServeCodexClient(options *serveOptions, history codex.HistoryReader) *workspacecodex.Client {
 	client := newCodexClientWithHistory(options.codexSocket, options.workspace, history, options.userStateRoot)
 	client.HostProfile = options.hostProfile
@@ -1243,11 +1252,12 @@ func serve(args []string) error {
 		}
 		monitorExecutable = filepath.Join(options.packageRoot, "bin", "workspace-portal")
 	}
-	naming := startNamingRuntime(options.packageRoot, options.unixSocket, options.workspaceName, options.codexVersion, logger)
+	namingRoot := options.namingPackageRoot()
+	naming := startNamingRuntime(namingRoot, options.packageRoot, options.unixSocket, options.workspaceName, options.codexVersion, logger)
 	closeNaming := sync.OnceFunc(func() { closePortalResource(logger, "naming", naming.Close) })
 	defer closeNaming()
 	var namingSocket string
-	namingCatalog := filepath.Join(options.packageRoot, "share/workspace-portal/codex-models.json")
+	namingCatalog := filepath.Join(namingRoot, "share/workspace-portal/codex-models.json")
 	if naming != nil {
 		namingSocket, namingCatalog = naming.socket, naming.catalog
 	}

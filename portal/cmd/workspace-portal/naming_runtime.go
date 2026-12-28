@@ -31,14 +31,14 @@ type namingRuntime struct {
 	once                       sync.Once
 }
 
-func startNamingRuntime(packageRoot, portalSocket, workspaceName, codexVersion string, logger *log.Logger) *namingRuntime {
+func startNamingRuntime(packageRoot, hostRoot, portalSocket, workspaceName, codexVersion string, logger *log.Logger) *namingRuntime {
 	unavailable := func() *namingRuntime { logger.Print("session naming runtime unavailable"); return nil }
 	// The child shares Codex home with the ordinary daemon. Even a version
 	// probe of the newer binary is forbidden during the same-native bootstrap.
-	if codexVersion != "0.177.3" {
+	if codexVersion != "0.180.0" {
 		return unavailable()
 	}
-	if packageRoot == "" || !filepath.IsAbs(portalSocket) {
+	if packageRoot == "" || (workspaceName != "" && !filepath.IsAbs(hostRoot)) || !filepath.IsAbs(portalSocket) {
 		return unavailable()
 	}
 	native, err := filepath.EvalSymlinks(filepath.Join(packageRoot, "libexec/codex/libexec/codex/bin/codex"))
@@ -87,18 +87,18 @@ func startNamingRuntime(packageRoot, portalSocket, workspaceName, codexVersion s
 			probeErr = namingContextError(startup)
 		}
 		outcome, exit := namingProcessOutcome(ctx, startup, probe, probeErr)
-		if probeErr == nil && (version.text != "codex-cli 0.177.3\n" || version.overflow) {
+		if probeErr == nil && (version.text != "codex-cli 0.180.0\n" || version.overflow) {
 			outcome = "invalid_output"
 		}
 		logger.Printf("session_naming_startup stage=version event=result outcome=%s exit=%d elapsed_ms=%d duration_ms=%d", outcome, exit, time.Since(started).Milliseconds(), time.Since(stageStarted).Milliseconds())
-		if probeErr != nil || version.text != "codex-cli 0.177.3\n" || version.overflow {
+		if probeErr != nil || version.text != "codex-cli 0.180.0\n" || version.overflow {
 			logger.Print("session naming version prerequisite unavailable")
 			return
 		}
 		if namingContextError(startup) != nil {
 			return
 		}
-		arguments, err := namingProviderArguments(ctx, startup, packageRoot, workspaceName, logger, started)
+		arguments, err := namingProviderArguments(ctx, startup, hostRoot, workspaceName, logger, started)
 		if err != nil {
 			logger.Print("session naming provider configuration unavailable")
 			return

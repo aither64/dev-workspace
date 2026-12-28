@@ -3,12 +3,12 @@
 
   inputs = {
     nixpkgs.url = "github:NixOS/nixpkgs/nixos-26.11";
-    llm-agents.url = "github:numtide/llm-agents.nix/92ed3c3ffc6ce4331415c5167b7f84068b9a4d46";
+    llm-agents.url = "github:numtide/llm-agents.nix/9380e09375d8979d0f10c3f59be29fc4bc6ce946";
     pi.url = "github:earendil-works/pi/a22b888a58fe55b668cc45b80749ec88d4eb4ddc";
     # Site composition can override this input with its tested fork revision.
     snajpagent.url = "github:snajpa/snajpagent/a7c2d628845d19399bb57a7c02f04aa3ab2ee38c";
     codex-web = {
-      url = "github:aither64/codex-web/3266197b87a1c831ca1d4cacbe7121c8ef0d8524";
+      url = "github:aither64/codex-web/8ede7cac2a6aaaa3dfc62d3486dc394413b8d76c";
       flake = false;
     };
   };
@@ -76,7 +76,7 @@
       snajpagentNative = import ./nix/snajpagent-package.nix { inherit snajpagent system; };
       # The combined generation is pinned with both the Go and browser consumers.
       codexWebVersion = "v0.0.0-${codex-web.lastModifiedDate}-${builtins.substring 0 12 codex-web.rev}";
-      qualifiedComposer = codex-web.rev == "3266197b87a1c831ca1d4cacbe7121c8ef0d8524";
+      qualifiedComposer = codex-web.rev == "8ede7cac2a6aaaa3dfc62d3486dc394413b8d76c";
       mkPackageWithSnajpagent =
         snajpagentPackage:
         {

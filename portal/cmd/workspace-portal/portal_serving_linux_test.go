@@ -49,6 +49,19 @@ func TestServeCodexClientUsesSelectedRuntime(t *testing.T) {
 	}
 }
 
+func TestNamingPackageFollowsServingExecutable(t *testing.T) {
+	options := serveOptions{packageRoot: "/runtime"}
+	if got := options.namingPackageRoot(); got != "/runtime" {
+		t.Fatalf("stock naming package %q", got)
+	}
+	options.serving = &portalServingSelection{
+		executable: "/viewer/bin/workspace-portal", packageRoot: "/incumbent",
+	}
+	if got := options.namingPackageRoot(); got != "/viewer" {
+		t.Fatalf("paired naming package %q", got)
+	}
+}
+
 func TestPortalServingDeclaration(t *testing.T) {
 	root := "/nix/store/" + strings.Repeat("a", 32) + "-dev-workspace-runtime"
 	reader := "/nix/store/" + strings.Repeat("b", 32) + "-snajpagent-reader/bin/snajpagent"

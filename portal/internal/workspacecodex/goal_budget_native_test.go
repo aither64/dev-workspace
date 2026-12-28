@@ -28,8 +28,8 @@ import (
 )
 
 const (
-	goalBudgetSource     = "58a34cdec07973026e933ce8ee6d436df11d22b9"
-	goalBudgetBinarySHA  = "a7a026cc54e2270db709f2e2f4420eb62c3e2fc3000c077b3044127e49abcfd8"
+	goalBudgetSource     = "cc8ab2ea5654c15673ca3095fee461c88429a0c3"
+	goalBudgetBinarySHA  = "6c6ce675ad79835782c8fc18ec73e381977859a5ecc02b3d15b8d5fe1212e813"
 	goalBudgetObjective  = "Finish the disposable finite-budget sapphire fixture"
 	goalBudgetCommentary = "I am inspecting the unfinished sapphire fixture before wrapping up."
 	goalBudgetSearchID   = "budget-search-goal"
@@ -216,7 +216,7 @@ func goalBudgetWrapUpInput(input any, thread string) error {
 func TestNativeGoalBudgetWrapUp(t *testing.T) {
 	binary := os.Getenv("DEV_WORKSPACE_GOAL_NATIVE")
 	if binary == "" {
-		t.Skip("set DEV_WORKSPACE_GOAL_NATIVE to pinned raw 0.177.3")
+		t.Skip("set DEV_WORKSPACE_GOAL_NATIVE to pinned raw 0.180.0")
 	}
 	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
 	defer cancel()
@@ -227,7 +227,7 @@ func TestNativeGoalBudgetWrapUp(t *testing.T) {
 	versionCtx, stopVersion := context.WithTimeout(ctx, 5*time.Second)
 	version, err := exec.CommandContext(versionCtx, binary, "--version").Output()
 	stopVersion()
-	if err != nil || strings.TrimSpace(string(version)) != "codex-cli 0.177.3" {
+	if err != nil || strings.TrimSpace(string(version)) != "codex-cli 0.180.0" {
 		t.Fatal("wrong native version", string(version), err)
 	}
 	root, err := os.MkdirTemp("/tmp", "dw-goal-budget-")
