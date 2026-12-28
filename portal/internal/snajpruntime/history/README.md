@@ -198,6 +198,12 @@ cannot regress or disappear. An advance in `checked` can reset or omit the
 counter. The HTTP progress response still carries only the continuation. Only
 a terminal page uses the normal transcript and Older cursor contracts.
 
+A live public Newest request can run up to three native exchanges in the
+same lane. This saves repeated HTTP admission on large journals. The
+portal validates progress against the previous frame and rechecks the
+pin before each extra exchange. It yields the usual continuation when
+fewer than six seconds remain in the helper or caller budget.
+
 Each active read keeps one single-use continuation in its existing helper
 slot. The grant, child, route, request and cut must match when the lane
 atomically consumes it. A competing request cannot replace a pending scan.

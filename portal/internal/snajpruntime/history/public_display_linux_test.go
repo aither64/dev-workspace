@@ -680,7 +680,7 @@ func fakePublicRoomDisplay(dotdir, session string) int {
 		if windowed && !windowState.read(input, output, log, setup, scenario, session, req, reads) {
 			return 0
 		}
-		if setup.ReadSteps == 1 && (!windowed && reads <= 2 || windowed && reads == 1 && scenario != "window-premature") {
+		if setup.ReadSteps == 1 && (!windowed && reads <= 2 || scenario == "public-step-long" && reads <= 4 || windowed && reads == 1 && scenario != "window-premature") {
 			checked := reads
 			if scenario == "public-step-stall" {
 				checked = 1

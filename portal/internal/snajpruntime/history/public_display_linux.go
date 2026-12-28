@@ -10,6 +10,7 @@ import (
 	"slices"
 	"strconv"
 	"strings"
+	"time"
 
 	"github.com/aither64/dev-workspace/portal/internal/agentbackend"
 	"github.com/aither64/dev-workspace/portal/internal/snajpruntime/ownerlaunch"
@@ -332,6 +333,14 @@ func runPublicReadStep[T any](ctx context.Context, source publicDisplaySource, o
 	echoes func(json.RawMessage) bool, decode func(helperFields) (T, error),
 ) (T, error) {
 	helper := source.helper
+	// Allow fast Newest scans to finish without sending every native
+	// progress frame through another HTTP admission. Include lane wait and
+	// leave six seconds for a native exchange and the final check.
+	deadline := time.Now().Add(helper.pool.timeout)
+	if parent, ok := ctx.Deadline(); ok && parent.Before(deadline) {
+		deadline = parent
+	}
+	batch := !older && helper.liveOlder && cursor.page.Before != 0
 	return runCheckedHelper(ctx, helper, older, step, func(slot *helperSlot) (T, error) {
 		var zero T
 		if slot.child.timerWakes {
@@ -346,23 +355,34 @@ func runPublicReadStep[T any](ctx context.Context, source publicDisplaySource, o
 			return zero, err
 		}
 		if step != nil {
-			cursor.inputs = step.cursor.inputs
+			cursor.inputs, cursor.result = step.cursor.inputs, step.cursor.result
 		}
-		fields, err := slot.child.exchangeDisplayRequest(request, limit+int(base.TimerWakes)*timerWakesRequestBytes,
-			helper.key.ref.NativeID, source.windows, &cursor.inputs)
-		if err != nil {
-			return zero, err
-		}
-		var kind string
-		if fields.read("type", &kind) && kind == "protected_progress" && step != nil {
+		for exchanges := 1; ; exchanges++ {
+			fields, err := slot.child.exchangeDisplayRequest(request, limit+int(base.TimerWakes)*timerWakesRequestBytes,
+				helper.key.ref.NativeID, source.windows, &cursor.inputs)
+			if err != nil {
+				return zero, err
+			}
+			var kind string
+			if step == nil || !fields.read("type", &kind) || kind != "protected_progress" {
+				cursor.result = pagingProgress{}
+				return decode(fields)
+			}
 			var session string
 			if !fields.read("session", &session) || session != helper.key.ref.NativeID || !echoes(fields["request"]) {
 				return zero, ErrSourceLost
 			}
-			cursor.result, err = decodePagingProgressFrame(fields, cursor.cut, step.cursor.result, helper.member.room)
-			return zero, err
+			cursor.result, err = decodePagingProgressFrame(fields, cursor.cut, cursor.result, helper.member.room)
+			if err != nil || !batch || exchanges >= 3 || time.Until(deadline) < 6*time.Second {
+				return zero, err
+			}
+			if err := helper.recheckPagingPin(ctx); err != nil {
+				return zero, err
+			}
+			if ctx.Err() != nil || slot.ctx.Err() != nil || time.Until(deadline) < 6*time.Second {
+				return zero, nil
+			}
 		}
-		return decode(fields)
 	}, func(slot *helperSlot) error {
 		if cursor.result == (pagingProgress{}) {
 			return nil

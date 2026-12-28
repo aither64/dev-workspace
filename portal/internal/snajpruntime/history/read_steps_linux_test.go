@@ -126,6 +126,67 @@ func TestReadStepWaitsForPublication(t *testing.T) {
 	}
 }
 
+func TestLiveNewestDisplaySteps(t *testing.T) {
+	for _, tc := range []struct {
+		name, scenario string
+		short, losePin bool
+		exchanges      int
+	}{
+		{name: "complete", scenario: "public-step", exchanges: 3},
+		{name: "bounded", scenario: "public-step-long", exchanges: 3},
+		{name: "short deadline", scenario: "public-step", short: true, exchanges: 1},
+		{name: "pin lost", scenario: "public-step", losePin: true, exchanges: 1},
+		{name: "stalled", scenario: "public-step-stall", exchanges: 2},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			pool := NewHelperPool()
+			t.Cleanup(pool.Close)
+			fake := fakeAdmission(t, tc.scenario)
+			bound, scope := pagingTestBound(44), [32]byte{1}
+			source := steppedDisplayFixture(t, pool, fake, bound)
+			source.helper.liveOlder = true
+			checks := 0
+			source.helper.checkPagingPin = func(ctx context.Context) error {
+				checks++
+				if tc.losePin && checks == 2 {
+					return ErrSourceLost
+				}
+				return ctx.Err()
+			}
+			page := PageRequest{Target: fake.Conversation, Watermark: bound, Before: bound.Sequence + 1}
+			ctx := t.Context()
+			if tc.short {
+				var cancel context.CancelFunc
+				ctx, cancel = context.WithTimeout(ctx, 4*time.Second)
+				defer cancel()
+			}
+			result, err := source.ReadHistoryPage(beginFixtureReadStep(t, pool, "1", scope).Context(ctx), page)
+			if log := traffic(t, fake); strings.Count(log, "public-read 44 0") != tc.exchanges {
+				t.Fatalf("first request traffic %q, err %v", log, err)
+			}
+			if tc.losePin || tc.scenario == "public-step-stall" {
+				if !errors.Is(err, ErrSourceLost) || len(pool.running) != 0 {
+					t.Fatalf("unproved exchange retained: %v", err)
+				}
+				return
+			}
+			if checks != tc.exchanges+1 {
+				t.Fatalf("pin checks %d", checks)
+			}
+			if tc.short || tc.scenario == "public-step-long" {
+				advance := publishFixtureProgress(t, err)
+				if advance.step.cursor.result.checked != uint64(tc.exchanges) {
+					t.Fatal("continuation lost progress")
+				}
+				result, err = source.ReadHistoryPage(beginFixtureReadStep(t, pool, advance.Continuation, scope).Context(t.Context()), page)
+			}
+			if err != nil || result.Watermark != bound {
+				t.Fatalf("terminal page %+v, %v", result, err)
+			}
+		})
+	}
+}
+
 func TestReadStepDisplayFrozenCutAndSingleUse(t *testing.T) {
 	pool := NewHelperPool()
 	t.Cleanup(pool.Close)
