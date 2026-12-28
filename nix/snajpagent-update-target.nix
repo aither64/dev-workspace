@@ -16,6 +16,7 @@
 }:
 let
   writer = import ./snajpagent-update-writer.nix { inherit (primary.ordinaryNewReplay) writer; };
+  roomVerifier = import ./snajpagent-room-verifier.nix { inherit writer; };
   roots = map toString sources;
   predecessors = map (pin: toString pin.package) primary.ordinaryNewPredecessors;
   offers = writeText "snajpagent-team-models.json" (builtins.toJSON (map (profile: {
@@ -39,8 +40,13 @@ application.overrideAttrs (old: {
   # Native auth revisions require real user xattrs outside the Nix sandbox.
   # Run this check on the host before enabling a new target.
   passthru = old.passthru // {
-    # Older workers check their own package against the viewer declaration.
-    retainedUpdateCLI = if previousUpdates == [ ] then null else lib.last previousUpdates;
+    # The first two detached CLIs still in service recognize only the
+    # declaration and its immediate successor link, respectively.
+    inherit roomVerifier;
+    retainedUpdateCLI = if previousUpdates == [ ] then null
+      else builtins.elemAt previousUpdates (lib.min 1 (builtins.length previousUpdates - 1));
+    retainedUpdateLink = if builtins.length previousUpdates >= 3
+      then builtins.elemAt previousUpdates 2 else null;
     teamUpdateCheck = writeShellApplication {
       name = "check-snajpagent-team-update";
       runtimeInputs = [ coreutils openssl python3 ];
@@ -53,6 +59,7 @@ application.overrideAttrs (old: {
         chmod -R u+w tests
         ln -s ${primary.ordinaryNewReplay.decoder} tests/test_store
         export PYTHONPATH="$PWD/tests"
+        python3 ${./tests/snajpagent-active-selection.py} ${writer}/bin/snajpagent ${reader}/bin/snajpagent ${roomVerifier}/bin/snajpagent
         for source in ${lib.escapeShellArgs roots}; do
           UPGRADE_SOURCE="$source/bin/snajpagent" \
             python3 ${./tests/snajpagent-update-replay.py} \

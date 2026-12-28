@@ -12,8 +12,11 @@ import (
 )
 
 const (
-	updateBaseWriterSHA256 = "62eb97d31c57a14cfeddd0bfe0873673fc801ca8a0b697bc2c7790a6338a4fdc"
-	updateGapWriterSHA256  = "3751c86e8855c12979e9a378ba15977e788ae1e086c51df6a83872077ff73fc4"
+	updateActiveWriterSHA256 = "310bd96fb925b95f223bcbc09f3b70082fceb7b8eaaa785851c2a0116d4fe082"
+	updateActiveReaderSHA256 = "249a925895b7bc1ab30e607d5485e6630325fcfeaaa830918a2a8b8a0f924b6e"
+	updatePeerReaderSHA256   = "d66559a713c11539de07d193fd5ff7d6cd573d32c82b82448ab83f57266f02a7"
+	updateBaseWriterSHA256   = "62eb97d31c57a14cfeddd0bfe0873673fc801ca8a0b697bc2c7790a6338a4fdc"
+	updateGapWriterSHA256    = "3751c86e8855c12979e9a378ba15977e788ae1e086c51df6a83872077ff73fc4"
 )
 
 // Old worker CLIs require their own package in portal-serving.json. Bind
@@ -22,13 +25,24 @@ func (s *portalServingSelection) selectUpdateTarget(executable, target string) e
 	if target == s.updatePackage {
 		return nil
 	}
-	link, err := os.Readlink(filepath.Join(filepath.Dir(filepath.Dir(executable)), "share/dev-workspace/snajpagent-update-target"))
+	share := filepath.Join(filepath.Dir(filepath.Dir(executable)), "share/dev-workspace")
+	link, err := os.Readlink(filepath.Join(share, "snajpagent-update-current"))
+	if os.IsNotExist(err) {
+		link, err = os.Readlink(filepath.Join(share, "snajpagent-update-target"))
+	}
 	if err != nil || target == "" || link != target || s.updatePackage == "" || s.includesPairedPackage(target) {
 		return errPortalServingSelection
 	}
 	marker, err := supervisor.ReadGracefulUpdateMarker(target)
-	if err != nil || marker.Primary == "" || len(marker.Sources) == 0 || marker.Sources[len(marker.Sources)-1] != s.updatePackage {
+	if err != nil || marker.Primary == "" || !slices.Contains(marker.Sources, s.updatePackage) {
 		return errPortalServingSelection
+	}
+	if marker.Sources[len(marker.Sources)-1] != s.updatePackage {
+		legacy, err := os.Readlink(filepath.Join(share, "snajpagent-update-target"))
+		i := slices.Index(marker.Sources, s.updatePackage)
+		if err != nil || marker.Sources[i+1] != legacy {
+			return errPortalServingSelection
+		}
 	}
 	s.updatePackage = target
 	return nil
@@ -42,7 +56,16 @@ func (s *portalServingSelection) qualifiedUpdateWriter(app, digest string) bool 
 	if writer == s.primaryWriter {
 		return digest != "" && digest == portalServingOrdinaryWriterSHA256
 	}
-	return app == s.updatePackage && portalServingOrdinaryWriterSHA256 == updateBaseWriterSHA256 && digest == updateGapWriterSHA256
+	if portalServingOrdinaryWriterSHA256 != updateBaseWriterSHA256 {
+		return false
+	}
+	if app != s.updatePackage {
+		return digest == updateGapWriterSHA256 && writer == s.retainedNatives[app]
+	}
+	if portalServingOrdinaryViewerReaderSHA256 == updateActiveReaderSHA256 {
+		return digest == updateActiveWriterSHA256
+	}
+	return digest == updateGapWriterSHA256
 }
 
 func (s *portalServingSelection) checkUpdateTarget() error {
@@ -84,7 +107,14 @@ func readSnajpagentUpdateTarget(app string) (string, supervisor.GracefulUpdateMa
 			if expected != updateBaseWriterSHA256 || snajpagentDirectWriterDigest(primary) != expected {
 				return "", marker, errPortalServingSelection
 			}
-			expected = updateGapWriterSHA256
+			switch snajpagentDirectWriterDigest(marker.Reader) {
+			case updatePeerReaderSHA256:
+				expected = updateGapWriterSHA256
+			case updateActiveReaderSHA256:
+				expected = updateActiveWriterSHA256
+			default:
+				return "", marker, errPortalServingSelection
+			}
 		}
 	}
 	if expected == "" || snajpagentDirectWriterDigest(writer) != expected {
@@ -125,18 +155,28 @@ func (s *portalServingSelection) qualifiedUpdateChain(sources []string, native, 
 	if len(sources) == 0 {
 		return false
 	}
+	retained := make(map[string]string)
 	for i, source := range sources {
 		if s.ordinaryPredecessor(source) != nil {
 			continue
 		}
-		// A previously detached target is eligible only with the same
-		// primary, native writer and reader. Keep its full source chain.
+		// Preserve the exact old package, primary and prefix. The new
+		// reader also accepts journals written by the previous pair.
 		writer, marker, err := readSnajpagentUpdateTarget(source)
 		if err != nil || marker.Primary == "" || marker.Primary != s.primaryPackage() ||
-			writer != native || marker.Reader != reader || !slices.Equal(marker.Sources, sources[:i]) {
+			!slices.Equal(marker.Sources, sources[:i]) {
 			return false
 		}
+		if marker.Reader != reader && (snajpagentDirectWriterDigest(reader) != updateActiveReaderSHA256 ||
+			snajpagentDirectWriterDigest(marker.Reader) != updatePeerReaderSHA256) {
+			return false
+		}
+		if writer != native && snajpagentDirectWriterDigest(writer) != updateGapWriterSHA256 {
+			return false
+		}
+		retained[source] = writer
 	}
+	s.retainedNatives = retained
 	return true
 }
 

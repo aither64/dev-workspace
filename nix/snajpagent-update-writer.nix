@@ -2,5 +2,9 @@
 # repair and the bounded managed transport diagnostics.
 { writer }:
 writer.overrideAttrs (old: {
-  patches = old.patches ++ [ ./patches/snajpagent-update-initial-gap.patch ];
+  patches = old.patches ++ [
+    ./patches/snajpagent-update-initial-gap.patch
+    ./patches/snajpagent-active-projection.patch
+    ./patches/snajpagent-active-writer.patch
+  ];
 })

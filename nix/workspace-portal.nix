@@ -62,6 +62,7 @@
 let
   aServiceWriter = if portalServing == null then null else portalServing.aServiceWriter or null;
   previousPrimary = if portalServing == null then null else portalServing.previousPrimaryPackage or null;
+  retainedUpdateLink = if updatePackage == null then null else updatePackage.retainedUpdateLink or null;
   retainedUpdateCLI = if updatePackage == null then null else updatePackage.retainedUpdateCLI or null;
   updatePackage = if portalServing == null then null else portalServing.updatePackage or null;
   updateRoomVerifier = if portalServing == null then null else portalServing.updateRoomVerifier or null;
@@ -111,7 +112,10 @@ let
   # Keep the original reader available for existing recovery pairs.
   selectionReader = "/nix/store/0h8ssdalifswlvazhrmysqd480w2lx5j-snajpagent-0.99.9-ad9f7708";
   peerReader = "/nix/store/4g2bylmn6rq6s8gh3lhcd5fpswniz4p5-snajpagent-0.99.9-ad9f7708";
+  activeReader = "/nix/store/k3dhwaw62ncp2n48l1a37z0s6yk0am09-snajpagent-0.99.9-ad9f7708";
   providerReaders = {
+    "${activeReader}" =
+      "249a925895b7bc1ab30e607d5485e6630325fcfeaaa830918a2a8b8a0f924b6e";
     "${peerReader}" =
       "d66559a713c11539de07d193fd5ff7d6cd573d32c82b82448ab83f57266f02a7";
     "/nix/store/5a10dim5wy16v0a6zm53i6inp3wbagni-snajpagent-0.99.9-ad9f7708" =
@@ -271,6 +275,8 @@ let
         updatePackage != null && builtins.isAttrs updateRoomVerifier
         && builtins.attrNames updateRoomVerifier == [ "package" "sha256" ]
         && lib.isDerivation updateRoomVerifier.package
+        && (!(updatePackage ? roomVerifier) ||
+          toString updateRoomVerifier.package == toString updatePackage.roomVerifier)
         && builtins.isString updateRoomVerifier.sha256
         && builtins.match "[0-9a-f]{64}" updateRoomVerifier.sha256 != null
       ))
@@ -306,7 +312,7 @@ let
         && (!ordinaryPrimaryOwnWriter || toString previousPrimary == toString (builtins.head ordinaryPredecessors).package)
         && (!ordinaryPrimaryOwnWriter || toString reader.package == ordinaryWriterProof.ordinaryReaders.own)
         && (!ordinaryPrimaryViewer || (
-          (if ordinaryWriterProof.peerSelection or false then toString primaryServingReader.package == peerReader
+          (if ordinaryWriterProof.peerSelection or false then builtins.elem (toString primaryServingReader.package) [ peerReader activeReader ]
            else if ordinaryWriterProof.teamProvider or false then readsProviders
            else readsProviders || readsSelections || toString primaryServingReader.package == ordinaryWriterProof.ordinaryReaders.viewer)
           && (primaryServingReader.readSteps or false) && (primaryServingReader.sessionTiming or false)
@@ -1948,7 +1954,8 @@ buildGoModule ({
       ''}
       ${lib.optionalString (updatePackage != null) ''
         ${lib.optionalString (retainedUpdateCLI != null) ''
-          ln -s ${updatePackage} "$out/share/dev-workspace/snajpagent-update-target"
+          ln -s ${if retainedUpdateLink == null then updatePackage else retainedUpdateLink} "$out/share/dev-workspace/snajpagent-update-target"
+          ln -s ${updatePackage} "$out/share/dev-workspace/snajpagent-update-current"
         ''}
         test ! -e "${updatePackage}/share/dev-workspace/portal-serving.json"
         test -f "${updatePackage}/share/dev-workspace/snajpagent-update.json"

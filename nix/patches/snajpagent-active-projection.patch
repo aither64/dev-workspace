@@ -1,0 +1,77 @@
+--- a/src/protected_turn.h
++++ b/src/protected_turn.h
+@@ -7,7 +7,7 @@
+
+ struct snag_protected_turn {
+     json_t *queue, *steers, *items, *calls, *fragments, *input, *responses;
+-    json_t *primary, *fallback;
++    json_t *primary, *fallback, *selected;
+     struct snag_buf irc_sources;
+     uint64_t last_irc_input;
+     const char *kind, *outcome;
+--- a/src/protected_turn.c
++++ b/src/protected_turn.c
+@@ -507,9 +507,46 @@
+     return 0;
+ }
+
++/* A selection changes the default immediately. The current request still
++ * belongs to primary until the engine records the next cycle boundary. */
++static int
++select_next(struct snag_protected_turn *turn, const json_t *data)
++{
++    const json_t *old = turn->selected ? turn->selected : turn->primary;
++    if (!old || !same(data, "old_provider", snag_json_string(old, "provider")) ||
++        !same(data, "new_provider", snag_json_string(old, "provider")) ||
++        !same(data, "old_model", snag_json_string(old, "model")) ||
++        !same(data, "old_effort", snag_json_string(old, "effort")))
++        return snag_errno(ENOTSUP);
++    json_t *next = json_pack("{s:s,s:s,s:s}", "provider", snag_json_string(data, "new_provider"),
++        "model", snag_json_string(data, "new_model"), "effort", snag_json_string(data, "new_effort"));
++    if (!selection_valid(next) || selection_matches(next, old)) {
++        json_decref(next);
++        return snag_errno(ENOTSUP);
++    }
++    json_decref(turn->selected);
++    turn->selected = next;
++    return 0;
++}
++
+ static int
+ fallback_return(struct snag_protected_turn *turn, const json_t *data)
+ {
++    if (turn->selected) {
++        const json_t *old = turn->fallback ? turn->fallback : turn->primary;
++        if (turn->response_open || !same(data, "turn_id", turn->turn) ||
++            (turn->fallback ? !turn->fallback_dispatched : selection_matches(turn->selected, old)) ||
++            !same(data, "old_provider", snag_json_string(old, "provider")) ||
++            !same(data, "old_model", snag_json_string(old, "model")) ||
++            !same(data, "old_effort", snag_json_string(old, "effort")) ||
++            !same(data, "new_effort", snag_json_string(turn->selected, "effort")))
++            return snag_errno(ENOTSUP);
++        json_decref(turn->primary);
++        turn->primary = turn->selected;
++        turn->selected = NULL;
++        fallback_reset(turn);
++        return 0;
++    }
+     if (turn->direct_subscription) return snag_errno(ENOTSUP);
+     if (turn->mixed && (!turn->primary || !turn->fallback_dispatched || !turn->fallback ||
+             turn->response_open || !same(data, "turn_id", turn->turn) ||
+@@ -676,6 +713,8 @@
+     }
+     if (!strcmp(type, "turn_started")) return begin_turn(turn, seq, data);
+     if (!strcmp(type, "turn_fallback_started")) return fallback_started(turn, seq, data);
++    if (!strcmp(type, "model_selection_changed") && turn->start)
++        return select_next(turn, data);
+     if (!strcmp(type, "turn_model_changed")) return fallback_return(turn, data);
+     if (!strcmp(type, "response_started")) return start_response(turn, seq, data);
+     if (!strcmp(type, "response_output")) return response_output(turn, data);
+@@ -732,6 +771,7 @@
+     json_decref(turn->input);
+     json_decref(turn->responses);
+     json_decref(turn->primary);
++    json_decref(turn->selected);
+     json_decref(turn->fallback);
+     snag_buf_free(&turn->irc_sources);
+     *turn = (struct snag_protected_turn){0};

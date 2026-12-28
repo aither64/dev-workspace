@@ -1,0 +1,210 @@
+--- a/src/ui.h
++++ b/src/ui.h
+@@ -54,6 +54,7 @@
+     char input_turn_id[SNAG_ID_HEX_LEN + 1u];
+     uint64_t input_attachment, input_terminal_attachment;
+     uint64_t view_state_seq, goal_set_revision, settings_generation;
++    bool managed_selection, poll_selection;
+     char view_instance[SNAG_ID_HEX_LEN + 1u];
+     struct {
+         const char *status, *program; /* Static Daybreak observation spellings. */
+--- a/src/ui.c
++++ b/src/ui.c
+@@ -4106,8 +4106,10 @@
+     char out[SNAG_SHA256_HEX_LEN + 1u])
+ {
+     char input[2u * SNAG_ID_HEX_LEN + 48u];
++    /* Direct submissions separately compare the entire journal frontier. */
++    uint64_t sequence = ui->managed_selection ? 0u : session->next_seq - 1u;
+     (void)snprintf(input, sizeof(input), "%s/%s/%llu/%llu", session->id, ui->view_instance,
+-        (unsigned long long)(session->next_seq - 1u), (unsigned long long)ui->settings_generation);
++        (unsigned long long)sequence, (unsigned long long)ui->settings_generation);
+     snag_sha256_hex(input, strlen(input), out);
+ }
+
+@@ -5037,7 +5039,8 @@
+         item->action == SNAG_TERM_SNAPSHOT_READY || item->action == SNAG_TERM_RELEASE_UPDATE ||
+         item->action == SNAG_TERM_RELEASE_CONTEXT_RECOVERY ||
+         scoped_goal;
+-    if (idle_only && !owner_loop) {
++    if (idle_only && !owner_loop &&
++        !(item->action == SNAG_TERM_SELECT_PRIMARY && ui->poll_selection)) {
+         json_t *result = item->action == SNAG_TERM_SNAPSHOT_READY
+             ? json_pack("{s:s,s:s}", "type", "snapshot_ready", "status", "busy") : NULL;
+         int rc = result ? snag_ui_view_read_result(ui, result) :
+--- a/src/app.c
++++ b/src/app.c
+@@ -6420,6 +6420,8 @@
+     return rc;
+ }
+
++static int select_primary(struct app_state *);
++
+ int
+ snag_app_active_input_pump(void *opaque, unsigned int timeout_ms)
+ {
+@@ -6476,7 +6478,10 @@
+     /* Input remains actionable before response.created. An early steer rebuilds
+      * the active request; a foreground slash command owns the composer until
+      * it finishes. Neither needs a provider acknowledgement to be displayed. */
++    /* Only the engine pump handles this control. Other nested polls stay idle-only. */
++    app->ui.poll_selection = app->ui.managed_selection && app->session.active_turn;
+     rc = poll_input(app, (int)timeout_ms, &action, &line, false);
++    app->ui.poll_selection = false;
+     history_warning(app);
+     if (rc < 0) {
+         int input_errno = errno;
+@@ -6518,6 +6523,12 @@
+             action == SNAG_TERM_QUEUE_READ ? view_queue_read(app) : view_queue_mutate(app);
+     }
+ #endif
++    if (action == SNAG_TERM_SELECT_PRIMARY) {
++        rc = select_primary(app);
++        app->ui.input_received_ms = 0u;
++        free(line);
++        return rc;
++    }
+     if (action == SNAG_TERM_PAUSE_ACTIVE_GOALS) {
+         rc = snag_app_view_goal_pause(app);
+         app->ui.input_received_ms = 0u;
+@@ -8499,7 +8510,7 @@
+         snag_protected_turn_event(&app->protected_turn.turn, seq, type, data) < 0) {
+         protected_turn_hold(app);
+     } else if (app->peer_direct_tail && app->direct_tail.input_seq) {
+-        /* Compaction appends outside commit_event_with_request. */
++        /* Compaction and selection append outside commit_event_with_request. */
+         if (app->direct_tail.bound.next_seq == seq &&
+             app->direct_tail.bound.offset == app->session.committed_start &&
+             app->session.next_seq == seq + 1u)
+@@ -12264,7 +12275,20 @@
+     bool revoke_tail;
+ };
+
+-/* The caller holds the originating attachment through the final idle check and
++static bool
++active_primary_selection(const struct app_state *app, const char *provider)
++{
++    const struct snag_session *session = &app->session;
++    return app->ui.managed_selection && session->active_turn && provider &&
++        !strcmp(provider, session->default_provider) && !session->pending_log &&
++        !session->snapshot_read_only && !session->append_rollback_pending &&
++        !session->policy_stopped && !app->automatic_work_held && !app->shutdown_prepared &&
++        !app->interrupt_requested && !app->input_closed && !snag_ui_leaving(&app->ui) &&
++        !session->pending_controls && !app->control_requested && !app->applying_controls &&
++        !app->transfer && !app->recovery_wait && !snag_app_owner_activation_held(app);
++}
++
++/* The caller holds the originating attachment through the final admission check and
+  * append. A failed append can close the local passive-read flag under that
+  * lease; notification waits until the caller releases it. */
+ static bool
+@@ -12288,7 +12312,7 @@
+         result->detail = "initial input is held";
+     } else if (app->settings_write_uncertain) {
+         result->detail = "previous primary selection requires fresh recovery";
+-    } else if (!primary_selection_idle(app) ||
++    } else if ((!primary_selection_idle(app) && !active_primary_selection(app, provider_name)) ||
+         (app->managed_fixed_primary_selection && app->managed_startup_held)) {
+         result->detail = "owner is busy";
+     } else if (app->managed_fixed_primary_selection &&
+@@ -12345,6 +12369,7 @@
+     } else {
+         json_t *data = model_selection_event(session, provider_name, model, effort);
+         uint64_t failures = session->write_failures;
++        json_t *active = session->active_turn ? json_incref(data) : NULL;
+         if (!data) {
+             result->detail = "primary selection could not be staged";
+         } else if (snag_session_commit(session, "model_selection_changed", data, &result->seq,
+@@ -12362,10 +12387,15 @@
+             }
+         } else {
+ #if SNAJPAGENT_VM
+-            if (app->managed_fixed_primary_selection) managed_team_primary(app);
+-#endif
++            if (active)
++                snag_app_protected_compact_event(app, 0, result->seq, "model_selection_changed", active);
++            else if (app->managed_fixed_primary_selection)
++                managed_team_primary(app);
++#endif
++            if (app->ui.managed_selection) ++app->ui.settings_generation;
+             result->accepted = true;
+         }
++        json_decref(active);
+     }
+ }
+
+@@ -12379,7 +12409,7 @@
+     if (snag_app_publish_view_state(app) < 0 ||
+         present_committed_event(app, "model_selection_changed", seq, error, sizeof(error)) < 0)
+         return -1;
+-    return set_input_prompt(app, false);
++    return set_input_prompt(app, app->session.active_turn);
+ }
+
+ static bool
+@@ -14190,7 +14220,13 @@
+
+     /* A settings read uses only this credential and cannot refresh it on a 401. */
+     tokens.credential.root_fd = -1;
+-    const struct snag_provider_config *provider = &app->config->providers[1];
++    /* This lookup runs inside the active response pump. Do not inherit
++     * the inference timeout while a response waits for us to return. */
++    struct snag_provider_config catalog = app->config->providers[1];
++    if (app->session.active_turn &&
++        (!catalog.request_timeout_ms || catalog.request_timeout_ms > 2000u))
++        catalog.request_timeout_ms = 2000u;
++    const struct snag_provider_config *provider = &catalog;
+     const struct snag_provider_connection connection = {
+         .config = app->config, .provider = provider, .credential = &tokens.credential,
+         .retry_allowed = managed_settings_catalog_retry,
+@@ -15114,6 +15150,8 @@
+             goto invalid;
+         config.auto_update = false;
+         config.allow_model_change = false;
++        app.ui.managed_selection = app.managed_fixed_primary_selection ||
++            app.managed_primary_selection;
+         app.ui.managed_new_select = managed->allow_primary_selection;
+         app.ui.managed_new_off = !managed->allow_primary_selection;
+         if (managed->goal_policy) {
+--- a/src/history_helper.c
++++ b/src/history_helper.c
+@@ -3875,8 +3875,9 @@
+         name ? snag_config_provider(restore->profiles, name) : NULL;
+     const char *model = snag_json_string(data, "new_model");
+     const char *effort = snag_json_string(data, "new_effort");
+-    bool valid = provider && (!pager->startup || !strcmp(name, restore->fixed_provider)) &&
+-        !pager->turn.compact[0] &&
++    bool valid = provider &&
++        (!(pager->startup || pager->turn.start) || !strcmp(name, restore->fixed_provider)) &&
++        (pager->turn.start || !pager->turn.compact[0]) &&
+         string_is(data, "old_provider", restore->fixed_provider) &&
+         string_is(data, "old_model", restore->fixed_model) &&
+         string_is(data, "old_effort", restore->fixed_effort) && model && effort &&
+@@ -3985,8 +3986,9 @@
+     }
+     if (restore->fixed_provider && type && !strcmp(type, "model_selection_changed")) {
+         if (record->kind != SNAG_BINARY_MODEL_SELECTED ||
+-            (!restore->missing && !pager->count && !(pager->startup_verified && pager->startup_passive)) ||
+-            pager->turn_close || pager->turn.start || pager->turn.input ||
++            (!pager->turn.start && !restore->missing && !pager->count &&
++                !(pager->startup_verified && pager->startup_passive)) ||
++            pager->turn_close || (!pager->turn.start && pager->turn.input) ||
+             !protected_restore_change_primary(restore, data))
+             return snag_errno(ENOTSUP);
+     } else if (type && !strcmp(type, "response_started")) {
+@@ -4021,10 +4023,13 @@
+     } else if (type && !strcmp(type, "compaction_started")) {
+         const char *model = snag_json_string(data, "compaction_model");
+         const char *scope = snag_json_string(data, "continuation_scope");
++        const json_t *current = pager->turn.primary;
++        const char *selected = current ? snag_json_string(current, "model") : restore->fixed_model;
++        const char *effort = current ? snag_json_string(current, "effort") : restore->fixed_effort;
+         if ((bound && !scope) ||
+-            (restore->fixed_provider && (!model || strcmp(model, restore->fixed_model))) ||
++            (restore->fixed_provider && (!model || !selected || strcmp(model, selected))) ||
+             !restore->scope(restore->opaque, restore->fixed_provider, model,
+-                restore->fixed_provider ? restore->fixed_effort : NULL, scope)) {
++                restore->fixed_provider ? effort : NULL, scope)) {
+             return snag_errno(ENOTSUP);
+         }
+     }

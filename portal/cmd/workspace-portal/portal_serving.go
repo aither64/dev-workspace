@@ -58,6 +58,7 @@ type portalServingSelection struct {
 	updateHost                                        string
 	updateSources                                     []string
 	retainedUpdates                                   []string
+	retainedNatives                                   map[string]string
 	previousPrimaryWriter, savedPrimaryWriter         string
 	savedRReader, originalSavedRReader                string
 	savedNReader, originalSavedNReader                string
@@ -234,13 +235,15 @@ func (s *portalServingSelection) isUpdateWriterLink(writer string) bool {
 	return s.isUpdateApp(app) && writer == filepath.Join(app, "bin", "snajpagent")
 }
 
-// Only the latest target can use the repaired native executable. Prior
-// detached applications were qualified against the primary itself.
+// Retained applications can use distinct, independently verified writers.
 func (s *portalServingSelection) updateNative(app string) string {
 	if app == s.updatePackage {
 		return s.updateWriter
 	}
 	if slices.Contains(s.retainedUpdates, app) {
+		if s.retainedNatives != nil {
+			return s.retainedNatives[app]
+		}
 		return s.primaryWriter
 	}
 	return ""

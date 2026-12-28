@@ -498,11 +498,23 @@ later resumes. Changing the workspace defaults leaves running workers alone.
 
 For a subsequent update, append the previous target to its ordered
 `sources` list and pass all the detached targets in that list as
-`previousUpdates`, oldest first. These predecessors use the same primary,
-native writer and reader. The viewer keeps the previous target in its
-declaration for running workers. Its compiled target and the
-`snajpagent-update-target` link must both identify the successor, which
-must list the declared target last. Only that successor is offered.
+`previousUpdates`, oldest first. Keep the same primary. Each predecessor
+keeps its own writer. Qualify the current reader against both the
+previous journals and those written by the new target.
+
+Older worker commands locate their application through the viewer’s
+`updatePackage` declaration or its `snajpagent-update-target` link.
+Keep those entries for the installed predecessors. The compiled target
+and `snajpagent-update-current` link identify the only update on offer.
+The viewer checks the order and source list of each retained target.
+
+The new writer can change model and reasoning on the current provider
+while a turn runs. The current request finishes with its original
+settings. The next request in the same turn uses the new selection.
+The update check holds a request open on each provider and checks the
+next request, replay and resume. Once a session uses this writer, keep
+a compatible viewer, reader and verifier even if you stop offering
+the update. Older readers can reject a change recorded during a turn.
 
 A lead’s first request can fail before the writer publishes any chat
 rows. During an update the writer checks the original input sequence
@@ -512,11 +524,10 @@ The portal tests this replay while the team is still running and again
 after it stops. A failed preflight leaves the current workers running.
 
 Use a viewer with `updatePackage`, `updateHost` and, for teams, a qualified
-`updateRoomVerifier`. Build the passive verifier with
-`import ./nix/snajpagent-room-verifier.nix { inherit writer; }` using the
-qualified writer. Supply that package and the measured SHA-256 of its
-`bin/snajpagent` in the viewer. An older verifier cannot confirm these
-peer writes, so the portal leaves the team running.
+`updateRoomVerifier`. Use the target’s `roomVerifier` package and
+the measured SHA-256 of its `bin/snajpagent` in the viewer. The verifier
+uses the target’s replay code. An older verifier may fail to confirm a
+team’s history, leaving the team running.
 
 The viewer routes History by the application path
 in the receipt. Update, status and Retry use its portal socket. Attach

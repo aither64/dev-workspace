@@ -62,6 +62,8 @@ pkgs.stdenv.mkDerivation ({
   patches = [
     ./patches/snajpagent-display-selection.patch
     ./patches/snajpagent-peer-reader.patch
+    ./patches/snajpagent-active-projection.patch
+    ./patches/snajpagent-active-reader.patch
     ./patches/snajpagent-display-scan.patch
   ];
   buildInputs = development.buildInputs ++ [ pkgs.nettle ];

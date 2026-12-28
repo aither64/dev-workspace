@@ -711,6 +711,12 @@ class WorkspaceHostTest < Minitest::Test
       File.symlink(newest, link)
       assert_raises(DevWorkspaceHost::Error) { host.send(:update_owner_dispatch, entry) }
       File.unlink(link)
+      current = File.join(File.dirname(web_marker), 'snajpagent-update-current')
+      File.symlink(update_target, current)
+      assert_equal(web, host.send(:update_owner_dispatch, entry))
+      File.write(web_marker, JSON.generate(update_viewer.merge('updatePackage' => newest)))
+      assert_raises(DevWorkspaceHost::Error) { host.send(:update_owner_dispatch, entry) }
+      File.unlink(current)
       [update_viewer.merge('updatePackage' => next_app), update_viewer.merge('primaryPackage' => newest)].each do |bad|
         File.write(web_marker, JSON.generate(bad))
         assert_raises(DevWorkspaceHost::Error) { host.send(:update_owner_dispatch, entry) }

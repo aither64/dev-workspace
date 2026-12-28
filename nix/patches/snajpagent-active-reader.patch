@@ -1,0 +1,106 @@
+--- a/src/history_helper.c
++++ b/src/history_helper.c
+@@ -4576,6 +4576,7 @@
+     const struct display_source *source;
+     const struct snag_provider_config *provider;
+     char model[SNAG_MODEL_MAX_BYTES], effort[SNAG_EFFORT_MAX_BYTES];
++    char selected_model[SNAG_MODEL_MAX_BYTES], selected_effort[SNAG_EFFORT_MAX_BYTES];
+     struct forward_history response;
+     struct snag_secret_set masks;
+     struct display_window private_window, managed_window;
+@@ -5662,6 +5663,13 @@
+         snag_provider_catalog_protocol(provider), model, effort);
+ }
+
++static void
++display_apply_selection(struct display_page *page)
++{
++    memcpy(page->model, page->selected_model, sizeof(page->model));
++    memcpy(page->effort, page->selected_effort, sizeof(page->effort));
++}
++
+ static bool
+ display_change_primary(struct display_page *page, const json_t *data)
+ {
+@@ -5672,20 +5680,22 @@
+     const char *effort = snag_json_string(data, "new_effort");
+     if ((page->source->startup ? !page->witness_verified || provider != page->provider :
+             !page->input_seen) ||
+-        page->snapshot || page->failed_direct.input || page->irc.input ||
+-        page->input || page->turn[0] || page->compact[0] ||
+-        page->response.response_id[0] || (page->timers && page->timers->pending_input) ||
++        page->snapshot || page->irc.input || page->input ||
++        (page->turn[0] ? provider != page->provider :
++            page->failed_direct.input || page->compact[0] || page->response.response_id[0]) ||
++        (page->timers && page->timers->pending_input) ||
+         !string_is(data, "old_provider", page->provider->name) ||
+-        !string_is(data, "old_model", page->model) || !string_is(data, "old_effort", page->effort) ||
++        !string_is(data, "old_model", page->selected_model) || !string_is(data, "old_effort", page->selected_effort) ||
+         !provider || !model || !effort || (provider == page->provider &&
+-            !strcmp(model, page->model) && !strcmp(effort, page->effort)) ||
++            !strcmp(model, page->selected_model) && !strcmp(effort, page->selected_effort)) ||
+         !display_primary_allowed(config, &config->providers[0], model, effort) ||
+         (provider != &config->providers[0] &&
+             !display_primary_allowed(config, provider, model, effort)) ||
+-        !snag_strcpy(page->model, sizeof(page->model), model) ||
+-        !snag_strcpy(page->effort, sizeof(page->effort), effort))
++        !snag_strcpy(page->selected_model, sizeof(page->selected_model), model) ||
++        !snag_strcpy(page->selected_effort, sizeof(page->selected_effort), effort))
+         return false;
+     page->provider = provider;
++    if (!page->turn[0]) display_apply_selection(page);
+     return true;
+ }
+
+@@ -5854,7 +5864,10 @@
+             failure->failed = seq;
+         page->completed_response[0] = '\0';
+         page->final_item[0] = '\0';
+-        if (strcmp(type, "turn_recovery")) page->turn[0] = '\0';
++        if (strcmp(type, "turn_recovery")) {
++            page->turn[0] = '\0';
++            display_apply_selection(page);
++        }
+     } else if (snag_string_in(type, "turn_completed turn_completed_silent")) {
+         bool silent = !strcmp(type, "turn_completed_silent");
+         if (!page->turn[0] || page->compact[0] || response->response_id[0] ||
+@@ -5872,6 +5885,7 @@
+             else memcpy(page->final_id, page->candidate_final, sizeof(page->final_id));
+         }
+         page->turn[0] = '\0';
++        display_apply_selection(page);
+         if (page->irc.steers && json_object_clear(page->irc.steers) < 0) return -1;
+     } else if (snag_string_in(type, "control_requested control_started control_finished")) {
+         uint64_t control;
+@@ -5881,7 +5895,17 @@
+     } else if (!strcmp(type, "model_selection_changed")) {
+         if (record->kind != SNAG_BINARY_MODEL_SELECTED || !display_change_primary(page, data))
+             return snag_errno(ENOTSUP);
+-    } else if (snag_string_in(type, "turn_fallback_started turn_model_changed session_forked")) {
++    } else if (!strcmp(type, "turn_model_changed")) {
++        if (!page->turn[0] || response->response_id[0] || page->compact[0] ||
++            !string_is(data, "turn_id", page->turn) ||
++            !string_is(data, "old_provider", page->provider->name) ||
++            !string_is(data, "old_model", page->model) || !string_is(data, "old_effort", page->effort) ||
++            !string_is(data, "new_effort", page->selected_effort) ||
++            (!strcmp(page->model, page->selected_model) &&
++                !strcmp(page->effort, page->selected_effort)))
++            return snag_errno(ENOTSUP);
++        display_apply_selection(page);
++    } else if (snag_string_in(type, "turn_fallback_started session_forked")) {
+         return snag_errno(ENOTSUP);
+     }
+     if (page->snapshot) return 0;
+@@ -6411,9 +6435,10 @@
+     }
+     page->source = source;
+     page->provider = &source->config.providers[0];
+-    if (!snag_strcpy(page->model, sizeof(page->model), source->config.model) ||
+-        !snag_strcpy(page->effort, sizeof(page->effort), source->config.reasoning_effort))
++    if (!snag_strcpy(page->selected_model, sizeof(page->selected_model), source->config.model) ||
++        !snag_strcpy(page->selected_effort, sizeof(page->selected_effort), source->config.reasoning_effort))
+         goto done;
++    display_apply_selection(page);
+     page->timed = json_object_get(request, "timing") != NULL;
+     page->collect_totals = number_is(request, "timing", 2u);
+     page->sampled = json_object_get(request, "activity") != NULL;

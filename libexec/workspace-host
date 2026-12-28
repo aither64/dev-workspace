@@ -2479,6 +2479,21 @@ module DevWorkspaceHost
       served = declared == package_root ||
                (declared && marker['sources'].is_a?(Array) && marker['sources'].last == declared &&
                 File.symlink?(target) && File.readlink(target) == package_root)
+      # Retain both legacy lookup slots. Newer CLIs can follow the
+      # qualified source list in the current detached package.
+      current = File.join(viewer, 'share/dev-workspace/snajpagent-update-current')
+      if !served && declared && File.symlink?(current)
+        latest = File.readlink(current)
+        if portal_serving_store_path?(latest)
+          latest_path = File.join(latest, 'share/dev-workspace/snajpagent-update.json')
+          latest_marker = parse_strict_json_object(File.binread(latest_path, 4097), 'update package', 4096)
+          sources = latest_marker['sources']
+          index = sources.index(package_root) if sources.is_a?(Array)
+          served = latest_marker['schema'] == 3 && latest_marker['primary'] == marker['primary'] &&
+                   sources.is_a?(Array) && sources.include?(declared) &&
+                   (latest == package_root || (index && marker['sources'] == sources.take(index)))
+        end
+      end
       unless marker['schema'] == 3 && served &&
              declaration.fetch('primaryPackage') == marker['primary'] &&
              entry.values_at('name', 'root') == declaration.values_at('workspaceName', 'workspaceRoot')
