@@ -10557,7 +10557,7 @@
   }
 
   const body = document.body;
-  const conversationModule = import("/codex/assets/conversation.js?v=55");
+  const conversationModule = import("/codex/assets/conversation.js?v=56");
   // Coordination can publish the first reservation count while assets load.
   const applyCount = body.dataset.session && !body.hasAttribute("data-protected-lead")
     ? mountResourceCounts(document) : null;

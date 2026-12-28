@@ -8,7 +8,7 @@
     # Site composition can override this input with its tested fork revision.
     snajpagent.url = "github:snajpa/snajpagent/a7c2d628845d19399bb57a7c02f04aa3ab2ee38c";
     codex-web = {
-      url = "github:aither64/codex-web/52b8f9613e1ae69f4aa1a48c03831b3dfcf697be";
+      url = "github:aither64/codex-web/3266197b87a1c831ca1d4cacbe7121c8ef0d8524";
       flake = false;
     };
   };
@@ -76,7 +76,7 @@
       snajpagentNative = import ./nix/snajpagent-package.nix { inherit snajpagent system; };
       # The combined generation is pinned with both the Go and browser consumers.
       codexWebVersion = "v0.0.0-${codex-web.lastModifiedDate}-${builtins.substring 0 12 codex-web.rev}";
-      qualifiedComposer = codex-web.rev == "52b8f9613e1ae69f4aa1a48c03831b3dfcf697be";
+      qualifiedComposer = codex-web.rev == "3266197b87a1c831ca1d4cacbe7121c8ef0d8524";
       mkPackageWithSnajpagent =
         snajpagentPackage:
         {
