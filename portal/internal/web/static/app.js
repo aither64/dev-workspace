@@ -3623,6 +3623,8 @@
     const dropped = "Dropped from this tab. The message may still arrive if it was already submitted.";
     const limit = 20;
     const capacity = `Up to ${limit} messages can wait in this tab. Resolve the first message before sending more.`;
+    // A draft only needs to fit the textarea. Check UTF-8 bytes when sending.
+    const validDraft = text => typeof text === "string" && text.length <= maxBytes;
     const validText = text => typeof text === "string" && new TextEncoder().encode(text).length <= maxBytes;
     const validFiles = ids => ids === undefined || Array.isArray(ids) && ids.length <= 50 &&
       ids.every(id => typeof id === "string" && /^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/.test(id)) && new Set(ids).size === ids.length;
@@ -4777,7 +4779,7 @@
         }, canMutate: () => !historyDisplayOnly(), online, storage: inboxStorage, owner,
         key: `${prefix}.${owner}${order}`, legacyKey: durableOnly ? null : `${prefix}${order}`,
         freshOnly: durableOnly, changed: () => update(false),
-        validText: freshText, validDraft: value => typeof value === "string" && value.length <= maxBytes,
+        validText: freshText, validDraft,
         draftText: () => textarea?.value || "", storageFailure: failStorage, onRetired, deliveryDelay,
         onSent: event => { if (inputAnchor(event.id, event.kind)) onDeliverySent?.(); },
         onRefused(entry) {
@@ -4813,15 +4815,14 @@
       if (inbox) { inbox.pause(); update(false); }
     });
     browser.addEventListener?.("online", () => update());
-    const restartDrafts = () => {
-      if (!ownsScope()) return null;
+    const localDrafts = () => {
       const saved = new Map(drafts);
       if (target.key && textarea) saved.set(target.key, textarea.value);
       return [...saved].filter(([key, text]) => token(key) && text);
     };
     const restoreRestartDrafts = saved => {
       if (!ownsScope() || !Array.isArray(saved) || !saved.every(row =>
-        Array.isArray(row) && row.length === 2 && token(row[0]) && validText(row[1]))) return false;
+        Array.isArray(row) && row.length === 2 && token(row[0]) && validDraft(row[1]))) return false;
       for (const [key, text] of saved) {
         if (key === target.key && textarea && !textarea.value) textarea.value = text;
         else if (!drafts.has(key)) drafts.set(key, text);
@@ -4830,7 +4831,8 @@
       return true;
     };
     return {update, pause, selectTarget, observeNewest, reconcileVisible, clearPreviews, clearHistoryAnchors, observeQueue, deniedDelivery, reauthorizeDelivery,
-      restartDrafts, restoreRestartDrafts,
+      restartDrafts: () => ownsScope() ? localDrafts() : null, restoreRestartDrafts,
+      returnDrafts: () => uploads?.count() || active ? null : localDrafts(),
       refreshDeliveries: (signal, passive) => inbox?.refresh(signal, passive), pauseDeliveries: () => inbox?.pause(),
       rememberDeliveryDraft,
       observeActionOffers, clearActionMode,
@@ -6833,7 +6835,7 @@
     return {setOffer, clear: () => setOffer(null)};
   };
 
-  const mountProtectedLeadConversation = ({body, page, browser, assets, request: requestJSON, fetchRequest: fetchResponse}) => {
+  const mountProtectedLeadConversation = ({body, page, browser, assets, request: requestJSON, fetchRequest: fetchResponse, reopen}) => {
     const slug = body.dataset.session;
     const backend = body.dataset.sessionBackend;
     let scope = body.dataset.conversationScope;
@@ -7335,7 +7337,17 @@
       const landing = await fetchBindingLanding(signal, selected);
       if (landing === deniedLanding) return deniedLanding;
       const proof = landing?.content.querySelector(bindingMeta);
-      if (proof?.content !== identity || !scopeToken(proof.dataset.scope) || (!allowCurrent && proof.dataset.scope === scope)) return null;
+      if (!scopeToken(proof?.content) || !scopeToken(proof.dataset.scope)) return null;
+      if (proof.content !== identity) {
+        // A worker update can replace every control on this page. Never
+        // adopt a different owner's grant or actions in the old document.
+        if (!allowCurrent && scopeToken(body.dataset.lifecycleTargetId) &&
+            proof.dataset.sessionTarget === body.dataset.lifecycleTargetId) {
+          return {selected, replacement: proof.content};
+        }
+        return null;
+      }
+      if (!allowCurrent && proof.dataset.scope === scope) return null;
       const interval = intervalBinding(proof);
       if (proof.dataset.scope === scope && interval !== acceptInterval) return null;
       const seats = landingSeats(landing, selected);
@@ -7349,7 +7361,7 @@
         {scope: team.dataset.protectedTeam, roster: team.dataset.protectedRoster, value} : null;
       return {scope: proof.dataset.scope, seats, selected, teamCount,
         teamRoster: team?.dataset.protectedRoster, teamScope: team?.dataset.protectedTeam,
-        roomClosing: team?.hasAttribute("data-team-irc-closing"),
+        roomClosing: team?.hasAttribute("data-team-irc-closing"), roomEpoch: readRoomEpoch(team),
         navigationAtDispatch,
         handoff: Boolean(landing.content.getElementById("session-tab-handoff") && hasLeadAttach(landing.content)),
         readSteps: readStepsBinding(proof),
@@ -7364,6 +7376,10 @@
         return;
       }
       if (binding.selected !== member) { sync.scheduleRefresh(0); return; }
+      if (binding.replacement) {
+        if (!reopen?.(binding.replacement)) holdRetirement(conversationLoadFailure);
+        return;
+      }
       for (const [address, next] of binding.seats) memberScopes.set(address, next);
       for (const option of memberSelect?.options || []) {
         if (memberScopes.has(option.value)) option.dataset.memberScope = memberScopes.get(option.value);
@@ -7375,6 +7391,14 @@
       }
       if (member) { member.scope = memberScopes.get(member.address); member.scopeChecked = null; }
       scope = binding.scope;
+      initialBinding.dataset.scope = scope;
+      if (capableRoom && binding.roomEpoch && binding.teamScope === teamScope && binding.teamRoster === roomRoster) {
+        // Retirement already discarded the previous signed window.
+        roomLeadScope = scope;
+        roomEpoch = mountedRoomEpoch = binding.roomEpoch;
+        teamPanel.dataset.roomContinuity = roomEpoch.continuity;
+        roomProofPending = !["ready", "withdrawn"].includes(roomEpoch.phase);
+      }
       readSteps = binding.readSteps;
       acceptInterval = binding.interval;
       applyRoomLanding(binding);
@@ -7757,7 +7781,8 @@
     const teamPanel = page.getElementById("team");
     const room = teamPanel?.hasAttribute("data-team-irc-automatic") ? teamPanel : null;
     const teamScope = teamPanel?.dataset.protectedTeam, roomGeneration = room?.dataset.teamIrc;
-    const roomRoster = teamPanel?.dataset.protectedRoster, roomLeadScope = scope;
+    const roomRoster = teamPanel?.dataset.protectedRoster;
+    let roomLeadScope = scope;
     const roomPhases = ["joining", "ready", "closing", "revoked", "withdrawn"];
     const readRoomEpoch = team => {
       if (!team) return null;
@@ -7774,7 +7799,7 @@
       return {continuity, epoch, generation, previousGeneration, phase};
     };
     const capableRoom = teamPanel?.hasAttribute("data-room-continuity");
-    const mountedRoomEpoch = readRoomEpoch(teamPanel);
+    let mountedRoomEpoch = readRoomEpoch(teamPanel);
     let roomEpoch = mountedRoomEpoch;
     let roomProofPending = Boolean(roomEpoch && !["ready", "withdrawn"].includes(roomEpoch.phase));
     let roomProofRead = null, roomLossWake = false, roomWasVisible = false;
@@ -10632,7 +10657,7 @@
     narrowSidebar.addEventListener("change", updateSidebar);
     updateSidebar();
     const request = createRequest(globalThis.fetch.bind(globalThis));
-    let composer = null;
+    let composer = null, reopen, restoreReturnDrafts;
     if (body.hasAttribute("data-protected-lifecycle")) {
       let leaving = false;
       window.addEventListener("pagehide", () => { leaving = true; });
@@ -10640,37 +10665,45 @@
       const draftKey = ({sessionTargetId, targetId}) => /^[0-9a-f]{64}$/.test(targetId) &&
         /^[0-9a-f]{64}$/.test(sessionTargetId) && sessionTargetId === body.dataset.lifecycleTargetId ?
         `workspace-portal.restart-drafts.${sessionTargetId}.${targetId}` : "";
+      const saveDrafts = (options, drafts) => {
+        if (!drafts) return false;
+        const key = draftKey(options);
+        if (!key) return false;
+        try {
+          if (!drafts.length) {
+            sessionStorage.removeItem(key);
+            return true;
+          }
+          const value = JSON.stringify(drafts);
+          sessionStorage.setItem(key, value);
+          return sessionStorage.getItem(key) === value;
+        } catch (_) { return !drafts.length; }
+      };
+      const restoreUpdateDrafts = options => {
+        const key = draftKey(options);
+        if (!composer || !key) return;
+        try {
+          const value = sessionStorage.getItem(key);
+          if (value && composer.restoreRestartDrafts(JSON.parse(value))) sessionStorage.removeItem(key);
+        } catch (_) {}
+      };
+      const returnTarget = targetId => ({sessionTargetId: body.dataset.lifecycleTargetId, targetId});
+      reopen = owner => {
+        if (leaving || document.querySelector("dialog[open]") ||
+            !saveDrafts(returnTarget(owner), composer ? composer.returnDrafts() : [])) return false;
+        location.reload();
+        return true;
+      };
+      restoreReturnDrafts = () => restoreUpdateDrafts(returnTarget(document.querySelector('meta[name="protected-conversation-binding"]')?.content));
       mountSessionLifecycle({body, client: createSessionClient(body.dataset.session, request), protectedSession: true,
-        pageLeaving: () => leaving,
-        saveUpdateDrafts(options) {
-          if (!composer) return true;
-          const drafts = composer.restartDrafts();
-          if (!drafts) return false;
-          const key = draftKey(options);
-          if (!key) return false;
-          try {
-            if (!drafts.length) {
-              sessionStorage.removeItem(key);
-              return true;
-            }
-            const value = JSON.stringify(drafts);
-            sessionStorage.setItem(key, value);
-            return sessionStorage.getItem(key) === value;
-          } catch (_) { return !drafts.length; }
-        },
-        restoreUpdateDrafts(options) {
-          const key = draftKey(options);
-          if (!composer || !key) return;
-          try {
-            const value = sessionStorage.getItem(key);
-            if (value && composer.restoreRestartDrafts(JSON.parse(value))) sessionStorage.removeItem(key);
-          } catch (_) {}
-        },
+        pageLeaving: () => leaving, restoreUpdateDrafts,
+        saveUpdateDrafts: options => !composer || saveDrafts(options, composer.restartDrafts()),
       });
     }
     if (!body.hasAttribute("data-lifecycle-only")) {
       composer = mountProtectedLeadConversation({body, page: document, browser: window, assets: conversationAssets,
-        request, fetchRequest: globalThis.fetch.bind(globalThis)})?.composer;
+        request, fetchRequest: globalThis.fetch.bind(globalThis), reopen})?.composer;
+      restoreReturnDrafts?.();
     }
     return;
   }

@@ -10,6 +10,7 @@ async function main() {
   const browser = await chromium.launch({headless: true, channel: "chromium"});
   try {
     const page = await browser.newPage({ignoreHTTPSErrors: true});
+    if (mode === "update") return await checkWorkerUpdate(page);
     const member = mode === "member";
     let staleMemberScope, memberUnavailable = false, memberRows = 35, holdMemberNewest = false;
     const releaseOlder = Promise.withResolvers();
@@ -148,6 +149,7 @@ async function main() {
     await expect(page).toHaveURL(oldURL);
     assert.equal(await page.evaluate(() => window.fixtureOriginalDocument), true);
     assert.equal(await bindings.getAttribute("content"), owner);
+    assert.equal(await bindings.getAttribute("data-scope"), await page.locator("body").getAttribute("data-conversation-scope"));
     assert.deepEqual(rebinds, [{method: "GET", query: member ? "?member=implementer0" : ""}]);
     if (member) {
       await expect(picker).toHaveValue("implementer0");
@@ -206,6 +208,55 @@ async function main() {
   } finally {
     await browser.close();
   }
+}
+
+async function checkWorkerUpdate(page) {
+  const session = "3".repeat(64), next = "4".repeat(64);
+  let navigations = 0, reads = 0, writes = 0, changedSession = false;
+  page.on("request", r => { if (r.method() !== "GET") writes++; });
+  await page.route(landing, async route => {
+    const navigation = route.request().isNavigationRequest();
+    if (navigation) navigations++;
+    else if (++reads === 1) return route.fulfill({status: 409});
+    const response = await route.fetch();
+    const target = changedSession ? "5".repeat(64) : session;
+    const owner = changedSession ? "6".repeat(64) : next;
+    let html = (await response.text())
+      .replace(/data-lifecycle-target-id="[^"]*"/, 'data-protected-lifecycle data-lifecycle-target-id="' + target + '"')
+      .replace(/ data-session-target="[^"]*"/, "")
+      .replace('name="protected-conversation-binding"', 'name="protected-conversation-binding" data-session-target="' + target + '"');
+    if (reads) html = html.replace(/(name="protected-conversation-binding"[^>]* content=")[a-f0-9]+/, "$1" + owner);
+    await route.fulfill({response, body: html});
+  });
+  const draft = page.locator("#message-form textarea");
+  const rows = page.locator("#transcript .message").first();
+  const hide = hidden => page.evaluate(hidden => {
+    Object.defineProperty(document, "hidden", {configurable: true, value: hidden});
+    document.dispatchEvent(new Event("visibilitychange"));
+  }, hidden);
+  const restart = async () => {
+    await hide(true);
+    assert.equal((await page.request.post(origin + "/fixture/restart")).status(), 204);
+    await hide(false);
+  };
+  await page.goto(landing);
+  await expect(rows).toBeVisible();
+  // Fits the editor but exceeds the send limit in UTF-8 bytes.
+  const text = "ě".repeat(await draft.evaluate(input => input.maxLength));
+  await draft.fill(text);
+  await restart();
+  await expect.poll(() => navigations, {timeout: 15000}).toBe(2);
+  await expect(rows).toBeVisible();
+  await expect(page.locator('meta[name="protected-conversation-binding"]')).toHaveAttribute("content", next);
+  await expect(draft).toHaveValue(text);
+  await expect(page.locator("#conversation-connection")).toBeHidden();
+  assert.equal(reads, 2);
+  changedSession = true;
+  await restart();
+  await expect(page.locator("#conversation-connection")).toContainText("Couldn’t load the conversation.");
+  await expect(rows).toHaveCount(0);
+  assert.equal(navigations, 2);
+  assert.equal(writes, 0);
 }
 
 main().catch(error => {

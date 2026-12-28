@@ -1498,6 +1498,12 @@ func (s *Server) snajpagentHistoryLanding(w http.ResponseWriter, req *http.Reque
 		unresolved := exists && restartUpdateUnresolved(accepted)
 		if unresolved && s.managedLifecycleOperator(req.Context()) &&
 			accepted.Options.SessionTargetID == s.restartUpdateSessionTarget(slug) {
+			// An open tab needs a conversation landing. The temporary
+			// update page has no conversation and would retire it.
+			if req.Header.Get("Sec-Fetch-Dest") == "empty" {
+				s.writeError(w, req, http.StatusConflict, "Session update in progress.")
+				return true
+			}
 			if member != "" {
 				http.NotFound(w, req)
 				return true

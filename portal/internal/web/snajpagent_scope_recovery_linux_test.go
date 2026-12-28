@@ -26,6 +26,13 @@ func TestSnajpagentScopeRecoveryBrowser(t *testing.T) {
 		pair.CheckDirectUpload = func(ctx context.Context) error { return ctx.Err() }
 		runSnajpagentScopeRecoveryBrowser(t, web, f.server, f.audience.receipt.Slug, "lead")
 	})
+	t.Run("update", func(t *testing.T) {
+		web := httptest.NewUnstartedServer(nil)
+		f := newProtectedDirectHTTPFixture(t, true)
+		f.config.BaseURL = "https://" + web.Listener.Addr().String()
+		f.reopenDirect(t)
+		runSnajpagentScopeRecoveryBrowser(t, web, f.server, f.audience.receipt.Slug, "update")
+	})
 	t.Run("member", func(t *testing.T) {
 		web := httptest.NewUnstartedServer(nil)
 		f := protectedMemberLandingFixture(t)

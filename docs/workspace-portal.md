@@ -1189,8 +1189,14 @@ access is denied or the conversation changes. Scope retirement discards
 offers from earlier reads. A successful
 reconnect keeps the selected member and section, draft text and staged
 attachments in the same tab. Pending messages keep their existing delivery
-checks. If access or ownership changes, or an unfinished attachment makes
-recovery unsafe, the tab stays on hold.
+checks.
+
+If workers restart while the tab is open, the portal waits for the update
+to finish. When the same session needs new controls, the tab reloads the
+session and restores saved text drafts for matching recipients. The old
+page cannot use the new worker's permissions. If access is denied, the
+session has changed or the tab cannot safely save your work, the page
+stays on hold.
 
 When you return to a background tab, the protected conversation keeps its
 visible messages, queue and draft while it refreshes. If you were following
