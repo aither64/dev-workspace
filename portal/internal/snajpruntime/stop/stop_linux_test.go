@@ -836,6 +836,8 @@ func TestSelectedStopMovesOnlyAfterFreshCompletePause(t *testing.T) {
 					}
 					if mode == "first deadline" {
 						time.Sleep(SelectedOperationTimeout)
+						// The timeout callback and this wake are due at the same instant.
+						synctest.Wait()
 					} else {
 						time.Sleep(18 * time.Second)
 					}
