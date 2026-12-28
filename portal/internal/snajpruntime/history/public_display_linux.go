@@ -373,7 +373,7 @@ func runPublicReadStep[T any](ctx context.Context, source publicDisplaySource, o
 				return zero, ErrSourceLost
 			}
 			cursor.result, err = decodePagingProgressFrame(fields, cursor.cut, cursor.result, helper.member.room)
-			if err != nil || !batch || exchanges >= 3 || time.Until(deadline) < 6*time.Second {
+			if err != nil || !batch || exchanges >= 16 || time.Until(deadline) < 6*time.Second {
 				return zero, err
 			}
 			if err := helper.recheckPagingPin(ctx); err != nil {

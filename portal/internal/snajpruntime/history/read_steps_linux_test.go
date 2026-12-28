@@ -133,7 +133,8 @@ func TestLiveNewestDisplaySteps(t *testing.T) {
 		exchanges      int
 	}{
 		{name: "complete", scenario: "public-step", exchanges: 3},
-		{name: "bounded", scenario: "public-step-long", exchanges: 3},
+		{name: "large journal", scenario: "public-step-long", exchanges: 9},
+		{name: "bounded", scenario: "public-step-bounded", exchanges: 16},
 		{name: "short deadline", scenario: "public-step", short: true, exchanges: 1},
 		{name: "pin lost", scenario: "public-step", losePin: true, exchanges: 1},
 		{name: "stalled", scenario: "public-step-stall", exchanges: 2},
@@ -173,7 +174,7 @@ func TestLiveNewestDisplaySteps(t *testing.T) {
 			if checks != tc.exchanges+1 {
 				t.Fatalf("pin checks %d", checks)
 			}
-			if tc.short || tc.scenario == "public-step-long" {
+			if tc.short || tc.scenario == "public-step-bounded" {
 				advance := publishFixtureProgress(t, err)
 				if advance.step.cursor.result.checked != uint64(tc.exchanges) {
 					t.Fatal("continuation lost progress")

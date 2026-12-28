@@ -198,7 +198,7 @@ cannot regress or disappear. An advance in `checked` can reset or omit the
 counter. The HTTP progress response still carries only the continuation. Only
 a terminal page uses the normal transcript and Older cursor contracts.
 
-A live public Newest request can run up to three native exchanges in the
+A live public Newest request can run up to 16 native exchanges in the
 same lane. This saves repeated HTTP admission on large journals. The
 portal validates progress against the previous frame and rechecks the
 pin before each extra exchange. It yields the usual continuation when
