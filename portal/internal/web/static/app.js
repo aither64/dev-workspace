@@ -6421,6 +6421,7 @@
     if (!renderWork || !badge) return null;
     const failure = "Couldn’t load activity";
     let snapshot = null, attached = "", timer = null, failed = false, wakeFreshUntil = 0;
+    let warnAt = null;
     let timing = null, timingElapsed = 0, timingFrozen = false, timingFailed = false;
     const renderBadge = (label, active, detail, warning = false) => {
       if (badge.textContent !== label) badge.textContent = label;
@@ -6441,6 +6442,15 @@
       const budget = state === "idle" ? refreshPolicy.activityIdleFreshMs : refreshPolicy.activityActiveFreshMs;
       const age = snapshot ? Math.max(0, now - snapshot.observedAtMs) : Infinity;
       const fresh = !failed && age <= budget;
+      // Keep the last paint during a brief outage, including the first
+      // read after a hidden tab returns. Never extend an action offer.
+      if (!fresh && (snapshot || failed)) {
+        warnAt ??= now + refreshPolicy.warningMs;
+        if (now < warnAt) {
+          timer = browser.setTimeout(render, warnAt - now);
+          return false;
+        }
+      } else warnAt = null;
       const wake = fresh ? scheduledWakePresentation(snapshot, now, wakeFreshUntil) : null;
       const status = snapshot ? activityStatusPresentation(snapshot, active, {}, "Snajpagent", wake) :
           failed ? {label: failure, detail: failure} : {label: "Loading activity…", detail: "Loading activity…"};
@@ -6486,7 +6496,7 @@
     };
     return {
       render, freeze,
-      pause() { freeze(); cancelClock(); },
+      pause() { freeze(); cancelClock(); warnAt = null; },
       newerIdle(read) {
         if (timing?.[protectedActivityRead] <= read && ["working", "waiting"].includes(timing.currentState)) {
           timing = null;
@@ -6514,14 +6524,14 @@
       fail(denied) {
         freeze();
         timingFailed = true;
-        if (denied) timing = null;
+        if (denied) { snapshot = timing = null; warnAt = 0; }
         failed = true;
         attached = "";
         render();
       },
       clear() {
         cancelClock();
-        snapshot = timing = null; attached = ""; failed = false; wakeFreshUntil = timingElapsed = 0;
+        snapshot = timing = null; attached = ""; failed = false; warnAt = null; wakeFreshUntil = timingElapsed = 0;
         timingFrozen = timingFailed = false;
         renderBadge("Connecting", false, "");
         renderWork({status: {label: "Loading activity…", detail: "Loading activity…"},

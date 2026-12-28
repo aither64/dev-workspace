@@ -2291,7 +2291,7 @@ test("mounted protected Work shows authenticated timing and retries failed Activ
       mountStop: client => mountProtectedStop({page, browser, client, currentScope: () => true, memberSelected: () => true}),
     });`, {
     page: {getElementById: id => elements.get(id)}, browser, Date: class extends Date { static now() { return now; } },
-    refreshPolicy: {activityIdleMs: 30_000, activityActiveMs: 5_000, activityIdleFreshMs: 35_000, activityActiveFreshMs: 15_000},
+    refreshPolicy: {warningMs: 30_000, activityIdleMs: 30_000, activityActiveMs: 5_000, activityIdleFreshMs: 35_000, activityActiveFreshMs: 15_000},
     activityPresentation, activityStatusPresentation,
     protectedTurnCounts, protectedActivityRead, AbortController, AbortSignal,
     protectedControllerAttached: Symbol(), protectedStopFrontier: Symbol(), protectedComposerFrontiers: Symbol(),
@@ -2380,6 +2380,10 @@ test("mounted protected Work shows authenticated timing and retries failed Activ
   assert.equal(summary.textContent, approximate, "an approximate sample stays at its original observation");
   now += 14_001;
   timer();
+  assert.equal(summary.textContent, approximate);
+  assert.equal(delay, 30_000);
+  now += delay;
+  timer();
   assert.equal(summary.textContent, approximate + " · Update unavailable");
   assert.equal(showText("codex-work-counts"), "");
   assert.equal(elements.get("codex-status").classList.contains("active"), false);
@@ -2394,10 +2398,23 @@ test("mounted protected Work shows authenticated timing and retries failed Activ
   now += 1_000;
   timer();
   assert.equal(summary.textContent, idleText(12), "only time since the observation extends Idle");
+  display.pause();
+  now += 60_000;
+  display.render();
+  assert.equal(showText("codex-status"), "Idle");
+  assert.equal(summary.textContent, idleText(12));
   display.fail();
+  now += 5_000;
+  display.fail();
+  assert.equal(showText("codex-status"), "Idle");
+  assert.equal(delay, 25_000, "a second failure does not restart the grace period");
+  now += delay;
+  timer();
   assert.equal(summary.textContent, idleText(12) + " · Update unavailable");
   assert.equal(showText("codex-status"), "Couldn’t load activity");
+  display.show(openIdle("idle"), "0");
   display.fail(true);
+  assert.equal(showText("codex-status"), "Couldn’t load activity", "denial is immediate");
   assert.equal(summary.hidden, true, "denial clears retained timing");
 
   display.show({...covered, observedAtMs: now, currentState: "working", turnPhase: "compacting"}, "0");
@@ -2413,6 +2430,9 @@ test("mounted protected Work shows authenticated timing and retries failed Activ
   timer();
   assert.equal(summary.textContent, idleText(12));
   now += 34_001;
+  timer();
+  assert.equal(showText("codex-work-label"), "Goals active");
+  now += delay;
   timer();
   assert.equal(showText("codex-work-label"), "Activity unavailable", "expired goal state cannot establish current work");
   assert.equal(summary.textContent, idleText(12) + " · Update unavailable", "expired idle timing stays frozen");
@@ -2435,10 +2455,10 @@ test("mounted protected Work shows authenticated timing and retries failed Activ
     return response;
   }});
   let response = null;
+  stop.clear();
   await stop.read();
-  assert.equal(showText("codex-status"), "Couldn’t load activity");
-  assert.equal(summary.textContent, "");
-  assert.equal(summary.hidden, true);
+  assert.equal(showText("codex-status"), "Connecting");
+  assert.equal(summary.textContent, "Loading timing…");
   assert.equal(delay, 5_000, "a missing member snapshot must not choose the Idle interval");
   now += delay;
   response = {currentState: "idle", observedAtMs: now};
@@ -2452,7 +2472,7 @@ test("mounted protected Work shows authenticated timing and retries failed Activ
   assert.equal(delay, 30_000, "Idle activity can remain valid until its freshness budget ends");
   now += delay;
   await stop.read();
-  assert.equal(showText("codex-status"), "Activity unavailable");
+  assert.equal(showText("codex-status"), "Idle");
   assert.equal(delay, 5_000, "an expired Idle sample must not choose the Idle interval");
   stop.clear();
   assert.equal(timer, null, "scope invalidation cancels the pending retry");

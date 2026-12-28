@@ -8763,19 +8763,18 @@ async function checkProtectedPeerStatus(page, baseURL, slug) {
   heldActivity = resumed;
   await setHidden(false);
   await resumed.started.promise;
-  // A ten-minute-old sample is stale while the new Activity read is held.
-  await expect(badge).toHaveText("Activity unavailable");
-  await expect(badge).toHaveAttribute("title", /Last observed: Idle/);
-  await expect.poll(visibleSeconds).toBeGreaterThanOrEqual(beforeHidden + 599);
+  // The pending read keeps the last paint without counting hidden time.
+  await expect(badge).toHaveText("Idle");
   const resumedActivityReads = activityReads;
-  await expectClockAdvanced(4);
+  await page.clock.fastForward(4000);
+  assert.equal(await visibleSeconds(), beforeHidden);
   assert.equal(activityReads, resumedActivityReads, "clock ticks do not add Activity requests");
   failActivity = true;
   const genuineFailure = nextActivity();
   resumed.release.resolve();
   assert.equal((await genuineFailure).status(), 503);
   releaseLeadHistory.resolve();
-  await expect(badge).toHaveText("Couldn’t load activity");
+  await expect(badge).toHaveText("Idle");
   await expect(elapsed).not.toBeEmpty();
   failActivity = false;
   peerState = "working";

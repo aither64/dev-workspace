@@ -55,6 +55,11 @@ fresh transcript read; it cannot mark the conversation idle or change send
 readiness. Normal sending, queueing and interruption checks remain independent
 of this display.
 
+In Snajpagent chats, the status bar keeps its last reading while a tab
+catches up or a refresh retries. The clock stays frozen while the reading
+is stale. After 30 seconds without recovery, the status bar reports the
+outage. Access errors appear immediately.
+
 Each accepted transcript turn or status transition requests fresh activity.
 If an older activity read is pending, one follow-up reads the latest transition.
 Ordinary transcript item updates do not add reads. The page uses the 30-second
