@@ -667,10 +667,10 @@ func TestSnajpagentUpdateTargetKeepsExactPredecessorRoom(t *testing.T) {
 	closing := *enabled
 	room := *closing.RoomIRC
 	room.State, closing.RoomIRC = "closing", &room
-	if _, err := snajpagentUpdateEnabledRoster(&closing, false); !errors.Is(err, sessionlaunch.ErrHeld) {
-		t.Fatalf("an already closing Room admitted a fresh update: %v", err)
+	if snajpagentUpdateTargetID(a, f.lead, &closing, target) == id {
+		t.Fatal("a disconnected Room reused a joined restart selection")
 	}
-	frozen, err := snajpagentUpdateEnabledRoster(&closing, true)
+	frozen, err := snajpagentUpdateEnabledRoster(&closing)
 	if err != nil || snajpagentUpdateTargetID(a, f.lead, frozen, target) != id || closing.RoomIRC.State != "closing" {
 		t.Fatalf("exact shutdown transition changed the request: %v", err)
 	}
@@ -1414,5 +1414,31 @@ func TestSnajpagentRestartFailedCompactProof(t *testing.T) {
 	cut.End++
 	if _, err := relay.prove(t.Context(), []ownerlaunch.StoppedJournalSnapshot{cut}, "", "", nil); err == nil {
 		t.Fatal("accepted a changed journal")
+	}
+}
+
+func TestSnajpagentRestartDisconnectedRoom(t *testing.T) {
+	endpoint := "team/" + strings.Repeat("a", 32)
+	agent := sessionview.IRCObservation{Endpoint: endpoint, Route: sessionview.IRCRoute{Identity: "agent", Room: "#team", Connection: strings.Repeat("b", 32), Generation: 2}}
+	operator := agent
+	operator.Route.Identity = "operator"
+	pair := []sessionview.IRCObservation{agent, operator}
+	var admitted stop.RoomCloseRoute
+	if err := proveDisconnectedRestartRoom(pair, endpoint, &admitted); err != nil || !admitted.Valid() || admitted.Connection != agent.Route.Connection || admitted.Generation != 2 {
+		t.Fatalf("lost disconnected pair: %+v %v", admitted, err)
+	}
+	for name, mutate := range map[string]func(*sessionview.IRCObservation){
+		"joined":     func(o *sessionview.IRCObservation) { o.Joined = true },
+		"connected":  func(o *sessionview.IRCObservation) { o.Connected = true },
+		"foreign":    func(o *sessionview.IRCObservation) { o.Endpoint = "other" },
+		"generation": func(o *sessionview.IRCObservation) { o.Route.Generation++ },
+		"duplicate":  func(o *sessionview.IRCObservation) { o.Route.Identity = "agent" },
+		"missing":    func(o *sessionview.IRCObservation) { o.Route.Room = "" },
+	} {
+		bad := slices.Clone(pair)
+		mutate(&bad[1])
+		if !errors.Is(proveDisconnectedRestartRoom(bad, endpoint, nil), sessionlaunch.ErrHeld) {
+			t.Errorf("accepted %s", name)
+		}
 	}
 }

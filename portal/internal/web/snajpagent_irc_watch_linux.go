@@ -18,7 +18,7 @@ import (
 	"golang.org/x/sys/unix"
 )
 
-const ircAuthorityEvents = unix.IN_ATTRIB | unix.IN_MODIFY | unix.IN_CREATE |
+const ircAuthorityEvents = unix.IN_MODIFY | unix.IN_CREATE |
 	unix.IN_DELETE | unix.IN_DELETE_SELF | unix.IN_MOVE_SELF | unix.IN_MOVED_FROM | unix.IN_MOVED_TO | unix.IN_UNMOUNT
 
 const ircAuthorityInterval = 500 * time.Millisecond
@@ -90,7 +90,14 @@ func (w *ircAuthorityWatch) add(entry IRCAuthorityPath) error {
 		}
 		name := remaining[0]
 		remaining = remaining[1:]
-		descriptor, err := unix.InotifyAddWatch(w.fd, parent, ircAuthorityEvents|unix.IN_ONLYDIR|unix.IN_DONT_FOLLOW)
+		// Watch metadata only on the grant and its containing directory.
+		// Higher ancestors (including the user's home) are relevant only
+		// for path changes. A shared descriptor keeps its leaf events.
+		mask := uint32(ircAuthorityEvents | unix.IN_ONLYDIR | unix.IN_DONT_FOLLOW | unix.IN_MASK_ADD)
+		if len(remaining) == 0 {
+			mask |= unix.IN_ATTRIB
+		}
+		descriptor, err := unix.InotifyAddWatch(w.fd, parent, mask)
 		if err != nil {
 			return err
 		}

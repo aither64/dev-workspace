@@ -177,7 +177,7 @@ func (s *portalServingSelection) qualifiedUpdateChain(sources []string, native, 
 			return false
 		}
 		digest := snajpagentDirectWriterDigest(writer)
-		if writer != native && digest != updateGapWriterSHA256 && digest != updateActiveWriterSHA256 {
+		if writer != native && digest != updateGapWriterSHA256 && digest != updateActiveWriterSHA256 && digest != updateCompactWriterSHA256 {
 			return false
 		}
 		retained[source] = retainedNative{writer: writer, digest: digest}

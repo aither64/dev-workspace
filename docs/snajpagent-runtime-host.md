@@ -145,8 +145,8 @@ global Fork permission takes precedence. The companion leaves exchange Fork
 and ordinary New unchanged.
 
 Publish or withdraw only this file using the site's serialized companion
-procedure. Existing supervisors watch the New declaration. Rewriting that
-file, including during system activation, can interrupt their IRC authority.
+procedure. Older supervisors watch the New declaration. Rewriting that
+file during system activation can interrupt their IRC connections.
 Withdrawal holds new transfers and unissued retries. Issued Forks keep
 their existing recovery and lifecycle checks.
 
@@ -383,8 +383,10 @@ For a team with automatic Room recovery, the portal also checks the
 saved Room generation and whether the team still wants to be joined.
 It checks again after Stop. The portal retires the old grant and
 reconnects the same members to the same Room before releasing them.
-The detached update supervisor uses the ordinary Room protocol. It
-does not automatically recover a later loss of the Room connection.
+The detached update supervisor uses the ordinary Room protocol. If a later
+failure leaves an ordinary Room closing, Update can reconnect it when
+every worker reports both participants disconnected.
+A partial disconnect or a revoked Room still prevents an update.
 If the handoff is interrupted, use Retry on the original update.
 The verifier accepts a checkpoint receipt written after a complete
 Room disconnect only when it matches the exact preceding journal
@@ -871,7 +873,11 @@ installer can verify an already healthy portal in place.
 
 An armed Full Room can keep its existing streams while another operation
 holds the transition lock. The supervisor still checks the current Room,
-writer controls, and installed authority. A lost watch or withdrawn
+writer controls, and installed authority. Refreshing home directory permissions
+or replacing the New declaration with an identical copy leaves the Room
+connected.
+The supervisor reads the current declaration before each operation and
+every half second while connected. A lost watch or withdrawn
 authority closes the Room. Starting a Room and admitting new operations
 still require the transition lock. This behavior applies to supervisors
 launched with the updated package. Restarting only the portal leaves the
@@ -975,9 +981,9 @@ original authority.
 Qualify the paired app and native writer on the installed file lifecycle before
 adding the companion through the site configuration. Preserve the existing
 managed New declaration and original profile. Changing only the companion
-needs no portal or worker restart. A host activation that replaces a watched
-managed declaration can interrupt live IRC even if the replacement has the
-same contents. Validate that behavior separately before a host cut.
+needs no portal or worker restart. On older supervisors, a host activation
+that replaces a watched managed declaration can interrupt live IRC even if
+the replacement has the same contents. Validate that behavior separately before a host cut.
 Withdraw `direct_upload` first and retain recovery, download and package
 roots while accepted inputs still need them. Turning off
 one read right leaves the other subject to its own check. Removing the

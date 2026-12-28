@@ -543,3 +543,34 @@ func TestIRCAuthorityWatchMalformedOverflowAndParentEvent(t *testing.T) {
 	binary.NativeEndian.PutUint32(record[12:], 4)
 	requireIRCRoomWatchLoss(t, w.changed(record), supervisor.IRCRoomWatchMalformed, 0, 0)
 }
+
+func TestIRCWatchHostActivation(t *testing.T) {
+	home := filepath.Join(t.TempDir(), "home")
+	if err := os.Mkdir(home, 0700); err != nil {
+		t.Fatal(err)
+	}
+	state := filepath.Join(home, "state")
+	if err := os.Mkdir(state, 0700); err != nil {
+		t.Fatal(err)
+	}
+	roster := filepath.Join(state, "team.json")
+	if err := os.WriteFile(roster, []byte("team"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	w, err := watchIRCAuthorityPaths([]IRCAuthorityPath{{Path: roster, Component: supervisor.IRCRoomComponentRoster},
+		{Path: filepath.Join(state, "registry.json"), Component: supervisor.IRCRoomComponentRegistry}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer w.close()
+	if err := os.Chmod(home, 0700); err != nil {
+		t.Fatal(err)
+	}
+	if err := w.drain(); err != nil {
+		t.Fatalf("home refresh closed Room: %v", err)
+	}
+	if err := os.Chmod(roster, 0400); err != nil {
+		t.Fatal(err)
+	}
+	requireIRCRoomWatchLoss(t, w.drain(), supervisor.IRCRoomWatchComponentChanged, supervisor.IRCRoomComponentRoster, supervisor.IRCRoomEventAttribute)
+}

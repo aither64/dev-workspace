@@ -43,8 +43,7 @@ func (s *Server) captureSnajpagentRestartCohort(ctx context.Context, op lifecycl
 				return err
 			}
 			boot, source := s.snajpagentRecoveryBoot(), lead.Spec.Descriptor.AppStorePath
-			if a.roster != nil && (a.roster.RoomIRC == nil || a.roster.RoomIRC.State != "enabled") ||
-				snajpagentUpdateTargetID(a, lead, a.roster, target) != op.Options.TargetID ||
+			if snajpagentUpdateTargetID(a, lead, a.roster, target) != op.Options.TargetID ||
 				lead.Running.BootID != boot || s.checkSnajpagentGracefulRestart(ctx, source, target) != nil {
 				return sessionlaunch.ErrConflict
 			}

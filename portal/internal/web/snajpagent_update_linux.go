@@ -398,8 +398,12 @@ func (s *Server) continueSnajpagentUpdate(ctx, teardown context.Context, a *snaj
 	if err != nil {
 		return err
 	}
-	roster, err := snajpagentUpdateEnabledRoster(a.roster, stopping && !running)
-	if err != nil || snajpagentUpdateTargetID(a, prior, roster, target) != targetID {
+	// Bind the selection to the observed grant. An enabled Room can
+	// become closing during Stop. The transfer always uses the original
+	// enabled projection and retires the actual grant under the Team lock.
+	roster, err := snajpagentUpdateEnabledRoster(a.roster)
+	if err != nil || snajpagentUpdateTargetID(a, prior, a.roster, target) != targetID &&
+		!(stopping && !running && snajpagentUpdateTargetID(a, prior, roster, target) == targetID) {
 		return errors.Join(err, sessionlaunch.ErrHeld)
 	}
 	var admitStop func(context.Context) error
@@ -521,7 +525,7 @@ func (s *Server) continueSnajpagentUpdate(ctx, teardown context.Context, a *snaj
 			if err != nil {
 				return err
 			}
-			enabled, err := snajpagentUpdateEnabledRoster(&current, true)
+			enabled, err := snajpagentUpdateEnabledRoster(&current)
 			if err != nil || !reflect.DeepEqual(enabled, roster) {
 				return sessionlaunch.ErrHeld
 			}
@@ -558,11 +562,11 @@ func (s *Server) continueSnajpagentUpdate(ctx, teardown context.Context, a *snaj
 		plan.source, prior, sessionlaunch.ManagedResumeProgress{}, sessionlaunch.Accepted, false, request, plan, published.SourceSHA256, snajpagentRestartGoalForTransfer(goal, goalCut, op, prior, plan.source))
 }
 
-func snajpagentUpdateEnabledRoster(roster *teamruntime.SnajpagentRoster, allowClosing bool) (*teamruntime.SnajpagentRoster, error) {
+func snajpagentUpdateEnabledRoster(roster *teamruntime.SnajpagentRoster) (*teamruntime.SnajpagentRoster, error) {
 	if roster == nil {
 		return nil, nil
 	}
-	if roster.RoomIRC == nil || roster.RoomIRC.State != "enabled" && (!allowClosing || roster.RoomIRC.State != "closing") {
+	if roster.RoomIRC == nil || roster.RoomIRC.State != "enabled" && roster.RoomIRC.State != "closing" {
 		return nil, sessionlaunch.ErrHeld
 	}
 	frozen, room := *roster, *roster.RoomIRC
@@ -640,11 +644,9 @@ func (s *Server) preflightSnajpagentUpdate(ctx context.Context, a *snajpagentCol
 	}
 	var team *snajpagentArchiveCohortPreflight
 	if a.roster != nil {
-		if a.roster.RoomIRC == nil || a.roster.RoomIRC.State != "enabled" {
-			return nil, sessionlaunch.ErrHeld
-		}
-		if _, err := snajpagentUpdateRoomBinding(a.teams, *a.roster); err != nil {
-			return nil, err
+		current, err := snajpagentUpdateRoomBinding(a.teams, *a.roster)
+		if err != nil || current.RoomIRC.State != "enabled" && (current.RoomIRC.State != "closing" || current.RoomIRC.Recovery != nil) {
+			return nil, errors.Join(err, sessionlaunch.ErrHeld)
 		}
 		team = &snajpagentArchiveCohortPreflight{}
 	}

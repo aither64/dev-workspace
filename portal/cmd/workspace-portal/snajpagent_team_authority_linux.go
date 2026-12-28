@@ -115,7 +115,9 @@ func installedSnajpagentSupervisorTeam(ctx context.Context, instance, auth, dige
 	config := portalweb.SnajpagentTeamConfig{PackageRoot: app, HostStateRoot: authority.StateRoot, AuthorityDir: paths.AuthorityDir,
 		Catalog: catalog, CheckDirectProviderMenu: checkDirectMenu, OrdinaryUpdateSource: updateSource,
 		IRCWatchPaths: []portalweb.IRCAuthorityPath{
-			{Path: snajpagentNewAuthorityPath, Component: supervisor.IRCRoomComponentAuthority},
+			// checkCurrent already reloads the New declaration before each
+			// effect and on the Room timer. NixOS replaces it on activation
+			// even when the effective authorization is unchanged.
 			{Path: paths.Registry, Component: supervisor.IRCRoomComponentRegistry},
 			{Path: paths.HostProfile, Component: supervisor.IRCRoomComponentProfile},
 			{Path: options.transitionLock, Component: supervisor.IRCRoomComponentTransition},

@@ -111,7 +111,7 @@ func (s *Server) withSnajpagentUpdateRead(ctx context.Context, slug string,
 func proveSnajpagentRestartLive(ctx context.Context, a *snajpagentColdAdmission, lead sessionlaunch.LeadCustody, host *hostcontroller.Controller) error {
 	if a.roster != nil {
 		room := a.roster.RoomIRC
-		if room == nil || room.State != "enabled" || len(room.Owners) != len(a.roster.Members)+1 ||
+		if room == nil || room.State != "enabled" && room.State != "closing" || len(room.Owners) != len(a.roster.Members)+1 ||
 			room.SupervisorSHA256 != inputdelivery.Digest(lead.Supervisor.WorkerHost()) ||
 			!archiveRoomOwner(room.Owners[0], lead.Worker, lead.Owner) {
 			return sessionlaunch.ErrHeld
@@ -151,7 +151,7 @@ func (s *Server) openSnajpagentRestartStateCheck(ctx context.Context, a *snajpag
 			return sessionlaunch.ErrHeld
 		}
 		if a.roster != nil {
-			if err := proveSnajpagentRestartRoomJoin(ctx, client, state, a.roster.RoomIRC.Endpoint, admitted); err != nil {
+			if err := proveSnajpagentRestartRoom(ctx, client, state, a.roster.RoomIRC.Endpoint, a.roster.RoomIRC.State == "closing", admitted); err != nil {
 				return err
 			}
 		}
@@ -166,9 +166,9 @@ func (s *Server) openSnajpagentRestartStateCheck(ctx context.Context, a *snajpag
 	return check, close, nil
 }
 
-// Before Stop, read original owner joins. The pending Update reserves
+// Before Stop, read the original owners’ Room state. The pending Update reserves
 // supervisor Room Status for the linked successor.
-func proveSnajpagentRestartRoomJoin(ctx context.Context, client *sessionview.Client, state sessionview.State, endpoint string, admitted *stop.RoomCloseRoute) error {
+func proveSnajpagentRestartRoom(ctx context.Context, client *sessionview.Client, state sessionview.State, endpoint string, closing bool, admitted *stop.RoomCloseRoute) error {
 	resume := state.UpdateResume
 	var routes []sessionview.IRCObservation
 	var err error
@@ -178,8 +178,14 @@ func proveSnajpagentRestartRoomJoin(ctx context.Context, client *sessionview.Cli
 	case "":
 		routes, err = client.IRCRoutes(ctx, endpoint)
 	}
-	if err != nil || !supervisor.JoinedIRCRoom(routes, admitted != nil || resume.Status == sessionview.UpdateResumeReleased) {
-		return errors.Join(sessionlaunch.ErrHeld, err)
+	if err != nil {
+		return err
+	}
+	if closing {
+		return proveDisconnectedRestartRoom(routes, endpoint, admitted)
+	}
+	if !supervisor.JoinedIRCRoom(routes, admitted != nil || resume.Status == sessionview.UpdateResumeReleased) {
+		return sessionlaunch.ErrHeld
 	}
 	if admitted != nil {
 		for _, route := range routes {
@@ -191,6 +197,39 @@ func proveSnajpagentRestartRoomJoin(ctx context.Context, client *sessionview.Cli
 				break
 			}
 		}
+	}
+	return nil
+}
+
+// A fenced ordinary Room has already recorded the disconnect. Require
+// the same complete agent/operator pair on every seat, with neither side
+// still connected. The normal drain and journal checks remain in force.
+func proveDisconnectedRestartRoom(routes []sessionview.IRCObservation, endpoint string, admitted *stop.RoomCloseRoute) error {
+	var pair stop.RoomCloseRoute
+	var agent, operator bool
+	for _, r := range routes {
+		if r.Route.Room != "#team" {
+			continue
+		}
+		route := stop.RoomCloseRoute{Endpoint: endpoint, Connection: r.Route.Connection, Generation: r.Route.Generation}
+		if r.Connected || r.Joined || r.Endpoint != endpoint || !route.Valid() || (agent || operator) && pair != route {
+			return sessionlaunch.ErrHeld
+		}
+		pair = route
+		switch {
+		case r.Route.Identity == "agent" && !agent:
+			agent = true
+		case r.Route.Identity == "operator" && !operator:
+			operator = true
+		default:
+			return sessionlaunch.ErrHeld
+		}
+	}
+	if !agent || !operator {
+		return sessionlaunch.ErrHeld
+	}
+	if admitted != nil {
+		*admitted = pair
 	}
 	return nil
 }
