@@ -719,7 +719,12 @@ user actions appear immediately.
 
 Hidden conversation tabs pause transcript, request, queue, timing, details, team
 and provider reads. Returning to a tab starts fresh reads even if an old request
-has not settled. Late results cannot replace the current view. Provider catalog
+has not settled. Late results cannot replace the current view. A visible
+protected chat checks the local clock every second. After a gap longer than
+ten seconds, it replaces any pending transcript read and requests the latest
+messages. The clock check makes no network requests during normal use.
+
+Provider catalog
 refreshes share one in-flight read. With typed pending invalidation, ordinary
 transcript updates respect a 15-second interval after a successful pending read;
 new questions, local responses and reconnection force a refresh. Older servers

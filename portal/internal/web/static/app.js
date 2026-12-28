@@ -9035,6 +9035,9 @@
     browser.addEventListener("focus", observeLead);
     page.addEventListener("session-section-change", observeLead);
     sync = assets.createConversationSync({
+      // A visible tab can sleep without a visibility or network event.
+      // Check the local clock more often, keeping the idle read interval.
+      policy: {watchMs: 1000, stalledMs: 10_000},
       eventStream: false,
       window: browser,
       document: page,

@@ -317,23 +317,25 @@ const conversationAssets = await import(pathToFileURL(conversationModulePath).hr
   page.querySelectorAll = () => [];
   page.querySelector = () => null;
   const body = {dataset: {session: "original-lead", conversationScope: "a".repeat(64)}};
-  let sync, runImmediate, warningMs = 0, reads = 0, retries = 0, mode = "ready", started, finish;
+  let sync, runTimer, runImmediate, clock = Date.now(), warningMs = 0, reads = 0, retries = 0, mode = "ready", started, finish;
   const sharedAssets = {...conversationAssets,
     createTranscriptCopyButton: () => new Element(),
     createConversationSync: options => {
       const timers = new Map();
       let nextTimer = 0;
-      runImmediate = () => {
-        const immediate = [...timers].find(([, timer]) => timer.delay === 0);
+      const fire = delay => {
+        const immediate = [...timers].find(([, timer]) => timer.delay === delay);
         if (!immediate) return false;
         const [id, timer] = immediate;
         timers.delete(id);
         timer.callback();
         return true;
       };
+      runTimer = fire;
+      runImmediate = () => fire(0);
       sync = conversationAssets.createConversationSync({...options,
         EventSource: class { constructor() { assert.fail("protected shell opened an event stream"); } },
-        policy: {warningMs},
+        policy: {...options.policy, warningMs}, now: () => clock,
         setTimeout(callback, delay) {
           const id = ++nextTimer;
           timers.set(id, {callback, delay});
@@ -500,6 +502,37 @@ const conversationAssets = await import(pathToFileURL(conversationModulePath).hr
       reply = () => protectedResponse({}, undefined, 404);
       assert.equal(await fixture.sync.refresh(), false);
       assert.equal(rows.children.length, 0);
+      fixture.sync.destroy();
+    }
+    {
+      let calls = 0, release, pending;
+      const fixture = mountedPaging((cursor, signal) => {
+        calls++;
+        if (calls === 2) return new Promise(resolve => { release = resolve; pending = signal; });
+        return protectedResponse(privatePage(calls === 1 ? original : latest), calls === 1 ? tokenA : tokenB);
+      });
+      assert.equal(await fixture.sync.refresh(), true);
+      for (let i = 0; i < 20; i++) {
+        clock += 1000;
+        assert.ok(runTimer(1000));
+        assert.equal(runImmediate(), false, "an idle clock tick fetched history");
+      }
+      const sleeping = fixture.sync.refresh();
+      await new Promise(resolve => setImmediate(resolve));
+      clock += 20_000; // Still visible, no browser lifecycle or network event.
+      assert.ok(runTimer(1000));
+      assert.ok(pending.aborted, "sleep left a pre-wake request in flight");
+      assert.match(fixture.elements["transcript-entries"].textContent, /Original/);
+      fixture.window.dispatchEvent(new Event("focus"));
+      fixture.window.dispatchEvent(new Event("online"));
+      assert.ok(runImmediate());
+      await new Promise(resolve => setImmediate(resolve));
+      release(protectedResponse(privatePage(original), stale));
+      assert.equal(await sleeping, false);
+      assert.equal(fixture.view.sendFrontier(), tokenB);
+      assert.match(fixture.elements["transcript-entries"].textContent, /Latest/);
+      assert.equal(calls, 3);
+      assert.equal(runImmediate(), false);
       fixture.sync.destroy();
     }
     let newestPage = protectedResponse(privatePage(latest, "old"), tokenA);
