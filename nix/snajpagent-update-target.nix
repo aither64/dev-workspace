@@ -60,6 +60,7 @@ application.overrideAttrs (old: {
         ln -s ${primary.ordinaryNewReplay.decoder} tests/test_store
         export PYTHONPATH="$PWD/tests"
         python3 ${./tests/snajpagent-active-selection.py} ${writer}/bin/snajpagent ${reader}/bin/snajpagent ${roomVerifier}/bin/snajpagent
+        python3 ${./tests/snajpagent-compact-size.py} ${writer}/bin/snajpagent
         for source in ${lib.escapeShellArgs roots}; do
           UPGRADE_SOURCE="$source/bin/snajpagent" \
             python3 ${./tests/snajpagent-update-replay.py} \

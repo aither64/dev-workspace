@@ -1,0 +1,73 @@
+--- a/src/provider.c
++++ b/src/provider.c
+@@ -972,7 +972,7 @@
+     const json_t *record = json_object_get(failure, "error");
+     const json_t *code = json_object_get(record, "code");
+     const json_t *param = json_object_get(record, "param");
+-    bool compact_bad_request = ctx->compact && ctx->provider->auth == SNAG_AUTH_API_KEY &&
++    bool compact_validation = ctx->compact && ctx->provider->auth == SNAG_AUTH_API_KEY &&
+         ctx->http_status == 400 && !ctx->retry_after_present && !ctx->new_input &&
+         snag_json_exact_keys(failure, "error") &&
+         snag_json_arg_keys(record, "type message", "code param", NULL, 0u) &&
+@@ -981,7 +981,11 @@
+         !classification.transport_retry &&
+         !detail->explicit_availability && !detail->context_limit_tokens &&
+         !detail->requested_input_tokens &&
+-        !strcmp(detail->type, "invalid_request_error") && detail->message[0] &&
++        !strcmp(detail->type, "invalid_request_error") && detail->message[0];
++    bool compact_too_large = compact_validation && json_is_string(param) &&
++        !strcmp(json_string_value(param), "input") &&
++        !strcmp(detail->code, "responses_compact_input_too_large");
++    bool compact_bad_request = compact_validation &&
+         (!code || json_is_null(code) || (json_is_string(code) && snag_string_in(detail->code,
+             "invalid_value invalid_type missing_required_parameter "
+             "unknown_parameter unsupported_parameter")));
+@@ -1011,6 +1015,7 @@
+         (void)snprintf(error, error_size, "provider HTTP %ld", ctx->http_status);
+     }
+     snag_buf_free(&redacted);
++    if (compact_too_large) return SNAG_PROVIDER_CONTEXT_OVERFLOW;
+     if (compact_bad_request) return SNAG_PROVIDER_REJECTED;
+     return snag_errno(EIO);
+ }
+--- a/src/app_compact.c
++++ b/src/app_compact.c
+@@ -274,7 +274,7 @@
+     bool started = false;
+     bool native;
+     int build_rc;
+-    int stage_rc;
++    int stage_rc = 0;
+     int rc = -1;
+
+     snag_credential_clear(&owned_credential);
+@@ -389,7 +389,7 @@
+         /* An incompatible opaque checkpoint can force a walk from the start.
+          * Do not turn automatic fitting into a migration of the whole archive. */
+         if (active_prefix && strcmp(reason, "manual") &&
+-            projection.source_seq < app->session.compact_seq) {
++            projection.source_seq <= app->session.compact_seq) {
+             rc = SNAG_APP_COMPACT_REBASE;
+             goto out;
+         }
+@@ -600,11 +600,18 @@
+         /* Fit local limits, measured overflow or a timed-out native summary.
+          * A timeout does not change the model's token capacity. */
+         memcpy(prior_request, projection.create_request.sha256, sizeof(prior_request));
+-reduce_source:
++reduce_source:;
++        /* After switching models, an opaque summary forces a walk from
++         * the start. Halving can jump behind the previous checkpoint and
++         * force a rebase. Try one smaller cut first, then halve as usual. */
++        bool trim = !reduced && active_prefix && native &&
++                    stage_rc == SNAG_PROVIDER_CONTEXT_OVERFLOW &&
++                    app->session.compact_scope[0] &&
++                    strcmp(app->session.compact_scope, continuation_scope);
+         reduced = true;
+         uint64_t source_bytes = projection.model_input.bytes;
+         if (!source_bytes || source_bytes > source_budget) source_bytes = source_budget;
+-        uint64_t next_budget = source_bytes / 2u;
++        uint64_t next_budget = trim ? source_bytes * 7u / 8u : source_bytes / 2u;
+         /* Floor the halving: below this the builder cannot fit any group and
+          * reports the source as irreducible instead of cutting it. The floor
+          * must never raise the budget above the source that was just rejected:

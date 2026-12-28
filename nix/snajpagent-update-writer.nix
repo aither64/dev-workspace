@@ -6,5 +6,6 @@ writer.overrideAttrs (old: {
     ./patches/snajpagent-update-initial-gap.patch
     ./patches/snajpagent-active-projection.patch
     ./patches/snajpagent-active-writer.patch
+    ./patches/snajpagent-compact-size.patch
   ];
 })

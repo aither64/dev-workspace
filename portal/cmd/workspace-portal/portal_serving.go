@@ -45,6 +45,11 @@ type portalServingOrdinaryPredecessor struct {
 	previous          string
 }
 
+type retainedNative struct {
+	writer string
+	digest string
+}
+
 type portalServingSelection struct {
 	executable, packageRoot, reader, writer           string
 	freshManagedNew, useOwnWriter                     bool
@@ -58,7 +63,7 @@ type portalServingSelection struct {
 	updateHost                                        string
 	updateSources                                     []string
 	retainedUpdates                                   []string
-	retainedNatives                                   map[string]string
+	retainedNatives                                   map[string]retainedNative
 	previousPrimaryWriter, savedPrimaryWriter         string
 	savedRReader, originalSavedRReader                string
 	savedNReader, originalSavedNReader                string
@@ -242,7 +247,7 @@ func (s *portalServingSelection) updateNative(app string) string {
 	}
 	if slices.Contains(s.retainedUpdates, app) {
 		if s.retainedNatives != nil {
-			return s.retainedNatives[app]
+			return s.retainedNatives[app].writer
 		}
 		return s.primaryWriter
 	}

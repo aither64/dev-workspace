@@ -12,11 +12,12 @@ import (
 )
 
 const (
-	updateActiveWriterSHA256 = "310bd96fb925b95f223bcbc09f3b70082fceb7b8eaaa785851c2a0116d4fe082"
-	updateActiveReaderSHA256 = "249a925895b7bc1ab30e607d5485e6630325fcfeaaa830918a2a8b8a0f924b6e"
-	updatePeerReaderSHA256   = "d66559a713c11539de07d193fd5ff7d6cd573d32c82b82448ab83f57266f02a7"
-	updateBaseWriterSHA256   = "62eb97d31c57a14cfeddd0bfe0873673fc801ca8a0b697bc2c7790a6338a4fdc"
-	updateGapWriterSHA256    = "3751c86e8855c12979e9a378ba15977e788ae1e086c51df6a83872077ff73fc4"
+	updateCompactWriterSHA256 = "67a9a8020d76fccf7364922d3a7291e4520d8cfd249fe657953aa3e3cca061c3"
+	updateActiveWriterSHA256  = "310bd96fb925b95f223bcbc09f3b70082fceb7b8eaaa785851c2a0116d4fe082"
+	updateActiveReaderSHA256  = "249a925895b7bc1ab30e607d5485e6630325fcfeaaa830918a2a8b8a0f924b6e"
+	updatePeerReaderSHA256    = "d66559a713c11539de07d193fd5ff7d6cd573d32c82b82448ab83f57266f02a7"
+	updateBaseWriterSHA256    = "62eb97d31c57a14cfeddd0bfe0873673fc801ca8a0b697bc2c7790a6338a4fdc"
+	updateGapWriterSHA256     = "3751c86e8855c12979e9a378ba15977e788ae1e086c51df6a83872077ff73fc4"
 )
 
 // Old worker CLIs require their own package in portal-serving.json. Bind
@@ -60,10 +61,10 @@ func (s *portalServingSelection) qualifiedUpdateWriter(app, digest string) bool 
 		return false
 	}
 	if app != s.updatePackage {
-		return digest == updateGapWriterSHA256 && writer == s.retainedNatives[app]
+		return digest != "" && digest == s.retainedNatives[app].digest
 	}
 	if portalServingOrdinaryViewerReaderSHA256 == updateActiveReaderSHA256 {
-		return digest == updateActiveWriterSHA256
+		return digest == updateCompactWriterSHA256
 	}
 	return digest == updateGapWriterSHA256
 }
@@ -96,6 +97,7 @@ func readSnajpagentUpdateTarget(app string) (string, supervisor.GracefulUpdateMa
 	if err != nil {
 		return "", marker, errPortalServingSelection
 	}
+	digest := snajpagentDirectWriterDigest(writer)
 	expected := rebasedWriterSHA256
 	if marker.Primary != "" {
 		primary, err := snajpagentReadNative(marker.Primary)
@@ -112,12 +114,15 @@ func readSnajpagentUpdateTarget(app string) (string, supervisor.GracefulUpdateMa
 				expected = updateGapWriterSHA256
 			case updateActiveReaderSHA256:
 				expected = updateActiveWriterSHA256
+				if digest == updateCompactWriterSHA256 {
+					expected = updateCompactWriterSHA256
+				}
 			default:
 				return "", marker, errPortalServingSelection
 			}
 		}
 	}
-	if expected == "" || snajpagentDirectWriterDigest(writer) != expected {
+	if expected == "" || digest != expected {
 		return "", marker, errPortalServingSelection
 	}
 	if _, err := os.Lstat(filepath.Join(app, "share/dev-workspace/portal-serving.json")); !os.IsNotExist(err) {
@@ -155,7 +160,7 @@ func (s *portalServingSelection) qualifiedUpdateChain(sources []string, native, 
 	if len(sources) == 0 {
 		return false
 	}
-	retained := make(map[string]string)
+	retained := make(map[string]retainedNative)
 	for i, source := range sources {
 		if s.ordinaryPredecessor(source) != nil {
 			continue
@@ -171,10 +176,11 @@ func (s *portalServingSelection) qualifiedUpdateChain(sources []string, native, 
 			snajpagentDirectWriterDigest(marker.Reader) != updatePeerReaderSHA256) {
 			return false
 		}
-		if writer != native && snajpagentDirectWriterDigest(writer) != updateGapWriterSHA256 {
+		digest := snajpagentDirectWriterDigest(writer)
+		if writer != native && digest != updateGapWriterSHA256 && digest != updateActiveWriterSHA256 {
 			return false
 		}
-		retained[source] = writer
+		retained[source] = retainedNative{writer: writer, digest: digest}
 	}
 	s.retainedNatives = retained
 	return true

@@ -519,6 +519,13 @@ next request, replay and resume. Once a session uses this writer, keep
 a compatible viewer, reader and verifier even if you stop offering
 the update. Older readers can reject a change recorded during a turn.
 
+After a model change, the new model may need the original conversation
+because it cannot read the previous model’s encrypted summary. If the
+gateway returns `responses_compact_input_too_large` for the compact
+input, the updated worker tries a smaller portion of the history.
+The rest stays available to the next request in the same turn.
+You don’t need to send the message again while compaction is running.
+
 A lead’s first request can fail before the writer publishes any chat
 rows. During an update the writer checks the original input sequence
 and its direct turn against the retained launch. It verifies every
