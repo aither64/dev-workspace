@@ -96,6 +96,13 @@ change the provider, model and reasoning effort for the next turn. The
 other team members keep their own settings. To change automatic goals,
 use **Settings → Automation**.
 
+If the chat already shows the worker’s settings, the dialog displays them
+while it checks the worker again. On the first load, the fields show that
+they’re loading. You can edit the model once the check finishes and the
+provider’s model list loads. Changing the model keeps your selected
+reasoning effort if the new model supports it. Otherwise, choose an
+effort before saving.
+
 Each worker keeps the choices it started with. Older Full workers can
 change the model and effort only on their original provider. For the
 Codex subscription, a Full lead needs a model and effort that the

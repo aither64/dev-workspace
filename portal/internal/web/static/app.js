@@ -5653,6 +5653,7 @@
     };
     let policy = null, worker = null, providerSetup = null, catalogRead = 0, openGeneration = 0;
     let policyVisible = false, summaryRead = null, readSummary = null;
+    let preview = null, showPreview = null, openingModels = null;
     const updatePolicy = () => {
       if (policyActive()) void policy?.refresh();
     };
@@ -5755,7 +5756,7 @@
       const renderModels = () => {
         const models = catalog.map(value => ({value:value.model, label:value.displayName || value.model}));
         const reasoning = efforts().map(value => ({value:value.reasoningEffort, label:value.reasoningEffort}));
-        if (!writable && draft) {
+        if (!catalog.length && draft) {
           models.push({value: draft.model, label: draft.model});
           reasoning.push({value: draft.reasoningEffort, label: draft.reasoningEffort});
         }
@@ -5764,12 +5765,16 @@
         render();
       };
       const readTargetModels = async () => {
-        const expected = draft?.providerId, read = ++catalogRead;
+        const expected = draft?.providerId;
+        const pending = openingModels?.provider === expected ? openingModels?.models : null;
+        openingModels = null;
+        const read = pending ? catalogRead : ++catalogRead;
         catalog = []; renderModels();
         if (!expected || !writable || !active() || state.pending) return;
         try {
-          const models = await worker.models(expected);
-          if (!active() || read !== catalogRead || draft?.providerId !== expected || !Array.isArray(models)) return;
+          const models = await (pending || worker.models(expected));
+          if (!active() || read !== catalogRead || draft?.providerId !== expected) return;
+          if (!Array.isArray(models)) throw new Error();
           catalog = models; renderModels();
         } catch (_) {
           if (active() && read === catalogRead) status.textContent = "Models could not be loaded. Close settings and try again.";
@@ -5792,6 +5797,7 @@
         if (!summary || !available() || !value?.providerId || !value.model || !value.reasoningEffort ||
             !Array.isArray(value.choices)) return;
         const label = value.choices.find(choice => choice.id === value.providerId)?.label || value.providerId;
+        preview = {scope: getScope(), provider: value.providerId, label, model: value.model, effort: value.reasoningEffort};
         summary.textContent = [label, value.model, value.reasoningEffort].join(" · ");
         if (teamLead) teamLead.textContent = [value.model, value.reasoningEffort].join(" · ");
       };
@@ -5801,6 +5807,18 @@
         void providerClient.workerProvider({signal: read.signal}).then(value => {
           if (summaryRead === read && !read.signal.aborted) renderSummary(value);
         }).catch(() => {}).finally(() => { if (summaryRead === read) summaryRead = null; });
+      };
+      // The summary is display-only. Only a fresh worker read supplies a
+      // revision, choices and an editable draft for this opening.
+      showPreview = (loading = false) => {
+        if (preview?.scope !== getScope()) preview = null;
+        for (const [control, value, label] of [[provider, preview?.provider, preview?.label],
+          [model, preview?.model, preview?.model || (loading && "Loading models…")],
+          [effort, preview?.effort, preview?.effort || (loading && "Loading efforts…")]]) {
+          control.disabled = true;
+          control.replaceChildren(option(value || "", label || ""));
+        }
+        if (save) save.disabled = true;
       };
       readSummary();
       let storage;
@@ -5817,14 +5835,27 @@
               if (!draft || next.receipt?.state === "completed") draft = {...next.current};
               select(provider, next.current.choices.map(value => ({value:value.id, label:value.label})), draft.providerId);
               void readTargetModels();
-            } else render();
+            } else {
+              if (!next.current && next.busy && !next.pending && next.usable && writable && preview) {
+                // Start both reads together. A changed provider gets its own catalog.
+                const provider = preview.provider;
+                openingModels = {provider, models: worker.models(provider).catch(() => null)};
+              }
+              if (!next.current && (!next.busy || next.pending)) {
+                preview = openingModels = null;
+                showPreview();
+              }
+              render();
+            }
           }});
       });
       provider.addEventListener("change", () => {
         draft = {providerId: provider.value, model: "", reasoningEffort: ""}; void readTargetModels();
       });
       model.addEventListener("change", () => {
-        draft.model = model.value; draft.reasoningEffort = ""; renderModels();
+        draft.model = model.value;
+        if (!efforts().some(choice => choice.reasoningEffort === draft.reasoningEffort)) draft.reasoningEffort = "";
+        renderModels();
       });
       effort.addEventListener("change", () => {draft.reasoningEffort = effort.value; render();});
       save?.addEventListener("click", () => {
@@ -5843,6 +5874,7 @@
     const closeProvider = () => {
       ++openGeneration;
       ++catalogRead;
+      openingModels = null;
       worker?.close();
     };
     if (trigger && dialog) trigger.disabled = !available();
@@ -5851,6 +5883,7 @@
       summaryRead?.abort();
       summaryRead = null;
       const opening = ++openGeneration;
+      showPreview?.(true);
       dialog.showModal();
       await providerSetup;
       if (opening === openGeneration && active()) void worker?.open();
@@ -5859,6 +5892,7 @@
     dialog?.addEventListener("close", closeProvider);
     return {suspend(retired = false) {
       suspended = true;
+      if (retired) preview = null;
       summaryRead?.abort();
       summaryRead = null;
       if (dialog?.open) dialog.close();

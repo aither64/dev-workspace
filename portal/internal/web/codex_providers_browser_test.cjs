@@ -265,7 +265,8 @@ test("protected Settings opens the provider once for the current dialog", async 
   const block = source.slice(start, end);
   assert(block.includes(moduleImport));
 
-  for (const scenario of ["warm", "reopen while loading", "scope withdrawn", "read only"]) await t.test(scenario, async () => {
+  for (const scenario of ["warm", "reopen while loading", "scope withdrawn", "read only",
+    "summary", "provider changed", "resume", "new scope"]) await t.test(scenario, async () => {
     const element = () => ({
       listeners: new Map(),
       addEventListener(type, listener) {
@@ -280,7 +281,7 @@ test("protected Settings opens the provider once for the current dialog", async 
           await tick();
         }
       },
-      replaceChildren() {},
+      replaceChildren(...options) { this.value = options[0]?.value || ""; this.options = options; },
       append() {},
     });
     const nodes = new Map([
@@ -289,6 +290,12 @@ test("protected Settings opens the provider once for the current dialog", async 
     ].map(name => [`codex-${name}`, element()]));
     const node = name => nodes.get(`codex-${name}`);
     const dialog = node("settings-dialog");
+    const resume = scenario === "resume" || scenario === "new scope";
+    const hasSummary = resume || scenario === "summary" || scenario === "provider changed";
+    if (hasSummary) nodes.set("codex-settings-summary", element());
+    const verify = Promise.withResolvers(), choices = Promise.withResolvers();
+    const providers = [];
+    const selected = id => ({...workerSelection(id), inherited: false, defaultProviderId: ""});
     const writable = scenario !== "read only";
     dialog.dataset = {providerSettings: "exact-worker", providerWrite: String(writable)};
     if (!writable) nodes.delete("codex-settings-save");
@@ -296,28 +303,42 @@ test("protected Settings opens the provider once for the current dialog", async 
     dialog.close = () => { dialog.open = false; return dialog.emit("close"); };
     const setup = Promise.withResolvers();
     const make = vm.runInNewContext(block.replace(moduleImport, "loadProviderSettings()") + "\nmountProtectedSettings", {
-      loadProviderSettings: () => setup.promise,
+      loadProviderSettings: () => setup.promise, AbortController,
     });
     let current = true, reads = 0, modelReads = 0;
-    make({
-      page: {getElementById: id => nodes.get(id), createElement: element},
-      browser: {}, current: () => current, slug: "example", scope: "exact-scope",
+    let scope = "exact-scope";
+    const settings = make({
+      page: {getElementById: id => nodes.get(id), createElement: element, querySelector: () => null},
+      browser: {}, current: () => current, slug: "example", getScope: () => scope,
       assets: {
         createConversationClient: () => ({
           workerProvider: async () => {
+            if (hasSummary && !dialog.open) return selected("pool");
             assert(dialog.open && current);
             reads++;
-            return {...workerSelection(), inherited: false, defaultProviderId: ""};
+            return hasSummary ? verify.promise : selected("pool");
           },
-          workerProviderModels: async () => { modelReads++; return []; },
+          workerProviderModels: async id => {
+            modelReads++;
+            providers.push(id);
+            if (!hasSummary) return [];
+            if (scenario === "provider changed" && id === "pool") return [];
+            return choices.promise;
+          },
         }),
         createDurableAttemptStore: () => ({load: () => []}),
       },
     });
 
-    if (scenario === "warm" || !writable) {
+    if (scenario === "warm" || !writable || hasSummary) {
       setup.resolve(helpers);
       await tick();
+    }
+    if (resume) {
+      settings.suspend();
+      if (scenario === "new scope") scope = "replacement";
+      settings.resume();
+      // Open immediately, before the resumed summary can resolve.
     }
     await node("settings-open").emit("click");
     assert(dialog.open);
@@ -328,6 +349,45 @@ test("protected Settings opens the provider once for the current dialog", async 
     if (scenario === "scope withdrawn") current = false;
     setup.resolve(helpers);
     await tick();
+    if (hasSummary) {
+      const model = node("model"), effort = node("effort"), save = node("settings-save");
+      if (scenario === "new scope") {
+        assert.deepEqual([node("provider").value, model.value, effort.value], ["", "", ""]);
+        assert.deepEqual([model.options[0].textContent, effort.options[0].textContent], ["Loading models…", "Loading efforts…"]);
+        assert(model.disabled && effort.disabled && save.disabled);
+        assert.deepEqual(providers, []);
+        return;
+      }
+      assert.deepEqual([node("provider").value, model.value, effort.value], ["pool", "source-model", "xhigh"]);
+      assert(model.disabled && effort.disabled && save.disabled);
+      assert.deepEqual(providers, ["pool"], "catalog must start before settings resolve");
+      const changed = scenario === "provider changed";
+      verify.resolve({...selected(changed ? "openai" : "pool"), model: "confirmed"});
+      await tick();
+      assert.equal(model.value, "confirmed");
+      assert.equal(effort.value, "xhigh");
+      assert(model.disabled && save.disabled);
+      assert.deepEqual(providers, changed ? ["pool", "openai"] : ["pool"]);
+      choices.resolve(["confirmed", "compatible", "limited"].map(model => ({
+        model, supportedReasoningEfforts: (model === "limited" ? ["low"] : ["xhigh", "high"]).map(reasoningEffort => ({reasoningEffort})),
+      })));
+      await tick();
+      assert(!model.disabled && save.disabled);
+      model.value = "compatible";
+      await model.emit("change");
+      assert.equal(effort.value, "xhigh");
+      assert(!save.disabled);
+      effort.value = "high";
+      await effort.emit("change");
+      model.value = "confirmed";
+      await model.emit("change");
+      assert.equal(effort.value, "high");
+      model.value = "limited";
+      await model.emit("change");
+      assert.equal(effort.value, "");
+      assert(save.disabled);
+      return;
+    }
     const expected = scenario === "scope withdrawn" ? 0 : 1;
     assert.equal(reads, expected);
     assert.equal(modelReads, writable ? expected : 0);
