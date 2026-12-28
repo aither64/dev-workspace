@@ -17,9 +17,10 @@ import (
 type snajpagentRestartRelay map[ownerlaunch.Owner]*snajpagentRelayPeer
 
 type snajpagentRelayPeer struct {
-	address  string
-	idle     sessionview.DirectWatermark
-	required atomic.Bool
+	failedCompact bool
+	address       string
+	idle          sessionview.DirectWatermark
+	required      atomic.Bool
 }
 
 var errSnajpagentRoomRelay = errors.New("The portal could not match a worker’s Room messages with the lead’s history. The team is still running.")
@@ -47,7 +48,16 @@ func (relay snajpagentRestartRelay) prove(ctx context.Context, cuts []ownerlaunc
 		if p == nil || !p.required.Load() {
 			continue
 		}
-		if i == 0 || p.address == "" || p.idle != (sessionview.DirectWatermark{Sequence: cut.Sequence, End: cut.End, SHA256: cut.SHA256}) {
+		if p.idle != (sessionview.DirectWatermark{Sequence: cut.Sequence, End: cut.End, SHA256: cut.SHA256}) {
+			return nil, errSnajpagentRoomRelay
+		}
+		// The lead has a separate native failure proof and never
+		// substitutes for a peer's matching Room send stream.
+		if p.failedCompact && i == 0 && p.address == "" {
+			proved[cut.Owner] = p
+			continue
+		}
+		if i == 0 || p.address == "" || p.failedCompact {
 			return nil, errSnajpagentRoomRelay
 		}
 		peers = append(peers, cut)

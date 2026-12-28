@@ -308,6 +308,15 @@ cohort cannot proceed. Offer and admission require the provisioned delivery
 store, no durable intake head in the session incarnation, and an empty,
 disarmed native Queue at each owner's current watermark.
 
+A failed proactive compaction can leave an older Full team lead
+reporting busy until its next turn. Update can proceed if the native
+verifier confirms the last input failed during compaction before the
+first model response. It also checks that the lead has no outstanding
+Room sends or inputs. It checks the same journal position through
+admission and checks the failed turn again when restoring the team.
+Update preserves the failure. It never resends the input. After the
+restart, check the last message before deciding whether to resend it.
+
 If every owner also advertises SV/1 `update_interrupt_v1`, the first
 confirmation can authorize an interruption at 4 minutes 45 seconds. The
 portal rechecks the exact operation, authority, owners, Room and Queue

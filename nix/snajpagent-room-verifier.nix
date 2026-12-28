@@ -9,5 +9,9 @@ writer.overrideAttrs (old: {
       ${./tests/snajpagent-room-relay.c} src/base.c src/json.c src/store_binary.c \
       -ljansson -lnettle -o relay-test
     ./relay-test
+    $CC -UNDEBUG -Isrc -ffunction-sections -Wl,--gc-sections \
+      ${./tests/snajpagent-failed-compact.c} src/base.c src/json.c \
+      -ljansson -lnettle -o compact-test
+    ./compact-test
   '';
 })

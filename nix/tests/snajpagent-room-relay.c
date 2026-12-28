@@ -76,6 +76,20 @@ main(void)
     assert(!relay_event(&scan, NULL, 1, "irc_event_v2", NULL, NULL, 0));
     assert(json_object_size(scan.pending) == 1u);
     /* The closing marker from an earlier upgrade cannot settle a send. */
+    struct relay_scan lead = {.outgoing = true, .failed_lead = true, .pending = json_object()};
+    assert(lead.pending);
+    assert(!relay_event(&lead, NULL, 1, "irc_event_v2", NULL, NULL, 0));
+    assert(json_object_size(lead.pending) == 1u);
+    next.route.delivery = SNAG_IRC_UNCERTAIN;
+    assert(relay_event(&lead, NULL, 2, "irc_event_v2", NULL, NULL, 0) < 0);
+    next.route.delivery = SNAG_IRC_WRITTEN;
+    assert(relay_event(&lead, NULL, 2, "irc_event_v2", NULL, NULL, 0) < 0);
+    next.route.delivery = SNAG_IRC_ACKNOWLEDGED;
+    assert(!relay_event(&lead, NULL, 2, "irc_event_v2", NULL, NULL, 0));
+    assert(!json_object_size(lead.pending));
+    assert(relay_event(&lead, NULL, 3, "irc_event_v2", NULL, NULL, 0) < 0);
+    json_decref(lead.pending);
+    next.route.delivery = SNAG_IRC_PENDING;
     struct snag_irc_event message = next;
     next = (struct snag_irc_event){.kind = SNAG_IRC_DISCONNECTED, .classified = true,
         .endpoint = "team/test", .nick = "peer", .room = "#team", .text = "endpoint removed"};

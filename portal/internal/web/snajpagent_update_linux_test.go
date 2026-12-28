@@ -1388,3 +1388,31 @@ func TestRestartPeerRequiresExactIdleAndReceivedRoomWrites(t *testing.T) {
 		t.Fatal("accepted the lead as a peer")
 	}
 }
+
+func TestSnajpagentRestartFailedCompactProof(t *testing.T) {
+	lead := ownerlaunch.Owner{PID: 7}
+	state := sessionview.State{Sequence: 18, End: 31, SHA256: strings.Repeat("a", 64)}
+	p := &snajpagentRelayPeer{failedCompact: true, idle: sessionview.DirectWatermark(snajpagentStopBound(state))}
+	busy := sessionview.ErrSnapshotBusy
+	active := state
+	active.ActiveGoals.ActiveGoalCount = 1
+	if p.observe(busy, active) != busy || p.observe(sessionview.ErrSnapshotConflict, state) == nil || p.required.Load() {
+		t.Fatal("overrode a nonterminal refusal")
+	}
+	if p.observe(busy, state) != nil || !p.required.Load() {
+		t.Fatal("did not consume matching proof")
+	}
+	relay := snajpagentRestartRelay{lead: p}
+	cut := ownerlaunch.StoppedJournalSnapshot{JournalSnapshot: ownerlaunch.JournalSnapshot{Owner: lead, Sequence: state.Sequence, End: state.End, SHA256: state.SHA256}}
+	matching, err := relay.prove(t.Context(), []ownerlaunch.StoppedJournalSnapshot{cut}, "", "", nil)
+	if err != nil || matching[lead] != p {
+		t.Fatal("lost proof before final recheck")
+	}
+	if _, err := relay.prove(t.Context(), []ownerlaunch.StoppedJournalSnapshot{{}, cut}, "", "", nil); err == nil {
+		t.Fatal("accepted a peer")
+	}
+	cut.End++
+	if _, err := relay.prove(t.Context(), []ownerlaunch.StoppedJournalSnapshot{cut}, "", "", nil); err == nil {
+		t.Fatal("accepted a changed journal")
+	}
+}

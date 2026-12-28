@@ -84,6 +84,19 @@ func VerifyArchiveEOF(ctx context.Context, source ownerlaunch.StoppedJournalSnap
 	return nil
 }
 
+// VerifyFailedCompactEOF proves an idle native compact failure on a live
+// owner. This is only a precondition for Update, never authority to retry.
+func VerifyFailedCompactEOF(ctx context.Context, source ownerlaunch.StoppedJournalSnapshot, verifier string) error {
+	bound, revision, err := readNativeEOF(ctx, source, verifier, "failed_eof", nil)
+	if err != nil {
+		return err
+	}
+	if revision == "" || bound != (sessionview.DirectWatermark{Sequence: source.Sequence, End: source.End, SHA256: source.SHA256}) {
+		return ErrConflict
+	}
+	return nil
+}
+
 // ReadUpdateEOF uses the independently qualified target verifier while
 // retaining the original producer and its exact stopped files in source.
 // It verifies stopped custody, the startup chain, physical EOF and decoded

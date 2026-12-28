@@ -1,0 +1,90 @@
+--- a/src/store.h
++++ b/src/store.h
+@@ -408,6 +408,7 @@
+     const struct snag_managed_resume_cut *, char *, size_t);
+ /* Decoded state only. The caller still owns custody, physical EOF and the
+  * protected source and receipt checks for its operation. */
++bool snag_session_failed_compact(const struct snag_session *, bool);
+ bool snag_session_update_cut_eligible(const struct snag_session *);
+ int snag_session_open_last(
+     struct snag_store *store, struct snag_session *session, char *error, size_t error_size);
+--- a/src/store_lookup.c
++++ b/src/store_lookup.c
+@@ -371,6 +371,54 @@
+     return 0;
+ }
+
++/* Legacy owners refuse SnapshotReady after every failed turn. A closed
++ * proactive compaction failure before the first response has no tool
++ * effects to resolve. Preserve it as failed across an explicit Update.
++ * Only Room teardown and startup can follow the cut during handover. */
++struct compact_failure {
++    unsigned step;
++    uint64_t failed;
++};
++
++static int
++compact_failure_event(void *opaque, const struct snag_session *state, uint64_t seq,
++    const char *type, const json_t *data, char *error, size_t error_size)
++{
++    (void)state;
++    (void)error;
++    (void)error_size;
++    struct compact_failure *scan = opaque;
++    static const char *const expected[] = {"turn_failed", "compaction_interrupted",
++        "compaction_started", "input_admitted", "turn_started", "input_received"};
++    if (!scan->step && snag_string_in(type, "irc_event irc_event_v2 irc_snapshot checkpoint"))
++        return 0;
++    if (strcmp(type, expected[scan->step]) ||
++        (scan->step == 0u && !snag_string_in(snag_json_string(data, "class"), "provider")) ||
++        (scan->step == 1u && !snag_string_in(snag_json_string(data, "reason"), "error")) ||
++        (scan->step == 2u && !snag_string_in(snag_json_string(data, "reason"), "proactive")))
++        return snag_errno(ENOTSUP);
++    if (!scan->step) scan->failed = seq;
++    ++scan->step;
++    return scan->step == sizeof(expected) / sizeof(*expected) ? SNAG_JOURNAL_STOP_AFTER : 0;
++}
++
++bool
++snag_session_failed_compact(const struct snag_session *session, bool at_eof)
++{
++    if (!session->binary || !session->last_turn_failed || session->retry_read_only ||
++        session->context_recovery_seq || session->fork || session->pending_queue_count ||
++        session->irc_compact_updates || json_array_size(session->pinned_commands))
++        return false;
++    /* The reverse iterator advances its own cursor. Borrow the pinned
++     * binary and descriptors without moving the owner's cursor. */
++    struct snag_session view = *session;
++    struct compact_failure scan = {0};
++    uint64_t next;
++    return snag_session_each_event_reverse(&view, 0u, SNAG_JOURNAL_PAGE_BYTES,
++            compact_failure_event, &scan, &next, NULL, 0u) == 0 && scan.step == 6u &&
++        (!at_eof || scan.failed + 1u == session->next_seq);
++}
++
+ bool
+ snag_session_update_cut_eligible(const struct snag_session *session)
+ {
+@@ -378,7 +426,8 @@
+         session->pending_log || session->active_turn || session->pending_input ||
+         session->response_open || session->pending_controls || session->started_controls ||
+         session->pending_steering_count || session->pending_call_count || session->process_count ||
+-        session->active_compact_id[0] || session->cancel_requested || session->last_turn_failed ||
++        session->active_compact_id[0] || session->cancel_requested ||
++        (session->last_turn_failed && !snag_session_failed_compact(session, false)) ||
+         session->policy_stopped || session->timer_id[0] || json_object_size(session->timers) ||
+         json_array_size(session->download_queue) ||
+         snag_goals_status(session) == SNAG_GOAL_ACTIVE ||
+--- a/src/app.c
++++ b/src/app.c
+@@ -11799,7 +11799,9 @@
+         snag_app_owner_activation_held(app) || snag_app_goal_policy_pending(app) ||
+         atomic_load(&pending_shutdown_signal) || session->cancel_requested ||
+         session->active_compact_id[0] ||
+-        session->last_turn_failed || session->policy_stopped || session->response_open ||
++        (session->last_turn_failed && !(app->managed_irc_v2 && app->managed_fixed_primary_selection &&
++            snag_session_update_cut_eligible(session))) ||
++        session->policy_stopped || session->response_open ||
+         session->pending_queue_count || session->pending_steering_count ||
+         session->pending_call_count || session->process_count || session->timer_id[0] ||
+         json_object_size(session->timers) || (!goals && json_object_size(session->goals)) ||
