@@ -49,7 +49,7 @@ const read = file => fs.readFileSync(path.join(web, file), "utf8");
       const onSection = () => document.dispatchEvent(new CustomEvent("session-section-change", {detail: "tasks"}));
       window.addEventListener("popstate", onSection);
       window.tasks = window.mountSessionTasks((...args) => window.fetch(...args),
-        (_, section, name, snapshot) => { window.count = snapshot?.value; }, {detailsDeadlineMs: 10000, detailsMs: 19577});
+        (_, section, name, snapshot) => { window.count = snapshot?.value; }, {detailsDeadlineMs: 10000, detailsMs: 19577, warningMs: 30000});
       document.getElementById("tasks").classList.add("active");
       document.dispatchEvent(new CustomEvent("session-section-change", {detail: "tasks"}));
     });
@@ -98,6 +98,35 @@ const read = file => fs.readFileSync(path.join(web, file), "utf8");
     assert.equal(await page.evaluate(() => window.sameNode), true);
     assert.deepEqual(await page.evaluate(() => window.reads), Array(2).fill("/api/sessions/sample/tasks"));
     assert.match(await row.textContent(), /Updated/);
+    assert.deepEqual(await page.evaluate(async () => {
+      const row = document.querySelector(".task-row"), result = document.getElementById("tasks-result");
+      const fetch = window.fetch, now = Date.now;
+      let clock = now();
+      Date.now = () => clock;
+      const states = [];
+      const poll = async failure => {
+        window.fetch = failure ? async () => { throw failure; } : fetch;
+        await window.tick();
+        states.push([result.hidden, window.count, row === document.querySelector(".task-row")]);
+        clock += 16000;
+      };
+      await poll(new DOMException("timeout", "TimeoutError"));
+      await poll(new TypeError("disconnected"));
+      await poll();
+      const busy = Object.assign(new Error("Busy"), {status: 503});
+      await poll(busy);
+      await poll(busy);
+      await poll(busy);
+      await poll();
+      await poll(Object.assign(new Error("Access denied"), {status: 403}));
+      await poll();
+      Date.now = now;
+      return states;
+    }), [
+      [true, 1, true], [true, 1, true], [true, 1, true],
+      [true, 1, true], [true, 1, true], [false, undefined, true], [true, 1, true],
+      [false, undefined, true], [true, 1, true],
+    ]);
     await row.click();
     await page.locator("#task-form").waitFor();
     assert.equal(new URL(page.url()).hash, "#tasks/tree/1");
@@ -123,6 +152,12 @@ const read = file => fs.readFileSync(path.join(web, file), "utf8");
       document.dispatchEvent(new CustomEvent("session-section-change", {detail: "team"}));
     });
     assert.deepEqual(await page.evaluate(() => window.reads), ["/api/sessions/sample/tasks?count=1"]);
+    await page.evaluate(async () => {
+      const fetch = window.fetch;
+      window.fetch = async () => { throw new TypeError("disconnected"); };
+      await window.tick();
+      window.fetch = fetch;
+    });
     assert.equal(await page.evaluate(() => window.count), 7);
     await page.evaluate(() => {
       document.getElementById("tasks").classList.add("active");

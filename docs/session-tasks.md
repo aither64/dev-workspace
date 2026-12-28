@@ -6,7 +6,12 @@ link its tasks to it. The counts show how many tasks are done, excluding
 dropped work. A milestone stays open until the lead or operator closes it.
 The number beside **Tasks** counts unfinished tasks, subtasks, bugs and
 features across the session. It includes blocked work and excludes milestones.
-The list updates automatically while visible. Select an item to open its own
+The list updates automatically while visible. If a refresh times out, the
+portal keeps the last list and count while it retries. A warning appears
+if a list refresh still fails after 30 seconds. Access errors and problems
+opening or saving an item appear immediately.
+
+Select an item to open its own
 page, read its history or add a progress note. The page keeps your edits
 while you work. Select **Back to tasks** to return to the filtered list.
 

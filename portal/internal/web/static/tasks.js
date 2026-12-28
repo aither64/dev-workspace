@@ -339,7 +339,10 @@ window.mountSessionTasks = (sendRequest, updateRailCount, policy) => {
   function report(snapshot) {
     count = updateRailCount(document, "tasks", "Tasks", snapshot, count);
   }
+  let failedSince = null;
   function stop() {
+    if (failedSince !== null && mode === "list") notice(result, feedback, feedback.includes("unconfirmed"));
+    failedSince = null;
     clearTimeout(timer);
     reader?.abort();
     reader = null;
@@ -352,7 +355,9 @@ window.mountSessionTasks = (sendRequest, updateRailCount, policy) => {
     try {
       if (mode === "count") {
         const data = await request("?count=1", null, signal);
-        if (!signal.aborted) report(data);
+        signal.throwIfAborted();
+        failedSince = null;
+        report(data);
         return;
       }
       if (!displayed || !editing) {
@@ -369,6 +374,7 @@ window.mountSessionTasks = (sendRequest, updateRailCount, policy) => {
         }
         report({known: true, value: data.items.filter(t => t.kind !== "milestone" && !["done","dropped"].includes(t.status)).length});
       }
+      failedSince = null;
       if (editing) {
         const data = editing === "new" ? null : await request("?id=" + editing, null, signal);
         signal.throwIfAborted();
@@ -380,10 +386,20 @@ window.mountSessionTasks = (sendRequest, updateRailCount, policy) => {
       }
     } catch (e) {
       if (reader !== active || scopeChanged(e)) return;
+      const transport = e.name === "TimeoutError" || e instanceof TypeError;
+      if (mode !== "detail" && (transport || e.status >= 500 || e.status === 408 || e.status === 429)) {
+        // Keep the last snapshot and count through brief background failures.
+        failedSince ??= Date.now();
+        if (mode === "list" && feedback) notice(result, feedback, feedback.includes("unconfirmed"));
+        if (Date.now() - failedSince < policy.warningMs) return;
+      } else failedSince = null;
       report(null);
-      const message = e.name === "TimeoutError" || e instanceof TypeError ? "Could not load tasks." : e.message;
-      if (editing) notice(error, message, true);
-      else if (mode === "list") notice(result, message + " Retrying automatically.", true);
+      const message = transport ? "Could not load tasks." : e.message;
+      if (mode === "detail") notice(error, message, true);
+      else if (mode === "list") {
+        const prefix = feedback.includes("unconfirmed") ? feedback + " " : "";
+        notice(result, prefix + message + " Retrying automatically.", true);
+      }
     } finally {
       if (reader === active) {
         reader = null;
