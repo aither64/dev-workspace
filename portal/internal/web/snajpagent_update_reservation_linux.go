@@ -76,7 +76,7 @@ func (s *Server) captureSnajpagentRestartCohort(ctx context.Context, op lifecycl
 			executable := filepath.Join(source, "bin", "snajpagent")
 			// Only an idle Full peer on this qualified pair can use the
 			// Room relay proof. Each observation owns one array slot.
-			before := make([]sessionview.DirectWatermark, len(seats))
+			before := make([]*snajpagentRelayPeer, len(seats))
 			capture := func(ctx context.Context, i int, client *sessionview.Client, state sessionview.State, route *stop.RoomCloseRoute) error {
 				if err := checkState(ctx, i, client, state, route); err != nil {
 					return err
@@ -84,18 +84,20 @@ func (s *Server) captureSnajpagentRestartCohort(ctx context.Context, op lifecycl
 				if a.roster == nil || len(s.config.SnajpagentNew.UpdateSources) == 0 {
 					return ctx.Err()
 				}
-				if i > 0 {
-					if snajpagentRestartSnapshotResult(proveSnajpagentRestartQuiescence(ctx, client, state), true) == nil {
-						before[i] = sessionview.DirectWatermark(snajpagentStopBound(state))
-					}
-				} else if lead.Spec.Worker.FixedPrimarySelection && !state.Active && state.ActiveTurnID == "" &&
-					state.ActiveGoals.ActiveGoalCount == 0 && proveSnajpagentRestartQuiescence(ctx, client, state) == sessionview.ErrSnapshotBusy {
-					// A legacy lead keeps reporting busy until the next turn. Prove
-					// the terminal failure before reserving this exact owner.
+				if state.Active || state.ActiveTurnID != "" || state.ActiveGoals.ActiveGoalCount != 0 ||
+					(i == 0 && !lead.Spec.Worker.FixedPrimarySelection) {
+					return ctx.Err()
+				}
+				err := snajpagentRestartSnapshotResult(proveSnajpagentRestartQuiescence(ctx, client, state), true)
+				if i > 0 && err == nil {
+					before[i] = &snajpagentRelayPeer{idle: sessionview.DirectWatermark(snajpagentStopBound(state))}
+				} else if err == sessionview.ErrSnapshotBusy {
+					// Legacy owners stay busy after a provider failure until the
+					// next turn. Keep the failed turn intact across the restart.
 					cut, current, err := ownerlaunch.SnapshotLiveTransferJournal(ctx, seats[i].dotdir, executable, seats[i].Owner, lead.Supervisor.ControlGroup)
 					if err == nil && snajpagentStopBound(current) == snajpagentStopBound(state) &&
-						stop.VerifyFailedCompactEOF(ctx, cut, verifier) == nil {
-						before[i] = sessionview.DirectWatermark(snajpagentStopBound(state))
+						stop.VerifyFailedTurnEOF(ctx, cut, verifier, i > 0) == nil {
+						before[i] = &snajpagentRelayPeer{failedTurn: true, idle: sessionview.DirectWatermark(snajpagentStopBound(state))}
 					}
 				}
 				return ctx.Err()
@@ -107,12 +109,14 @@ func (s *Server) captureSnajpagentRestartCohort(ctx context.Context, op lifecycl
 				return err
 			}
 			captured := snajpagentRestartCohort{lead: lead, seats: seats, drain: drain, relay: make(snajpagentRestartRelay)}
-			for i, cut := range before {
-				if i == 0 && cut.Sequence != 0 {
-					captured.relay[seats[i].Owner] = &snajpagentRelayPeer{failedCompact: true, idle: cut}
-				} else if cut.Sequence != 0 {
-					captured.relay[seats[i].Owner] = &snajpagentRelayPeer{address: a.roster.Members[i-1].Selection.Address, idle: cut}
+			for i, peer := range before {
+				if peer == nil {
+					continue
 				}
+				if i > 0 {
+					peer.address = a.roster.Members[i-1].Selection.Address
+				}
+				captured.relay[seats[i].Owner] = peer
 			}
 			if err := a.check(ctx); err != nil {
 				captured.close()

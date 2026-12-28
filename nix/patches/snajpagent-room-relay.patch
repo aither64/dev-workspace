@@ -243,7 +243,7 @@
 +     * It never opens a provider or restores the session for execution. */
 +    bool archive = !strcmp(operation, "archive_eof");
 +    bool team = relay || !strcmp(operation, "live_update") || !strcmp(operation, "team_update");
-+    bool failed = !strcmp(operation, "failed_eof");
++    bool failed = snag_string_in(operation, "failed_eof peer_failed");
 +    bool live = failed || relay || archive || !strcmp(operation, "live_update");
 -    bool update = team || !strcmp(operation, "update_eof");
 +    bool update = team || failed || !strcmp(operation, "update_eof");
@@ -261,8 +261,8 @@
 @@ -844,7 +1045,12 @@
      }
 
-+    if (failed && (!snag_session_failed_compact(state, true) ||
-+            !failed_lead_settled(&session))) {
++    if (failed && (!state->last_turn_failed ||
++            (!strcmp(operation, "failed_eof") && !failed_lead_settled(&session)))) {
 +        failure = "unsupported";
 +        goto done;
 +    }
@@ -287,7 +287,7 @@
          const char *operation = snag_json_bounded_string(
              json_object_get(value, "operation"), sizeof("settled_eof") - 1u);
 -        if (snag_string_in(operation, "settled_eof update_eof live_update team_update")) {
-+        if (snag_string_in(operation, "settled_eof update_eof live_update team_update room_relay archive_eof failed_eof")) {
++        if (snag_string_in(operation, "settled_eof update_eof live_update team_update room_relay archive_eof failed_eof peer_failed")) {
              failure = settled_eof(
                  argv[0], argv[1], value, &scan, operation, &reply);
          } else {

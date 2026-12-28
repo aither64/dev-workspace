@@ -62,6 +62,7 @@ application.overrideAttrs (old: {
         python3 ${./tests/snajpagent-active-selection.py} ${writer}/bin/snajpagent ${reader}/bin/snajpagent ${roomVerifier}/bin/snajpagent
         python3 ${./tests/snajpagent-compact-size.py} ${writer}/bin/snajpagent
         for source in ${lib.escapeShellArgs roots}; do
+          ROOM_VERIFIER="${roomVerifier}/bin/snajpagent" \
           UPGRADE_SOURCE="$source/bin/snajpagent" \
             python3 ${./tests/snajpagent-update-replay.py} \
               ${writer}/bin/snajpagent

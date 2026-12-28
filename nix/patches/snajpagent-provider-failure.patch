@@ -1,0 +1,66 @@
+--- a/src/store_lookup.c
++++ b/src/store_lookup.c
+@@ -371,6 +371,40 @@
+     return 0;
+ }
+
++/* A terminal provider error (including compaction) is history, not
++ * outstanding work. Only Room traffic and checkpoints may follow it.
++ * The ordinary eligibility checks still apply. Never retry the turn. */
++static int
++provider_failure_event(void *opaque, const struct snag_session *state, uint64_t seq,
++    const char *type, const json_t *data, char *error, size_t error_size)
++{
++    (void)state;
++    (void)seq;
++    (void)error;
++    (void)error_size;
++    if (snag_string_in(type, "irc_event irc_event_v2 irc_snapshot session_checkpoint"))
++        return 0;
++    bool *failed = opaque;
++    *failed = !strcmp(type, "turn_failed") &&
++        snag_string_in(snag_json_string(data, "class"), "provider");
++    return SNAG_JOURNAL_STOP_AFTER;
++}
++
++static bool
++closed_provider_failure(const struct snag_session *session)
++{
++    if (session->retry_read_only || session->context_recovery_seq || session->fork ||
++        session->pending_queue_count || session->irc_compact_updates ||
++        json_array_size(session->pinned_commands))
++        return false;
++    /* The reverse iterator advances its own cursor. */
++    struct snag_session view = *session;
++    bool failed = false;
++    uint64_t next;
++    return snag_session_each_event_reverse(&view, 0u, SNAG_JOURNAL_PAGE_BYTES,
++        provider_failure_event, &failed, &next, NULL, 0u) == 0 && failed;
++}
++
+ bool
+ snag_session_update_cut_eligible(const struct snag_session *session)
+ {
+@@ -378,7 +412,8 @@
+         session->pending_log || session->active_turn || session->pending_input ||
+         session->response_open || session->pending_controls || session->started_controls ||
+         session->pending_steering_count || session->pending_call_count || session->process_count ||
+-        session->active_compact_id[0] || session->cancel_requested || session->last_turn_failed ||
++        session->active_compact_id[0] || session->cancel_requested ||
++        (session->last_turn_failed && !closed_provider_failure(session)) ||
+         session->policy_stopped || session->timer_id[0] || json_object_size(session->timers) ||
+         json_array_size(session->download_queue) ||
+         snag_goals_status(session) == SNAG_GOAL_ACTIVE ||
+--- a/src/app.c
++++ b/src/app.c
+@@ -11799,7 +11799,9 @@
+         snag_app_owner_activation_held(app) || snag_app_goal_policy_pending(app) ||
+         atomic_load(&pending_shutdown_signal) || session->cancel_requested ||
+         session->active_compact_id[0] ||
+-        session->last_turn_failed || session->policy_stopped || session->response_open ||
++        (session->last_turn_failed && !(app->managed_irc_v2 && app->managed_fixed_primary_selection &&
++            snag_session_update_cut_eligible(session))) ||
++        session->policy_stopped || session->response_open ||
+         session->pending_queue_count || session->pending_steering_count ||
+         session->pending_call_count || session->process_count || session->timer_id[0] ||
+         json_object_size(session->timers) || (!goals && json_object_size(session->goals)) ||

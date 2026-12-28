@@ -7,6 +7,6 @@ writer.overrideAttrs (old: {
     ./patches/snajpagent-active-projection.patch
     ./patches/snajpagent-active-writer.patch
     ./patches/snajpagent-compact-size.patch
-    ./patches/snajpagent-failed-compact.patch
+    ./patches/snajpagent-provider-failure.patch
   ];
 })

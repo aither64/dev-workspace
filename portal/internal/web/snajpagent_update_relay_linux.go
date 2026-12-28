@@ -3,6 +3,9 @@ package web
 import (
 	"context"
 	"errors"
+	"io"
+	"os"
+	"path/filepath"
 	"sync/atomic"
 
 	"github.com/aither64/dev-workspace/portal/internal/snajpruntime/ownerlaunch"
@@ -11,16 +14,16 @@ import (
 )
 
 // Legacy peers can retain a permanent Room send warning only while
-// reserved. Record a positive idle observation BEFORE reserving, never
-// from a busy owner. The old writer can independently lack projections.
+// reserved. Prove idle before reserving, using native replay for a
+// closed provider failure. The old writer can independently lack projections.
 // Scope all of this evidence to one live cohort and its drain sockets.
 type snajpagentRestartRelay map[ownerlaunch.Owner]*snajpagentRelayPeer
 
 type snajpagentRelayPeer struct {
-	failedCompact bool
-	address       string
-	idle          sessionview.DirectWatermark
-	required      atomic.Bool
+	failedTurn bool
+	address    string
+	idle       sessionview.DirectWatermark
+	required   atomic.Bool
 }
 
 var errSnajpagentRoomRelay = errors.New("The portal could not match a worker’s Room messages with the lead’s history. The team is still running.")
@@ -35,6 +38,19 @@ func (p *snajpagentRelayPeer) observe(err error, state sessionview.State) error 
 }
 
 type snajpagentRelayRead func(context.Context, ownerlaunch.StoppedJournalSnapshot, string, string, []string, bool) ([]string, error)
+
+// Only legacy failures need this check. SnapshotReady cannot distinguish
+// their failure from a detached terminal attachment. Both /attach and
+// /receive stage every draft in media. Check once under the reservation.
+func noSnajpagentDraftMedia(cut ownerlaunch.StoppedJournalSnapshot) bool {
+	dir, err := os.Open(filepath.Join(cut.Dotdir, "sessions", cut.Owner.SessionID, "media"))
+	if err != nil {
+		return errors.Is(err, os.ErrNotExist)
+	}
+	defer dir.Close()
+	_, err = dir.Readdirnames(1)
+	return err == io.EOF
+}
 
 // Each peer must have a nonempty ordered stream of completed writes,
 // all present as received messages on the exact same Room's lead. The
@@ -51,13 +67,16 @@ func (relay snajpagentRestartRelay) prove(ctx context.Context, cuts []ownerlaunc
 		if p.idle != (sessionview.DirectWatermark{Sequence: cut.Sequence, End: cut.End, SHA256: cut.SHA256}) {
 			return nil, errSnajpagentRoomRelay
 		}
+		if p.failedTurn && !noSnajpagentDraftMedia(cut) {
+			return nil, sessionview.ErrSnapshotBusy
+		}
 		// The lead has a separate native failure proof and never
 		// substitutes for a peer's matching Room send stream.
-		if p.failedCompact && i == 0 && p.address == "" {
+		if p.failedTurn && i == 0 && p.address == "" {
 			proved[cut.Owner] = p
 			continue
 		}
-		if i == 0 || p.address == "" || p.failedCompact {
+		if i == 0 || p.address == "" {
 			return nil, errSnajpagentRoomRelay
 		}
 		peers = append(peers, cut)

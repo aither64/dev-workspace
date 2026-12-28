@@ -10,8 +10,8 @@ writer.overrideAttrs (old: {
       -ljansson -lnettle -o relay-test
     ./relay-test
     $CC -UNDEBUG -Isrc -ffunction-sections -Wl,--gc-sections \
-      ${./tests/snajpagent-failed-compact.c} src/base.c src/json.c \
-      -ljansson -lnettle -o compact-test
-    ./compact-test
+      ${./tests/snajpagent-provider-failure.c} src/base.c src/json.c \
+      -ljansson -lnettle -o failure-test
+    ./failure-test
   '';
 })

@@ -54,6 +54,10 @@ class TeamUpdate(native.ManagedTeamFallback):
             self.send_room(lead, "@peer synthetic assignment", self.joined_room(lead))
             _, events = self.gateway_closed(peer, before["seq"] + 1)
             self.assertIn(outcome, [row["type"] for row in events])
+            if outcome == "turn_failed":
+                # A terminal provider error is already eligible, even
+                # before a successful turn clears the legacy busy flag.
+                self.check_live_replay(peer, failed=True)
         self.assertFalse(list(self.turn_receipts(peer[1])))
         self.server.gateway_handler = None
         with closing(native.View(lead[1].parent)) as observer:
@@ -66,7 +70,7 @@ class TeamUpdate(native.ManagedTeamFallback):
             self.check_live_replay(owner)
         return super().assert_snapshot_ready(owner, status, **kwargs)
 
-    def check_live_replay(self, peer, direct=None, initial=None):
+    def check_live_replay(self, peer, direct=None, initial=None, failed=False):
         view, journal, *_ = peer
         witness = self.cold_owner_witness(peer)
         config = journal.parents[3] / "frozen.ini"
@@ -89,6 +93,17 @@ class TeamUpdate(native.ManagedTeamFallback):
             return json.loads(result.stdout)
 
         before = journal.read_bytes()
+        if not initial and "ROOM_VERIFIER" in os.environ:
+            check = dict(request, operation="peer_failed")
+            del check["launch"]
+            result = subprocess.run([os.environ["ROOM_VERIFIER"], "--internal-stop-evidence-v1",
+                                     journal.parents[2], journal.parent.name],
+                                    input=json.dumps(check).encode(), capture_output=True,
+                                    env=self.environment, timeout=16)
+            proof = json.loads(result.stdout)
+            self.assertEqual(proof["type"], "peer_failed" if failed else "error")
+            if failed:
+                self.assertEqual(proof["through"], native.read_boundary(journal))
         if initial:
             launch["initial"] += 1
             self.assertEqual(probe()["type"], "error")

@@ -9,6 +9,8 @@ import (
 	"errors"
 	"net/http"
 	"net/http/httptest"
+	"os"
+	"path/filepath"
 	"reflect"
 	"slices"
 	"strings"
@@ -1389,10 +1391,10 @@ func TestRestartPeerRequiresExactIdleAndReceivedRoomWrites(t *testing.T) {
 	}
 }
 
-func TestSnajpagentRestartFailedCompactProof(t *testing.T) {
-	lead := ownerlaunch.Owner{PID: 7}
+func TestSnajpagentRestartFailedLeadProof(t *testing.T) {
+	lead := ownerlaunch.Owner{PID: 7, SessionID: strings.Repeat("a", 32)}
 	state := sessionview.State{Sequence: 18, End: 31, SHA256: strings.Repeat("a", 64)}
-	p := &snajpagentRelayPeer{failedCompact: true, idle: sessionview.DirectWatermark(snajpagentStopBound(state))}
+	p := &snajpagentRelayPeer{failedTurn: true, idle: sessionview.DirectWatermark(snajpagentStopBound(state))}
 	busy := sessionview.ErrSnapshotBusy
 	active := state
 	active.ActiveGoals.ActiveGoalCount = 1
@@ -1403,13 +1405,23 @@ func TestSnajpagentRestartFailedCompactProof(t *testing.T) {
 		t.Fatal("did not consume matching proof")
 	}
 	relay := snajpagentRestartRelay{lead: p}
-	cut := ownerlaunch.StoppedJournalSnapshot{JournalSnapshot: ownerlaunch.JournalSnapshot{Owner: lead, Sequence: state.Sequence, End: state.End, SHA256: state.SHA256}}
+	cut := ownerlaunch.StoppedJournalSnapshot{JournalSnapshot: ownerlaunch.JournalSnapshot{Dotdir: t.TempDir(), Owner: lead, Sequence: state.Sequence, End: state.End, SHA256: state.SHA256}}
+	media := filepath.Join(cut.Dotdir, "sessions", lead.SessionID, "media")
+	if err := os.MkdirAll(media, 0700); err != nil {
+		t.Fatal(err)
+	}
 	matching, err := relay.prove(t.Context(), []ownerlaunch.StoppedJournalSnapshot{cut}, "", "", nil)
 	if err != nil || matching[lead] != p {
 		t.Fatal("lost proof before final recheck")
 	}
 	if _, err := relay.prove(t.Context(), []ownerlaunch.StoppedJournalSnapshot{{}, cut}, "", "", nil); err == nil {
 		t.Fatal("accepted a peer")
+	}
+	if err := os.WriteFile(filepath.Join(media, "asset"), []byte("draft"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := relay.prove(t.Context(), []ownerlaunch.StoppedJournalSnapshot{cut}, "", "", nil); !errors.Is(err, busy) {
+		t.Fatal("ignored possible terminal attachment")
 	}
 	cut.End++
 	if _, err := relay.prove(t.Context(), []ownerlaunch.StoppedJournalSnapshot{cut}, "", "", nil); err == nil {

@@ -84,10 +84,14 @@ func VerifyArchiveEOF(ctx context.Context, source ownerlaunch.StoppedJournalSnap
 	return nil
 }
 
-// VerifyFailedCompactEOF proves an idle native compact failure on a live
-// owner. This is only a precondition for Update, never authority to retry.
-func VerifyFailedCompactEOF(ctx context.Context, source ownerlaunch.StoppedJournalSnapshot, verifier string) error {
-	bound, revision, err := readNativeEOF(ctx, source, verifier, "failed_eof", nil)
+// VerifyFailedTurnEOF checks for a closed provider failure at the live
+// cut. A peer still needs the two-sided Room relay check before Stop.
+func VerifyFailedTurnEOF(ctx context.Context, source ownerlaunch.StoppedJournalSnapshot, verifier string, peer bool) error {
+	operation := "failed_eof"
+	if peer {
+		operation = "peer_failed"
+	}
+	bound, revision, err := readNativeEOF(ctx, source, verifier, operation, nil)
 	if err != nil {
 		return err
 	}

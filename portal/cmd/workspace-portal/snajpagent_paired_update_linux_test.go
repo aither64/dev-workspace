@@ -164,7 +164,7 @@ func TestPortalServingUpdateKeepsDurableComposer(t *testing.T) {
 		"active":   {"active-writer", updateActiveWriterSHA256},
 		"compact":  {"compact-writer", updateCompactWriterSHA256},
 	}
-	mixed.updateWriter = "compact-writer"
+	mixed.updateWriter = "provider-writer"
 	for _, tc := range []struct {
 		app, digest string
 		want        bool
@@ -173,7 +173,8 @@ func TestPortalServingUpdateKeepsDurableComposer(t *testing.T) {
 		{"gap", updateGapWriterSHA256, true}, {"gap", digest, false},
 		{"gap", updateActiveWriterSHA256, false}, {"update", updateGapWriterSHA256, false},
 		{"active", updateActiveWriterSHA256, true}, {"active", updateGapWriterSHA256, false},
-		{"active", updateCompactWriterSHA256, false}, {"update", updateCompactWriterSHA256, true},
+		{"active", updateCompactWriterSHA256, false}, {"update", updateCompactWriterSHA256, false},
+		{"update", updateProviderWriterSHA256, true}, {"compact", updateProviderWriterSHA256, false},
 		{"compact", updateCompactWriterSHA256, true}, {"compact", updateActiveWriterSHA256, false},
 		{"update", updateActiveWriterSHA256, false}, {"alias", updateCompactWriterSHA256, false},
 	} {
