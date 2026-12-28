@@ -149,6 +149,13 @@ func TestLiveNewestDisplaySteps(t *testing.T) {
 			checks := 0
 			source.helper.checkPagingPin = func(ctx context.Context) error {
 				checks++
+				if checks == 1 {
+					deadline, ok := ctx.Deadline()
+					if !ok || (!tc.short && time.Until(deadline) <= defaultHelperTimeout) ||
+						(tc.short && time.Until(deadline) > 4*time.Second) {
+						t.Fatalf("unexpected Newest deadline %v", deadline)
+					}
+				}
 				if tc.losePin && checks == 2 {
 					return ErrSourceLost
 				}

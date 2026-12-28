@@ -379,12 +379,18 @@ func runHelper[T any](ctx context.Context, source *helperSource, older bool, exc
 func runCheckedHelper[T any](ctx context.Context, source *helperSource, older bool, step *ReadStep,
 	exchange func(*helperSlot) (T, error), complete func(*helperSlot) error,
 ) (T, error) {
+	return runCheckedHelperWithin(ctx, source, older, step, source.pool.timeout, exchange, complete)
+}
+
+func runCheckedHelperWithin[T any](ctx context.Context, source *helperSource, older bool, step *ReadStep,
+	budget time.Duration, exchange func(*helperSlot) (T, error), complete func(*helperSlot) error,
+) (T, error) {
 	var zero T
 	if err := ctx.Err(); err != nil {
 		return zero, err
 	}
 	p := source.pool
-	ctx, cancel := context.WithTimeout(ctx, p.timeout)
+	ctx, cancel := context.WithTimeout(ctx, budget)
 	defer cancel()
 	// A stopped source can replace a live slot or evict another idle slot.
 	// Recheck before either effect, outside the pool mutex.

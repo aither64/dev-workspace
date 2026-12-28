@@ -333,15 +333,19 @@ func runPublicReadStep[T any](ctx context.Context, source publicDisplaySource, o
 	echoes func(json.RawMessage) bool, decode func(helperFields) (T, error),
 ) (T, error) {
 	helper := source.helper
-	// Allow fast Newest scans to finish without sending every native
-	// progress frame through another HTTP admission. Include lane wait and
-	// leave six seconds for a native exchange and the final check.
-	deadline := time.Now().Add(helper.pool.timeout)
+	// Two 2.5s slices plus the six-second exchange reserve do not fit
+	// in the ordinary eight-second budget. Keep a single deadline from
+	// lane entry through the last pin check, capped by the caller.
+	batch := step != nil && !older && helper.liveOlder && cursor.page.Before != 0
+	budget := helper.pool.timeout
+	if batch && budget == defaultHelperTimeout {
+		budget = 12 * time.Second
+	}
+	deadline := time.Now().Add(budget)
 	if parent, ok := ctx.Deadline(); ok && parent.Before(deadline) {
 		deadline = parent
 	}
-	batch := !older && helper.liveOlder && cursor.page.Before != 0
-	return runCheckedHelper(ctx, helper, older, step, func(slot *helperSlot) (T, error) {
+	return runCheckedHelperWithin(ctx, helper, older, step, budget, func(slot *helperSlot) (T, error) {
 		var zero T
 		if slot.child.timerWakes {
 			base.TimerWakes = timerWakes
