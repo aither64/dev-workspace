@@ -1052,10 +1052,15 @@ func (c Client) resolve(ctx context.Context, a Admission, opened *operationStore
 			receipt.SettingsRevision, *saved.Requested.ProviderID, receipt.Applied, saved.Choices)
 		return c.finish(ctx, a, opened, saved, terminal{State: "completed", Proof: &receipt, Applied: &applied})
 	case sessionview.Rejected:
-		// The typed client has already checked the complete native attribution.
-		// Diagnostics are private and need not be retained to expose refusal.
+		// Give the submitting tab a safe disposition only after a proved
+		// refusal. Keep the durable receipt compatible with older readers.
+		busy := receipt.Detail == "owner is busy" || receipt.Detail == "owner is busy with foreground work"
 		receipt.Detail = ""
-		return c.finish(ctx, a, opened, saved, terminal{State: "failed", Reason: "native_rejected", Proof: &receipt})
+		result, err := c.finish(ctx, a, opened, saved, terminal{State: "failed", Reason: "native_rejected", Proof: &receipt})
+		if err == nil && busy {
+			result.Reason = "worker_busy"
+		}
+		return result, err
 	default:
 		return saved.result(), nil
 	}

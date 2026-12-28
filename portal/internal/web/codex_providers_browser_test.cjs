@@ -62,6 +62,30 @@ test("explicit Settings retains the exact request across reload and keeps a late
   assert.equal(calls.length, 4);
 });
 
+test("a confirmed busy refusal is visible and never schedules a second write", async () => {
+  const {createExplicitWorkerProviderSettings} = await import(moduleURL);
+  let writes = 0, view;
+  const dialog = createExplicitWorkerProviderSettings({
+    client: {
+      workerProvider: async () => ({...workerSelection(), inherited:false, defaultProviderId:""}),
+      changeWorkerProvider: async requested => {
+        ++writes;
+        return {requested, operationId:requested.operationId, state:"failed", reason:"worker_busy"};
+      },
+    },
+    currentScope: () => true, randomUUID,
+    createAttemptStore: () => ({load: () => [], store: () => true, remove: () => true}),
+    onChange: state => {view = state;},
+  });
+  await dialog.open();
+  await dialog.change("pool", {model:"new-model"});
+  assert.match(view.message, /worker was busy/);
+  assert.equal(view.current.model, "source-model");
+  assert.equal(view.pending, false);
+  await dialog.refresh();
+  assert.equal(writes, 1);
+});
+
 test("worker settings retire late reads/models for a different dialog worker", async () => {
   const {createWorkerProviderSettings} = await import(moduleURL);
   for (const fail of [false,true]) {
@@ -261,7 +285,7 @@ test("protected Settings opens the provider once for the current dialog", async 
   const source = readFileSync(__dirname + "/static/app.js", "utf8");
   const start = source.indexOf("  function mountProtectedSettings(");
   const end = source.indexOf("  const bindTeamForms = ", start);
-  const moduleImport = 'import("/static/codex-providers.js?v=14")';
+  const moduleImport = 'import("/static/codex-providers.js?v=15")';
   const block = source.slice(start, end);
   assert(block.includes(moduleImport));
 

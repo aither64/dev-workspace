@@ -2240,6 +2240,7 @@ func TestManagedPrimaryPassiveRecoveryAndRefusal(t *testing.T) {
 		{"malformed", "recovery_required", "recovery_required", "selection_unresolved", "RSL"},
 		{"pending-lost", "recovery_required", "running", "", "RSL"},
 		{"reject", "failed", "failed", "native_rejected", "RS"},
+		{"foreground", "failed", "failed", "native_rejected", "RS"},
 		{"busy", "failed", "failed", "selection_not_entered", "R"},
 		{"noop", "completed", "completed", "", "RS"},
 	} {
@@ -2249,6 +2250,9 @@ func TestManagedPrimaryPassiveRecoveryAndRefusal(t *testing.T) {
 			got, err := f.ChangeWorkerProvider(t.Context(), f.id, change)
 			if err != nil || got.State != tc.first {
 				t.Fatalf("first: %+v, %v", got, err)
+			}
+			if tc.mode == "foreground" && got.Reason != "worker_busy" || tc.mode == "reject" && got.Reason != "native_rejected" {
+				t.Fatalf("unexpected live disposition %q", got.Reason)
 			}
 			if tc.mode == "loss" {
 				f.lost = true
@@ -3318,10 +3322,13 @@ func (p *fixturePeer) selectPrimary(t *testing.T, conn *net.UnixConn) {
 	case "id-only":
 		writeFixture(t, conn, wire{"type": "error", "id": id, "message": "private diagnostic"})
 		return
-	case "reject", "unknown", "malformed":
+	case "reject", "foreground", "unknown", "malformed":
 		reply["status"], reply["seq"], reply["event"], reply["draft_cleared"] = p.mode, 0, "private diagnostic", 0
 		if p.mode == "reject" {
 			reply["status"] = "rejected"
+		}
+		if p.mode == "foreground" {
+			reply["status"], reply["event"] = "rejected", "owner is busy with foreground work"
 		}
 		if p.mode == "malformed" {
 			expected["instance"] = strings.Repeat("a", 32)

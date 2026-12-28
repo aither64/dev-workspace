@@ -95,11 +95,16 @@ reasoning dialog keeps its separate **Save** action.
 
 ## Managed lead settings
 
-When the Snajpagent lead is idle, select the pencil beside the message
-box to open **Settings**. In supported Solo and Full sessions, you can
-change the provider, model and reasoning effort for the next turn. The
-other team members keep their own settings. To change automatic goals,
-use **Settings → Automation**.
+Select the pencil beside the message box to open **Settings**. On a
+Snajpagent worker updated for in-turn selection, you can change the model
+and reasoning effort while the worker is working. The current request
+finishes with its original settings. The next request uses your selection,
+even within the same turn. The other team members keep their own settings.
+
+To change providers, wait until the worker is idle. Older workers also
+require an idle session for model and reasoning changes. Use **Update and
+restart** when the session offers a newer worker. To change automatic
+goals, use **Settings → Automation**.
 
 If the chat already shows the worker’s settings, the dialog displays them
 while it checks the worker again. On the first load, the fields show that
@@ -115,7 +120,7 @@ gateway also supports for private IRC replies. Changing the workspace
 model list affects new sessions. The command copied from **New** uses
 the same provider choices.
 
-**Next turn** shows the writer's confirmed primary selection. **Fallback** describes the
+**Selected settings** shows the worker’s confirmed selection. **Fallback** describes the
 frozen launch configuration. **Local readiness** describes the gateway key
 reference and the workspace's subscription enrollment when the portal can
 verify them. The portal leaves enrollment to the native command line.
@@ -125,10 +130,10 @@ effort used by the same live writer. If fallback was used, the portal marks
 that route. A Daybreak request or accepted response confirms neither
 entitlement nor treatment.
 
-Select **Save** to change the next-turn settings. If the result is uncertain,
+Select **Save** to apply your changes. If the result is uncertain,
 use **Check status**. The tab keeps the original request and checks its
 receipt after reopening Settings or reloading the page. A confirmed receipt
-describes that request. The **Next turn** display can show a later change
+describes that request. The **Selected settings** display can show a later change
 made in the terminal.
 
 ## Optional Codex questions

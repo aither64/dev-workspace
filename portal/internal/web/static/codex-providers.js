@@ -439,7 +439,7 @@ export function createExplicitWorkerProviderSettings({client, currentScope, crea
     } catch (_) {
       if (active(selected)) {
         current = null;
-        if (!message) message = "The next-turn selection is unavailable.";
+        if (!message) message = "The worker’s settings are unavailable.";
       }
     }
   }
@@ -462,7 +462,9 @@ export function createExplicitWorkerProviderSettings({client, currentScope, crea
     }
     attempt = null;
     message = value.state === "completed" ? "Settings change confirmed." :
-      value.state === "failed" ? "Settings change failed." : "Settings change canceled.";
+      value.state === "failed" && value.reason === "worker_busy" ?
+        "The worker was busy and kept its previous settings. Try again when it’s idle." :
+      value.state === "failed" ? "The worker declined the change. The previous settings still apply." : "Settings change canceled.";
     await readCurrent(selected);
   }
 

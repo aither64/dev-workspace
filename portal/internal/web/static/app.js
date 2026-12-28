@@ -5728,12 +5728,12 @@
           term.textContent = name; description.textContent = value; observations.append(term, description);
         };
         if (!current) {
-          if (!observations.hidden) row("Next turn", "Unavailable");
+          if (!observations.hidden) row("Selected settings", "Unavailable");
           return;
         }
         const label = id => current.choices.find(choice => choice.id === id)?.label || id;
         const route = value => [label(value.providerId), value.model, value.reasoningEffort].join(" · ");
-        row("Next turn", route(current));
+        row("Selected settings", route(current));
         const seen = current.observations;
         if (!seen) return;
         if (Object.hasOwn(seen, "fallback")) {
@@ -5823,7 +5823,7 @@
       readSummary();
       let storage;
       try {storage = browser.sessionStorage;} catch (_) {}
-      providerSetup = import("/static/codex-providers.js?v=14").then(({createExplicitWorkerProviderSettings}) => {
+      providerSetup = import("/static/codex-providers.js?v=15").then(({createExplicitWorkerProviderSettings}) => {
         worker = createExplicitWorkerProviderSettings({client: providerClient, currentScope: active,
           createAttemptStore: codec => assets.createDurableAttemptStore({...codec, storage,
             key: `workspace-portal.worker-provider.${dialog.dataset.providerSettings}`}),
@@ -10898,7 +10898,7 @@
     const resetStatus = dialog.querySelector("[data-reset-status]");
     let limitsSnapshot = null, resetAction = null, limits = null, limitsLeaving = false, providers = null;
     let providerBusy = false, providerAttempt = null, observedActiveProvider = "";
-    const {providerUsageSummary, providerResetSummary} = await import("/static/codex-providers.js?v=14");
+    const {providerUsageSummary, providerResetSummary} = await import("/static/codex-providers.js?v=15");
     const creditFormatter = new Intl.NumberFormat(undefined, {maximumFractionDigits: 0});
     const formatCreditBalance = balance => {
       if (balance == null || String(balance).trim() === "") return null;
@@ -11103,7 +11103,7 @@
     resetAction = createResetCreditAction({request, store, withLock,
       confirm: message => globalThis.confirm(message), randomUUID: () => crypto.randomUUID(),
       refresh: async () => {limits.invalidate(); await limits.refresh(true);}, onChange: renderAccountDetails});
-    const {createProviderPreview, renderProviderOperation} = await import("/static/codex-providers.js?v=14");
+    const {createProviderPreview, renderProviderOperation} = await import("/static/codex-providers.js?v=15");
     const providerControls = dialog.querySelector("[data-provider-controls]");
     const providerSelect = dialog.querySelector("[data-provider-select]");
     const providerScope = dialog.querySelector("[data-provider-scope]");
@@ -17497,7 +17497,7 @@
     }
   });
 
-  const {createWorkerProviderSettings, workerProviderOperationText, renderProviderOperation} = await import("/static/codex-providers.js?v=14");
+  const {createWorkerProviderSettings, workerProviderOperationText, renderProviderOperation} = await import("/static/codex-providers.js?v=15");
   // Both settings popups share the same draft, validation and uncertain-save rules.
   function createSettingsPopup({prefix, editable, targetClient, onConfirm, onSaved, onDaybreakSaved, onBusy = () => {}, catalog = () => models, loadCatalog = null, targetKey = () => conversationID, onProviderConfirmed = () => {}, protectedOptions}) {
     if (protectedOptions) return mountProtectedSettings(protectedOptions);
