@@ -7110,6 +7110,9 @@ async function checkProtectedRoomReconnect(page, baseURL, slug) {
   const readEpoch = epoch => signedReads.filter(read => read.epoch === epoch && read.action === "irc-read");
   const older = page.locator("#load-older"), transcript = page.locator("#transcript");
   const oldRows = page.locator(stream(1));
+  // Match the exact sequence. Row 14 followed by a clock starting with
+  // zero can also contain "Shared content 140" in its combined text.
+  const lateRow = page.locator(`[data-transcript-entry-key="team-irc:${"1".repeat(32)}:140:1"]`);
   const anchorState = () => page.evaluate(() => {
     const node = document.getElementById("transcript"), row = window.oldRoomAnchor;
     const top = node.getBoundingClientRect().top;
@@ -7202,7 +7205,7 @@ async function checkProtectedRoomReconnect(page, baseURL, slug) {
       port1.onmessage = () => { port1.close(); port2.close(); resolve(); };
       port2.postMessage(null);
     }));
-    await expect(oldRows.filter({hasText: "Shared content 140"})).toHaveCount(0);
+    await expect(lateRow).toHaveCount(0);
     await assertParked();
     assert.deepEqual({landings, reads: signedReads.length}, beforeOffline);
 
@@ -7225,7 +7228,7 @@ async function checkProtectedRoomReconnect(page, baseURL, slug) {
     await refresh();
     await expect.poll(() => newestHeld).toBe(true);
     await assertParked();
-    await expect(oldRows.filter({hasText: "Shared content 140"})).toHaveCount(0);
+    await expect(lateRow).toHaveCount(0);
     waitForNewest = false;
     heldNewest.resolve();
     await expect(page.locator(stream(2))).toHaveCount(10);
