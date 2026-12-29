@@ -15,6 +15,24 @@ An assigned native watcher follows only the watcher instructions below.
 
 ## Parent handoff
 
+A managed Snajpagent lead with `host_monitor_operation` uses that tool for
+authorized local builds and tests and exact GitHub attempts. Call `start`
+with a fresh lowercase UUID, brief and source. For local checks pass
+`kind=local`, the same UUID as `invocationId`, absolute `cwd`, exact
+`argv`, `revision` and `inputIdentity`. The session service uses the systemd
+user environment. Include the development shell in argv. Never include
+credentials. For GitHub pass `kind=ci`, `provider=github`, `repository`,
+`workflowId`, `runId`, `runAttempt` and `commit`. Use strings for IDs and
+a positive integer for the attempt.
+
+Verify `registered=true` and the matching ID and owner (`runtime-local` or
+`runtime-ci`). Both owners can resume the lead after its turn ends. Do
+not start a native watcher for either. Use `status` with the same ID after
+uncertainty. Repeat only an identical request. Use `cancel` before handoff
+to suppress pending work and notification. It leaves running commands
+and remote checks alone. Inspect the returned log and service ID if the
+exit status is missing. Never use a monitor to authorize deployment.
+
 First choose the execution owner. A new managed GitHub CI observation needs an
 exact existing repository, workflow, run, positive attempt and commit; call
 `monitor_operation start` and verify `executionOwner:"runtime-ci"` with durable

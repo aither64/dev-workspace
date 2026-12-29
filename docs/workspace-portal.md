@@ -2318,6 +2318,47 @@ their root conversation and begin with an empty direct roster.
 
 ## Runtime monitor operations
 
+### Managed Snajpagent leads
+
+The supervisor registers `host_monitor_operation` on the lead socket for
+a full-access session with host tools v2. Both solo and team leads use
+`start`, `status` and `cancel`. The supervisor verifies the active turn
+and the current lead. Workers keep their launch-time tools until restarted
+with a capable supervisor. Older workers retain the unsupported inventory.
+
+The portal checks the active list under `managed-monitors-v1` in user state.
+Each session has private operation records. A read of the Monitors panel
+loads only that session's records. It never runs a command or polls GitHub.
+Codex and Pi records keep their own formats.
+
+The GitHub observer checks the exact run attempt. A mismatch ends observation
+as incomplete. Failed reads retry every 15 seconds. The panel shows a short
+explanation after three consecutive failures. A local command runs
+once in a registered session service. The wrapper saves its start before
+execution and records the exit status, duration and private log location.
+The portal retires the service after the wrapper records command exit.
+A missing service heartbeat for two minutes yields an incomplete result.
+Inspect the service and log before considering a new launch. A portal
+restart leaves services running and resumes CI checks and pending delivery.
+
+A completion uses a stable message ID in managed delivery. The worker
+checks the existing receipt before sending, gives queued user input priority
+and steers an active turn when supported. A refused steer can start a new
+delivery once the store confirms non-delivery and the lead becomes idle.
+If handoff was interrupted, cancellation checks the original intake ID
+before suppressing delivery. Acceptance records the
+input receipt. Check the conversation separately for the next model action.
+Archive and deletion detach monitors and apply normal service cleanup.
+
+For a supervisor-only upgrade the current viewer and detached target
+retain the previous CLI declaration and update link for running workers.
+The current declaration selects the new supervisor. Predecessor checks
+still match each application path and native executable. Retain all
+referenced packages on rollback. Pending monitors need a capable portal
+to resume delivery.
+
+### Codex and native utilities
+
 The daemon-start `team_reporting` MCP server exposes `monitor_operation` alongside
 ordinary member reports. Utilities remain outside the team roster and cannot use
 `report_to_lead`. The helper reads the caller thread from the outer native MCP
@@ -2533,7 +2574,7 @@ notification appear separately as Result ready or Results ready.
 The session page shares one monitor read. It refreshes when the relevant section
 is first shown, on focus and every 15 seconds while that section is visible.
 Pausing the page or changing the selection aborts old reads. After 30 seconds
-without a successful snapshot, or after a failed read or page pause, the page
+without a successful snapshot, after repeated failures or on page pause, the page
 marks retained rows as out of date and excludes them from the healthy monitoring
 count. If an older server lacks the route, the page shows monitor visibility as
 unsupported.

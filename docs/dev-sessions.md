@@ -309,6 +309,51 @@ journal, sensitivity marker and private request records intact for recovery.
 
 ## Monitor long verification
 
+A managed Snajpagent lead with `host_monitor_operation` can start a local
+check or watch a GitHub Actions run. Use a fresh UUID for each operation.
+For example, to run the portal tests from a worktree, supply these arguments
+with the actual directory, revision and a new ID.
+
+```json
+{
+  "action": "start",
+  "id": "ef8be470-0026-404b-aca6-6bb082190255",
+  "brief": "Run portal tests",
+  "source": {
+    "kind": "local",
+    "invocationId": "ef8be470-0026-404b-aca6-6bb082190255",
+    "cwd": "/path/to/dev-workspace",
+    "argv": ["nix", "develop", "--command", "go", "-C", "portal", "test", "-mod=readonly", "./..."],
+    "revision": "COMMIT",
+    "inputIdentity": "Clean worktree at COMMIT"
+  }
+}
+```
+
+The service uses the systemd user manager environment. Specify any required
+development shell in the command. Keep credentials out of the arguments.
+The reply includes the service ID and a private log path. For CI, use
+`kind` set to `ci`, `provider` set to `github`, and the repository, workflow
+ID, run ID, attempt and commit described below.
+
+After registration the lead can end its turn. The portal sends the result to
+that conversation. Check **Resources → Monitors** for progress or use
+`status` with the original ID. If the reply was lost, retry the same request
+with that ID. A new ID starts a separate operation. Use `cancel` before
+handoff to suppress the notification. A running command or remote run
+continues. Use the normal service controls to stop a local command.
+The portal retires the service after the command exits. The session keeps
+its service history, including retired checks. Once a session reaches 256
+registered services, use a new session for further local checks.
+
+Use a short, descriptive brief. The Monitors panel shows it for local checks,
+along with elapsed time and failure details when the check finishes. Keep
+credentials out of the brief and command. If GitHub reads keep failing,
+check the requested run, attempt and repository access. A response for
+a different run or commit ends the check as incomplete.
+
+### Native verification watchers
+
 The built-in `dev-session-monitor` skill routes a new supported GitHub CI
 observation to the runtime reader. It makes bounded read-only requests without a
 model utility or native thread. Other long tests, local builds and member-owned
