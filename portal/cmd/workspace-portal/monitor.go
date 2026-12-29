@@ -695,3 +695,11 @@ func monitorLaunchProofCommand(args []string, input io.Reader, output io.Writer)
 			return monitoroperation.LookupLaunchReceipt(context.Background(), client.Client, request)
 		})
 }
+
+func managedMonitorSource(args []string) error {
+	if len(args) != 5 {
+		return errors.New("invalid managed monitor source")
+	}
+	store := monitoroperation.ManagedStore{Root: args[0], Workspace: args[1]}
+	return store.RunLocal(monitoroperation.ManagedKey{Slug: args[2], ID: args[3]}, args[4])
+}

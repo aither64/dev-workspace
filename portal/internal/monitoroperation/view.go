@@ -55,10 +55,12 @@ type ViewHealth struct {
 	Reason        string     `json:"reason,omitempty"`
 }
 type ViewResult struct {
-	Outcome    string    `json:"outcome"`
-	Conclusion string    `json:"conclusion,omitempty"`
-	ExitStatus *int      `json:"exitStatus,omitempty"`
-	RecordedAt time.Time `json:"recordedAt"`
+	ElapsedMillis *int64    `json:"elapsedMillis,omitempty"`
+	Detail        string    `json:"detail,omitempty"`
+	Outcome       string    `json:"outcome"`
+	Conclusion    string    `json:"conclusion,omitempty"`
+	ExitStatus    *int      `json:"exitStatus,omitempty"`
+	RecordedAt    time.Time `json:"recordedAt"`
 }
 type ViewNotification struct {
 	State  string `json:"state"`
