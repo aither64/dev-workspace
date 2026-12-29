@@ -186,7 +186,7 @@ func checkInstalledStockRecoveryMask(ctx context.Context, scope portalweb.Snajpa
 // role links directly. No viewer CLI, browser, or passive reader runs here.
 func readRecoverySupervisorViewer(options serveOptions, pair portalweb.SnajpagentRecoveryInstalledPair) (*portalServingSelection, error) {
 	read := func(root string) ([]byte, error) {
-		return readSnajpagentAuthorityFile(filepath.Join(root, "share", "dev-workspace", "portal-serving.json"), 0)
+		return readSnajpagentAuthorityFile(servingDeclarationFile(root), 0)
 	}
 	return projectRecoverySupervisorViewer(options, pair, read, snajpagentReadNative, snajpagentDirectWriterDigest)
 }

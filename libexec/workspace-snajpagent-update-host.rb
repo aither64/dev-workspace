@@ -658,7 +658,7 @@ module WorkspaceSnajpagentHost
     end
 
     target, sources = policy.values_at('target', 'sources')
-    unless package_path?(target, store_root) && sources.is_a?(Array) && sources.length.between?(1, 8) && sources.uniq == sources &&
+    unless package_path?(target, store_root) && sources.is_a?(Array) && sources.length.between?(1, 32) && sources.uniq == sources &&
            sources.all? { |app| app != target && package_path?(app, store_root) }
       raise Invalid, 'update_pair_unqualified'
     end

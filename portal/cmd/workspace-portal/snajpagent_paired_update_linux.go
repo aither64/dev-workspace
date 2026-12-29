@@ -29,7 +29,10 @@ func (s *portalServingSelection) selectUpdateTarget(executable, target string) e
 		return nil
 	}
 	share := filepath.Join(filepath.Dir(filepath.Dir(executable)), "share/dev-workspace")
-	link, err := os.Readlink(filepath.Join(share, "snajpagent-update-current"))
+	link, err := os.Readlink(filepath.Join(share, "snajpagent-update-active"))
+	if os.IsNotExist(err) {
+		link, err = os.Readlink(filepath.Join(share, "snajpagent-update-current"))
+	}
 	if os.IsNotExist(err) {
 		link, err = os.Readlink(filepath.Join(share, "snajpagent-update-target"))
 	}
@@ -178,7 +181,15 @@ func (s *portalServingSelection) qualifiedUpdateChain(sources []string, native, 
 		// Preserve the exact old package, primary and prefix. The new
 		// reader also accepts journals written by the previous pair.
 		writer, marker, err := readSnajpagentUpdateTarget(source)
-		if err != nil || marker.Primary == "" || marker.Primary != s.primaryPackage() ||
+		// Retained detached applications can precede a supervisor-only
+		// primary change. The original primary must be a named source, with
+		// exactly the same qualified native executable as its successor.
+		samePrimary := marker.Primary == s.primaryPackage()
+		if !samePrimary && s.ordinaryPredecessor(marker.Primary) != nil && slices.Contains(sources[i+1:], marker.Primary) {
+			prior, readErr := snajpagentReadNative(marker.Primary)
+			samePrimary = readErr == nil && prior == native
+		}
+		if err != nil || marker.Primary == "" || !samePrimary ||
 			!slices.Equal(marker.Sources, sources[:i]) {
 			return false
 		}
@@ -187,7 +198,7 @@ func (s *portalServingSelection) qualifiedUpdateChain(sources []string, native, 
 			return false
 		}
 		digest := snajpagentDirectWriterDigest(writer)
-		if writer != native && digest != updateGapWriterSHA256 && digest != updateActiveWriterSHA256 && digest != updateCompactWriterSHA256 {
+		if writer != native && digest != updateGapWriterSHA256 && digest != updateActiveWriterSHA256 && digest != updateCompactWriterSHA256 && digest != updateProviderWriterSHA256 {
 			return false
 		}
 		retained[source] = retainedNative{writer: writer, digest: digest}

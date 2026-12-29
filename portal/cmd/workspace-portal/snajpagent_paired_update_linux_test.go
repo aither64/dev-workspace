@@ -157,12 +157,13 @@ func TestPortalServingUpdateKeepsDurableComposer(t *testing.T) {
 	}
 	portalServingOrdinaryViewerReaderSHA256 = updateActiveReaderSHA256
 	portalServingBoundFailedDirectReaderSHA256 = updateActiveReaderSHA256
-	mixed.retainedUpdates = []string{"previous", "gap", "active", "compact"}
+	mixed.retainedUpdates = []string{"previous", "gap", "active", "compact", "provider"}
 	mixed.retainedNatives = map[string]retainedNative{
 		"previous": {"writer", digest},
 		"gap":      {"gap-writer", updateGapWriterSHA256},
 		"active":   {"active-writer", updateActiveWriterSHA256},
 		"compact":  {"compact-writer", updateCompactWriterSHA256},
+		"provider": {"provider-writer", updateProviderWriterSHA256},
 	}
 	mixed.updateWriter = "provider-writer"
 	for _, tc := range []struct {
@@ -176,6 +177,7 @@ func TestPortalServingUpdateKeepsDurableComposer(t *testing.T) {
 		{"active", updateCompactWriterSHA256, false}, {"update", updateCompactWriterSHA256, false},
 		{"update", updateProviderWriterSHA256, true}, {"compact", updateProviderWriterSHA256, false},
 		{"compact", updateCompactWriterSHA256, true}, {"compact", updateActiveWriterSHA256, false},
+		{"provider", updateProviderWriterSHA256, true}, {"provider", updateCompactWriterSHA256, false},
 		{"update", updateActiveWriterSHA256, false}, {"alias", updateCompactWriterSHA256, false},
 	} {
 		direct, _, err := mixed.pairedWriterDirectCapabilities(tc.app, tc.digest)

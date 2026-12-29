@@ -2171,7 +2171,8 @@ module DevWorkspaceHost
 
     def portal_serving_declaration(root = File.realpath(package_root), allow_paired_package: false, allow_own_writer: false,
                                    allow_primary_package: false)
-      path = File.join(root, 'share/dev-workspace/portal-serving.json')
+      path = File.join(root, 'share/dev-workspace/portal-serving-current.json')
+      path = File.join(root, 'share/dev-workspace/portal-serving.json') unless File.file?(path)
       data = parse_strict_json_object(File.binread(path, 16 * 1024 + 1), 'portal serving declaration', 16 * 1024)
       fields = %w[reader runtimeRoot schema workspaceName workspaceRoot]
       fields << 'freshManagedNew' if data['freshManagedNew'] == true
@@ -2481,7 +2482,8 @@ module DevWorkspaceHost
                 File.symlink?(target) && File.readlink(target) == package_root)
       # Retain both legacy lookup slots. Newer CLIs can follow the
       # qualified source list in the current detached package.
-      current = File.join(viewer, 'share/dev-workspace/snajpagent-update-current')
+      current = File.join(viewer, 'share/dev-workspace/snajpagent-update-active')
+      current = File.join(viewer, 'share/dev-workspace/snajpagent-update-current') unless File.symlink?(current)
       if !served && declared && File.symlink?(current)
         latest = File.readlink(current)
         if portal_serving_store_path?(latest)

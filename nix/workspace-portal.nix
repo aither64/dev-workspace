@@ -79,6 +79,9 @@ let
   retainedReaderSHA256 = if servingReader == null then null else retainedReaderProofs.${servingReader.revision} or null;
   qualifiedRetainedReader = retainedReaderSHA256 != null;
   primaryPackage = if portalServing == null then null else portalServing.primaryPackage or null;
+  # Detached CLIs already in running sessions require the same primary and
+  # latest update link they observed at launch. Their supervisor stays put.
+  legacyPrimary = if updatePackage == null then null else updatePackage.previousPrimary or null;
   primaryServingReader = if portalServing == null then null else portalServing.primaryHistoryReader or null;
   savedNServingReader = if portalServing == null then null else portalServing.savedNHistoryReader or null;
   savedRServingReader = if portalServing == null then null else portalServing.savedRHistoryReader or null;
@@ -1225,6 +1228,7 @@ buildGoModule ({
 
   postInstall = ''
     mkdir -p "$out/libexec/workspace-portal" "$out/share/dev-workspace"
+    echo 1 > "$out/share/dev-workspace/managed-monitors"
     ${lib.optionalString (snajpagentPackage != null) ''
       ln -s ${snajpagentExecutable} "$out/bin/snajpagent"
       install -Dm444 ${snajpagentRuntimeManifest} "$out/share/dev-workspace/snajpagent-runtime.json"
@@ -1951,14 +1955,20 @@ buildGoModule ({
           '${recoverySelection.passiveReader.sha256}' '${recoverySelection.passiveReader.package}/bin/snajpagent' | \
           ${coreutils}/bin/sha256sum --check
       ''}
-      install -Dm444 ${servingDeclaration} "$out/share/dev-workspace/portal-serving.json"
+      ${if legacyPrimary == null then ''
+        install -Dm444 ${servingDeclaration} "$out/share/dev-workspace/portal-serving.json"
+      '' else ''
+        install -Dm444 ${servingDeclaration} "$out/share/dev-workspace/portal-serving-current.json"
+        ${jq}/bin/jq -c --arg legacy '${legacyPrimary}' '.primaryPackage = $legacy' ${servingDeclaration} > "$out/share/dev-workspace/portal-serving.json"
+        ln -s ${updatePackage} "$out/share/dev-workspace/snajpagent-update-active"
+      ''}
       ${lib.optionalString (ordinaryPredecessorPins != null) ''
         install -Dm444 ${ordinaryPredecessorPins} "$out/share/dev-workspace/portal-serving-ordinary-predecessors.json"
       ''}
       ${lib.optionalString (updatePackage != null) ''
         ${lib.optionalString (retainedUpdateCLI != null) ''
           ln -s ${if retainedUpdateLink == null then updatePackage else retainedUpdateLink} "$out/share/dev-workspace/snajpagent-update-target"
-          ln -s ${updatePackage} "$out/share/dev-workspace/snajpagent-update-current"
+          ln -s ${if legacyPrimary == null then updatePackage else updatePackage.previousTarget} "$out/share/dev-workspace/snajpagent-update-current"
         ''}
         test ! -e "${updatePackage}/share/dev-workspace/portal-serving.json"
         test -f "${updatePackage}/share/dev-workspace/snajpagent-update.json"

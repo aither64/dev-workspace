@@ -96,7 +96,7 @@ func decodeGracefulUpdateMarker(data []byte, app string) (GracefulUpdateMarker, 
 	}
 	readerRoot, readerPath := strings.CutSuffix(marker.Reader, "/bin/snajpagent")
 	if !readerPath || !storePattern.MatchString(readerRoot) || !validPath(marker.Reader) ||
-		readerRoot == app || readerRoot == marker.Primary || len(marker.Sources) == 0 || len(marker.Sources) > 8 || schema == 2 && len(marker.Sources) != 1 {
+		readerRoot == app || readerRoot == marker.Primary || len(marker.Sources) == 0 || len(marker.Sources) > 32 || schema == 2 && len(marker.Sources) != 1 {
 		return GracefulUpdateMarker{}, ErrIdentity
 	}
 	seen := map[string]bool{app: true, readerRoot: true, marker.Primary: true}

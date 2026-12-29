@@ -130,7 +130,7 @@ func readPairedWriterRelease(ctx context.Context, options retainedInventoryOptio
 	if err != nil || runtime == options.packageRoot {
 		return zero, errSnajpagentInventory
 	}
-	raw, err := readSnajpagentAuthorityFile(filepath.Join(options.packageRoot, "share/dev-workspace/portal-serving.json"), 0)
+	raw, err := readSnajpagentAuthorityFile(servingDeclarationFile(options.packageRoot), 0)
 	if err != nil {
 		return zero, err
 	}

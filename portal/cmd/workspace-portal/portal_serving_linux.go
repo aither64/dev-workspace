@@ -108,13 +108,21 @@ func checkPortalServingPair(args []string) error {
 	return err
 }
 
+func servingDeclarationFile(root string) string {
+	current := filepath.Join(root, "share/dev-workspace/portal-serving-current.json")
+	if _, err := os.Lstat(current); os.IsNotExist(err) {
+		return filepath.Join(root, "share/dev-workspace/portal-serving.json")
+	}
+	return current
+}
+
 func readPortalServingPair(options serveOptions, allowServeOnly bool) (*portalServingSelection, error) {
 	executable, err := os.Executable()
 	if err != nil || !snajpagentStoreProgram(executable, "workspace-portal") {
 		return nil, errPortalServingSelection
 	}
 	selection, err := readPortalServingPackage(options, executable, allowServeOnly, func(root string) ([]byte, error) {
-		return readSnajpagentAuthorityFile(filepath.Join(root, "share/dev-workspace/portal-serving.json"), 0)
+		return readSnajpagentAuthorityFile(servingDeclarationFile(root), 0)
 	})
 	if err != nil {
 		return nil, err
@@ -176,7 +184,10 @@ func readPortalServingPair(options serveOptions, allowServeOnly bool) (*portalSe
 	for i := range selection.ordinaryPredecessors {
 		predecessor := &selection.ordinaryPredecessors[i]
 		native, err := snajpagentReadNative(predecessor.App)
-		if err != nil || slices.Contains(writers, native) || slices.Contains(readers, native) {
+		// A supervisor-only release keeps the exact native writer. Application
+		// roots and the predecessor declaration still distinguish the two owners.
+		sameWriter := i == 0 && native == selection.primaryWriter && predecessor.WriterSHA256 == portalServingOrdinaryWriterSHA256
+		if err != nil || !sameWriter && slices.Contains(writers, native) || slices.Contains(readers, native) {
 			return nil, errPortalServingSelection
 		}
 		predecessor.writer = native
@@ -304,8 +315,9 @@ func (s *portalServingSelection) checkOrdinaryHistoryReaders(digest func(string)
 	}
 	seen := []string{portalServingOrdinaryWriterSHA256, originalBWriterSHA256, rebasedWriterSHA256,
 		originalNWriterSHA256, originalHWriterSHA256, originalDWriterSHA256}
-	for _, predecessor := range s.ordinaryPredecessors {
-		if digest(predecessor.writer) != predecessor.WriterSHA256 || slices.Contains(seen, predecessor.WriterSHA256) {
+	for i, predecessor := range s.ordinaryPredecessors {
+		sameWriter := i == 0 && predecessor.writer == s.primaryWriter && predecessor.WriterSHA256 == portalServingOrdinaryWriterSHA256
+		if digest(predecessor.writer) != predecessor.WriterSHA256 || !sameWriter && slices.Contains(seen, predecessor.WriterSHA256) {
 			return errPortalServingSelection
 		}
 		seen = append(seen, predecessor.WriterSHA256)
@@ -1058,11 +1070,17 @@ func (s *portalServingSelection) pairedWriterDirectCapabilities(app, digest stri
 	primary := s.savedPrimary != "" && app == s.primaryPackage()
 	if s.savedR != "" {
 		savedR, savedN := app == s.savedR, app == s.savedN
+		if prior := s.ordinaryPredecessor(app); prior != nil && prior.writer == s.primaryWriter && digest == portalServingOrdinaryWriterSHA256 && digest != "" && prior.WriterSHA256 == digest {
+			return prior.BoundFailedDirect && s.supportsPrimaryHistoryReader(s.primaryReader), false, nil
+		}
 		if primary != (digest != "" && digest == portalServingOrdinaryWriterSHA256) ||
 			savedR != (digest == rebasedWriterSHA256) || savedN != (digest == originalNWriterSHA256) {
 			return false, false, errPortalServingSelection
 		}
 		for _, predecessor := range s.ordinaryPredecessors {
+			if primary && predecessor.writer == s.primaryWriter {
+				continue
+			}
 			if (app == predecessor.App) != (digest == predecessor.WriterSHA256) {
 				return false, false, errPortalServingSelection
 			}

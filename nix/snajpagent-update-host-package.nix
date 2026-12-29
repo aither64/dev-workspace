@@ -42,7 +42,7 @@ assert lib.assertMsg (
   ownerUid > 0
   && builtins.match "/nix/store/[a-z0-9]{32}-[^/]+/bin/workspace-snajpagent-host" (path incumbentHelper) != null
   && appPath target
-  && sources != [ ] && builtins.length sources <= 8 && lib.unique sources == sources
+  && sources != [ ] && builtins.length sources <= 32 && lib.unique sources == sources
   && lib.all (source: appPath source && path source != path target) sources
 ) "a Snajpagent update helper needs an exact incumbent and qualified applications";
 runCommand "workspace-snajpagent-update-host" { } ''

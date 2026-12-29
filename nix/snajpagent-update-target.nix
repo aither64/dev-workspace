@@ -12,12 +12,14 @@
   reader,
   sources,
   previousUpdates ? [ ],
+  previousPrimary ? null,
   modelProfiles ? null,
 }:
 let
   writer = import ./snajpagent-update-writer.nix { inherit (primary.ordinaryNewReplay) writer; };
   roomVerifier = import ./snajpagent-room-verifier.nix { inherit writer; };
   roots = map toString sources;
+  ordered = if previousPrimary == null then roots else lib.init roots;
   predecessors = map (pin: toString pin.package) primary.ordinaryNewPredecessors;
   offers = writeText "snajpagent-team-models.json" (builtins.toJSON (map (profile: {
     inherit (profile) provider;
@@ -32,9 +34,13 @@ let
 in
 assert lib.assertMsg (
   roots != [ ] && lib.unique roots == roots
-  && builtins.length roots <= 8 && builtins.length previousUpdates < builtins.length roots
+  && builtins.length roots <= 32 && builtins.length previousUpdates < builtins.length ordered
+  && (previousPrimary == null || (
+    previousUpdates != [ ] && lib.last roots == toString previousPrimary &&
+    builtins.head predecessors == toString previousPrimary
+  ))
   && lib.all (root: builtins.elem root predecessors || builtins.elem root (map toString previousUpdates)) roots
-  && lib.drop (builtins.length roots - builtins.length previousUpdates) roots == map toString previousUpdates
+  && lib.drop (builtins.length ordered - builtins.length previousUpdates) ordered == map toString previousUpdates
 ) "Snajpagent Update needs distinct predecessors followed by the retained update chain";
 application.overrideAttrs (old: {
   # Native auth revisions require real user xattrs outside the Nix sandbox.
@@ -42,7 +48,8 @@ application.overrideAttrs (old: {
   passthru = old.passthru // {
     # The first two detached CLIs still in service recognize only the
     # declaration and its immediate successor link, respectively.
-    inherit roomVerifier;
+    inherit roomVerifier previousPrimary;
+    previousTarget = if previousPrimary == null then null else lib.last previousUpdates;
     retainedUpdateCLI = if previousUpdates == [ ] then null
       else builtins.elemAt previousUpdates (lib.min 1 (builtins.length previousUpdates - 1));
     retainedUpdateLink = if builtins.length previousUpdates >= 3

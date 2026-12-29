@@ -155,6 +155,12 @@ if [[ $# -ne 0 ]]; then
   seen_writers=("$runtime")
   for original in "${writers[@]}"; do
     for retained_writer in "${seen_writers[@]}"; do
+      # A supervisor-only release can share the verified native binary
+      # with the immediately preceding primary. Both hashes were checked above.
+      if [[ "$original" == "${ordinary_apps[0]:-}" && "$retained_writer" == "$head" &&
+            "$(readlink -f "$original/bin/snajpagent")" == "$(readlink -f "$head/bin/snajpagent")" ]]; then
+        continue
+      fi
       test ! "$original/bin/snajpagent" -ef "$retained_writer/bin/snajpagent"
     done
     if [[ ${#ordinary_apps[@]} -ne 0 ]]; then seen_writers+=("$original"); fi
