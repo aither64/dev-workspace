@@ -106,6 +106,7 @@ function protectedTranscriptFixture() {
     wrapPlainMessageText: () => {},
   };
   const render = vm.runInNewContext(
+    appSection("    const monitorOutcome =", "    const validPublicEntry =") +
     messageModeSource + eventSequenceSource +
     appSection("  const updateTranscriptTimestamp =", "  const mountConversationWork =") +
     appSection("    const responseFailureRows =", "    const clearWorkingCaption =") + "\n({renderRows, responseFailureRows})", state);
