@@ -9,9 +9,13 @@ import (
 	"os"
 	"path/filepath"
 
+	"github.com/aither64/dev-workspace/portal/internal/agentbackend"
 	"github.com/aither64/dev-workspace/portal/internal/agentteams"
+	"github.com/aither64/dev-workspace/portal/internal/inputdelivery"
 	"github.com/aither64/dev-workspace/portal/internal/maintenance"
+	"github.com/aither64/dev-workspace/portal/internal/monitoroperation"
 	"github.com/aither64/dev-workspace/portal/internal/snajpruntime/ownerlaunch"
+	"github.com/aither64/dev-workspace/portal/internal/snajpruntime/stop"
 	"github.com/aither64/dev-workspace/portal/internal/snajpruntime/supervisor"
 	"github.com/aither64/dev-workspace/portal/internal/tasks"
 	portalweb "github.com/aither64/dev-workspace/portal/internal/web"
@@ -173,7 +177,7 @@ func installedSnajpagentSupervisorTeam(ctx context.Context, instance, auth, dige
 		})
 	}
 	team := portalweb.SnajpagentSupervisorTeam(config, authority.HostHelper)
-	team.HostTools = func(_ supervisor.WorkerRequest) ([]supervisor.HostTool, error) {
+	team.HostTools = func(worker supervisor.WorkerRequest) ([]supervisor.HostTool, error) {
 		version, err := snajpagentHostToolsVersion(native)
 		if err != nil || version == 0 {
 			return nil, err
@@ -213,7 +217,62 @@ func installedSnajpagentSupervisorTeam(ctx context.Context, instance, auth, dige
 			}
 			return supervisor.HostResult{Status: "committed", Object: data}
 		}
-		return []supervisor.HostTool{tool}, nil
+		tools := []supervisor.HostTool{tool}
+		if worker.Member == "lead" && version == 2 && config.Catalog.FullExecutionAccess() {
+			monitor := supervisor.HostTool{Name: "monitor_operation", Description: monitoroperation.ManagedDescription, Parameters: monitoroperation.ManagedSchema()}
+			monitor.Call = func(ctx context.Context, host supervisor.Observation, ref supervisor.WorkerRequestRef, owner ownerlaunch.Owner, raw json.RawMessage) supervisor.HostResult {
+				scoped := config
+				scoped.Scope.Slug = host.Descriptor.Slug
+				denied := supervisor.HostResult{Status: "rejected", Text: "Monitor requires the current managed lead."}
+				if ref.Member != "lead" || host.Descriptor.Workspace != authority.WorkspaceRoot || host.Descriptor.AppStorePath != app {
+					return denied
+				}
+				op, err := portalweb.OpenSnajpagentTeamScope(ctx, scoped, true, false, "", nil)
+				if err != nil {
+					return denied
+				}
+				defer op.Close(ctx)
+				lead := op.Custody
+				if lead.Supervisor != host || lead.Worker != ref || lead.Owner != owner || op.Check(ctx) != nil {
+					return denied
+				}
+				conversation := agentbackend.ConversationRef{Session: agentbackend.SessionRef{Workspace: authority.WorkspaceRoot, Slug: host.Descriptor.Slug, Incarnation: lead.Binding.SessionIncarnation}, Member: "lead", Backend: "snajpagent", Incarnation: lead.Spec.LeadIncarnation, NativeID: owner.SessionID}
+				store := monitoroperation.ManagedStore{Root: paths.UserStateRoot, Workspace: authority.WorkspaceRoot}
+				prior, err := (stop.Store{Root: paths.UserStateRoot}).Load(conversation)
+				if err != nil && !errors.Is(err, os.ErrNotExist) {
+					return denied
+				}
+				store.StopID = prior.OperationID
+				store.HasHandoff = func(ctx context.Context, id string) (bool, error) {
+					delivery, err := inputdelivery.OpenProvisionedManaged(ctx, paths.UserStateRoot, inputdelivery.ManagedProvisionScope{WorkspaceName: authority.WorkspaceName, Workspace: authority.WorkspaceRoot, StoreVersion: 2}, func(ctx context.Context, run func() error) error {
+						if err := op.Check(ctx); err != nil {
+							return err
+						}
+						return run()
+					})
+					if err != nil {
+						return false, err
+					}
+					defer delivery.Close(context.WithoutCancel(ctx))
+					_, err = delivery.LoadIntake(ctx, inputdelivery.ManagedIntakeKey{Session: conversation.Session, Member: "lead", Conversation: conversation.Incarnation, ID: id})
+					if errors.Is(err, inputdelivery.ErrNotFound) {
+						return false, nil
+					}
+					return err == nil, err
+				}
+				data, err := store.Call(ctx, conversation, supervisor.HostTurn(ctx), raw)
+				if err != nil {
+					var path *os.PathError
+					if errors.As(err, &path) {
+						return supervisor.HostResult{Status: "unknown", Text: "Check status with the same monitor ID."}
+					}
+					return supervisor.HostResult{Status: "rejected", Text: err.Error()}
+				}
+				return supervisor.HostResult{Status: "committed", Object: data}
+			}
+			tools = append(tools, monitor)
+		}
+		return tools, nil
 	}
 	return team
 }

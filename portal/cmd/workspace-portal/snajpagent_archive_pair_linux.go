@@ -16,6 +16,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/aither64/dev-workspace/portal/internal/monitoroperation"
 	"github.com/aither64/dev-workspace/portal/internal/session"
 	"github.com/aither64/dev-workspace/portal/internal/snajpruntime/ownerlaunch"
 	"github.com/aither64/dev-workspace/portal/internal/snajpruntime/sessionview"
@@ -98,6 +99,12 @@ func (pair *snajpagentArchivePair) allowsPendingArchivePrivacy(options snajpagen
 
 func continueSnajpagentShutdown(scope *snajpagentArchiveCommandScope, pair *snajpagentArchivePair) error {
 	options := scope.options
+	// The caller holds exclusive lifecycle authority. No remote run must
+	// finish before we retire the recipient.
+	monitors := monitoroperation.ManagedStore{Root: options.stateRoot, Workspace: options.workspace}
+	if err := monitors.Detach(scope.ctx, options.slug); err != nil {
+		return err
+	}
 	record := pair.journal.record
 	if record.Cohort != nil {
 		return continueSnajpagentCohortShutdown(scope, pair)

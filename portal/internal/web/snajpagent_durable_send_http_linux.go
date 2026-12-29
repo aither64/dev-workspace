@@ -316,18 +316,22 @@ func (op *snajpagentDurableSendRequest) selectDestination(ctx context.Context, d
 	if op.recoveredSend != nil && op.recoveredSend.checkRoom(ctx) != nil {
 		return dest, sessionlaunch.ErrHeld
 	}
-	target := stop.Target{Execution: dest.Handle, OriginalRoot: op.lead.custody.Owner.SessionID,
-		BindingRevision: dest.BindingRevision, Owner: op.lead.custody.Owner}
-	stopID, err := (stop.Store{Root: op.grant.audience.receipt.UserStateRoot}).ObserveIntakeBarrier(target)
+	return op.server.selectManagedDestination(ctx, op.lead, op.store, dest, op.recoveredSend)
+}
+
+func (s *Server) selectManagedDestination(ctx context.Context, lead *snajpagentHistoryLead, store *inputdelivery.ManagedStore, dest inputdelivery.ManagedIntakeDestination, recovered *snajpagentRecoveredSend) (inputdelivery.ManagedIntakeDestination, error) {
+	target := stop.Target{Execution: dest.Handle, OriginalRoot: lead.custody.Owner.SessionID,
+		BindingRevision: dest.BindingRevision, Owner: lead.custody.Owner}
+	stopID, err := (stop.Store{Root: lead.audience.receipt.UserStateRoot}).ObserveIntakeBarrier(target)
 	if err != nil {
 		return dest, err
 	}
-	settings, policy, _, err := op.server.snajpagentDurableLeadFingerprints(ctx, op.lead, op.store)
+	settings, policy, _, err := s.snajpagentDurableLeadFingerprints(ctx, lead, store)
 	if err != nil {
 		return dest, err
 	}
-	if op.recoveredSend != nil {
-		policy = op.recoveredSend.policyDigest(policy)
+	if recovered != nil {
+		policy = recovered.policyDigest(policy)
 	}
 	dest.StopOperationID, dest.SettingsSHA256, dest.PolicySHA256 = stopID, settings, policy
 	return dest, nil

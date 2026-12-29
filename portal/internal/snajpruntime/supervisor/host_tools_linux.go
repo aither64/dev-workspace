@@ -91,6 +91,14 @@ func prepareHostTools(ctx context.Context, native *ownerlaunch.Request, tools []
 	return channels, nil
 }
 
+type hostTurnKey struct{}
+
+// HostTurn is set only after checking the socket owner and its active turn.
+func HostTurn(ctx context.Context) string {
+	turn, _ := ctx.Value(hostTurnKey{}).(string)
+	return turn
+}
+
 func (s *workerServer) serveHostTool(channel hostChannel, witness workerOutcomeWitness, dotdir string) {
 	serveHostCalls(s.teamContext, channel, witness, func(ctx context.Context, turn string, args json.RawMessage) HostResult {
 		owner := witness.receipt.Owner
@@ -100,7 +108,7 @@ func (s *workerServer) serveHostTool(channel hostChannel, witness workerOutcomeW
 			valid := err == nil && state.Active && state.ActiveTurnID == turn && check(ctx) == nil
 			view.Close()
 			if valid && ctx.Err() == nil {
-				return channel.tool.Call(ctx, s.scope.Host, witness.ref, owner, args)
+				return channel.tool.Call(context.WithValue(ctx, hostTurnKey{}, turn), s.scope.Host, witness.ref, owner, args)
 			}
 		}
 		return HostResult{Status: "rejected", Text: "The current session could not be verified."}

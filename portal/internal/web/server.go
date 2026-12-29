@@ -860,7 +860,6 @@ func NewContext(ctx context.Context, config Config) (*Server, error) {
 	server.startProviderWatchRecovery()
 	server.startNotifications()
 	server.startCommunication()
-	server.startMonitorOperations()
 	if config.Codex != nil {
 		server.operationWG.Add(1)
 		go server.reconcileThreadInstructions()
@@ -873,6 +872,7 @@ func NewContext(ctx context.Context, config Config) (*Server, error) {
 		server.Close()
 		return nil, err
 	}
+	server.startMonitorOperations()
 	return server, nil
 }
 

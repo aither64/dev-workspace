@@ -184,6 +184,8 @@ func ciRequestJoined(result processgroup.Result, command *exec.Cmd) bool {
 	return result.WaitErr == nil || errors.As(result.WaitErr, &exited)
 }
 
+var errCISourceChanged = errors.New("GitHub status response source changed")
+
 func decodeCIRun(data []byte, source monitoroperation.Source) (monitoroperation.CISnapshot, error) {
 	var response struct {
 		ID         json.Number `json:"id"`
@@ -200,7 +202,7 @@ func decodeCIRun(data []byte, source monitoroperation.Source) (monitoroperation.
 		return monitoroperation.CISnapshot{}, errors.New("GitHub status response is invalid")
 	}
 	if string(response.ID) != source.RunID || string(response.WorkflowID) != source.WorkflowID || response.Attempt != source.RunAttempt || response.Head != source.Commit || response.Repository.Name != source.Repository {
-		return monitoroperation.CISnapshot{}, errors.New("GitHub status response source changed")
+		return monitoroperation.CISnapshot{}, errCISourceChanged
 	}
 	switch response.Status {
 	case "queued", "in_progress", "waiting", "requested", "pending":

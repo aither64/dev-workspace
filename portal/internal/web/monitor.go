@@ -109,19 +109,21 @@ func (s *Server) prepareMonitorLead(ctx context.Context, owner monitoroperation.
 
 func (s *Server) startMonitorOperations() {
 	service, err := s.monitorDeliveryService()
-	if err != nil {
+	var ciService *monitoroperation.Service
+	if err == nil {
+		ciService, err = s.ciMonitorService(service)
+		if err != nil {
+			s.config.Logger.Printf("monitor CI owner: %v", err)
+		}
+	} else if !s.snajpagentDurableSendConfigured() {
 		return
-	}
-	ciService, err := s.ciMonitorService(service)
-	if err != nil {
-		s.config.Logger.Printf("monitor CI owner: %v", err)
 	}
 	s.operationWG.Add(1)
 	go func() {
 		defer s.operationWG.Done()
 		timer := time.NewTimer(2 * time.Second)
 		defer timer.Stop()
-		nextOperation, nextEvent, nextObserver := 0, 0, 0
+		nextOperation, nextEvent, nextObserver, nextManaged := 0, 0, 0, 0
 		lastError := ""
 		for {
 			select {
@@ -129,7 +131,10 @@ func (s *Server) startMonitorOperations() {
 				return
 			case <-timer.C:
 			}
-			batchErr := s.runMonitorPass(s.operationContext, service, ciService, &nextOperation, &nextEvent, &nextObserver)
+			batchErr := s.runManagedMonitors(s.operationContext, &nextManaged)
+			if service != nil {
+				batchErr = errors.Join(batchErr, s.runMonitorPass(s.operationContext, service, ciService, &nextOperation, &nextEvent, &nextObserver))
+			}
 			if batchErr != nil && batchErr.Error() != lastError {
 				s.config.Logger.Printf("monitor operations: %v", batchErr)
 				lastError = batchErr.Error()
