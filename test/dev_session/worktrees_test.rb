@@ -44,6 +44,9 @@ class DevSessionTest < Minitest::Test
         end
         case action
         when 'check' then puts 'ready'
+        when 'show-comparison'
+          abort unless ARGV.drop(ARGV.index('--') + 1) == %w[--name sample]
+          puts JSON.generate('pair' => {'base' => 'abc', 'head' => 'def', 'baseLabel' => 'fallback', 'warning' => 'check base'})
         when 'capture-comparison' then puts '{}'
         when 'review-base' then puts JSON.generate('base' => '')
         else abort
@@ -143,6 +146,10 @@ class DevSessionTest < Minitest::Test
           base = repo.fetch('initial_base_sha')
           assert_match(/\A[0-9a-f]{40}\z/, base)
           runner.worktree_capture_comparison(slug, 'sample', as_is: true, base: nil, head: nil)
+          runner.worktree_show_comparison(slug, 'sample', as_is: true, json: true)
+          assert_equal('def', JSON.parse(out.string.lines.last).dig('pair', 'head'))
+          runner.worktree_show_comparison(slug, 'sample', as_is: true, json: false)
+          assert_equal(['abc..def (fallback)', 'check base'], out.string.lines.last(2).map(&:strip))
           detail = 'a different comparison is already saved for this head'
           File.write(comparison_refusal, "workspace-portal: #{detail}")
           error = assert_raises(DevSession::Error) do
@@ -333,6 +340,10 @@ class DevSessionTest < Minitest::Test
         index = ARGV.index('--base')
         puts JSON.generate('base' => index ? ARGV[index + 1] : '')
       RUBY
+      runner.worktree_show_comparison(slug, 'sample', as_is: true, json: true)
+      shown = JSON.parse(File.read(File.join(workspace, 'captured-args.json')))
+      assert_equal('show-comparison', shown.first)
+      assert_equal(['--slug', slug, '--name', 'sample'], shown.last(4))
       runner.worktree_review_base(slug, 'sample', as_is: true, base: base, clear: false, json: true)
       captured = JSON.parse(File.read(File.join(workspace, 'captured-args.json')))
       assert_equal('review-base', captured.first)

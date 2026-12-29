@@ -840,6 +840,8 @@ func run(args []string) error {
 		return maintenanceControlCommand(args[1:], os.Stdin, os.Stdout)
 	case "review-base":
 		return reviewBaseCommand(args[1:])
+	case "show-comparison":
+		return showComparisonCommand(args[1:])
 	case "capture-comparison":
 		return captureComparisonCommand(args[1:])
 	case "uploads":
@@ -2464,6 +2466,27 @@ func reviewBaseCommand(args []string) error {
 	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
 	defer cancel()
 	result, err := portalweb.RepositoryReviewBase(ctx, *workspace, *stateRoot, *slug, *name, *base, *clear)
+	if err != nil {
+		return err
+	}
+	return json.NewEncoder(os.Stdout).Encode(result)
+}
+
+func showComparisonCommand(args []string) error {
+	flags := flag.NewFlagSet("show-comparison", flag.ContinueOnError)
+	workspace := flags.String("workspace", "", "workspace root")
+	stateRoot := flags.String("user-state-root", "", "private state root")
+	slug := flags.String("slug", "", "session slug")
+	name := flags.String("name", "", "registered repository name")
+	if err := flags.Parse(args); err != nil {
+		return err
+	}
+	if flags.NArg() != 0 || *workspace == "" || !session.ValidSlug(*slug) || !session.ValidSlug(*name) {
+		return errors.New("show-comparison requires --workspace, --slug and --name")
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+	defer cancel()
+	result, err := portalweb.ShowRepositoryComparison(ctx, *workspace, *stateRoot, *slug, *name)
 	if err != nil {
 		return err
 	}

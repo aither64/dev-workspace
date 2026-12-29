@@ -257,6 +257,7 @@ module DevSession
       dev-session worktree remove <name-or-slug> <name> [--as-is] [--force]
       dev-session worktree capture-comparison <name-or-slug> <name> [--as-is]
         [--base SHA --head SHA]
+      dev-session worktree show-comparison <name-or-slug> <name> [--as-is] [--json]
       dev-session worktree check-task-refs <repository-path> <base-sha> <head-sha>
       dev-session worktree review-base <name-or-slug> <name> [--as-is]
         [--base SHA | --clear] [--json]
@@ -4322,6 +4323,30 @@ module DevSession
       end
     end
 
+    def worktree_show_comparison(input, name, as_is:, json:)
+      slug = lookup_slug(input, as_is:)
+      validate_part!(name, 'worktree name')
+      stdout = if snajpagent_worktree_selected?(slug)
+                 with_snajpagent_ready_lock(slug, wait_for_readers: true) do
+                   snajpagent_worktree_command(slug, 'show-comparison', ['--name', name])
+                 end
+               else
+                 # The runtime profile may predate the selected viewer's CLI.
+                 helper = DevSession.installed_portal_helper || @portal_command
+                 raise Error, 'workspace-portal is required to show a comparison' if !helper || helper.empty?
+
+                 command = [*helper, 'show-comparison', '--workspace', workspace,
+                            '--user-state-root', @workspace_state_root, '--slug', slug, '--name', name]
+                 @command_runner.capture(command).first
+               end
+      return @out.puts(stdout) if json
+
+      result = JSON.parse(stdout)
+      pair = result.fetch('pair')
+      @out.puts "#{pair.fetch('base')}..#{pair.fetch('head')} (#{pair.fetch('baseLabel')})"
+      @out.puts pair['warning'] if pair['warning']
+    end
+
     def worktree_review_base(input, name, as_is:, base:, clear:, json:)
       slug = lookup_slug(input, as_is:)
       validate_part!(name, 'worktree name')
@@ -4489,6 +4514,13 @@ module DevSession
              'comparison base and head are identical',
              'a different comparison is already saved for this head',
              'repository head changed during comparison capture; retry',
+             'repository comparison changed during inspection; retry',
+             'repository has no recorded comparison base',
+             'repository data exceeds the review limit',
+             'registered worktree is unavailable',
+             'worktree is not on its registered feature branch',
+             'repository has no recorded reviewable head',
+             'The repository review-base setting is invalid. Check it with dev-session worktree review-base.',
              'repository changed during review-base selection; retry'
           raise Error, detail
         when /\A(review base commit is unavailable locally|review base is not an ancestor of the current head)(?::[^\r\n]*)?\z/
@@ -15493,6 +15525,14 @@ module DevSession
       when 'check-task-refs'
         require_arity!(3, @argv, 'worktree check-task-refs')
         runner.check_task_refs(*@argv)
+      when 'show-comparison'
+        opts = { as_is: false, json: false }
+        OptionParser.new do |parser|
+          parser.on('--as-is') { opts[:as_is] = true }
+          parser.on('--json') { opts[:json] = true }
+        end.parse!(@argv)
+        require_arity!(2, @argv, 'worktree show-comparison')
+        runner.worktree_show_comparison(*@argv, **opts)
       when 'capture-comparison'
         run_worktree_capture_comparison
       else

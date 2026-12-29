@@ -1904,6 +1904,28 @@ Remove references from the proposed series and check again after any
 change to the range. The check leaves Git and session state unchanged.
 It runs separately from comparison capture and does not install a Git hook.
 
+## Check the repository comparison
+
+To check what a fresh **Repositories** card will show for a registered
+branch, run this from the workspace or a managed session.
+
+```sh
+dev-session worktree show-comparison <slug> <repository> --as-is --json
+```
+
+Compare `pair.base` and `pair.head` with the full commit IDs you intend to
+review. Check `pair.baseLabel` and any `pair.warning`. The `source` is
+`explicit`, `merge-base`, `saved` or `initial-base`. A saved comparison can
+differ from the current selection. The result also includes the card's
+`repository` ID, `comparisonVersion` and first page of `history.commits`
+in display order. Check `history.hasMore` before treating it as the full log.
+
+Omit `--json` for the range, label and any warning. If the command fails,
+check the error on standard error before proceeding. The command uses
+local workspace access and requires no browser credentials. It does not
+fetch refs, save a comparison or open a review link. An already open
+review may still show an earlier selection.
+
 ## Preserve the final repository comparison
 
 After the final rebase and commit, and before integrating a feature branch, run:

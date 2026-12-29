@@ -281,8 +281,21 @@ func (r ReviewReader) commit(ctx context.Context, dir, ref string) (string, erro
 	}
 	return sha, nil
 }
+
+// SelectedPair describes a fresh decision. Source belongs to this read,
+// not to the durable pair (which may later be selected as a saved pair).
+type SelectedPair struct {
+	ReviewPair
+	Source string
+}
+
 func (r ReviewReader) Pair(ctx context.Context, repo ReviewRepository, saved *ReviewPair) (ReviewPair, error) {
-	pair := ReviewPair{Head: repo.Head}
+	selected, err := r.SelectPair(ctx, repo, saved)
+	return selected.ReviewPair, err
+}
+
+func (r ReviewReader) SelectPair(ctx context.Context, repo ReviewRepository, saved *ReviewPair) (SelectedPair, error) {
+	pair := SelectedPair{ReviewPair: ReviewPair{Head: repo.Head}}
 	integrated := repo.Archived
 	if !repo.Archived && repo.DefaultRef != "" {
 		defaultHead, err := r.commit(ctx, repo.Directory, repo.DefaultRef)
@@ -297,6 +310,7 @@ func (r ReviewReader) Pair(ctx context.Context, repo ReviewRepository, saved *Re
 			}
 			integrated = base == repo.Head
 			if !integrated {
+				pair.Source = "merge-base"
 				pair.Base = base
 				pair.BaseLabel = "Merge base with locally available " + strings.TrimPrefix(repo.DefaultRef, "refs/remotes/")
 				return pair, nil
@@ -310,6 +324,7 @@ func (r ReviewReader) Pair(ctx context.Context, repo ReviewRepository, saved *Re
 	}
 	if integrated && saved != nil && saved.Head == repo.Head {
 		if _, err := r.commit(ctx, repo.Directory, saved.Base); err == nil {
+			pair.Source = "saved"
 			pair.Base = saved.Base
 			pair.BaseLabel = "Saved comparison for this integrated head"
 			if strings.Contains(saved.BaseLabel, "fallback") {
@@ -326,6 +341,7 @@ func (r ReviewReader) Pair(ctx context.Context, repo ReviewRepository, saved *Re
 	if _, err := r.commit(ctx, repo.Directory, repo.InitialBase); err != nil {
 		return pair, fmt.Errorf("%w: %w", ErrReviewBaseUnavailable, err)
 	}
+	pair.Source = "initial-base"
 	pair.Base = repo.InitialBase
 	pair.BaseLabel = "Original recorded base (fallback)"
 	if pair.Warning == "" {

@@ -542,6 +542,9 @@ A failed unchanged history waits for **Refresh commits** or changed comparison
 inputs instead of retrying on every status poll. Cancellation during navigation
 resumes when the page becomes active again.
 
+From a session, use [show-comparison](dev-sessions.md#check-the-repository-comparison)
+to verify the base, head and first page of commits for a fresh branch card.
+
 New views honor an [explicit review base](dev-sessions.md#select-a-repository-review-base)
 when one is selected. Otherwise they keep automatic merge-base selection and the
 saved-comparison fallback. The selected base is independent of the delivery branch.

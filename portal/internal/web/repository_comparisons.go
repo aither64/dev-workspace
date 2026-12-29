@@ -345,12 +345,18 @@ func (s *repositoryReviewService) latestSavedReview(ctx context.Context, slug, r
 	return latest, nil
 }
 
-// CaptureRepositoryComparison is the CLI entry point for the portal-owned store.
-// Both CLI captures and browser observations use the same validation and writer.
-func CaptureRepositoryComparison(ctx context.Context, workspace, stateRoot, slug, name, base, head string) (repository.ReviewPair, error) {
+type comparisonCommand struct {
+	summary      *session.Summary
+	registration session.Repository
+	service      *repositoryReviewService
+	repo         repository.ReviewRepository
+	scope        string
+}
+
+func openComparisonCommand(ctx context.Context, workspace, stateRoot, slug, name string) (*comparisonCommand, error) {
 	summary, err := loadRepositoryCommandTracking(ctx, workspace, stateRoot, slug)
 	if err != nil {
-		return repository.ReviewPair{}, err
+		return nil, err
 	}
 	var registration *session.Repository
 	for _, item := range summary.Repositories {
@@ -361,21 +367,74 @@ func CaptureRepositoryComparison(ctx context.Context, workspace, stateRoot, slug
 		}
 	}
 	if registration == nil {
-		return repository.ReviewPair{}, errors.New("repository is not registered in this session")
+		return nil, errors.New("repository is not registered in this session")
 	}
 	store, err := newLifecycleOperationStore(workspace, stateRoot)
 	if err != nil {
-		return repository.ReviewPair{}, err
+		return nil, err
 	}
 	service := &repositoryReviewService{directory: filepath.Join(store.directory, "repository-comparisons"), reader: repository.ReviewReader{Workspace: workspace}}
 	repo, err := service.reader.Resolve(ctx, slug, *registration, summary.Archived)
 	if err != nil {
-		return repository.ReviewPair{}, err
+		return nil, err
 	}
 	scope, err := repositoryReviewScope(summary, *registration)
 	if err != nil {
+		return nil, err
+	}
+	return &comparisonCommand{summary: summary, registration: *registration, service: service, repo: repo, scope: scope}, nil
+}
+
+type RepositoryComparison struct {
+	Repository        string                   `json:"repository"`
+	ComparisonVersion string                   `json:"comparisonVersion"`
+	Source            string                   `json:"source"`
+	Pair              repository.ReviewPair    `json:"pair"`
+	History           repository.ReviewHistory `json:"history"`
+}
+
+// ShowRepositoryComparison follows a fresh branch card through page zero,
+// without creating a review link, snapshot or automatic comparison.
+func ShowRepositoryComparison(ctx context.Context, workspace, stateRoot, slug, name string) (RepositoryComparison, error) {
+	var result RepositoryComparison
+	open := func() (*comparisonCommand, reviewSelection, error) {
+		c, err := openComparisonCommand(ctx, workspace, stateRoot, slug, name)
+		if err != nil {
+			return nil, reviewSelection{}, err
+		}
+		selection, err := c.service.selection(ctx, slug, c.scope, c.repo, repositoryIncarnation(c.summary))
+		return c, selection, err
+	}
+	c, selection, err := open()
+	if err != nil {
+		return result, err
+	}
+	selected, err := c.service.selectedPair(ctx, slug, c.repo, selection)
+	if err != nil {
+		return result, err
+	}
+	history, err := c.service.reader.History(ctx, c.repo, selected.ReviewPair, 0)
+	if err != nil {
+		return result, err
+	}
+	current, latest, err := open()
+	if err != nil {
+		return result, err
+	}
+	if latest.Version != selection.Version || current.repo.Archived != c.repo.Archived {
+		return result, errors.New("repository comparison changed during inspection; retry")
+	}
+	return RepositoryComparison{Repository: c.repo.ID, ComparisonVersion: selection.Version, Source: selected.Source, Pair: selected.ReviewPair, History: history}, nil
+}
+
+// CaptureRepositoryComparison is the CLI entry point for the portal-owned store.
+// Both CLI captures and browser observations use the same validation and writer.
+func CaptureRepositoryComparison(ctx context.Context, workspace, stateRoot, slug, name, base, head string) (repository.ReviewPair, error) {
+	c, err := openComparisonCommand(ctx, workspace, stateRoot, slug, name)
+	if err != nil {
 		return repository.ReviewPair{}, err
 	}
+	summary, registration, service, repo, scope := c.summary, c.registration, c.service, c.repo, c.scope
 	var selection reviewSelection
 	if base == "" {
 		selection, err = service.selection(ctx, slug, scope, repo, repositoryIncarnation(summary))
@@ -385,7 +444,9 @@ func CaptureRepositoryComparison(ctx context.Context, workspace, stateRoot, slug
 	}
 	var pair repository.ReviewPair
 	if base == "" && selection.Base != "" {
-		pair, err = service.selectedPair(ctx, slug, repo, selection)
+		var selected repository.SelectedPair
+		selected, err = service.selectedPair(ctx, slug, repo, selection)
+		pair = selected.ReviewPair
 	} else {
 		pair, err = service.reader.CapturePair(ctx, repo, base, head)
 	}
@@ -399,7 +460,7 @@ func CaptureRepositoryComparison(ctx context.Context, workspace, stateRoot, slug
 		}
 	}
 	// Recheck after resolving the pair so a concurrent rebase cannot label another head.
-	current, err := service.reader.Resolve(ctx, slug, *registration, summary.Archived)
+	current, err := service.reader.Resolve(ctx, slug, registration, summary.Archived)
 	if err != nil {
 		return pair, err
 	}
@@ -422,7 +483,8 @@ func (s *repositoryReviewService) observeComparison(ctx context.Context, slug, s
 	if selection.Base != "" {
 		return nil
 	}
-	pair, err := s.selectedPair(ctx, slug, repo, selection)
+	selected, err := s.selectedPair(ctx, slug, repo, selection)
+	pair := selected.ReviewPair
 	if err != nil {
 		return err
 	}

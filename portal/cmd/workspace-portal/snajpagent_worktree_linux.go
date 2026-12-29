@@ -38,6 +38,10 @@ func handleSnajpagentWorktree(args []string) error {
 		if index+1 != len(args) {
 			return errSnajpagentWorktree
 		}
+	case "show-comparison":
+		if !session.ValidSlug(*name) || flags.NFlag() != 1 {
+			return errSnajpagentWorktree
+		}
 	case "capture-comparison":
 		if !session.ValidSlug(*name) || *clear || (*base == "") != (*head == "") {
 			return errSnajpagentWorktree
@@ -69,6 +73,8 @@ func handleSnajpagentWorktree(args []string) error {
 	err = portalweb.WithSnajpagentWorktree(scope.ctx, scope.config, scope.runtime, options.slug, check, func(ctx context.Context) error {
 		var err error
 		switch action {
+		case "show-comparison":
+			result, err = portalweb.ShowRepositoryComparison(ctx, options.workspace, options.stateRoot, options.slug, *name)
 		case "capture-comparison":
 			result, err = portalweb.CaptureRepositoryComparison(ctx, options.workspace, options.stateRoot, options.slug, *name, *base, *head)
 		case "review-base":

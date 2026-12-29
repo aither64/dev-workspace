@@ -536,10 +536,11 @@ func (s *Server) reviewHistory(ctx context.Context, summary *session.Summary, re
 		if err != nil {
 			return reviewHistoryResponse{}, err
 		}
-		pair, err := service.selectedPair(ctx, summary.Slug, repo, selection)
+		selected, err := service.selectedPair(ctx, summary.Slug, repo, selection)
 		if err != nil {
 			return reviewHistoryResponse{}, err
 		}
+		pair := selected.ReviewPair
 		review, err := service.saveReview(summary.Slug, repoID, scope, pair)
 		if err != nil {
 			return reviewHistoryResponse{}, err

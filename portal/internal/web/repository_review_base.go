@@ -219,18 +219,19 @@ func (s *repositoryReviewService) selection(ctx context.Context, slug, scope str
 		Version: repository.ReviewID(scope + "\x00" + repo.Head + "\x00" + base + "\x00" + repo.DefaultRef + "\x00" + defaultHead + "\x00" + string(encoded))}, nil
 }
 
-func (s *repositoryReviewService) selectedPair(ctx context.Context, slug string, repo repository.ReviewRepository, selection reviewSelection) (repository.ReviewPair, error) {
-	read := func(ctx context.Context) (repository.ReviewPair, error) {
+func (s *repositoryReviewService) selectedPair(ctx context.Context, slug string, repo repository.ReviewRepository, selection reviewSelection) (repository.SelectedPair, error) {
+	read := func(ctx context.Context) (repository.SelectedPair, error) {
 		if selection.Base != "" {
-			return s.reader.ExplicitPair(ctx, repo, selection.Base)
+			pair, err := s.reader.ExplicitPair(ctx, repo, selection.Base)
+			return repository.SelectedPair{ReviewPair: pair, Source: "explicit"}, err
 		}
 		saved := selection.Saved
 		// Pin the default to the identity used in the cache key, retaining the
 		// human label. A moving default cannot put a different pair in this key.
 		originalDefault := repo.DefaultRef
 		repo.DefaultRef = selection.DefaultHead
-		pair, err := s.reader.Pair(ctx, repo, saved)
-		if err == nil && selection.DefaultHead != "" && pair.BaseLabel == "Merge base with locally available "+selection.DefaultHead {
+		pair, err := s.reader.SelectPair(ctx, repo, saved)
+		if err == nil && pair.Source == "merge-base" {
 			pair.BaseLabel = "Merge base with locally available " + strings.TrimPrefix(originalDefault, "refs/remotes/")
 		}
 		if err == nil && !repo.Archived && originalDefault != "" && selection.DefaultHead == "" {
