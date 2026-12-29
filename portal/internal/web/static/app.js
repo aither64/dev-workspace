@@ -5592,7 +5592,9 @@
     if (!parent || !root) return null;
     const reads = createReadScope();
     let monitor = null, loading = false, inPage = true, entryRead = null;
-    const visible = () => inPage && !page.hidden && current() && parent.classList.contains("active") && !root.hidden;
+    const capable = page.body.dataset.monitorLead === "true";
+    const visible = () => inPage && !page.hidden && current() && (parent.classList.contains("active") && !root.hidden ||
+      capable && ["codex", "team"].some(id => page.getElementById(id)?.classList.contains("active")));
     const reportUnavailable = () => {
       const status = root.querySelector("[data-monitor-status]");
       status.textContent = "Monitor status unavailable.";
@@ -5615,10 +5617,10 @@
         if (!visible()) return;
         // The shared monitor also observes section events. Share the one
         // demand read for this entry even if both listeners refresh.
-        monitor = mountMonitors({slug, request: (...args) => entryRead ??= request(...args),
-          reads, visible, demandOnly: true, document: page, window: browser,
+        monitor = mountMonitors({slug, request: capable ? request : (...args) => entryRead ??= request(...args),
+          reads, visible, demandOnly: !capable, document: page, window: browser,
           createNotice: assets.createRefreshNotice,
-          selection: () => ({observation: getScope(), current: current()}),
+          selection: () => ({observation: getScope(), threadId: getScope(), current: current()}),
         });
       } catch {
         if (visible()) reportUnavailable();
@@ -7604,10 +7606,13 @@
         Object.keys(source).every(key => key === "kind" || key === "from") &&
         (source.from === undefined || typeof source.from === "string"));
     };
+    const monitorOutcome = entry => entry?.kind === "userMessage" && entry.activity?.action === "monitorOutcome" &&
+      typeof entry.displayText === "string" && entry.details === entry.text;
     const validPublicEntry = (entry, leadFiles = false) => {
       const tool = entry?.kind === "tool";
       if (!entry || typeof entry.itemId !== "string" ||
           Object.keys(entry).some(key => key !== "itemId" && key !== "kind" && key !== "text" && key !== "timestamp" && key !== "html" &&
+            !(monitorOutcome(entry) && ["activity", "summary", "details", "displayText"].includes(key)) &&
             !(tool && (key === "summary" || key === "activity" || key === "details")) &&
             !(leadFiles && key === "attachments" && firstInput(entry))) ||
           (entry.text !== undefined && typeof entry.text !== "string")) return false;
@@ -8210,7 +8215,7 @@
       }
       if (communicationScope) scopedSources.observe(communicationPanel, {attributes: true, attributeFilter: ["data-communication-scope"]});
     }
-    const visible = (entry, name = filter) => member && entry.kind === "teamMessage" ?
+    const visible = (entry, name = filter) => monitorOutcome(entry) ? ["activity", "all"].includes(name) : member && entry.kind === "teamMessage" ?
       name === "all" || name === "messages" : transcriptEntryVisible(entry, name);
     const activeView = () => views.get(filter) || allView;
     readingPosition = transcript ? createEntryReadingPosition(browser) : null;
@@ -8335,8 +8340,8 @@
         if (!reusable) {
           message = page.createElement("div");
           const presentation = transcriptEntryPresentation(entry);
-          const tool = entry.kind === "tool" ? toolPresentation(entry) : null;
-          message.className = `message ${presentation.kind}`;
+          const tool = monitorOutcome(entry) ? entry : entry.kind === "tool" ? toolPresentation(entry) : null;
+          message.className = monitorOutcome(entry) ? "message event monitor-outcome" : `message ${presentation.kind}`;
           message.dataset.transcriptEntryKey = key;
           if (presentation.team || presentation.session) {
             const label = page.createElement("div");

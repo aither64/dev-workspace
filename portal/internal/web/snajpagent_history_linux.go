@@ -1678,6 +1678,7 @@ func (s *Server) snajpagentHistoryLanding(w http.ResponseWriter, req *http.Reque
 	}
 	defer transport.abortUnfinished()
 	data.ConversationScope = grant.scope
+	data.ProtectedMonitors = s.supportsManagedMonitors(lead)
 	data.ProtectedResources = grant.resources != nil && lead.custody.Spec.Worker.ManagedNewV1 != ""
 	if data.ProtectedTeam {
 		data.CommunicationScope = PiConversationScope(lead.audience.handle.Conversation)
@@ -4206,6 +4207,10 @@ func (s *Server) presentSnajpagentHistory(page *backend.TranscriptPage) {
 	rendered := false
 	for i := range page.Entries {
 		entry := &page.Entries[i]
+		presentBackendMonitorTranscriptEntry(entry)
+		if entry.Activity != nil && entry.Activity.Action == "monitorOutcome" {
+			continue
+		}
 		if entry.Text != "" && (entry.Kind == "userMessage" || entry.Kind == "agentMessage") {
 			plain, markdown := snajpagentDisplayText(*entry)
 			entry.Text = plain

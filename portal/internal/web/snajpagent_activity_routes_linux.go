@@ -3,6 +3,8 @@ package web
 import (
 	"errors"
 	"net/http"
+	"os"
+	"path/filepath"
 	"time"
 
 	"github.com/aither64/dev-workspace/portal/internal/monitoroperation"
@@ -68,12 +70,25 @@ func (s *Server) snajpagentMonitorRead(w http.ResponseWriter, req *http.Request,
 	}
 	r := req.Clone(req.Context())
 	r.Header.Set(snajpagentConversationScopeHeader, observation[0])
-	// The same protected audience and passive publication guard establish the
-	// unsupported state. Utility/CI storage has no managed producer here.
+	// Use the protected audience for the read and for final publication.
 	if !s.withSnajpagentNavigation(w, r, slug, false, false, r.Method == http.MethodGet,
-		func(writer http.ResponseWriter, _ *http.Request, summary *session.Summary, scope string, _ *snajpagentHistoryLead) {
+		func(writer http.ResponseWriter, _ *http.Request, summary *session.Summary, scope string, lead *snajpagentHistoryLead) {
 			if summary.Archived {
 				http.NotFound(writer, r)
+				return
+			}
+			if s.supportsManagedMonitors(lead) {
+				items, err := s.managedMonitors().Views(r.Context(), lead.audience.handle.Conversation)
+				if err != nil {
+					http.Error(writer, "Monitor status unavailable.", http.StatusServiceUnavailable)
+					return
+				}
+				// Protected pages use the scoped selection instead of native thread IDs.
+				for i := range items {
+					items[i].Owner.ThreadID = scope
+					items[i].Recipient.ThreadID = scope
+				}
+				s.writeJSON(writer, http.StatusOK, monitorViewSnapshot{Availability: "available", Observation: scope, ObservedAt: time.Now().UTC(), Items: items})
 				return
 			}
 			s.writeJSON(writer, http.StatusOK, monitorViewSnapshot{
@@ -84,4 +99,12 @@ func (s *Server) snajpagentMonitorRead(w http.ResponseWriter, req *http.Request,
 		}) {
 		http.NotFound(w, req)
 	}
+}
+
+func (s *Server) supportsManagedMonitors(lead *snajpagentHistoryLead) bool {
+	if lead == nil || !s.snajpagentDurableSendConfigured() {
+		return false
+	}
+	marker, err := os.ReadFile(filepath.Join(lead.custody.Spec.Descriptor.AppStorePath, "share/dev-workspace/managed-monitors"))
+	return err == nil && string(marker) == "1\n"
 }

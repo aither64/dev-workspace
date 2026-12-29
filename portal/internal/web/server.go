@@ -384,6 +384,7 @@ type pageData struct {
 	Archived                     []session.Summary
 	ProtectedWorkLinks           []string
 	ProtectedNavigation          bool
+	ProtectedMonitors            bool
 	ProtectedAttachCLI           string
 	ProtectedAttachWorkspace     string
 	WorkCount                    int

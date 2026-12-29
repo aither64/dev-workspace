@@ -59,7 +59,7 @@ func TestMonitorTranscriptProjection(t *testing.T) {
 			native := codex.TranscriptEntry{Kind: "userMessage", Text: text, TurnID: "turn", ItemID: "item", ClientUserMessageID: "input", ClientUserMessageDigest: "digest", Timestamp: "2026-11-30T12:00:00Z", Attachments: []codex.Attachment{{ID: "attachment"}}}
 			neutral := backend.TranscriptEntry{Kind: "userMessage", Text: text, TurnID: "turn", ItemID: "item", ClientUserMessageID: "input", ClientUserMessageDigest: "digest", Timestamp: native.Timestamp, Attachments: []backend.Attachment{{ID: "attachment"}}}
 			presentMonitorTranscriptEntry(&native)
-			presentPiMonitorTranscriptEntry(&neutral)
+			presentBackendMonitorTranscriptEntry(&neutral)
 			if native.Activity == nil || neutral.Activity == nil || native.Activity.Action != "monitorOutcome" || neutral.Activity.Action != "monitorOutcome" {
 				t.Fatal("monitor semantic action missing from native/Pi projection")
 			}
@@ -68,7 +68,7 @@ func TestMonitorTranscriptProjection(t *testing.T) {
 			}
 			before, _ := json.Marshal([]any{native, neutral})
 			presentMonitorTranscriptEntry(&native)
-			presentPiMonitorTranscriptEntry(&neutral)
+			presentBackendMonitorTranscriptEntry(&neutral)
 			after, _ := json.Marshal([]any{native, neutral})
 			if string(before) != string(after) {
 				t.Fatal("repeat/history presentation changed")

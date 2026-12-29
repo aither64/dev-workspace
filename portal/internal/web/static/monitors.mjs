@@ -42,7 +42,7 @@ export function mountMonitors({slug, request, reads, selection, createNotice, vi
   const current = root.querySelector("[data-monitor-current]"), history = root.querySelector("[data-monitor-history]");
   const historyLabel = root.querySelector("[data-monitor-history-label]");
   const rowCache = new Map();
-  let saved = null, availability = "loading", failed = false, successfulAt = -Infinity;
+  let failures = 0, saved = null, availability = "loading", failed = false, successfulAt = -Infinity;
   let pending = null, generation = 0, timer = null, staleTimer = null, paused = false;
   const binding = () => JSON.stringify(selection());
   let selected = binding();
@@ -77,7 +77,7 @@ export function mountMonitors({slug, request, reads, selection, createNotice, vi
     text(row.recipient, `${item.recipient?.member || "Unknown"}${item.recipient?.current ? "" : " (previous conversation)"}`);
     const source = item.source || {}, result = item.result || {}, health = item.health || {};
     const fields = [
-      ["Monitor ID", item.id], ["Observer", item.executionOwner === "runtime-ci" ? "Runtime CI observer" : "Native utility"],
+      ["Monitor ID", item.id], ["Observer", item.executionOwner === "runtime-ci" ? "Runtime CI observer" : item.executionOwner === "runtime-local" ? "Session service" : "Native utility"],
       ["Registered", time(item.createdAt)], ["Source", source.provider || source.kind], ["Repository", source.repository],
       ["Workflow", source.workflowId], ["Run", source.runId], ["Attempt", source.runAttempt],
       ["Commit", source.commit], ["Revision", source.revision], ["Owner", `${item.owner?.member || "Unknown"} · ${item.owner?.threadId || "Unknown"}`],
@@ -85,7 +85,8 @@ export function mountMonitors({slug, request, reads, selection, createNotice, vi
       ["Health", health.supported === false ? "This observer does not report live activity." : title(health.state)],
       ["Last observation", time(health.observedAt)], ["Last attempt", time(health.lastAttemptAt)],
       ["Outcome", result.outcome ? title(result.outcome) : null], ["Conclusion", result.conclusion],
-      ["Exit status", result.exitStatus], ["Result recorded", result.recordedAt ? time(result.recordedAt) : null],
+      ["Elapsed", Number.isFinite(result.elapsedMillis) ? `${(result.elapsedMillis / 1000).toFixed(1)} s` : null],
+      ["Detail", result.detail], ["Exit status", result.exitStatus], ["Result recorded", result.recordedAt ? time(result.recordedAt) : null],
       ["Notification", notification(item)], ["Observation detail", health.reason], ["Notification detail", item.notification?.reason],
     ];
     const url = monitorSourceURL(source.url);
@@ -157,7 +158,7 @@ export function mountMonitors({slug, request, reads, selection, createNotice, vi
     for (const [id] of rowCache) if (!retained.has(id)) rowCache.delete(id);
     const message = demandOnly && !selection().current ? "Monitor status unavailable." :
       availability === "unsupported" ? "Monitor visibility is not supported by this server." :
-      !saved ? availability === "loading" ? "" : "Monitor status unavailable." :
+      !saved ? availability === "loading" || !failed ? "" : "Monitor status unavailable." :
         stale() ? "Monitor status is out of date. Showing the last known status." : items.length ?
           `${items.length} ${items.length === 1 ? "monitor" : "monitors"} · Updated ${time(saved.observedAt)}` : "No registered monitors.";
     text(status, message);
@@ -165,7 +166,7 @@ export function mountMonitors({slug, request, reads, selection, createNotice, vi
     root.classList.toggle("monitor-stale", Boolean(saved) && stale());
     page.querySelectorAll("[data-monitor-indicator]").forEach(element => {
       const row = element.closest("[data-team-stats]");
-      renderIndicator(element, row ? {member: row.dataset.teamStats, threadId: row.dataset.monitorThread} : selection());
+      renderIndicator(element, row ? {member: row.dataset.teamStats, threadId: row.dataset.monitorThread || (row.dataset.teamStats === "lead" ? selection().threadId : undefined)} : selection());
     });
   };
   const schedule = () => {
@@ -192,13 +193,13 @@ export function mountMonitors({slug, request, reads, selection, createNotice, vi
         availability = result.availability;
         if (availability === "available") {
           if (!Array.isArray(result.items)) throw new Error("Monitor status unavailable.");
-          saved = result; successfulAt = Date.now(); failed = false; notice.success();
+          saved = result; successfulAt = Date.now(); failures = 0; failed = false; notice.success();
           browser.clearTimeout(staleTimer); staleTimer = browser.setTimeout(render, 30_001);
-        } else { failed = true; notice.failure(new Error("Monitor status unavailable.")); }
+        } else { failed = ++failures > 1; notice.failure(new Error("Monitor status unavailable.")); }
       } catch (error) {
         if (pending !== operation || generation !== ticket || binding() !== key || !read.isCurrent() || paused || !selection().current) return;
         availability = !demandOnly && [404, 405, 501].includes(error.status) ? "unsupported" : "unavailable";
-        failed = true; notice.failure(new Error("Monitor status unavailable."));
+        failed = ++failures > 1; notice.failure(new Error("Monitor status unavailable."));
       } finally {
         read.finish();
         if (pending === operation) { pending = null; render(); schedule(); }
@@ -209,7 +210,7 @@ export function mountMonitors({slug, request, reads, selection, createNotice, vi
   const selectionChanged = () => {
     if (selected === binding()) return;
     selected = binding(); ++generation; pending?.controller.abort(); pending = null;
-    saved = null; availability = "loading"; failed = false; successfulAt = -Infinity;
+    saved = null; availability = "loading"; failures = 0; failed = false; successfulAt = -Infinity;
     render(); void refresh();
   };
   const suspend = () => {

@@ -160,7 +160,7 @@ func presentMonitorTranscriptEntry(entry *codex.TranscriptEntry) {
 	}
 }
 
-func presentPiMonitorTranscriptEntry(entry *backend.TranscriptEntry) {
+func presentBackendMonitorTranscriptEntry(entry *backend.TranscriptEntry) {
 	if entry.Kind != "userMessage" || entry.Communication != nil || entry.Activity != nil || entry.DisplayText != nil || entry.Summary != "" || entry.Details != "" || entry.HTML != "" && entry.HTML != html.EscapeString(entry.Text) || len(entry.Questions) != 0 || len(entry.QuestionReplies) != 0 {
 		return
 	}
