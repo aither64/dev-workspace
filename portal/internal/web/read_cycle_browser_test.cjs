@@ -229,6 +229,25 @@ for (const length of [2, 180]) test(`protected transcript retains ${length} rows
   assert.ok(focus === summary && disclosure.open);
 });
 
+test("room-only refresh keeps the history date with its messages", () => {
+  const h = protectedTranscriptFixture();
+  const time = "2026-12-19T12:00:00Z";
+  h.state.history.rows = [h.row("history", time)];
+  h.state.roomRows = [h.row("room", time, "teamMessage")];
+  h.state.roomRows[0].entry.itemId = "room";
+  h.render(new Set(), true);
+  const [day, history, room] = h.entries.children;
+  h.render(new Set(), false, true);
+  assert.ok(h.entries.children[0] === day && h.entries.children[1] === history && h.entries.children[2] === room);
+  h.state.roomRows = [h.row("room", "2026-12-20T12:00:00Z", "teamMessage")];
+  h.state.roomRows[0].entry.itemId = "room";
+  h.render(new Set(), false, true);
+  h.state.roomRows = [];
+  h.render(new Set(), false, true);
+  assert.equal(h.entries.children.length, 2);
+  assert.ok(h.entries.children[0] === day && h.entries.children[1] === history);
+});
+
 test("protected transcript updates timestamps and removes withdrawn rows without detaching survivors", () => {
   const h = protectedTranscriptFixture();
   const firstDay = "2026-12-19T12:00:00Z", secondDay = "2026-12-20T12:00:00Z";
@@ -238,9 +257,15 @@ test("protected transcript updates timestamps and removes withdrawn rows without
   h.state.roomRows = [h.row("room", undefined, "teamMessage")];
   h.render(new Set(), true);
   const [day, message, working, room] = h.entries.children;
+  assert.equal(room.children.at(-1).children.length, 1);
+  h.state.roomRows = [h.row("room", secondDay, "teamMessage")];
+  h.render(new Set(), false);
+  assert.equal(room.children.at(-1).children.at(-1).textContent, "Exact");
+  const formats = h.counts().formats;
   h.state.roomRechecking = true;
   h.render(new Set(), false);
   assert.equal(room.inert, true);
+  assert.equal(h.counts().formats, formats);
   assert.equal(h.counts().detached, 0);
 
   h.state.history.rows = [prior, {...current, entry: {...current.entry, timestampApproximate: true}}];

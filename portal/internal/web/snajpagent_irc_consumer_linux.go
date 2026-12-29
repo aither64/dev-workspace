@@ -318,6 +318,9 @@ func (s *Server) snajpagentIRCAction(ctx context.Context, w http.ResponseWriter,
 		if publicRoom {
 			return s.publishSnajpagentPublicRoom(ctx, w, op, roomPin, executable, selected, boundary, request.IRC.Before, check, step, readStep)
 		}
+		if roomPin != nil {
+			roomPin.SetRoomTimestamps(ctx, page.Rows)
+		}
 		if readStep != nil {
 			return s.publishSnajpagentRoomReadResult(ctx, w, readStep.grant, page, boundary, false, nil,
 				func(ctx context.Context) error {

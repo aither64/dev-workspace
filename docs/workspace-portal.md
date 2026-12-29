@@ -2883,7 +2883,8 @@ roster address such as `implementer0` to ask that agent to work. Reading history
 or posting without a mention doesn’t start a task.
 
 Open **Conversation → Team** to read `#team`. The **All** filter also shows
-the shared room. To assign work in a Full team, open the room in the attached
+the shared room. Room messages show the recorded IRC time in your local
+time zone when available. To assign work in a Full team, open the room in the attached
 terminal and send a message with the member's exact `@nick`. Use
 `dev-session team list <slug> --as-is` to see the roster.
 

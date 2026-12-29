@@ -8117,7 +8117,7 @@
           const itemId = `team-irc:${row.stream}:${row.sequence}`;
           const key = epoch ? `${itemId}:${epoch.epoch}` : itemId;
           rows.set(key, {key, roomEpoch: epoch?.epoch, sequence: row.seq, entry: {kind: "teamMessage", itemId, text: row.text,
-            communication: {kind: "team", from: row.nick}}});
+            timestamp: row.timestamp, communication: {kind: "team", from: row.nick}}});
         }
         const next = [...rows.values()].sort((a, b) => a.sequence - b.sequence);
         const changed = new Set(next.filter(({key, entry}) => previous.get(key)?.text !== entry.text ||
@@ -8318,9 +8318,9 @@
         const sameSource = prior?.source === source;
         const sameTime = sameSource && prior.entry.timestamp === entry.timestamp &&
           (prior.entry.timestampApproximate === true) === (entry.timestampApproximate === true);
-        const timestamp = source === "history" ?
+        const timestamp = source === "history" || source === "room" ?
           (sameTime ? prior.timestamp : assets.formatTranscriptTimestamp?.(entry)) : undefined;
-        if (timestamp?.dateKey && timestamp.dateKey !== lastDate) {
+        if (source === "history" && timestamp?.dateKey && timestamp.dateKey !== lastDate) {
           lastDate = timestamp.dateKey;
           const occurrence = dateOccurrences.get(lastDate) || 0;
           dateOccurrences.set(lastDate, occurrence + 1);

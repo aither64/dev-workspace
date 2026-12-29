@@ -595,7 +595,8 @@ func serveTeamRoomBrowserPage(f *protectedDirectHTTPFixture, w http.ResponseWrit
 			rowStream = strings.Repeat("3", 32)
 		}
 		page.Rows = append(page.Rows, sessionview.IRCRow{Seq: seq, Sequence: seq, Stream: rowStream,
-			Kind: "message", Nick: "fixture-operator", Text: fmt.Sprintf("Shared content %02d", seq)})
+			Timestamp: time.Unix(int64(seq), 0).UTC().Format(time.RFC3339),
+			Kind:      "message", Nick: "fixture-operator", Text: fmt.Sprintf("Shared content %02d", seq)})
 	}
 	_ = json.NewEncoder(w).Encode(snajpagentLiveIRCPage(page, boundary, true))
 }

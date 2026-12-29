@@ -240,6 +240,9 @@ func (s *Server) publishSnajpagentPublicRoom(ctx context.Context, w http.Respons
 	if err != nil && (readStep == nil || !errors.As(err, &progress)) {
 		return s.snajpagentRoomReadResult(ctx, w, boundary, checkAuthority, err)
 	}
+	if progress == nil {
+		pin.SetRoomTimestamps(ctx, page.Rows)
+	}
 	step("paired_publication")
 	return s.publishSnajpagentRoomReadResult(ctx, w, grant, page, boundary, lead.publicWriters != nil, progress, recheck)
 }

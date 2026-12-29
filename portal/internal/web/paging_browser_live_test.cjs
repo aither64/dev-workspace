@@ -8306,6 +8306,7 @@ async function checkProtectedTabRetention(page, baseURL, slug, scenario) {
   await roomRead(31, () => older.click());
   await expect(rows).toHaveCount(20);
   await expect(rows.first()).toContainText("Shared content 21");
+  await expect(rows.first().locator("time.message-time")).toHaveAttribute("datetime", new Date(21_000).toISOString());
   const teamOffset = await captureAnchor(3);
 
   // A non-IRC journal append changes the signed boundary for the same route.
@@ -8354,6 +8355,7 @@ async function checkProtectedTabRetention(page, baseURL, slug, scenario) {
   assert.notEqual(appended.boundary, olderBound.boundary);
   await expect(roomMessages).toHaveCount(46);
   await expect(roomMessages.last()).toContainText("Shared content 46");
+  await expect(roomMessages.last().locator("time.message-time")).toHaveAttribute("datetime", new Date(46_000).toISOString());
   await assertAnchor(allOffset);
   roomSequence = 58;
   await roomRead(0, refreshRoom);

@@ -87,16 +87,11 @@ func indexActivityPhase(idx io.ReaderAt, id string, state sessionview.State) str
 
 // Newest first. Check the whole bounded window before exposing any hints.
 func activityIndex(idx io.ReaderAt, id string, seq uint64, digest string, limit uint64) [][]byte {
-	var header [112]byte
-
 	if seq == 0 || seq > math.MaxInt64/128 || !lowerHex(digest, 64) {
 		return nil
 	}
-	le := binary.LittleEndian
-	if _, err := idx.ReadAt(header[:], 0); err != nil ||
-		string(header[:10]) != "SNAGIDX\x00\x00\x00" || le.Uint16(header[10:]) != 2 ||
-		le.Uint32(header[12:]) != 112 || le.Uint32(header[16:]) != 96 || le.Uint32(header[20:]) != 32 ||
-		hex.EncodeToString(header[24:40]) != id || sha256.Sum256(header[:80]) != [32]byte(header[80:]) {
+	salt := activityIndexSalt(idx, id)
+	if salt == nil {
 		return nil
 	}
 	first := max(seq, limit) - limit + 1
@@ -109,11 +104,27 @@ func activityIndex(idx io.ReaderAt, id string, seq uint64, digest string, limit 
 
 	for n := seq; n >= first; n-- {
 		entry := tail[activityOffset(n)-start:][:96]
-		if le.Uint64(entry) != n || n == seq && hex.EncodeToString(entry[32:64]) != digest ||
-			sha256.Sum256(append(header[48:80:80], entry[:64]...)) != [32]byte(entry[64:]) {
+		if !validActivityEntry(salt, entry, n) || n == seq && hex.EncodeToString(entry[32:64]) != digest {
 			return nil
 		}
 		entries = append(entries, entry)
 	}
 	return entries
+}
+
+func activityIndexSalt(idx io.ReaderAt, id string) []byte {
+	var header [112]byte
+	le := binary.LittleEndian
+	if _, err := idx.ReadAt(header[:], 0); err != nil ||
+		string(header[:10]) != "SNAGIDX\x00\x00\x00" || le.Uint16(header[10:]) != 2 ||
+		le.Uint32(header[12:]) != 112 || le.Uint32(header[16:]) != 96 || le.Uint32(header[20:]) != 32 ||
+		hex.EncodeToString(header[24:40]) != id || sha256.Sum256(header[:80]) != [32]byte(header[80:]) {
+		return nil
+	}
+	return header[48:80:80]
+}
+
+func validActivityEntry(salt, entry []byte, seq uint64) bool {
+	return binary.LittleEndian.Uint64(entry) == seq &&
+		sha256.Sum256(append(salt, entry[:64]...)) == [32]byte(entry[64:])
 }

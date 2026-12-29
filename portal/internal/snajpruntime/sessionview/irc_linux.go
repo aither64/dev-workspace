@@ -293,6 +293,8 @@ func (c *Client) SubmitIRC(ctx context.Context, controller Controller, target IR
 }
 
 type IRCRow struct {
+	// Optional portal display metadata, outside the native read reply.
+	Timestamp string `json:"timestamp,omitempty"`
 	Seq       uint64 `json:"seq"`
 	Kind      string `json:"kind"`
 	Stream    string `json:"stream"`

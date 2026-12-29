@@ -65,8 +65,8 @@ func responseFailures(journal io.ReaderAt, entries [][]byte) []ResponseFailure {
 			continue
 		}
 		probes++
-		_, closed := failureRecord(journal, end, 1)
-		at, p := failureRecord(journal, fail, 1)
+		_, closed := indexedRecord(journal, new([16384]byte), end, 1)
+		at, p := indexedRecord(journal, new([16384]byte), fail, 1)
 		if len(closed) < 16 || len(p) < 43 || !bytes.Equal(closed[:16], p[:16]) || at == 0 || at > 8640000000000000 {
 			continue
 		}
@@ -79,7 +79,7 @@ func responseFailures(journal io.ReaderAt, entries [][]byte) []ResponseFailure {
 			continue
 		}
 		if i+2 < len(entries) && le.Uint16(entries[i+2][20:]) == 160 {
-			started, prefix := failureRecord(journal, entries[i+2], 2)
+			started, prefix := indexedRecord(journal, new([16384]byte), entries[i+2], 2)
 			if len(prefix) >= 38 && bytes.Equal(prefix[2:38], p[:36]) && started > 0 && started < at {
 				f.Duration = at - started
 			}
@@ -131,13 +131,12 @@ func failureReason(class byte, message string) string {
 
 // Native single-record batches use zero-delimited frames, encoded in
 // independent blocks of up to 254 bytes. Ignore compressed or future forms.
-func failureRecord(journal io.ReaderAt, entry []byte, version uint16) (uint64, []byte) {
+func indexedRecord(journal io.ReaderAt, buf *[16384]byte, entry []byte, version uint16) (uint64, []byte) {
 	le := binary.LittleEndian
 	off := le.Uint64(entry[8:])
 	if off < 96 || off > math.MaxInt64-16384 || le.Uint32(entry[16:]) != 112 {
 		return 0, nil
 	}
-	var buf [16384]byte
 	n, _ := journal.ReadAt(buf[:], int64(off))
 	end := bytes.IndexByte(buf[:n], 0)
 	if end < 0 {
