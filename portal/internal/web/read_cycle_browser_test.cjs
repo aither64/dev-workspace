@@ -1128,7 +1128,7 @@ test("verified Codex member removal uses the existing lead navigation", async t 
   assert.deepEqual(h.navigations, ["https://example.test/example/#codex"]);
 });
 
-function lifecycleDetails(pendingLifecycle = "", protectedSession = false, update = false, sessionStorage) {
+function lifecycleDetails(pendingLifecycle = "", protectedSession = false, update = false, sessionStorage, saveUpdateDrafts) {
   const h=lane("details"), elements=new Map(), navigations=[], revivals=[];
   const node=()=>({hidden:false,textContent:"",dataset:{},listeners:{},
     addEventListener(name,handler){this.listeners[name]=handler;},
@@ -1158,7 +1158,7 @@ function lifecycleDetails(pendingLifecycle = "", protectedSession = false, updat
     options:{targetId:target.targetId,journalId:"b".repeat(64)}};
   const initialRead = deferred();
   let operationReads = 0;
-  const context={...h.context,createLifecycleTargetState,lifecycleOperationMatches,lifecyclePresentation,lifecycleRecoveryAction,protectedSession,sessionStorage,
+  const context={...h.context,saveUpdateDrafts,createLifecycleTargetState,lifecycleOperationMatches,lifecyclePresentation,lifecycleRecoveryAction,protectedSession,sessionStorage,
     setControlLabel:(element,label)=>{element.textContent=label;},
     body:{dataset:{session:target.slug,pendingLifecycle,lifecycleTargetId:target.targetId,lifecycle:target.lifecycle,
       archived:"true",rootThreadId:target.threadId}},
@@ -1174,7 +1174,7 @@ function lifecycleDetails(pendingLifecycle = "", protectedSession = false, updat
     "return {retry:retryRevive, open:openLifecycleConfirmation, show:showLifecycle, last:()=>lastLifecycleOperation, target: lifecycleTargets.current,",
   );
   const script=mount+
-    "\nconst lifecycle = mountSessionLifecycle({body, client, pageReads: protectedSession ? undefined : pageReads, protectedSession});\n"+
+    "\nconst lifecycle = mountSessionLifecycle({body, client, pageReads: protectedSession ? undefined : pageReads, protectedSession, saveUpdateDrafts});\n"+
     appSection(detailsStart, detailsEnd);
   const api=vm.runInNewContext(script+"\n({...lifecycle,refresh:refreshSessionDetails,pending:()=>body.dataset.pendingLifecycle})",context);
   return {...h,api,context,dialog,form,submit,target,operation,accepted,initialRead,navigations,revivals,elements,
@@ -1186,7 +1186,7 @@ test("restart update confirms the displayed pair and monitors the exact receipt"
   const template = fs.readFileSync(__dirname + "/templates/session.html", "utf8");
   const dialog = template.match(/<dialog id="restart-update-dialog">([\s\S]*?)<\/dialog>/)[1];
   assert.ok(dialog.includes("Agents have up to five minutes to finish their work. If the portal can’t verify a safe restart by then, the session keeps running. You may lose unsaved terminal input or media. If recovery fails after shutdown, the session may stay stopped."));
-  assert.ok(dialog.includes("After 4 minutes 45 seconds, the portal can interrupt work that’s still running. Commands may already have taken effect. If the portal can’t verify a safe restart within five minutes, the session keeps running."));
+  assert.ok(dialog.includes("After 4 minutes 45 seconds, the portal can interrupt work that’s still running. Commands may already have taken effect. If the portal can’t verify a safe restart within six minutes, the session keeps running."));
   assert.ok(dialog.includes("Active goals stay paused even if the restart fails."));
   assert.ok(dialog.includes("After a successful restart, the update may resume one eligible goal it paused between turns. Other paused goals stay paused."));
   const h = lifecycleDetails("", true, true);
@@ -3140,4 +3140,74 @@ test("failed definite refusal storage keeps the original targeted waiting entry"
     [[id, "Input 1"], [f.id(2), "Input 2"]]);
   assert.equal(f.state("inbox.refused"), null);
   assert.deepEqual(f.calls, [["post", id]]);
+});
+
+test("returning to chat adopts an external update only for this session and releases the composer on failure", async t => {
+  const h = lifecycleDetails("", true, true);
+  t.after(() => h.context.pageReads.pause());
+  const form = {};
+  h.elements.set("message-form", form);
+  await tick();
+  const running = {slug: "example", kind: "restart-update", receiptId: "external", attempt: 1,
+    state: "running", phase: "starting", options: {sourceVersion: "1", targetVersion: "1", sessionTargetId: "other"}};
+  h.context.client.operation = async () => running;
+  await h.api.checkUpdate();
+  assert.equal(h.context.body.dataset.updating, undefined);
+  running.options.sessionTargetId = h.target.targetId;
+  await h.api.checkUpdate();
+  assert.equal(h.context.body.dataset.updating, "true");
+  assert.equal(h.title.textContent, "Updating Snajpagent");
+  assert.equal(h.detail.textContent.includes("1 → 1"), false);
+  assert.equal(form.inert, true);
+  h.initialRead.resolve({...running, state: "failed", phase: "not_started"});
+  await tick();
+  assert.equal(form.inert, true);
+  h.api.show({...running, state: "failed", error: "Update stopped."});
+  assert.equal(form.inert, false);
+  assert.equal(h.context.body.dataset.updating, undefined);
+  assert.match(h.detail.textContent, /Update stopped/);
+});
+
+test("visible chat dispatches history and activity before optional refreshes", async () => {
+  const {prioritizeConversation} = require("./static/app.js");
+  const page = Object.assign(new EventTarget(), {hidden: false,
+    getElementById: () => ({classList: {contains: () => true}})});
+  const calls = [], pageRead = deferred();
+  const read = prioritizeConversation(page, path => {
+    calls.push(path);
+    return path.endsWith("/page") ? pageRead.promise : Promise.resolve();
+  });
+  page.dispatchEvent(new Event("visibilitychange"));
+  const details = read("/example/details");
+  const cancel = new AbortController();
+  const stats = read("/example/team-stats?roster=a", {signal: cancel.signal});
+  cancel.abort();
+  const history = read("/example/thread/page");
+  await read("/example/activity");
+  await read("/example/team", {method: "POST"});
+  assert.deepEqual(calls, ["/example/thread/page", "/example/activity", "/example/team"]);
+  pageRead.resolve({});
+  await Promise.all([details, history, assert.rejects(stats, {name: "AbortError"})]);
+  assert.equal(calls.at(-1), "/example/details");
+  assert.equal(calls.length, 4);
+});
+
+test("an external update finishing with staged uploads keeps the current tab open", async t => {
+  for (const staged of [true, false]) {
+    const h = lifecycleDetails("", true, true, undefined, (_, options) => !options?.reloading || !staged);
+    t.after(() => h.context.pageReads.pause());
+    h.initialRead.resolve({state: "idle"});
+    await tick();
+    const operation = {slug: "example", kind: "restart-update", receiptId: "external", attempt: 1,
+      state: "running", phase: "starting", options: {targetId: "target", journalId: "journal", sessionTargetId: h.target.targetId}};
+    h.context.client.operation = async () => operation;
+    await h.api.checkUpdate();
+    h.context.client.operation = async () => ({...operation, state: "complete", phase: "complete"});
+    await [...h.timers.values()].find(item => item.delay === 1200).fn();
+    assert.deepEqual(h.navigations, staged ? [] : ["reload"]);
+    if (staged) {
+      assert.equal(h.context.body.dataset.updating, undefined);
+      assert.match(h.detail.textContent, /draft could not be saved/);
+    }
+  }
 });

@@ -2006,10 +2006,10 @@
         `Snajpagent ${operation.options.sourceVersion} → ${operation.options.targetVersion}` : "";
       const beforeShutdown = operation.options && !operation.options.journalExpected;
       if (operation.state === "running") {
-        let detail = pair;
+        let detail = operation.options?.sourceVersion === operation.options?.targetVersion ? "" : pair;
         if (operation.phase === "stopping") detail = "Stopping the session and verifying recovery.";
         if (operation.phase === "starting" && beforeShutdown) {
-          detail = [pair, "Waiting for work to finish and checking whether the session can restart safely."].filter(Boolean).join(" ");
+          detail = [detail, "Waiting for work to finish and checking whether the session can restart safely."].filter(Boolean).join(" ");
         }
         return {title: "Updating Snajpagent", detail, retry: false, tone: "running"};
       }
@@ -6853,6 +6853,40 @@
     return {setOffer, clear: () => setOffer(null)};
   };
 
+  // On return, let the newest page and activity use the first browser
+  // connections. A slow or absent history read must not stall other views.
+  const prioritizeConversation = (page, fetchRequest) => {
+    let pending = null;
+    page.addEventListener("visibilitychange", () => {
+      pending?.finish();
+      if (page.hidden || !page.getElementById("codex")?.classList.contains("active")) return;
+      let release;
+      const ready = new Promise(resolve => { release = resolve; });
+      const finish = () => {
+        clearTimeout(timer);
+        if (pending?.ready === ready) pending = null;
+        release();
+      };
+      const timer = setTimeout(finish, 2500);
+      pending = {ready, finish};
+    }, true);
+    return async (path, options = {}) => {
+      const wake = pending;
+      if (!wake || (options.method || "GET") !== "GET") return fetchRequest(path, options);
+      const endpoint = path.split("?")[0];
+      if (endpoint.endsWith("/thread/page") || endpoint.endsWith("/team-thread")) {
+        try { return await fetchRequest(path, {...options, priority: "high"}); }
+        finally { wake.finish(); }
+      }
+      if (endpoint.endsWith("/activity") || endpoint.endsWith("/team-stats") && path.includes("member=")) return fetchRequest(path, {...options, priority: "high"});
+      if (/\/(?:team-stats|details|tasks|monitors|provider-limits|worker-provider|queue)$/.test(endpoint)) {
+        await wake.ready;
+        options.signal?.throwIfAborted();
+      }
+      return fetchRequest(path, options);
+    };
+  };
+
   const mountProtectedLeadConversation = ({body, page, browser, assets, request: requestJSON, fetchRequest: fetchResponse, reopen}) => {
     const slug = body.dataset.session;
     const backend = body.dataset.sessionBackend;
@@ -9985,6 +10019,13 @@
       if (operation.state !== "running" || operation.receiptId !== lastLifecycleOperation.receiptId ||
           operation.attempt !== lastLifecycleOperation.attempt) archiveCancelError = "";
       lastLifecycleOperation = operation;
+      if (protectedSession) {
+        const updating = operation.kind === "restart-update" && operation.state === "running";
+        if (updating) body.dataset.updating = "true";
+        else delete body.dataset.updating;
+        const form = document.getElementById("message-form");
+        if (form) form.inert = updating;
+      }
       renderArchiveFailure();
       if (!lifecycleObservedAt && operation.startedAt) {
         const startedAt = Date.parse(operation.startedAt);
@@ -10107,7 +10148,7 @@
     };
     const finishLifecycle = (operation) => {
       if (operation.kind === "restart-update") {
-        if (saveUpdateDrafts(operation.options)) {
+        if (saveUpdateDrafts(operation.options, {reloading: true})) {
           const outcome = projectGoalNotice(operation).goalResumeOutcome;
           if (outcome) rememberGoalNotice(operation, outcome);
           location.reload();
@@ -10174,11 +10215,13 @@
       showLifecycle(firstOperation || {kind, state: "running"});
       lifecycleClock = setInterval(() => showLifecycle(), 1000);
       const generation = lifecycleGeneration;
+      let missedPolls = 0;
       const poll = async () => {
         if (kind === "restart-update" && pageLeaving()) { stopLifecycleTimers(); return; }
         try {
           const operation = await client.operation();
           if (generation !== lifecycleGeneration || kind === "restart-update" && pageLeaving()) return;
+          missedPolls = 0;
           if (!firstOperation?.receiptId || operation.receiptId !== firstOperation.receiptId ||
               operation.kind !== kind || kind === "restart-update" &&
                 (!lifecycleOperationBelongsToPage(kind, operation) ||
@@ -10216,6 +10259,10 @@
           lifecyclePollTimer = setTimeout(poll, 1200);
         } catch (error) {
           if (generation === lifecycleGeneration && (kind !== "restart-update" || !pageLeaving())) {
+            if (kind === "restart-update" && (!error.status || error.status >= 500) && ++missedPolls <= 3) {
+              lifecyclePollTimer = setTimeout(poll, 1200);
+              return;
+            }
             failLifecycle(kind, error.message, resetControls);
           }
         }
@@ -10533,7 +10580,9 @@
       });
       window.addEventListener("pagehide", () => { clearInterval(timer); timer = null; });
     }
+    const initialGeneration = lifecycleGeneration;
     client.operation().then(async (operation) => {
+      if (initialGeneration !== lifecycleGeneration) return;
       if (operation.kind === "restart-update" && pageLeaving()) return;
       const observedOperation = lastLifecycleOperation;
       if (operation.state === "idle" && await refreshArchiveCompletion()) return;
@@ -10563,10 +10612,25 @@
       void refreshPendingArchive();
     }).catch((error) => {
       if (error.name === "AbortError") return;
-      if (pendingLifecycle) failLifecycle(pendingLifecycle, error.message);
+      if (initialGeneration === lifecycleGeneration && pendingLifecycle) failLifecycle(pendingLifecycle, error.message);
     });
 
-    return {target: lifecycleTargets.current, refreshTarget: refreshLifecycleTarget, reconcileCompletedArchive, renderArchiveFailure};
+    // Another tab or the CLI can start an update while this chat stays open.
+    let checkingUpdate = false;
+    const checkUpdate = async () => {
+      if (!protectedSession || checkingUpdate || pageLeaving() || updateBusy || lifecycleClock !== null) return;
+      const generation = lifecycleGeneration;
+      checkingUpdate = true;
+      try {
+        const operation = await client.operation();
+        if (generation === lifecycleGeneration && !pageLeaving() && !updateBusy &&
+            operation.slug === slug && operation.state === "running" &&
+            lifecycleOperationBelongsToPage(updateKind, operation)) monitorLifecycle(updateKind, operation);
+      } catch (_) {
+        // Only a confirmed operation can take over the conversation.
+      } finally { checkingUpdate = false; }
+    };
+    return {target: lifecycleTargets.current, refreshTarget: refreshLifecycleTarget, reconcileCompletedArchive, renderArchiveFailure, checkUpdate};
   };
 
   if (typeof module !== "undefined" && module.exports) {
@@ -10598,7 +10662,7 @@
       creationSubmitEligible, effortSelectionForModelRefresh, loadCreationDraft, normalizeCreationDraft, automaticGoalsCreationFields, restoreAutomaticGoalsCreation,
       creationDraftCatalogRecovery, planSessionCreationSettings, planSessionDraftKey, storeCreationDraft,
       creationCLICommand, createPiWorkflowPage, createPiConversationScope, scopedConversationStorage, storageThreadSegment,
-      createProtectedLeadClient, mountProtectedLeadConversation, mountProtectedDirectComposer, mountSessionLifecycle,
+      createProtectedLeadClient, prioritizeConversation, mountProtectedLeadConversation, mountProtectedDirectComposer, mountSessionLifecycle,
     };
     return;
   }
@@ -10679,7 +10743,7 @@
     narrowSidebar.addEventListener("change", updateSidebar);
     updateSidebar();
     const request = createRequest(globalThis.fetch.bind(globalThis));
-    let composer = null, reopen, restoreReturnDrafts;
+    let composer = null, reopen, restoreReturnDrafts, checkUpdate;
     if (body.hasAttribute("data-protected-lifecycle")) {
       let leaving = false;
       window.addEventListener("pagehide", () => { leaving = true; });
@@ -10717,14 +10781,23 @@
         return true;
       };
       restoreReturnDrafts = () => restoreUpdateDrafts(returnTarget(document.querySelector('meta[name="protected-conversation-binding"]')?.content));
-      mountSessionLifecycle({body, client: createSessionClient(body.dataset.session, request), protectedSession: true,
+      const lifecycle = mountSessionLifecycle({body, client: createSessionClient(body.dataset.session, request), protectedSession: true,
         pageLeaving: () => leaving, restoreUpdateDrafts,
-        saveUpdateDrafts: options => !composer || saveDrafts(options, composer.restartDrafts()),
+        saveUpdateDrafts: (options, {reloading = false} = {}) => !composer || (reloading ?
+          !document.querySelector("dialog[open]") && saveDrafts(options, composer.returnDrafts()) :
+          saveDrafts(options, composer.restartDrafts())),
       });
+      checkUpdate = lifecycle.checkUpdate;
+      document.addEventListener("visibilitychange", () => { if (!document.hidden) void checkUpdate(); });
     }
     if (!body.hasAttribute("data-lifecycle-only")) {
+      const conversationFetch = prioritizeConversation(document, async (path, options) => {
+        const response = await globalThis.fetch(path, options);
+        if ([403, 409, 503].includes(response.status) && !document.hidden) void checkUpdate?.();
+        return response;
+      });
       composer = mountProtectedLeadConversation({body, page: document, browser: window, assets: conversationAssets,
-        request, fetchRequest: globalThis.fetch.bind(globalThis), reopen})?.composer;
+        request: createRequest(conversationFetch), fetchRequest: conversationFetch, reopen})?.composer;
       restoreReturnDrafts?.();
     }
     return;

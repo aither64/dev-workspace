@@ -1208,15 +1208,19 @@ reconnect keeps the selected member and section, draft text and staged
 attachments in the same tab. Pending messages keep their existing delivery
 checks.
 
-If workers restart while the tab is open, the portal waits for the update
-to finish. When the same session needs new controls, the tab reloads the
+If workers restart while the tab is open, the portal shows **Updating
+Snajpagent** and pauses the composer. This also applies when you start
+the update from another tab or the command line. When the same session needs
+new controls, the tab reloads the
 session and restores saved text drafts for matching recipients. The old
 page cannot use the new worker's permissions. If access is denied, the
 session has changed or the tab cannot safely save your work, the page
 stays on hold.
 
 When you return to a background tab, the protected conversation keeps its
-visible messages, queue and draft while it refreshes. If you were following
+visible messages, queue and draft while it refreshes. The chat requests
+new messages and activity before refreshing background information.
+If you were following
 the latest messages, the view stays at the bottom. If you scroll up while
 the refresh is pending, the view keeps that position. Actions wait for fresh
 proof that they are available.
