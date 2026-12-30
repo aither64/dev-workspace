@@ -3322,10 +3322,15 @@ func (p *fixturePeer) selectPrimary(t *testing.T, conn *net.UnixConn) {
 	case "id-only":
 		writeFixture(t, conn, wire{"type": "error", "id": id, "message": "private diagnostic"})
 		return
-	case "reject", "foreground", "unknown", "malformed":
+	case "reject", "foreground", "busy-once", "unknown", "malformed":
 		reply["status"], reply["seq"], reply["event"], reply["draft_cleared"] = p.mode, 0, "private diagnostic", 0
 		if p.mode == "reject" {
 			reply["status"] = "rejected"
+		}
+		if p.mode == "busy-once" {
+			p.mode = "foreground"
+			p.sequence++
+			defer func() { p.mode = "accept" }()
 		}
 		if p.mode == "foreground" {
 			reply["status"], reply["event"] = "rejected", "owner is busy with foreground work"
@@ -3423,4 +3428,63 @@ func readFixture(t *testing.T, conn *net.UnixConn) wire {
 		t.Fatal(err)
 	}
 	return fields
+}
+
+func TestManagedPrimaryBusyRetryAfterJournalMovement(t *testing.T) {
+	f := newSelectableManagedFixture(t, "busy-once", "select")
+	f.useProvisionedSelectionStore(t)
+	f.withPreflight(t, func(context.Context, Scope, Origin, string, *inputdelivery.ManagedStore) error { return nil })
+	model, effort := "second", "high"
+	original := f.intent(t, browserID, &model, &effort)
+	var busy string
+	got, err := f.ChangeWithBusy(t.Context(), f.id, original, "", func(request string) error { busy = request; return nil })
+	if err != nil || busy == "" || got.Reason != "worker_busy" {
+		t.Fatalf("expected busy: %+v %v", got, err)
+	}
+	got, err = f.ChangeWithBusy(t.Context(), f.id, original, busy, nil)
+	if err != nil || got.Reason != "worker_busy" {
+		t.Fatalf("lost busy refusal: %+v %v", got, err)
+	}
+	revision, err := f.RetryRevision(t.Context(), f.id, original)
+	if err != nil || revision == "" || revision == original.ExpectedRevision {
+		t.Fatalf("refresh: %q %v", revision, err)
+	}
+	next := original
+	next.OperationID = browserNext
+	next.ExpectedRevision = revision
+	for range 2 {
+		got, err = f.ChangeWorkerProvider(t.Context(), f.id, next)
+		if err != nil || got.State != "completed" || got.Applied == nil || got.Applied.Model != model || got.Applied.ReasoningEffort != effort {
+			t.Fatalf("retry: %+v %v", got, err)
+		}
+	}
+	if _, err = f.RetryRevision(t.Context(), f.id, original); providerCode(err) != "stale_revision" {
+		t.Fatalf("stale retry: %v", err)
+	}
+	if got := fixtureFile(t, f.events); got != "RSRS" {
+		t.Fatalf("duplicate native attempt: %q", got)
+	}
+}
+
+func TestManagedPrimaryBusyInterruptedBeforeTerminal(t *testing.T) {
+	f := newSelectableManagedFixture(t, "busy-once", "select")
+	f.useProvisionedSelectionStore(t)
+	f.withPreflight(t, func(context.Context, Scope, Origin, string, *inputdelivery.ManagedStore) error { return nil })
+	model, effort := "second", "high"
+	original := f.intent(t, browserID, &model, &effort)
+	var busy string
+	_, err := f.ChangeWithBusy(t.Context(), f.id, original, "", func(request string) error { busy = request; return context.Canceled })
+	if err == nil || busy == "" {
+		t.Fatal("expected interruption before terminal save")
+	}
+	if _, err = f.ChangeWithBusy(t.Context(), f.id, original, busy+"x", nil); err == nil {
+		t.Fatal("wrong native request accepted")
+	}
+	got, err := f.ChangeWithBusy(t.Context(), f.id, original, busy, nil)
+	if err != nil || got.Reason != "worker_busy" || fixtureFile(t, f.events) != "RS" {
+		t.Fatalf("busy recovery: %+v %v", got, err)
+	}
+	if rev, err := f.RetryRevision(t.Context(), f.id, original); err != nil || rev == "" {
+		t.Fatalf("retry: %q %v", rev, err)
+	}
 }

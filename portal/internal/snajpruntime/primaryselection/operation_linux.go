@@ -126,8 +126,10 @@ type Admission struct {
 }
 
 type Client struct {
-	Store Store
-	Admit func(context.Context, backend.Identity, Access) (Admission, error)
+	busyRequest  string
+	rememberBusy func(string) error
+	Store        Store
+	Admit        func(context.Context, backend.Identity, Access) (Admission, error)
 	// afterIssuePeerCheck is an in-package fixture seam at the first publication boundary.
 	afterIssuePeerCheck func()
 }
@@ -703,6 +705,16 @@ func (c Client) WorkerProviderModels(ctx context.Context, id backend.Identity, p
 	return nil, disposition("invalid_target")
 }
 
+// ChangeWithBusy saves a witnessed busy refusal before the legacy receipt
+// drops its diagnostic. On recovery only the exact saved native request may
+// finish that refusal, without issuing another native selection.
+func (c Client) ChangeWithBusy(ctx context.Context, id backend.Identity, change backend.WorkerProviderChange,
+	busyRequest string, remember func(string) error,
+) (backend.WorkerProviderOperation, error) {
+	c.busyRequest, c.rememberBusy = busyRequest, remember
+	return c.ChangeWorkerProvider(ctx, id, change)
+}
+
 func (c Client) ChangeWorkerProvider(ctx context.Context, id backend.Identity, change backend.WorkerProviderChange) (
 	result backend.WorkerProviderOperation, resultErr error,
 ) {
@@ -722,6 +734,20 @@ func (c Client) ChangeWorkerProvider(ctx context.Context, id backend.Identity, c
 		return backend.WorkerProviderOperation{}, unavailable(err)
 	}
 	saved, err := opened.load(ctx, a.Scope.Session.Workspace, change.OperationID)
+	if c.busyRequest != "" {
+		if err != nil || saved.Scope != a.Scope || !reflect.DeepEqual(saved.Requested, change) || saved.Request.RequestID != c.busyRequest {
+			return backend.WorkerProviderOperation{}, unavailable(errEvidence)
+		}
+		if saved.Terminal == nil {
+			proof := sessionview.SelectPrimaryReceipt{Request: saved.Request, Status: sessionview.Rejected}
+			if _, err := c.finish(ctx, a, opened, saved, terminal{State: "failed", Reason: "native_rejected", Proof: &proof}); err != nil {
+				return backend.WorkerProviderOperation{}, err
+			}
+		} else if saved.Terminal.Reason != "native_rejected" || opened.confirm(ctx, saved) != nil {
+			return backend.WorkerProviderOperation{}, unavailable(errEvidence)
+		}
+		return backend.WorkerProviderOperation{OperationID: change.OperationID, Requested: change, State: "failed", Reason: "worker_busy"}, nil
+	}
 	if !errors.Is(err, os.ErrNotExist) {
 		if err == nil && saved.Terminal == nil && a.AdmitDispatch != nil {
 			saved, err = c.reenterRepeat(ctx, id, change.OperationID, &a, &opened)
@@ -1054,7 +1080,12 @@ func (c Client) resolve(ctx context.Context, a Admission, opened *operationStore
 	case sessionview.Rejected:
 		// Give the submitting tab a safe disposition only after a proved
 		// refusal. Keep the durable receipt compatible with older readers.
-		busy := receipt.Detail == "owner is busy" || receipt.Detail == "owner is busy with foreground work"
+		busy := receipt.Detail == "owner is busy" || receipt.Detail == "owner is busy with foreground work" || receipt.Detail == "stale primary settings observation"
+		if busy && c.rememberBusy != nil {
+			if err := c.rememberBusy(saved.Request.RequestID); err != nil {
+				return backend.WorkerProviderOperation{}, unavailable(err)
+			}
+		}
 		receipt.Detail = ""
 		result, err := c.finish(ctx, a, opened, saved, terminal{State: "failed", Reason: "native_rejected", Proof: &receipt})
 		if err == nil && busy {
@@ -1087,4 +1118,45 @@ func (c Client) finish(ctx context.Context, a Admission, opened *operationStore,
 		return backend.WorkerProviderOperation{}, unavailable(err)
 	}
 	return next.result(), nil
+}
+
+// RetryRevision checks a proved busy request against a fresh observation.
+// Older owners include the journal cursor in SettingsRevision, so a response
+// can change the revision without changing any selection or its authority.
+// An empty revision means the owner still has foreground work.
+func (c Client) RetryRevision(ctx context.Context, id backend.Identity, original backend.WorkerProviderChange) (revision string, err error) {
+	a, err := c.admit(ctx, id, ReadSelection)
+	if err != nil {
+		return "", err
+	}
+	defer a.Release()
+	opened, err := c.openOperationStore(ctx, a)
+	if err != nil {
+		return "", err
+	}
+	saved, err := opened.load(ctx, a.Scope.Session.Workspace, original.OperationID)
+	if closeErr := closeOperationStore(ctx, a, &opened); closeErr != nil {
+		return "", closeErr
+	}
+	if err != nil {
+		return "", err
+	}
+	if saved.Scope != a.Scope || !reflect.DeepEqual(saved.Requested, original) || saved.Terminal == nil ||
+		saved.Terminal.Reason != "native_rejected" {
+		return "", disposition("stale_revision")
+	}
+	view, err := a.observe(ctx, id, false)
+	if err != nil {
+		return "", err
+	}
+	defer view.client.Close()
+	if view.origin != saved.Origin || view.tuple() != saved.Observed || view.currentProfile.Choice.ID != saved.OriginalChoice ||
+		view.catalog.AuthorityRevision != saved.AuthorityRevision || view.catalog.Revision != saved.CatalogRevision ||
+		!slices.Equal(view.choices, saved.Choices) {
+		return "", disposition("stale_revision")
+	}
+	if view.native.Active {
+		return "", nil
+	}
+	return view.snapshot(a.Scope).Revision, nil
 }

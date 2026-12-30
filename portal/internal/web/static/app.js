@@ -5674,7 +5674,7 @@
     };
     let policy = null, worker = null, providerSetup = null, catalogRead = 0, openGeneration = 0;
     let policyVisible = false, summaryRead = null, readSummary = null;
-    let preview = null, showPreview = null, openingModels = null;
+    let preview = null, showPreview = null, openingModels = null, state = {};
     const updatePolicy = () => {
       if (policyActive()) void policy?.refresh();
     };
@@ -5720,7 +5720,7 @@
       const status = page.getElementById("codex-settings-status");
       const observations = page.getElementById("codex-provider-observations");
       const writable = dialog.dataset.providerWrite === "true";
-      let state = {}, catalog = [], draft = null;
+      let catalog = [], draft = null;
       const option = (value, label) => {
         const node = page.createElement("option"); node.value = value; node.textContent = label;
         return node;
@@ -5826,7 +5826,7 @@
         if (!summary || !available() || summaryRead || dialog.open) return;
         const read = summaryRead = new AbortController();
         void providerClient.workerProvider({signal: read.signal}).then(value => {
-          if (summaryRead === read && !read.signal.aborted) renderSummary(value);
+          if (summaryRead === read && !read.signal.aborted && !state.pending) renderSummary(value);
         }).catch(() => {}).finally(() => { if (summaryRead === read) summaryRead = null; });
       };
       // The summary is display-only. Only a fresh worker read supplies a
@@ -5844,15 +5844,27 @@
       readSummary();
       let storage;
       try {storage = browser.sessionStorage;} catch (_) {}
-      providerSetup = import("/static/codex-providers.js?v=15").then(({createExplicitWorkerProviderSettings}) => {
-        worker = createExplicitWorkerProviderSettings({client: providerClient, currentScope: active,
+      providerSetup = import("/static/codex-providers.js?v=17").then(({createExplicitWorkerProviderSettings}) => {
+        worker = createExplicitWorkerProviderSettings({client: providerClient, currentScope: available,
           createAttemptStore: codec => assets.createDurableAttemptStore({...codec, storage,
             key: `workspace-portal.worker-provider.${dialog.dataset.providerSettings}`}),
           onChange(next) {
             const previous = state;
             state = next;
+            const waiting = next.pending && next.receipt?.state === "waiting";
+            if (waiting && summary) {
+              const requested = next.receipt.requested;
+              summary.textContent = [requested.providerId, requested.model || next.current?.model,
+                requested.reasoningEffort || next.current?.reasoningEffort, "Pending"].filter(Boolean).join(" · ");
+            } else if (next.current && next.current !== previous.current) renderSummary(next.current);
+            else if (summary && !next.pending && previous.pending && !next.current) {
+              // Never leave a terminal operation labelled Pending if the
+              // follow-up read failed. Keep the last confirmed selection.
+              if (previous.current) renderSummary(previous.current);
+              else summary.textContent = next.message;
+            }
+            if (!dialog.open) return;
             if (next.current && next.current !== previous.current) {
-              renderSummary(next.current);
               if (!draft || next.receipt?.state === "completed") draft = {...next.current};
               select(provider, next.current.choices.map(value => ({value:value.id, label:value.label})), draft.providerId);
               void readTargetModels();
@@ -5869,6 +5881,7 @@
               render();
             }
           }});
+        if (available() && !dialog.open) void worker.resumePending();
       });
       provider.addEventListener("change", () => {
         draft = {providerId: provider.value, model: "", reasoningEffort: ""}; void readTargetModels();
@@ -5889,7 +5902,7 @@
       });
       check.addEventListener("click", () => {if (active()) void worker?.refresh();});
       dialog.addEventListener("close", () => {
-        draft = null; catalog = []; state = {}; renderModels();
+        draft = null; catalog = []; if (!state.pending) state = {}; renderModels();
       });
     }
     const closeProvider = () => {
@@ -5910,7 +5923,10 @@
       if (opening === openGeneration && active()) void worker?.open();
     });
     page.getElementById("codex-settings-close")?.addEventListener("click", () => dialog.close());
-    dialog?.addEventListener("close", closeProvider);
+    dialog?.addEventListener("close", () => {
+      // Keep observing a saved operation after its dialog closes.
+      if (!available() || !state.pending) closeProvider();
+    });
     return {suspend(retired = false) {
       suspended = true;
       if (retired) preview = null;
@@ -5928,6 +5944,7 @@
       suspended = false;
       if (trigger && dialog) trigger.disabled = false;
       readSummary?.();
+      worker?.resumePending();
       selectPolicy();
     }, refresh: updatePolicy};
   }
@@ -11027,7 +11044,7 @@
     const resetStatus = dialog.querySelector("[data-reset-status]");
     let limitsSnapshot = null, resetAction = null, limits = null, limitsLeaving = false, providers = null;
     let providerBusy = false, providerAttempt = null, observedActiveProvider = "";
-    const {providerUsageSummary, providerResetSummary} = await import("/static/codex-providers.js?v=15");
+    const {providerUsageSummary, providerResetSummary} = await import("/static/codex-providers.js?v=17");
     const creditFormatter = new Intl.NumberFormat(undefined, {maximumFractionDigits: 0});
     const formatCreditBalance = balance => {
       if (balance == null || String(balance).trim() === "") return null;
@@ -11232,7 +11249,7 @@
     resetAction = createResetCreditAction({request, store, withLock,
       confirm: message => globalThis.confirm(message), randomUUID: () => crypto.randomUUID(),
       refresh: async () => {limits.invalidate(); await limits.refresh(true);}, onChange: renderAccountDetails});
-    const {createProviderPreview, renderProviderOperation} = await import("/static/codex-providers.js?v=15");
+    const {createProviderPreview, renderProviderOperation} = await import("/static/codex-providers.js?v=17");
     const providerControls = dialog.querySelector("[data-provider-controls]");
     const providerSelect = dialog.querySelector("[data-provider-select]");
     const providerScope = dialog.querySelector("[data-provider-scope]");
@@ -17626,7 +17643,7 @@
     }
   });
 
-  const {createWorkerProviderSettings, workerProviderOperationText, renderProviderOperation} = await import("/static/codex-providers.js?v=15");
+  const {createWorkerProviderSettings, workerProviderOperationText, renderProviderOperation} = await import("/static/codex-providers.js?v=17");
   // Both settings popups share the same draft, validation and uncertain-save rules.
   function createSettingsPopup({prefix, editable, targetClient, onConfirm, onSaved, onDaybreakSaved, onBusy = () => {}, catalog = () => models, loadCatalog = null, targetKey = () => conversationID, onProviderConfirmed = () => {}, protectedOptions}) {
     if (protectedOptions) return mountProtectedSettings(protectedOptions);

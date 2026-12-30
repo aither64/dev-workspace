@@ -101,10 +101,15 @@ and reasoning effort while the worker is working. The current request
 finishes with its original settings. The next request uses your selection,
 even within the same turn. The other team members keep their own settings.
 
-To change providers, wait until the worker is idle. Older workers also
-require an idle session for model and reasoning changes. Use **Update and
-restart** when the session offers a newer worker. To change automatic
-goals, use **Settings → Automation**.
+You can also save a provider change or change settings on an older lead
+while it works. If the worker reports that it’s busy, the portal marks
+the change **Pending** and applies it when the worker is idle. You can
+close the dialog or leave the page. The portal checks that the same lead
+still has the original settings before applying the change. If the lead
+or its settings have changed, check the current selection before saving
+again. Use **Update and restart** to get in-turn switching when the
+session offers a newer worker. To change automatic goals, use
+**Settings → Automation**.
 
 If the chat already shows the worker’s settings, the dialog displays them
 while it checks the worker again. On the first load, the fields show that

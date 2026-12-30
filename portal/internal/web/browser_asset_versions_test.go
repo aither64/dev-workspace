@@ -51,9 +51,10 @@ func TestBrowserAssetVersionsForRetryAndQuestionUI(t *testing.T) {
 	if len(providerHelpers) != 4 {
 		t.Fatalf("expected four provider helper imports, got %d", len(providerHelpers))
 	}
+	providerVersion := versionAfter(read("templates/session.html"), "/static/codex-providers.js", 16)
 	for _, helper := range providerHelpers {
-		if helper[1] != "15" {
-			t.Fatalf("provider helper import did not select v15: %s", helper[0])
+		if helper[1] != strconv.Itoa(providerVersion) {
+			t.Fatalf("provider helper import differs from the session preload: %s", helper[0])
 		}
 	}
 	session := read("templates/session.html")

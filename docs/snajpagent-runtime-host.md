@@ -548,6 +548,17 @@ next request, replay and resume. Once a session uses this writer, keep
 a compatible viewer, reader and verifier even if you stop offering
 the update. Older readers can reject a change recorded during a turn.
 
+For a confirmed busy refusal, the portal keeps a private waiting record
+beside its other thread settings. The record binds the original request
+to the lead and its generation. On startup the portal resumes pending
+changes. Each retry has its own saved operation ID and uses the ordinary
+selection checks. A lost reply can only recover the same operation.
+If a retry still has no receipt, the portal reads the current selection
+and asks the operator to check it before saving again. It never sends
+an uncertain operation under a fresh ID.
+Older viewers ignore these records. Restore a compatible viewer to resume
+pending changes after an interruption.
+
 After a model change, the new model may need the original conversation
 because it cannot read the previous model’s encrypted summary. If the
 gateway returns `responses_compact_input_too_large` for the compact

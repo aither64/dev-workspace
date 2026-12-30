@@ -74,11 +74,12 @@ type snajpagentHistoryRuntime struct {
 
 	memberReady snajpagentMemberReadyGuard
 
-	grantChange sync.Mutex
-	publication sync.RWMutex
-	grants      map[SnajpagentReceiptScope]*snajpagentHistoryGrant
-	nextGrant   uint64
-	closed      bool
+	providerLocks sync.Map // per-lead serialization of busy selection and retry
+	grantChange   sync.Mutex
+	publication   sync.RWMutex
+	grants        map[SnajpagentReceiptScope]*snajpagentHistoryGrant
+	nextGrant     uint64
+	closed        bool
 }
 
 func snajpagentHistoryServices(config Config) *SnajpagentHistoryServices {

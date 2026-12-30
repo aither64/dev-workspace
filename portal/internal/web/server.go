@@ -873,6 +873,7 @@ func NewContext(ctx context.Context, config Config) (*Server, error) {
 		server.Close()
 		return nil, err
 	}
+	server.resumeSnajpagentSettings()
 	server.startMonitorOperations()
 	return server, nil
 }

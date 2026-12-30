@@ -62,28 +62,47 @@ test("explicit Settings retains the exact request across reload and keeps a late
   assert.equal(calls.length, 4);
 });
 
-test("a confirmed busy refusal is visible and never schedules a second write", async () => {
+test("waiting Settings survive reload and confirm automatically without another write", async t => {
+  t.mock.timers.enable({apis:["setTimeout"]});
   const {createExplicitWorkerProviderSettings} = await import(moduleURL);
-  let writes = 0, view;
-  const dialog = createExplicitWorkerProviderSettings({
+  let writes = 0, reads = 0, view, stored, completed = false;
+  const make = () => createExplicitWorkerProviderSettings({
     client: {
-      workerProvider: async () => ({...workerSelection(), inherited:false, defaultProviderId:""}),
+      workerProvider: async () => ({...workerSelection(), inherited:false, defaultProviderId:"",
+        model:completed ? "new-model" : "source-model"}),
       changeWorkerProvider: async requested => {
         ++writes;
-        return {requested, operationId:requested.operationId, state:"failed", reason:"worker_busy"};
+        return {requested, operationId:requested.operationId, state:"waiting", reason:"worker_busy"};
+      },
+      workerProviderOperation: async operationId => {
+        ++reads;
+        return {requested:stored.intent, operationId, state:completed ? "completed" : "waiting",
+          applied:completed ? {providerId:"pool", model:"new-model"} : undefined};
       },
     },
     currentScope: () => true, randomUUID,
-    createAttemptStore: () => ({load: () => [], store: () => true, remove: () => true}),
+    createAttemptStore: () => ({load: () => stored ? [stored] : [], store: value => Boolean(stored=value),
+      remove: () => { stored=null; return true; }}),
     onChange: state => {view = state;},
   });
-  await dialog.open();
-  await dialog.change("pool", {model:"new-model"});
-  assert.match(view.message, /worker was busy/);
+  const first = make();
+  await first.open();
+  await first.change("pool", {model:"new-model"});
+  assert.match(view.message, /Settings saved/);
   assert.equal(view.current.model, "source-model");
+  assert(view.pending);
+  first.close();
+  const next = make();
+  await next.resumePending();
+  assert(view.pending);
+  completed = true;
+  t.mock.timers.tick(2000);
+  await tick();
+  assert.equal(view.current.model, "new-model");
   assert.equal(view.pending, false);
-  await dialog.refresh();
   assert.equal(writes, 1);
+  assert.equal(reads, 2);
+  next.close();
 });
 
 test("worker settings retire late reads/models for a different dialog worker", async () => {
@@ -285,7 +304,7 @@ test("protected Settings opens the provider once for the current dialog", async 
   const source = readFileSync(__dirname + "/static/app.js", "utf8");
   const start = source.indexOf("  function mountProtectedSettings(");
   const end = source.indexOf("  const bindTeamForms = ", start);
-  const moduleImport = 'import("/static/codex-providers.js?v=15")';
+  const moduleImport = 'import("/static/codex-providers.js?v=17")';
   const block = source.slice(start, end);
   assert(block.includes(moduleImport));
 
@@ -1435,4 +1454,51 @@ test("real detail handlers use the guarded raw scope and reject retired contexts
       assert.deepEqual(refreshes,legacy?[]:["openai"],"confirmed reset refreshes its original provider key");
     }else{assert.equal(saved.length,0);assert.equal(posts.length,0);assert.equal(prompts.length,0);}
   });
+});
+
+test("explicit Settings refresh a journal-only revision and recover a lost Save response", async t => {
+  t.mock.timers.enable({apis:["setTimeout"]});
+  const {createExplicitWorkerProviderSettings} = await import(moduleURL);
+  for (const drift of [false, true]) {
+    const writes = [];
+    let stored, view, reads = 0, lookups = 0;
+    const observed = {...workerSelection(), inherited:false, defaultProviderId:""};
+    const controller = createExplicitWorkerProviderSettings({
+      currentScope: () => true, randomUUID, onChange: state => {view = state;},
+      createAttemptStore: () => ({load: () => [], store: value => Boolean(stored=structuredClone(value)),
+        remove: () => { stored=null; return true; }}),
+      client: {
+        workerProvider: async () => {
+          if (++reads === 1) return observed;
+          if (!drift && reads > 3) throw Error("offline");
+          return {...observed, revision:"fresh" + reads, model:drift ? "edited" : observed.model};
+        },
+        changeWorkerProvider: async value => {
+          writes.push(structuredClone(value));
+          if (writes.length <= 2) throw Object.assign(Error("changed"), {code:"stale_revision"});
+          throw Error("lost reply");
+        },
+        workerProviderOperation: async operationId => {
+          if (++lookups === 1) throw Error("offline");
+          return {operationId, requested:stored.intent, state:"completed",
+            applied:{...observed, revision:"confirmed", model:"new-model"}};
+        },
+      },
+    });
+    await controller.open();
+    await controller.change("pool", {model:"new-model"});
+    if (drift) {
+      assert.equal(writes.length, 1);
+      assert.equal(view.current.model, "edited");
+    } else {
+      assert.deepEqual(writes[1], {...writes[0], expectedRevision:"fresh2"});
+      assert.deepEqual(writes[2], {...writes[0], expectedRevision:"fresh3"});
+      assert.deepEqual(stored.intent, writes[2]);
+      for (let i=0; i<2; ++i) {t.mock.timers.tick(2000); await tick();}
+      assert.equal(view.current.model, "new-model");
+      assert.equal(writes.length, 3);
+    }
+    assert.equal(view.pending, false);
+    controller.close();
+  }
 });

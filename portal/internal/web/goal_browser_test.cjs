@@ -1266,6 +1266,7 @@ test("protected Settings and goal placement matches the session workflow", {skip
       const scope = "a".repeat(64), goalID = "0".repeat(31) + "1", secondID = "0".repeat(31) + "2",
         archivedID = "0".repeat(31) + "3";
       const operations = [], policyChanges = [], goals = [], reads = [];
+      let cancelSelection = false, failSelectionRead = false;
       let providerReads = 0, modelReads = 0, policyReads = 0, retireGoals = false, activityOffset = 0;
       const advanceActivity = async () => {
         activityOffset += 35_000;
@@ -1299,12 +1300,17 @@ test("protected Settings and goal placement matches the session workflow", {skip
           case "worker-provider":
             if (method === "GET") {
               providerReads++;
+              if (failSelectionRead) { failSelectionRead = false; return route.abort(); }
               if (width === 1100 && providerReads === 1) return route.fulfill({status: 503, json: {code: "provider_unavailable"}});
               return route.fulfill({json: selection});
             }
             operations.push(request.postDataJSON());
+            if (cancelSelection) return route.fulfill({json: {operationId: operations.at(-1).operationId, state: "waiting", requested: operations.at(-1)}});
             selection = {...selection, revision: "new-revision", model: "other-model", reasoningEffort: "xhigh"};
             return route.fulfill({json: {operationId: operations.at(-1).operationId, state: "completed", requested: operations.at(-1), applied: selection}});
+          case "worker-provider/operation":
+            failSelectionRead = true;
+            return route.fulfill({json: {operationId: operations.at(-1).operationId, state: "cancelled", requested: operations.at(-1)}});
           case "worker-provider/models":
             modelReads++;
             assert.equal(url.searchParams.get("providerId"), "pool");
@@ -1404,6 +1410,18 @@ test("protected Settings and goal placement matches the session workflow", {skip
       await settings.getByRole("button", {name: "Close settings"}).click();
       await expect(page.locator("#codex-settings-summary")).toHaveText("Gateway · other-model · xhigh");
       await expect(teamLead).toHaveText("other-model · xhigh");
+      if (width === 1100) {
+        cancelSelection = true;
+        await pencil.click();
+        await settings.getByLabel("Model").selectOption("primary-model");
+        await settings.getByLabel("Reasoning").selectOption("high");
+        await settings.getByRole("button", {name: "Save", exact: true}).click();
+        await expect(summary).toContainText("Pending");
+        await settings.getByRole("button", {name: "Close settings"}).click();
+        await page.clock.fastForward(2100);
+        await expect(summary).toHaveText("Gateway · other-model · xhigh");
+        cancelSelection = false;
+      }
       await page.locator("#session-tab-settings").click();
       await page.locator("#settings-tab-automation").click();
       const policy = page.locator("#settings-automation #goal-policy-enabled");

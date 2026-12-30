@@ -47,10 +47,11 @@ type snajpagentProviderRequest struct {
 	operation        string
 	ctx              context.Context
 
-	mu       sync.Mutex
-	locked   bool
-	released bool
-	discard  bool
+	mu         sync.Mutex
+	locked     bool
+	released   bool
+	discard    bool
+	background bool
 }
 
 func (s *Server) serveSnajpagentProvider(w http.ResponseWriter, req *http.Request, slug, operation string) {
@@ -145,6 +146,10 @@ func (s *Server) freezeSnajpagentProvider(ctx context.Context, method, operation
 		return nil, err
 	}
 	defer lead.release()
+	return s.bindProviderRequest(ctx, lead, grant, method, operation, false)
+}
+
+func (s *Server) bindProviderRequest(ctx context.Context, lead *snajpagentHistoryLead, grant *snajpagentHistoryGrant, method, operation string, background bool) (*snajpagentProviderRequest, error) {
 	if lead.audience != grant.audience || !snajpagentCanSelectPrimary(lead.custody.Spec.Worker) ||
 		(operation != "worker-provider/operation" && (s.config.SnajpagentNew.checkRunningProvider(ctx, lead.receipt.Snajpagent) != nil ||
 			s.bindSnajpagentSelectionLaunch(ctx, lead, nil) != nil)) {
@@ -152,7 +157,7 @@ func (s *Server) freezeSnajpagentProvider(ctx context.Context, method, operation
 	}
 	ref := grant.audience.handle.Conversation
 	access := &snajpagentProviderRequest{
-		server: s, runtime: runtime, grant: grant, custody: lead.custody,
+		server: s, runtime: s.snajpagentHistory, grant: grant, background: background, custody: lead.custody,
 		launch: lead.selectionLaunch, providerIdentity: lead.receipt.Snajpagent, method: method, operation: operation, ctx: ctx,
 		identity: backend.Identity{
 			BackendID: string(ref.Backend), ScopeKey: grant.scope, ConversationID: ref.NativeID,
@@ -171,6 +176,9 @@ func (a *snajpagentProviderRequest) current(ctx context.Context) bool {
 	}
 	a.runtime.publication.RLock()
 	defer a.runtime.publication.RUnlock()
+	if a.background {
+		return !a.runtime.closed
+	}
 	return a.runtime.grants[a.grant.audience.receipt] == a.grant
 }
 
@@ -226,11 +234,7 @@ func (s *Server) resolveSnajpagentProvider(ctx context.Context, request conversa
 		request.Mutation != (request.Method == http.MethodPost) || access.check(ctx) != nil {
 		return conversation.BackendTarget{}, sessionlaunch.ErrHeld
 	}
-	client := primaryselection.Client{
-		Store: primaryselection.Store{Root: s.config.UserStateRoot,
-			Managed: &primaryselection.ManagedStorage{WorkspaceName: s.config.WorkspaceName}},
-		Admit: access.admit,
-	}
+	client := s.primaryClient(access)
 	bounded := snajpagentProviderClient{access: access, client: client}
 	return conversation.BackendTarget{
 		Identity:     access.identity,
@@ -238,6 +242,14 @@ func (s *Server) resolveSnajpagentProvider(ctx context.Context, request conversa
 		Capabilities: conversation.Capabilities{WorkerProvider: true},
 		MutationLock: access, Release: access.release,
 	}, nil
+}
+
+func (s *Server) primaryClient(access *snajpagentProviderRequest) primaryselection.Client {
+	return primaryselection.Client{
+		Store: primaryselection.Store{Root: s.config.UserStateRoot,
+			Managed: &primaryselection.ManagedStorage{WorkspaceName: s.config.WorkspaceName}},
+		Admit: access.admit,
+	}
 }
 
 func (a *snajpagentProviderRequest) admit(ctx context.Context, identity backend.Identity, access primaryselection.Access) (
@@ -606,7 +618,10 @@ func (b *snajpagentProviderEncodingBudget) operation(operation backend.WorkerPro
 
 type snajpagentProviderClient struct {
 	access *snajpagentProviderRequest
-	client backend.WorkerProviderClient
+	client interface {
+		backend.WorkerProviderClient
+		waitingSettingsClient
+	}
 }
 
 func (c snajpagentProviderClient) check(ctx context.Context, id backend.Identity) error {
@@ -653,7 +668,7 @@ func (c snajpagentProviderClient) ChangeWorkerProvider(ctx context.Context, id b
 	if err := c.check(ctx, id); err != nil {
 		return backend.WorkerProviderOperation{}, err
 	}
-	return c.bounded(c.client.ChangeWorkerProvider(ctx, id, change))
+	return c.bounded(c.changeOrWait(ctx, id, change))
 }
 
 func (c snajpagentProviderClient) ReadWorkerProviderOperation(ctx context.Context, id backend.Identity,
@@ -661,6 +676,9 @@ func (c snajpagentProviderClient) ReadWorkerProviderOperation(ctx context.Contex
 ) (backend.WorkerProviderOperation, error) {
 	if err := c.check(ctx, id); err != nil {
 		return backend.WorkerProviderOperation{}, err
+	}
+	if result, found, err := c.savedChange(ctx, operation); found || err != nil {
+		return c.bounded(result, err)
 	}
 	return c.bounded(c.client.ReadWorkerProviderOperation(ctx, id, operation))
 }

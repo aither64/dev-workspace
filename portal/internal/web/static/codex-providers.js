@@ -423,9 +423,15 @@ export function createExplicitWorkerProviderSettings({client, currentScope, crea
     decode: (id, value) => value?.id === id && validProviderIntent(id, value.intent) ? value : null,
   });
   let ticket = null, attempt = null, current = null, receipt = null;
-  let busy = false, usable = false, message = "";
+  let busy = false, usable = false, message = "", poll = null, misses = 0;
   const active = selected => ticket === selected && !selected.signal.aborted && currentScope();
-  const changed = () => onChange({current, receipt, pending: Boolean(attempt), busy, usable, message});
+  const changed = () => {
+    clearTimeout(poll);
+    if (!busy && usable && attempt && (receipt?.state === "waiting" || misses < 6)) {
+      poll = setTimeout(() => void controller.refresh(), Math.min(30000, 2000 * 2 ** Math.max(0, misses - 1)));
+    }
+    onChange({current, receipt, pending: Boolean(attempt), busy, usable, message});
+  };
 
   async function readCurrent(selected) {
     try {
@@ -456,16 +462,31 @@ export function createExplicitWorkerProviderSettings({client, currentScope, crea
       throw new Error("unproved result");
     }
     receipt = value;
+    misses = 0;
+    if (value.state === "waiting") {
+      message = "Settings saved. They’ll apply as soon as the worker is ready.";
+      if (!current) await readCurrent(selected);
+      return;
+    }
+    if (value.state === "recovery_required") {
+      await readCurrent(selected);
+      if (!active(selected)) return;
+      if (current && store.remove(original.id)) attempt = null;
+      message = "Couldn’t confirm the change. Check the current selection before saving again.";
+      return;
+    }
     if (!terminalProviderOperation.has(value.state) || !store.remove(original.id)) {
       message = uncertainProviderChange;
       return;
     }
     attempt = null;
     message = value.state === "completed" ? "Settings change confirmed." :
-      value.state === "failed" && value.reason === "worker_busy" ?
-        "The worker was busy and kept its previous settings. Try again when it’s idle." :
       value.state === "failed" ? "The worker declined the change. The previous settings still apply." : "Settings change canceled.";
     await readCurrent(selected);
+    if (active(selected) && !current && value.state === "completed" &&
+        value.applied.revision && value.applied.reasoningEffort && Array.isArray(value.applied.choices)) {
+      current = value.applied;
+    }
   }
 
   async function recover(selected) {
@@ -473,15 +494,19 @@ export function createExplicitWorkerProviderSettings({client, currentScope, crea
     try {
       await accept(selected, await client.workerProviderOperation(original.id, {signal: selected.signal}), original);
     } catch (_) {
-      if (active(selected)) message = uncertainProviderChange;
+      if (active(selected)) { ++misses; message = uncertainProviderChange; }
     }
   }
 
-  return {
+  const controller = {
+    resumePending() {
+      if (store.load()?.length === 1) return controller.open();
+    },
     async open() {
       ticket?.abort();
       const selected = ticket = new AbortController();
       current = receipt = null;
+      misses = 0;
       busy = true;
       message = "";
       const attempts = store.load();
@@ -520,10 +545,30 @@ export function createExplicitWorkerProviderSettings({client, currentScope, crea
       message = "Saving settings…";
       changed();
       try {
-        await accept(selected, await client.changeWorkerProvider(intent, {signal: selected.signal}), original);
+        let result;
+        const before = current;
+        for (let retries = 0; ; ++retries) {
+          try {
+            result = await client.changeWorkerProvider(original.intent, {signal: selected.signal});
+            break;
+          } catch (error) {
+            // Older owners advance the revision on every journal append.
+            // Only definite refusals before admission permit another POST.
+            if (!active(selected) || error.code !== "stale_revision") throw error;
+            if (retries >= 2) await new Promise(resolve => setTimeout(resolve, 1000));
+            if (!active(selected)) return;
+            await readCurrent(selected);
+            if (!active(selected) || !current || current.revision === original.intent.expectedRevision ||
+                ["providerId", "model", "reasoningEffort"].some(key => before[key] !== current[key]) ||
+                JSON.stringify(before.choices) !== JSON.stringify(current.choices)) throw error;
+            original.intent = {...intent, expectedRevision: current.revision};
+            if (!store.store(original)) throw error;
+          }
+        }
+        await accept(selected, result, original);
       } catch (error) {
         if (!active(selected)) return;
-        if (["stale_revision", "invalid_target"].includes(error.code) && store.remove(id)) {
+        if (["stale_revision", "invalid_target", "operation_conflict"].includes(error.code) && store.remove(id)) {
           attempt = null;
           message = error.message;
           await readCurrent(selected);
@@ -539,6 +584,7 @@ export function createExplicitWorkerProviderSettings({client, currentScope, crea
       try { await recover(selected); }
       finally { if (active(selected)) { busy = false; changed(); } }
     },
-    close() {ticket?.abort(); ticket = null;},
+    close() {clearTimeout(poll); ticket?.abort(); ticket = null;},
   };
+  return controller;
 }

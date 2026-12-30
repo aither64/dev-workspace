@@ -9,7 +9,7 @@
   <title>{{.Session.Slug}} · Workspace</title>
   {{if or .ProtectedLead .HasConversation}}<link rel="modulepreload" href="/codex/assets/conversation.js?v=56">{{end}}
   {{if and .HasConversation (eq .SessionBackend "codex") (not .ProtectedLead) (not .LifecycleOnly)}}
-  <link rel="modulepreload" href="/static/codex-providers.js?v=15">
+  <link rel="modulepreload" href="/static/codex-providers.js?v=17">
   <link rel="modulepreload" href="/static/reset-credits.js?v=1">
   {{end}}
   <link rel="stylesheet" href="/codex/assets/conversation.css?v=16">
