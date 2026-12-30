@@ -100,6 +100,7 @@ type snajpagentArchiveServices struct {
 	snapshot            func(context.Context, ownerlaunch.JournalSnapshot, string) (ownerlaunch.StoppedJournalSnapshot, error)
 	queueEmpty          func(context.Context, ownerlaunch.JournalSnapshot, string, func(context.Context) error) error
 
+	requireEmptyQueue  bool // No native shutdown fence on a subscription refusal.
 	holdLastTurnFailed bool // Only the initial Full Room Archive sample.
 	verifyArchive      func(context.Context, ownerlaunch.StoppedJournalSnapshot) error
 }
@@ -344,6 +345,7 @@ func (s *Server) preflightSnajpagentArchive(ctx context.Context, request session
 			return sample, sessionlaunch.ErrHeld
 		}
 		queueCut = &cut
+		services.requireEmptyQueue = previous.subscriptionRefused()
 	}
 	if services.restart {
 		services.restartLaunch = projection.Native
@@ -892,7 +894,7 @@ func verifySnajpagentArchiveWriterIdle(ctx context.Context, services snajpagentA
 	if err != nil {
 		return zero, err
 	}
-	if check(ctx) != nil || !services.restart && writer.emptyQueue && writer.queueCut == nil &&
+	if check(ctx) != nil || !services.restart && (services.requireEmptyQueue || writer.emptyQueue && writer.queueCut == nil) &&
 		services.queueEmpty(ctx, pin.snapshot, group, check) != nil {
 		return zero, sessionlaunch.ErrHeld
 	}

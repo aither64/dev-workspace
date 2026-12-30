@@ -189,6 +189,12 @@ Keep the original application, the compatible verifier and the session
 directory together for recovery. Never replace the refusal with a
 successful shutdown receipt.
 
+A Solo worker can also refuse to certify subscription credential
+protection. Archive can finish in this case after checking the empty
+queue, idle worker and unchanged journal. It preserves the refusal.
+As with the Team case, the refusal cannot authorize a restart. Keep
+the updated portal available to read this record during recovery.
+
 Pi runtime retirement waits for the exact asynchronous host stop to finish.
 It observes the original runtime, boot, invocation and cgroup without issuing
 another stop while that request is pending. A three-minute native wait deadline,

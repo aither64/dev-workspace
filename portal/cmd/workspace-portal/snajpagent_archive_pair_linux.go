@@ -141,10 +141,7 @@ func continueSnajpagentShutdown(scope *snajpagentArchiveCommandScope, pair *snaj
 		record = pair.journal.record
 		fresh = true
 	}
-	if record.Phase == "rejected" {
-		return errSnajpagentArchive
-	}
-	if record.Phase == "prepared" {
+	if record.CanDrainSolo(options.kind) {
 		proof := scope.preflightOptions(&record.Sample)
 		proof.ExpectedRecord = &record
 		if portalweb.DrainSnajpagentArchive(scope.ctx, proof, fresh) != nil || scope.check(scope.ctx) != nil {
@@ -394,7 +391,7 @@ func archiveRecordNext(before, after snajpagentArchiveRecord) bool {
 	return before.Phase == "sampled" && ((!communication && after.Phase == "bound") || (communication && after.Phase == "quiescing")) ||
 		communication && before.Phase == "quiescing" && after.Phase == "bound" ||
 		before.Phase == "bound" && (after.Phase == "prepared" || after.Phase == "rejected") ||
-		before.Phase == "prepared" && after.Phase == "drained"
+		before.CanDrainSolo("archive") && after.Phase == "drained"
 }
 
 func (p *snajpagentArchivePair) persist(record snajpagentArchiveRecord) error {

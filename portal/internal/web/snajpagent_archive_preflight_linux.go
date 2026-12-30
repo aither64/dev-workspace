@@ -68,11 +68,11 @@ func PreflightSnajpagentArchive(ctx context.Context, options SnajpagentArchivePr
 	return preflightSnajpagentArchiveCommand(ctx, options, nil, nil)
 }
 
-// DrainSnajpagentArchive is the active command's prepared solo cut. Only
+// DrainSnajpagentArchive is the active command's sealed solo cut. Only
 // an uncertain Stop or an already-stopped re-entry can need reconciliation.
 func DrainSnajpagentArchive(ctx context.Context, options SnajpagentArchivePreflightOptions, fresh bool) error {
 	record := options.ExpectedRecord
-	if record == nil || record.Cohort != nil || record.Phase != "prepared" ||
+	if record == nil || !record.CanDrainSolo(options.Operation) ||
 		options.DrainSample == nil || *options.DrainSample != record.Sample ||
 		options.ArchivedFrom != "" || !record.Valid(options.OperationID, options.Config.Workspace, options.Slug) {
 		return sessionlaunch.ErrHeld
@@ -438,10 +438,10 @@ func previousSnajpagentArchiveQueueRecord(options SnajpagentArchivePreflightOpti
 		return nil, nil
 	}
 	// A bound solo sample returns to the command for original-ID lookup.
-	// Only a prepared sample may supply an exact drain target.
+	// Recheck the sealed sample before draining the exact target.
 	if previous.Cohort != nil || options.ArchivedFrom != "" || options.CommunicationExpected != nil ||
 		options.DrainSample == nil && previous.Phase != "bound" ||
-		options.DrainSample != nil && (previous.Phase != "prepared" || *options.DrainSample != previous.Sample) ||
+		options.DrainSample != nil && (!previous.CanDrainSolo(options.Operation) || *options.DrainSample != previous.Sample) ||
 		matchingArchiveCohortOperation(options, *previous) != nil {
 		return nil, sessionlaunch.ErrHeld
 	}

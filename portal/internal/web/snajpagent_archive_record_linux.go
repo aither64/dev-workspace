@@ -49,6 +49,20 @@ type SnajpagentArchiveRecord struct {
 	CompletedResume *sessionlaunch.ManagedResumeRecord  `json:"completed_resume,omitempty"`
 }
 
+// A selectable Solo can refuse to certify subscription coverage even
+// when idle. Keep that refusal as evidence, never as a resume proof.
+func (r SnajpagentArchiveRecord) subscriptionRefused() bool {
+	return r.Cohort == nil && !r.Sample.NativeDirect && r.Receipt != nil &&
+		r.Receipt.Status == sessionview.Rejected && r.Receipt.ScopedFor(r.Request) &&
+		r.Receipt.Detail == "subscription credential protection is unavailable"
+}
+
+// CanDrainSolo limits shutdown without a resume proof to Archive.
+func (r SnajpagentArchiveRecord) CanDrainSolo(operation string) bool {
+	return r.Cohort == nil && (r.Phase == "prepared" ||
+		operation == "archive" && r.Phase == "rejected" && r.subscriptionRefused())
+}
+
 func (r SnajpagentArchiveRecord) nativeTeamFallback() bool {
 	return r.Cohort != nil && r.Cohort.NativeTeamFallback
 }
@@ -192,7 +206,7 @@ func (r SnajpagentArchiveRecord) Valid(operation, workspace, slug string) bool {
 		return r.Request.Generation > 0 && r.Receipt != nil && (r.Receipt.Status == sessionview.Rejected || r.Cohort != nil && r.Receipt.Status == sessionview.Prepared) &&
 			r.Receipt.ScopedFor(r.Request) && r.Drained == nil
 	case "drained":
-		return r.Request.Generation > 0 && r.leadShutdownRecorded() && r.Drained != nil && *r.Drained == r.Sample.Target
+		return r.Request.Generation > 0 && (r.leadShutdownRecorded() || r.subscriptionRefused()) && r.Drained != nil && *r.Drained == r.Sample.Target
 	default:
 		return false
 	}

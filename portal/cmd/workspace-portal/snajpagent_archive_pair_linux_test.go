@@ -106,6 +106,32 @@ func TestSnajpagentArchivePairPersistsOnlyForwardReceiptTransitions(t *testing.T
 	if err := pair.persist(bound); err != nil {
 		t.Fatal(err)
 	}
+	t.Run("archive without subscription coverage", func(t *testing.T) {
+		refused := bound
+		refused.Phase = "rejected"
+		refused.Receipt = &sessionview.PrepareShutdownReceipt{Request: bound.Request, Status: sessionview.Rejected,
+			Scoped: true, Detail: "subscription credential protection is unavailable"}
+		drained := refused
+		drained.Phase, drained.Drained = "drained", &refused.Sample.Target
+		if !refused.CanDrainSolo("archive") || refused.CanDrainSolo("delete") || refused.CanDrainSolo("revive") ||
+			!archiveRecordNext(refused, drained) || !drained.Valid(options.operation, workspace, options.slug) {
+			t.Fatal("lost the archive-only refusal")
+		}
+		for _, change := range []func(*sessionview.PrepareShutdownReceipt){
+			func(r *sessionview.PrepareShutdownReceipt) { r.Request.Generation++ },
+			func(r *sessionview.PrepareShutdownReceipt) { r.Detail = "worker busy" },
+			func(r *sessionview.PrepareShutdownReceipt) { r.Scoped = false },
+		} {
+			bad := *refused.Receipt
+			change(&bad)
+			before, after := refused, drained
+			before.Receipt, after.Receipt = &bad, &bad
+			if before.CanDrainSolo("archive") || archiveRecordNext(before, after) ||
+				after.Valid(options.operation, workspace, options.slug) {
+				t.Fatal("accepted a different or unscoped refusal")
+			}
+		}
+	})
 	prepared := bound
 	prepared.Phase = "prepared"
 	prepared.Receipt = &sessionview.PrepareShutdownReceipt{Request: prepared.Request, Status: sessionview.Prepared, Scoped: true,

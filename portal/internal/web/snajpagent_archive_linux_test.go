@@ -2957,3 +2957,23 @@ func TestArchiveRoomSealedJournalAcrossArchivedPreflights(t *testing.T) {
 		t.Fatal("accepted another sealed journal")
 	}
 }
+
+func TestSnajpagentArchiveRefusedSoloRechecksQueue(t *testing.T) {
+	f := newQualifiedArchiveFixture(t, true)
+	f.lock(t)
+	sample, err := f.server.preflightSnajpagentArchive(t.Context(), f.request, f.access, f.services)
+	if err != nil {
+		t.Fatal(err)
+	}
+	previous := &SnajpagentArchiveRecord{Phase: "rejected", Sample: sample, Request: sessionview.PrepareShutdownRequest{Generation: 1}}
+	previous.Receipt = &sessionview.PrepareShutdownReceipt{Request: previous.Request, Status: sessionview.Rejected, Scoped: true, Detail: "subscription credential protection is unavailable"}
+	f.access.previous = previous
+	called := false
+	f.services.queueEmpty = func(_ context.Context, pin ownerlaunch.JournalSnapshot, _ string, _ func(context.Context) error) error {
+		called = pin == f.snapshot
+		return sessionlaunch.ErrHeld
+	}
+	if _, err := f.server.preflightSnajpagentArchive(t.Context(), f.request, f.access, f.services); !errors.Is(err, sessionlaunch.ErrHeld) || !called {
+		t.Fatalf("refusal with queued input: %v, queue checked %t", err, called)
+	}
+}
