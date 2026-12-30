@@ -74,10 +74,10 @@ async function foregroundHistory(browser, origin) {
     let queueReads = 0;
     await page.route("**/sidebar-fixture/queue", () => { queueReads++; });
     let active = true;
-    await page.route("**/sidebar-fixture/activity", route => route.fulfill({
+    await page.route("**/sidebar-fixture/activity", async route => route.fulfill({
       headers: {"X-Workspace-Turn-Counts": "1"},
       json: {currentState: active ? "working" : "idle", currentTurnId: active ? "e".repeat(32) : "",
-        observedAtMs: Date.now(), messages: 1, toolCalls: 0},
+        observedAtMs: await page.evaluate(() => Date.now()), messages: 1, toolCalls: 0},
     }));
     await page.goto(`${origin}/sidebar-fixture/?fixture=foreground#codex`);
     await expectOrder();
