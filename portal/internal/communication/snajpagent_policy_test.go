@@ -268,3 +268,154 @@ func TestSnajpagentContactReservesCapacityForExactWithdrawal(t *testing.T) {
 		t.Fatalf("admitted history prevented the withdrawal fence: %#v %v", view.Grants, err)
 	}
 }
+
+type exchangeTransport struct {
+	retainedSnajpagentLookup
+	sends int
+}
+
+func (x *exchangeTransport) Deliver(ctx context.Context, g PiGrantRecord, m PiMessageRecord, lookup bool, persist func(SnajpagentDelivery) error, issue func(func() error) error) (string, error) {
+	if lookup || !g.LeadExchange() || m.Envelope == "" || m.To.Snajpagent == nil {
+		return "", errors.New("invalid request")
+	}
+	if err := persist(SnajpagentDelivery{Instance: newID(), RequestID: newID(), Mode: "direct", WireSHA256: inputdelivery.ManagedTextSHA256(m.Envelope), Outcome: "unknown"}); err != nil {
+		return "", err
+	}
+	return "unknown", issue(func() error { x.sends++; return nil })
+}
+
+func TestLeadExchange(t *testing.T) {
+	for _, peerSlug := range []string{"a", "other"} {
+		t.Run(peerSlug, func(t *testing.T) {
+			ctx := t.Context()
+			s, ends, codex, _ := endpointServiceFixture(t)
+			for i, slug := range []string{"managed", "other"} {
+				id := strings.Repeat(fmt.Sprint(i+1), 32)
+				ends[slug] = EndpointRecord{Snajpagent: &SnajpagentEndpoint{Backend: "snajpagent", Session: monitoroperation.PiSessionRecord{Workspace: s.Store.workspace, Slug: slug, Incarnation: id + id}, LeadIncarnation: id + id, NativeID: id}}
+			}
+			native := &exchangeTransport{}
+			s.Snajpagent = native
+			first, second := ends["managed"], ends[peerSlug]
+			run := func(a, b EndpointRecord, r Request) (EndpointView, error) {
+				r.Peer = b.Slug()
+				return s.RunLeadExchange(ctx, a, r, LeadPairScope(a, b))
+			}
+			ask := Request{Action: "send", MessageID: newID(), Message: "Question"}
+			if _, err := run(first, second, ask); err == nil {
+				t.Fatal("unapproved send")
+			}
+			approve := Request{Action: "allow", Approval: "user-2 approved this pair"}
+			if _, err := s.RunLeadExchange(ctx, first, Request{Action: "allow", Peer: peerSlug, Approval: approve.Approval}, LeadPairScope(first, ends["b"])); !errors.Is(err, ErrReportSelectionChanged) {
+				t.Fatal(err)
+			}
+			spoof := approve
+			spoof.MessageID = newID()
+			spoof.Approval = ReportSettingsApproval(spoof.MessageID, first.Slug())
+			if _, err := run(first, second, spoof); !errors.Is(err, ErrReportApproval) {
+				t.Fatal(err)
+			}
+			view, err := run(first, second, approve)
+			if err != nil || len(view.Grants) != 1 || !view.Grants[0].LeadExchange() || view.Grants[0].nativeContact() || view.Grants[0].FullCodexReport(s.Store.workspace) {
+				t.Fatal(view, err)
+			}
+			if second.Snajpagent != nil {
+				wire, err := endpointEnvelope(view.Grants[0], PiMessageRecord{From: first, To: second, ID: ask.MessageID})
+				if err != nil {
+					t.Fatal(err)
+				}
+				if !strings.Contains(wire, "host_session_communication") || !strings.Contains(wire, "dev-session communication reply") {
+					t.Fatal("missing portal reply route")
+				}
+				message := PiMessageRecord{From: first, To: second, ID: ask.MessageID, Envelope: wire}
+				const legacyTail = " To check the current grant, run dev-session communication list other --as-is --json. Reply with dev-session communication reply and set --reply-to to this original message ID. Do not acknowledge acknowledgements."
+				prefix, _, ok := strings.Cut(wire, " This is a portal exchange")
+				if !ok {
+					t.Fatal("expected current route")
+				}
+				for _, captured := range []string{wire, prefix + legacyTail} {
+					message.Envelope = captured
+					if got, err := endpointEnvelope(view.Grants[0], message); err != nil || got != captured {
+						t.Fatal("changed captured input", err)
+					}
+				}
+				message.Envelope += "forged"
+				if got, err := endpointEnvelope(view.Grants[0], message); err != nil || got != wire {
+					t.Fatal("accepted altered legacy input", err)
+				}
+				ask.Message = strings.Repeat("x", inputdelivery.ManagedDirectWireLimit-len(wire))
+				oversize := ask
+				oversize.Message += "!"
+				if _, err := run(first, second, oversize); err == nil || !strings.Contains(err.Error(), "shorten") {
+					t.Fatal(err)
+				}
+			}
+			for range 2 {
+				if _, err := run(first, second, ask); err != nil {
+					t.Fatal(err)
+				}
+			}
+			changed := ask
+			changed.Message += "!"
+			if _, err := run(first, second, changed); err == nil {
+				t.Fatal("changed retry")
+			}
+			deliver := func(id string) {
+				t.Helper()
+				ids, err := s.PendingEndpointIDs(ctx)
+				if err != nil || len(ids) != 1 || ids[0] != id {
+					t.Fatal(ids, err)
+				}
+				for range 3 {
+					if err := s.Dispatch(ctx, id); err != nil {
+						t.Fatal(err)
+					}
+				}
+			}
+			deliver(ask.MessageID)
+			reply := Request{Action: "reply", ReplyTo: ask.MessageID, MessageID: newID(), Message: "Answer"}
+			if _, err := run(first, second, reply); err == nil {
+				t.Fatal("self reply")
+			}
+			if _, err := run(second, first, reply); err != nil {
+				t.Fatal(err)
+			}
+			deliver(reply.MessageID)
+			if native.sends+codex.sends != 2 || native.calls != native.sends {
+				t.Fatal("duplicate delivery", native, codex.sends)
+			}
+			view, err = s.ReadEndpoint(ctx, first)
+			if err != nil || view.ValidatePublic() != nil || len(view.Messages) != 2 || view.Messages[1].Status != "delivered" {
+				t.Fatal(view, err)
+			}
+			ask.MessageID = newID()
+			if _, err := run(first, second, ask); err != nil {
+				t.Fatal(err)
+			}
+			s.AuthorizeEndpoint = func(_ context.Context, e EndpointRecord) error {
+				if e.equal(first) {
+					return errors.New("stopped peer")
+				}
+				return nil
+			}
+			view, err = s.RunEndpoint(ctx, second, Request{Action: "revoke", Peer: first.Slug(), GrantID: view.Grants[0].ID})
+			s.AuthorizeEndpoint = func(context.Context, EndpointRecord) error { return nil }
+			if err != nil || view.Messages[2].Status != "canceled" || view.Grants[0].DisconnectPending() {
+				t.Fatal(view, err)
+			}
+			if ids, err := s.PendingEndpointIDs(ctx); err != nil || len(ids) != 0 {
+				t.Fatal(ids, err)
+			}
+			if _, err := run(first, second, approve); err == nil {
+				t.Fatal("late approval retry reopened revoked communication")
+			}
+			approve.Approval = "user-3 approved this pair again"
+			if _, err := run(first, second, approve); err != nil {
+				t.Fatal(err)
+			}
+			reply.MessageID = newID()
+			if _, err := run(second, first, reply); err == nil {
+				t.Fatal("reply crossed reapproval")
+			}
+		})
+	}
+}

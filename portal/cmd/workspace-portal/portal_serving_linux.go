@@ -109,6 +109,10 @@ func checkPortalServingPair(args []string) error {
 }
 
 func servingDeclarationFile(root string) string {
+	latest := filepath.Join(root, "share/dev-workspace/portal-serving-latest.json")
+	if _, err := os.Lstat(latest); !os.IsNotExist(err) {
+		return latest
+	}
 	selected := filepath.Join(root, "share/dev-workspace/portal-serving-selected.json")
 	if _, err := os.Lstat(selected); !os.IsNotExist(err) {
 		return selected
@@ -308,11 +312,18 @@ func (s *portalServingSelection) hasSavedRReaderFlags() bool {
 // same pair when validating both the store links and their binary digests.
 func (s *portalServingSelection) sharedOrdinaryWriter(i int) bool {
 	p := s.ordinaryPredecessors[i]
-	if i == 0 {
+	// The current executable can span several consecutive supervisor
+	// releases. The qualified base pair follows that entire run.
+	firstBase := 0
+	for firstBase < i && s.ordinaryPredecessors[firstBase].writer == s.primaryWriter &&
+		s.ordinaryPredecessors[firstBase].WriterSHA256 == portalServingOrdinaryWriterSHA256 {
+		firstBase++
+	}
+	if i == firstBase {
 		return p.writer == s.primaryWriter && p.WriterSHA256 == portalServingOrdinaryWriterSHA256
 	}
-	if i == 1 && portalServingOrdinaryWriterSHA256 == imageWriterSHA256 {
-		prev := s.ordinaryPredecessors[0]
+	if i == firstBase+1 && portalServingOrdinaryWriterSHA256 == imageWriterSHA256 {
+		prev := s.ordinaryPredecessors[firstBase]
 		return p.writer == prev.writer && p.WriterSHA256 == updateBaseWriterSHA256 && prev.WriterSHA256 == p.WriterSHA256
 	}
 	return false
@@ -1053,6 +1064,9 @@ func (s *portalServingSelection) pairedWriterAllowsFreshDurableComposer(app, dig
 		chain = chain[index+1:]
 	}
 	switch digest {
+	case imageWriterSHA256:
+		prior := s.ordinaryPredecessor(app)
+		return prior != nil && prior.writer == s.primaryWriter && portalServingOrdinaryWriterSHA256 == digest && ordinaryBoundDirectProof()
 	case updateBaseWriterSHA256:
 		return portalServingOrdinaryWriterSHA256 == imageWriterSHA256 && ordinaryBoundDirectProof()
 	case composerSWriterSHA256:

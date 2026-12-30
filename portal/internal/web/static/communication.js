@@ -15,6 +15,7 @@
   const grants = panel?.querySelector("[data-communication-grants]");
   const counters = panel?.querySelector("[data-communication-counts]");
   const defaultRoute = panel?.querySelector("[data-communication-default-route]");
+  const irc = panel?.querySelector("[data-communication-irc]");
   const reportRoute = panel?.querySelector("[data-communication-report-route]");
   const transcriptWarning = document.getElementById("session-communication-warning");
   let filter = document.querySelector("[data-transcript-filter][aria-selected=true]")?.dataset.transcriptFilter;
@@ -42,10 +43,18 @@
     const peer = selector?.value;
     const candidate = reportCandidates.get(peer);
     if (!reportRoute || !defaultRoute) return;
+    if (irc) {
+      irc.hidden = candidate?.direction !== "managed";
+      irc.disabled = archived;
+    }
     defaultRoute.hidden = Boolean(candidate);
     reportRoute.hidden = !candidate;
     if (!candidate) {
       reportRoute.textContent = "";
+      return;
+    }
+    if (["exchange", "managed"].includes(candidate.direction)) {
+      reportRoute.textContent = "Both leads can send messages and replies until either session revokes access or is archived.";
       return;
     }
     const source = candidate.direction === "send" ? slug : peer;
@@ -74,7 +83,7 @@
     pendingSettings = settings;
     let response;
     try {
-      response = await fetch(url, {cache: "no-store", headers: {...sourceHeaders(), ...(settings ? {"X-Workspace-Communication-Settings": "1"} : {})}, signal: read.signal});
+      response = await fetch(url, {cache: "no-store", headers: {...sourceHeaders(), ...(settings ? {"X-Workspace-Communication-Settings": "1", "X-Workspace-Lead-Exchange": "1"} : {"X-Workspace-Communication-Transcript": "1"})}, signal: read.signal});
       const value = await response.json();
       if (read.signal.aborted || !visible()) return;
       if (!response.ok) throw new Error(value.error || "Communication could not be read.");
@@ -84,7 +93,7 @@
         const selected = selector.value;
         const previous = reportCandidates.get(selected);
         reportCandidates = new Map(Object.entries(value.reportSelections || {}).filter(([, candidate]) =>
-          /^[0-9a-f]{64}$/.test(candidate?.scope) && ["send", "receive"].includes(candidate.direction)));
+          /^[0-9a-f]{64}$/.test(candidate?.scope) && ["send", "receive", "exchange", "managed"].includes(candidate.direction)));
         const selectedScope = reportCandidates.get(selected)?.scope;
         selectionChanged = previous?.scope !== selectedScope;
         if (selectionChanged && previous) reportApprovals.delete(previous.scope);
@@ -104,6 +113,7 @@
           const row = node("div", "", "panel");
           const heading = node("h3", peer);
           const directions = {
+            irc: "The leads can exchange messages over IRC.",
             send: "This lead can send reports to the Codex lead. Replies are unavailable.",
             receive: "This lead can receive reports from the Snajpagent lead. Replies are unavailable.",
             historical: "This approval remains in history. Reports require a current approval.",
@@ -111,7 +121,7 @@
           const status = grant.disconnectPending ? "Access revoked. IRC disconnect pending." :
             (grant.revokedAt ? `Closed: ${grant.reason}` : directions[grant.reportDirection] || "Communication allowed in both directions.");
           const scope = reportCandidates.get(peer)?.scope;
-          if (grant.reportDirection && scope &&
+          if (scope &&
               grant.approval.startsWith(`settings/${reportApprovals.get(scope)}: `)) reportApprovals.delete(scope);
           row.append(heading, node("p", status),
             node("p", `Approved from ${grant.approvedBy}: ${grant.approval}`, "muted"));
@@ -158,6 +168,7 @@
       const value = await response.json();
       if (!current()) return;
       if (!response.ok) {
+        reportScope ||= request.exchangePair;
         if (value.code === "report_selection_changed" && reportScope) {
           reportApprovals.delete(reportScope);
           if (selector.value === request.peer && reportCandidates.get(request.peer)?.scope === reportScope) {
@@ -171,7 +182,7 @@
       await load();
       if (request.action === "allow") {
         if (reportScope) reportApprovals.delete(reportScope);
-        else if (nativeContact && current()) showContactStatus("Both leads joined the IRC contact.");
+        else if (!request.exchangePair && nativeContact && current()) showContactStatus("Both leads joined the IRC contact.");
       }
     } catch (error) {
       if (current() && nativeContact && request.action === "revoke") await load();
@@ -182,6 +193,10 @@
   if (allow && selector) {
     allow.disabled = selector.disabled = archived;
     selector.addEventListener("change", showSelectedRoute);
+    irc?.addEventListener("click", () => {
+      const peer = selector.value;
+      if (reportCandidates.get(peer)?.direction === "managed") void mutate({action: "allow", peer}, irc);
+    });
     allow.addEventListener("click", () => {
       const peer = selector.value;
       if (!peer) return;
@@ -192,7 +207,12 @@
         reportApprovals.set(reportScope, id);
         request.messageId = id;
       }
-      void mutate(request, allow, reportScope);
+      if (["exchange", "managed"].includes(reportCandidates.get(peer)?.direction)) {
+        request.exchangePair = reportScope;
+        void mutate(request, allow);
+      } else {
+        void mutate(request, allow, reportScope);
+      }
     });
   }
   const observer = panel ? new MutationObserver(() => refresh()) : null;
@@ -211,7 +231,7 @@
   document.addEventListener("session-section-change", refresh);
   document.addEventListener("session-transcript-filter-change", event => { filter = event.detail; refresh(); });
   document.addEventListener("visibilitychange", refresh);
-  let timer = nativeContact ? null : setInterval(refresh, 5000);
+  let timer = setInterval(refresh, 5000);
   addEventListener("pagehide", () => {
     active = false;
     const read = pending;
@@ -224,7 +244,7 @@
     if (active) return;
     active = true;
     observeSettings();
-    timer = nativeContact ? null : setInterval(refresh, 5000);
+    timer = setInterval(refresh, 5000);
     refresh();
   });
   load();

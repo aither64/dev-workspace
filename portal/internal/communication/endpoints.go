@@ -12,6 +12,7 @@ import (
 
 	"github.com/aither64/codex-web/conversation/backend"
 	"github.com/aither64/dev-workspace/portal/internal/agentbackend"
+	"github.com/aither64/dev-workspace/portal/internal/inputdelivery"
 	"github.com/aither64/dev-workspace/portal/internal/monitoroperation"
 	"github.com/aither64/dev-workspace/portal/internal/piruntime"
 	"github.com/aither64/dev-workspace/portal/internal/session"
@@ -286,11 +287,31 @@ func (s Service) authorizeEndpoint(ctx context.Context, endpoint EndpointRecord,
 	return nil
 }
 
+// RunSettingsLeadExchange accepts only the server-generated click evidence.
+func (s Service) RunSettingsLeadExchange(ctx context.Context, caller EndpointRecord, req Request) (EndpointView, error) {
+	if req.Action != "allow" || req.ExchangePair == "" || req.GrantID != "" || req.ReportPair != "" || req.Approval == "" || req.Approval != ReportSettingsApproval(req.MessageID, caller.Slug()) {
+		return EndpointView{}, ErrReportApproval
+	}
+	return s.runEndpoint(ctx, caller, req, "", req.ExchangePair)
+}
+
+// RunLeadExchange is used by authenticated leads.
+// Scope is captured before waiting for the pair locks, never from a saved grant.
+func (s Service) RunLeadExchange(ctx context.Context, caller EndpointRecord, req Request, scope string) (EndpointView, error) {
+	if req.Action == "allow" && strings.HasPrefix(strings.TrimSpace(req.Approval), "settings/") {
+		return EndpointView{}, ErrReportApproval
+	}
+	if scope == "" || req.ReportPair != "" || req.GrantID != "" || req.ExchangePair != "" && req.ExchangePair != scope {
+		return EndpointView{}, ErrReportSelectionChanged
+	}
+	return s.runEndpoint(ctx, caller, req, "", scope)
+}
+
 func (s Service) RunEndpoint(ctx context.Context, caller EndpointRecord, req Request) (EndpointView, error) {
 	if req.ReportPair != "" && req.Action != "allow" {
 		return EndpointView{}, ErrReportSelectionChanged
 	}
-	return s.runEndpoint(ctx, caller, req, req.ReportPair)
+	return s.runEndpoint(ctx, caller, req, req.ReportPair, "")
 }
 
 // RunSettingsReportAllow keeps the displayed identity bound across the
@@ -299,10 +320,10 @@ func (s Service) RunSettingsReportAllow(ctx context.Context, caller EndpointReco
 	if req.Action != "allow" || scope == "" || req.ReportPair != "" {
 		return EndpointView{}, ErrReportSelectionChanged
 	}
-	return s.runEndpoint(ctx, caller, req, scope)
+	return s.runEndpoint(ctx, caller, req, scope, "")
 }
 
-func (s Service) runEndpoint(ctx context.Context, caller EndpointRecord, req Request, reportScope string) (EndpointView, error) {
+func (s Service) runEndpoint(ctx context.Context, caller EndpointRecord, req Request, reportScope, exchangeScope string) (EndpointView, error) {
 	if req.Action == "list" || req.Action == "history" {
 		return s.ReadEndpoint(ctx, caller)
 	}
@@ -328,11 +349,29 @@ func (s Service) runEndpoint(ctx context.Context, caller EndpointRecord, req Req
 	if err != nil {
 		return EndpointView{}, err
 	}
-	if IsSnajpagentLegacySend(caller, peer, req) {
+	exchange := exchangeScope != ""
+	if exchange && exchangeScope != LeadPairScope(current, peer) {
+		return EndpointView{}, ErrReportSelectionChanged
+	}
+	// Settings withdraws an exact grant by ID. Only a bilateral grant can
+	// use caller-only admission when its destination is offline.
+	if req.Action == "revoke" && req.GrantID != "" && LeadPairScope(current, peer) != "" {
+		view, err := s.ReadEndpoint(ctx, caller)
+		if err != nil {
+			return EndpointView{}, err
+		}
+		for _, grant := range view.Grants {
+			if grant.ID == req.GrantID && grant.LeadExchange() {
+				exchange = true
+				break
+			}
+		}
+	}
+	if !exchange && IsSnajpagentLegacySend(caller, peer, req) {
 		return s.ReadSnajpagentLegacySend(ctx, caller, peer, req)
 	}
-	contact := caller.Snajpagent != nil && peer.Snajpagent != nil
-	reportPair := FullCodexReportPair(caller, peer)
+	contact := !exchange && caller.Snajpagent != nil && peer.Snajpagent != nil
+	reportPair := !exchange && FullCodexReportPair(caller, peer)
 	reportSend := IsFullCodexReportSend(caller, peer, req)
 	reportAllow := reportPair && req.Action == "allow"
 	if reportAllow && reportScope == "" {
@@ -344,12 +383,25 @@ func (s Service) runEndpoint(ctx context.Context, caller EndpointRecord, req Req
 	if (contact || reportPair) && req.Action == "revoke" && req.GrantID == "" {
 		return EndpointView{}, errors.New("Select a specific Communication approval to revoke.")
 	}
-	if req.Action == "allow" && !reportAllow && (caller.Snajpagent != nil || peer.Snajpagent != nil) && (!contact || s.Contact == nil || s.CheckContact == nil) {
+	if req.Action == "allow" && !exchange && !reportAllow && (caller.Snajpagent != nil || peer.Snajpagent != nil) && (!contact || s.Contact == nil || s.CheckContact == nil) {
 		return EndpointView{}, ErrSnajpagentNativeContact
 	}
 	for _, endpoint := range []EndpointRecord{caller, peer} {
 		if (reportSend || reportAllow) && endpoint.Snajpagent != nil {
 			continue // The report guard holds independently admitted Team custody.
+		}
+		if exchange {
+			// Queue admission verifies the caller. A stopped peer may receive
+			// queued work but only fresh delivery admission can activate it.
+			if endpoint.equal(caller) {
+				if s.AuthorizeEndpoint == nil {
+					return EndpointView{}, piruntime.ErrUnavailable
+				}
+				if err := s.AuthorizeEndpoint(ctx, endpoint); err != nil {
+					return EndpointView{}, err
+				}
+			}
+			continue
 		}
 		if err := s.authorizeEndpoint(ctx, endpoint, req.Action != "revoke"); err != nil {
 			return EndpointView{}, err
@@ -380,6 +432,13 @@ func (s Service) runEndpoint(ctx context.Context, caller EndpointRecord, req Req
 		var grant *PiGrantRecord
 		for i := range p.Grants {
 			g := &p.Grants[i]
+			if exchange && req.Action == "allow" && g.LeadExchange() && g.ApprovedBy == caller.slug() &&
+				g.Approval == req.Approval && g.A.equal(caller) && g.B.equal(peer) && g.RevokedAt != nil {
+				return errors.New("this approval was revoked, record a new user approval")
+			}
+			if exchange != g.LeadExchange() {
+				continue
+			}
 			if (req.GrantID != "" && g.ID == req.GrantID || req.GrantID == "" && g.RevokedAt == nil) &&
 				((g.A.equal(caller) && g.B.equal(peer)) || (g.B.equal(caller) && g.A.equal(peer))) {
 				grant = g
@@ -407,6 +466,9 @@ func (s Service) runEndpoint(ctx context.Context, caller EndpointRecord, req Req
 				return nil
 			}
 			selected = PiGrantRecord{ID: newID(), A: caller, B: peer, ApprovedBy: caller.slug(), Approval: req.Approval, CreatedAt: time.Now().UTC()}
+			if exchange {
+				selected.ID = selected.exchangeID()
+			}
 			p.Grants = append(p.Grants, selected)
 		} else if req.Action == "revoke" {
 			if grant == nil && req.GrantID != "" {
@@ -422,7 +484,7 @@ func (s Service) runEndpoint(ctx context.Context, caller EndpointRecord, req Req
 				return nil
 			}
 			revokeEndpoint(&p, grant, grantRevokedByUser, time.Now().UTC())
-			if contact {
+			if grant.nativeContact() {
 				// Save the authorization fence before attempting native closure.
 				grant.Reason = contactDisconnectPending
 			}
@@ -431,19 +493,19 @@ func (s Service) runEndpoint(ctx context.Context, caller EndpointRecord, req Req
 			for _, m := range p.Messages {
 				if m.ID == req.MessageID {
 					if !m.From.equal(caller) || !m.To.equal(peer) || m.Text != req.Message || m.ReplyTo != req.ReplyTo ||
-						reportSend && (grant == nil || !canonicalFullCodexReport(s.Store.workspace, *grant, m)) {
+						exchange && (grant == nil || grant.ID != m.GrantID) || reportSend && (grant == nil || !canonicalFullCodexReport(s.Store.workspace, *grant, m)) {
 						return errors.New("message ID was already used with different content")
 					}
 					return nil
 				}
 			}
-			if grant == nil || reportSend && reportGrantAt.IsZero() {
+			if grant == nil || grant.RevokedAt != nil || reportSend && reportGrantAt.IsZero() {
 				return errors.New("user approval is required for this session pair")
 			}
 			if req.ReplyTo != "" {
 				found := false
 				for _, m := range p.Messages {
-					if m.ID == req.ReplyTo && m.GrantID == grant.ID {
+					if m.ID == req.ReplyTo && m.GrantID == grant.ID && (!exchange || m.To.equal(caller)) {
 						found = true
 						break
 					}
@@ -455,6 +517,15 @@ func (s Service) runEndpoint(ctx context.Context, caller EndpointRecord, req Req
 			message := PiMessageRecord{ID: req.MessageID, GrantID: grant.ID, From: caller, To: peer, Text: req.Message, ReplyTo: req.ReplyTo, CreatedAt: time.Now().UTC(), Status: "pending"}
 			if caller.Codex != nil && peer.Codex != nil {
 				message.Envelope = envelope(*caller.Codex, *peer.Codex, message.ID, message.Text)
+			} else if exchange {
+				var err error
+				message.Envelope, err = endpointEnvelope(*grant, message)
+				if err != nil {
+					return err
+				}
+				if peer.Snajpagent != nil && len(message.Envelope) > inputdelivery.ManagedDirectWireLimit {
+					return errors.New("shorten the message to fit 20,000 bytes including quoted text and approval details")
+				}
 			} else if reportSend {
 				var err error
 				message.Envelope, err = fullCodexReportEnvelope(message)
@@ -485,7 +556,7 @@ func (s Service) runEndpoint(ctx context.Context, caller EndpointRecord, req Req
 	if err != nil {
 		return EndpointView{}, err
 	}
-	if contact && selected.ID != "" {
+	if contact && selected.nativeContact() && selected.ID != "" {
 		if s.Contact == nil {
 			return EndpointView{}, ErrSnajpagentNativeContact
 		}
@@ -598,7 +669,11 @@ func (s Service) dispatchEndpoint(ctx context.Context, id string) error {
 			return nil
 		}
 		report := grant != nil && canonicalFullCodexReport(s.Store.workspace, *grant, *m)
-		if !report && (m.From.Snajpagent != nil || m.To.Snajpagent != nil) {
+		exchange := grant != nil && grant.LeadExchange()
+		if exchange && m.To.Snajpagent != nil {
+			return errSnajpagentCommunicationDispatch
+		}
+		if !exchange && !report && (m.From.Snajpagent != nil || m.To.Snajpagent != nil) {
 			switch {
 			case m.SnajpagentDelivery != nil:
 				return errSnajpagentCommunicationDispatch
@@ -870,4 +945,32 @@ func (s Service) reconcileCapturedPi(ctx context.Context, id string) error {
 		}
 		return piruntime.ErrScope
 	})
+}
+
+// LeadMessages limits tool receipts to the approved two-way routes.
+func (view EndpointView) LeadMessages(request Request) EndpointView {
+	grants := view.Grants[:0]
+	for _, g := range view.Grants {
+		if g.LeadExchange() {
+			grants = append(grants, g)
+		}
+	}
+	view.Grants = grants
+	messages := view.Messages[:0]
+	for _, m := range view.Messages {
+		if request.Action == "list" || (request.MessageID != "" && request.MessageID != m.ID) {
+			continue
+		}
+		for _, g := range grants {
+			if g.ID == m.GrantID {
+				messages = append(messages, m)
+				break
+			}
+		}
+	}
+	if len(messages) > 10 {
+		messages = messages[len(messages)-10:]
+	}
+	view.Messages = messages
+	return view
 }

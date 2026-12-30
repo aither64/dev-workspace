@@ -1971,8 +1971,15 @@ buildGoModule ({
         '' else ''
           ${jq}/bin/jq -c --arg prior '${updatePackage.priorCLI.primary}' '.primaryPackage = $prior' ${servingDeclaration} > "$out/share/dev-workspace/portal-serving-current.json"
           ln -s ${updatePackage.priorCLI.target} "$out/share/dev-workspace/snajpagent-update-active"
-          install -Dm444 ${servingDeclaration} "$out/share/dev-workspace/portal-serving-selected.json"
-          ln -s ${updatePackage} "$out/share/dev-workspace/snajpagent-update-selected"
+          ${if (updatePackage.selectedCLI or null) == null then ''
+            install -Dm444 ${servingDeclaration} "$out/share/dev-workspace/portal-serving-selected.json"
+            ln -s ${updatePackage} "$out/share/dev-workspace/snajpagent-update-selected"
+          '' else ''
+            ${jq}/bin/jq -c --arg prior '${updatePackage.selectedCLI.primary}' '.primaryPackage = $prior' ${servingDeclaration} > "$out/share/dev-workspace/portal-serving-selected.json"
+            ln -s ${updatePackage.selectedCLI.target} "$out/share/dev-workspace/snajpagent-update-selected"
+            install -Dm444 ${servingDeclaration} "$out/share/dev-workspace/portal-serving-latest.json"
+            ln -s ${updatePackage} "$out/share/dev-workspace/snajpagent-update-latest"
+          ''}
         ''}
       ''}
       ${lib.optionalString (ordinaryPredecessorPins != null) ''

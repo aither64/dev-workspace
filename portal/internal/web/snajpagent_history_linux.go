@@ -1680,7 +1680,7 @@ func (s *Server) snajpagentHistoryLanding(w http.ResponseWriter, req *http.Reque
 	data.ConversationScope = grant.scope
 	data.ProtectedMonitors = s.supportsManagedMonitors(lead)
 	data.ProtectedResources = grant.resources != nil && lead.custody.Spec.Worker.ManagedNewV1 != ""
-	if data.ProtectedTeam {
+	if member == "" && s.snajpagentTeamPackageAvailable() {
 		data.CommunicationScope = PiConversationScope(lead.audience.handle.Conversation)
 	}
 	if trackingErr == nil {
@@ -2983,14 +2983,7 @@ func (s *Server) openProtectedHistoryLeadFD(ctx context.Context, scope Snajpagen
 	}
 	policyRevision := "protected-initial-v2"
 	if s.snajpagentProtectedPaging() {
-		request := retained.receipt.Request
-		lead.automaticGoal = request.AutomaticGoal
-		lead.selection = snajpagentFrontierSelection{
-			HostProvider: request.HostProvider, Provider: string(request.Profile),
-			Model: request.Model, Effort: request.Effort, ConfigDigest: custody.Spec.Worker.ConfigDigest,
-			Selectable:   !retained.receipt.Snajpagent.NativeDirect && s.snajpagentHistory.services.protected.selectedDirectBound,
-			NativeDirect: retained.receipt.Snajpagent.NativeDirect, PrimaryDaybreak: retained.receipt.Snajpagent.PrimaryDaybreak,
-		}
+		s.bindSnajpagentInitialSelection(lead)
 		policyRevision = "protected-pairs-v1"
 		if wholeFork != nil {
 			policyRevision = "protected-fork-v3"
@@ -4252,5 +4245,16 @@ func (s *Server) presentSnajpagentHistory(page *backend.TranscriptPage) {
 		for i := range page.Entries {
 			page.Entries[i].HTML = ""
 		}
+	}
+}
+
+func (s *Server) bindSnajpagentInitialSelection(lead *snajpagentHistoryLead) {
+	request, custody := lead.receipt.Request, lead.custody
+	lead.automaticGoal = request.AutomaticGoal
+	lead.selection = snajpagentFrontierSelection{
+		HostProvider: request.HostProvider, Provider: string(request.Profile),
+		Model: request.Model, Effort: request.Effort, ConfigDigest: custody.Spec.Worker.ConfigDigest,
+		Selectable:   !lead.receipt.Snajpagent.NativeDirect && s.snajpagentHistory.services.protected.selectedDirectBound,
+		NativeDirect: lead.receipt.Snajpagent.NativeDirect, PrimaryDaybreak: lead.receipt.Snajpagent.PrimaryDaybreak,
 	}
 }

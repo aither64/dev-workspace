@@ -803,7 +803,7 @@ func TestTeamMCPSessionTasksChild(t *testing.T) {
 	call("lead-thread", `{"action":"update","id":1,"version":2,"status":"done"}`, false)
 }
 
-func TestTeamMCPPairedTasksOnly(t *testing.T) {
+func TestTeamMCPPairedTasksAndCommunication(t *testing.T) {
 	_, deps, args := teamMCPFixture(t)
 	for _, bad := range [][]string{
 		append(args[:6:6], "--paired-tasks", "../other"),
@@ -819,7 +819,7 @@ func TestTeamMCPPairedTasksOnly(t *testing.T) {
 		return nil
 	}
 	input := teamMCPRequestLine(t, 1, "tools/list", map[string]any{})
-	for i, name := range []string{"maintain_goal", "session_tasks"} {
+	for i, name := range []string{"maintain_goal", "session_tasks", "session_communication", "snajpagent_communication"} {
 		input += teamMCPRequestLine(t, i+2, "tools/call", map[string]any{
 			"name": name, "arguments": map[string]any{"action": "list"}, "_meta": map[string]any{"threadId": "lead-thread"}})
 	}
@@ -829,7 +829,7 @@ func TestTeamMCPPairedTasksOnly(t *testing.T) {
 	}
 	responses := teamMCPResponses(t, out.String())
 	tools := teamMCPResult(t, responses[0])["tools"].([]any)
-	if len(tools) != 1 || tools[0].(map[string]any)["name"] != "session_tasks" {
+	if len(tools) != 2 || tools[0].(map[string]any)["name"] != "session_tasks" || tools[1].(map[string]any)["name"] != "snajpagent_communication" {
 		t.Fatal(tools)
 	}
 	for _, response := range responses[1:] {

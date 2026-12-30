@@ -260,3 +260,40 @@ func (n Native) CanSubmitOriginal(ctx context.Context, m Message) (bool, error) 
 	}
 	return prepared, err
 }
+
+// LeadExchange serves a Codex caller from the selected viewer while the
+// installed profile still has an older communication command. The caller
+// holds the package transition and selection through the write.
+func (n Native) LeadExchange(ctx context.Context, id Identity, thread string, req Request) (EndpointView, error) {
+	s, err := n.Service()
+	if err != nil {
+		return EndpointView{}, err
+	}
+	caller := EndpointRecord{Codex: &id}
+	s.ResolveEndpoint = func(slug string) (EndpointRecord, error) { return EndpointFor(n.Workspace, n.StateRoot, slug, false) }
+	check := func() error { return n.RequireCurrentCaller(id, thread) }
+	if err := check(); err != nil {
+		return EndpointView{}, err
+	}
+	s.AuthorizeEndpoint = func(context.Context, EndpointRecord) error { return check() }
+	s.Store.Schema2Write = func(_ context.Context, run func() error) error {
+		if err := check(); err != nil {
+			return err
+		}
+		return run()
+	}
+	var view EndpointView
+	if req.Action == "list" || req.Action == "history" {
+		view, err = s.ReadEndpoint(ctx, caller)
+	} else {
+		peer, lookup := s.ResolveEndpoint(req.Peer)
+		if lookup != nil {
+			return EndpointView{}, lookup
+		}
+		view, err = s.RunLeadExchange(ctx, caller, req, LeadPairScope(caller, peer))
+	}
+	if err != nil {
+		return EndpointView{}, err
+	}
+	return view.LeadMessages(req), check()
+}

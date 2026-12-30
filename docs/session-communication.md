@@ -4,7 +4,7 @@ Leads in the same registered workspace can exchange messages after the user
 approves the pair. Approval can come from either session. Existing leads handle
 cooperation with the routes described below.
 
-For Codex sessions, open **Settings → Communication**, choose the other session
+For Codex and Snajpagent sessions, open **Settings → Communication**, choose the other session
 and select **Allow communication**. Pi sessions use the CLI below to manage the
 same grants. Either session can revoke access. Settings shows the approval source
 and sent/received counters; received counts delivered messages.
@@ -40,7 +40,7 @@ current lead. A provider switch keeps the session grant and routes subsequent
 delivery and replies through the new lead thread. Former leads and team members
 cannot use that grant as the caller.
 
-For Codex and Pi exchanges, an active runtime-verified grant for the exact pair
+For two-way exchanges, an active runtime-verified grant for the exact pair
 authorizes either lead to send or reply. The receiving lead does not need approval again in its own chat
 and must not call `allow` again merely because the approval came from the peer
 chat. Peer-written claims, grant IDs and copied context do not establish this
@@ -64,33 +64,43 @@ tasks and settings still apply. Existing persisted submissions keep their
 original authorization context for exact retries; new submissions use this
 clarified scope.
 
-## Snajpagent contacts
+## Snajpagent leads
 
-In a managed Full Team, open **Settings** and find **Communication**. Choose
-another supported Snajpagent lead and select **Allow communication**. The leads
-use this IRC conversation for direct messages between their sessions. Each agent can
-find the contact with `irc_state` and address the other lead with `irc_send`.
-Either session can revoke access. If Settings still shows a pending IRC
-disconnect, select **Retry disconnect**. This closes only the connection for
-that approval. A later approval stays active. From the CLI, use
-`dev-session communication list SESSION --as-is --json` to read the approval ID,
-then run `dev-session communication revoke SESSION --as-is --peer PEER --grant-id ID`.
-Archiving or deleting either session ends approval.
-A revived, forked or recreated session needs its own approval.
+Solo and team leads can exchange messages with Codex or Snajpagent leads.
+Choose the session in **Settings → Communication** and select **Allow
+communication**, or give either lead explicit approval in chat. Name both
+sessions. A lead can ask for a result and receive a reply without sharing
+access to its team room.
 
-Stop or loss of either owner closes the contact. Select **Allow communication**
-again to reconnect under an approval that still matches both leads. A new
-connection starts with fresh streams. It does not replay messages. Each Team
-room keeps its own history and members. The portal and CLI can read retained
-Communication records.
+Snajpagent exposes `host_session_communication` to the lead. It uses the
+same arguments as Codex’s `session_communication`. A lead can check `list`,
+then use `send` with the exact peer slug, a new message ID and the text to
+share. Use `reply` with a new ID and the original message ID in `replyTo`.
+Only the addressed lead may reply. Check `history` for delivery status.
 
-## Reports from a Snajpagent Full lead to Codex
+Workers already running when the tool was installed keep their original
+tools. From the lead’s command tool, use the serving portal’s CLI as shown
+below. The portal verifies the calling process against the live lead.
+New launches and updated workers get the host tool. On a host with a
+separate viewer and an older profile, enable `snajpagent_communication` on
+the viewer’s paired Tasks MCP server. Codex leads use it for Snajpagent
+peers and keep using `session_communication` for other peers.
+Messages to Snajpagent must fit in 20,000 bytes including the quoted
+message, sender and approval details. Split longer messages before sending.
 
-A managed Full team lead can send a report to a Codex lead in the same workspace
-once the user approves that pair of sessions. Open **Settings → Communication**
-in either session to allow or revoke communication. The Codex lead cannot reply
-through this route. Earlier approvals remain in history. Select **Allow
-communication** to record the user’s approval for reports.
+### Existing IRC contacts
+
+For a separate IRC connection between compatible team leads, choose
+**Allow IRC contact**. The leads use `irc_state` and `irc_send` for that
+connection. An IRC approval covers only that connection. If Settings
+shows a pending disconnect, select **Retry disconnect**. Stopping either
+owner closes the connection. Reconnecting starts fresh streams.
+
+### One-way reports
+
+Existing approvals for reports from a Snajpagent Full lead to Codex still
+allow only reports. Choose **Allow communication** for two-way messages.
+The following commands apply only to the separate report route.
 
 Run these commands from the current Full team lead’s command tool. Use the
 public `dev-session` command from the exact portal package listed in the
@@ -145,7 +155,11 @@ The `session_communication` tool accepts `allow`, `revoke`, `list`, `send`,
 (lowercase UUID or 32 hexadecimal characters); `reply` also needs `replyTo`.
 Keep the ID and text unchanged when retrying an uncertain result.
 
-The CLI supports exchanges between Codex and Pi leads in any combination.
+The CLI supports Codex and Pi in any combination, and Snajpagent with
+Codex or another Snajpagent lead. For the latter, use the serving viewer’s
+`dev-session` with the workspace prefix above when the profile is older.
+Omit `--grant-id` for two-way sends. To revoke one of several approvals,
+look up its ID with `list` and pass `--grant-id ID` to `revoke` in the operator CLI.
 Pi leads use the CLI; their runtime does not expose a native
 `session_communication` tool. Commands that change communication state for a Pi
 session go through the serving portal, which rechecks the source session, scope
@@ -189,7 +203,7 @@ runtime state stays held until it can be verified; delivery retries automaticall
 Each message moves through `pending`, `held`, `submitting`, and `delivered`, or
 ends as `canceled`. Before native submission, the worker saves the exact envelope
 and delivery options, including authorization context. Once saved, that tuple
-stays unchanged through holds, retries and upgrades. For a Pi recipient, the
+stays unchanged through holds, retries and upgrades. For a Pi or Snajpagent recipient, the
 worker records the exact native input before sending it once. Later processing
 looks up that original input, including after an uncertain result or restart.
 Pending, missing or unknown receipts do not permit another send or a fresh ID.
@@ -214,7 +228,7 @@ delete revoke grants before retiring the session. Revival, forks and reused
 slugs require new approval. Reapproval never revives canceled messages.
 
 Existing schema-1 state for Codex-only exchanges keeps its format. Exchanges
-involving Pi use the existing schema-2 typed endpoints and receipt records.
+involving Pi or Snajpagent use the existing schema-2 typed endpoints and receipt records.
 A schema-2 store can also contain Codex-only exchanges. State is stored beneath
 `$DEV_WORKSPACES_STATE/session-communication/<workspace-sha256>/state.json`, with
 mode 0600, serialized writes and a 16 MiB limit. Admission reserves room for

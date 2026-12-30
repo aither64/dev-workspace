@@ -168,7 +168,7 @@ func archiveCommunicationMatches(row inputdelivery.ManagedAttempt, original comm
 	case "accepted":
 		return row.InputIssued && row.InputProof.State == inputdelivery.ManagedProofAccepted
 	case "refused":
-		return row.InputIssued && row.InputProof.State == inputdelivery.ManagedProofRefused
+		return row.Retired && !row.InputIssued || row.InputIssued && row.InputProof.State == inputdelivery.ManagedProofRefused
 	case "pending":
 		return row.InputIssued && (row.InputProof.State == inputdelivery.ManagedProofPending ||
 			row.InputProof.State == inputdelivery.ManagedProofAccepted || row.InputProof.State == inputdelivery.ManagedProofRefused)
@@ -306,6 +306,8 @@ func (p archiveCommunicationPlan) expire(ctx context.Context, scope SnajpagentRe
 	for _, attempt := range p.attempts {
 		if attempt.row.InputIssued {
 			outcomes[attempt.row.Key.ExternalID] = string(attempt.proof.State)
+		} else if p.cut.Incoming[attempt.row.Key.ExternalID].Record.SnajpagentDelivery != nil {
+			outcomes[attempt.row.Key.ExternalID] = "refused"
 		}
 	}
 	if err := (communication.Service{Store: communications}).ExpireSnajpagentLifecycle(ctx, ref, expected, outcomes, contactsClosed); err != nil {

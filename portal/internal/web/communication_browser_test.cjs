@@ -171,15 +171,18 @@ const {chromium, firefox, expect} = require("@playwright/test");
       await expect(report).toHaveCount(0);
       assert.deepEqual(mutations.at(-1), {action: "revoke", peer: "full-report", grantId: "report-grant"});
       const full = await browser.newPage({ignoreHTTPSErrors: true});
-      let fullWrites = 0, fullScope = beforeReplacement;
+      let fullWrites = 0, fullScope = beforeReplacement, fullDirection = "send", lastWrite;
       full.on("pageerror", error => errors.push(error.message));
       await full.route("**/codex/conversations/report-full/thread/page", mocked => mocked.fulfill({json: {
         threadId: "2".repeat(32), status: "idle", entries: [], hasOlder: false,
       }}));
       await full.route("**/api/sessions/report-full/communication", async mocked => {
-        if (mocked.request().method() === "POST") fullWrites++;
+        if (mocked.request().method() === "POST") {
+          fullWrites++;
+          lastWrite = mocked.request().postDataJSON();
+        }
         await mocked.fulfill({json: {candidates: ["example"], grants: [], messages: [],
-          reportCandidates: ["example"], reportSelections: {example: {scope: fullScope, direction: "send"}}}});
+          reportCandidates: ["example"], reportSelections: {example: {scope: fullScope, direction: fullDirection}}}});
       });
       await full.goto(process.argv[2] + "/report-full/");
       await full.locator('[data-session-tab="settings"]').click();
@@ -198,6 +201,16 @@ const {chromium, firefox, expect} = require("@playwright/test");
       await expect(fullRoute).toBeHidden();
       await expect(fullPanel.locator("[data-communication-warning]")).toHaveText("The selected sessions changed. Select the other session again.");
       assert.equal(fullWrites, 0, "selection and refresh are read-only");
+      fullDirection = "exchange";
+      await full.reload();
+      await fullSelector.selectOption("example");
+      await expect(fullRoute).toContainText("Both leads can send messages and replies");
+      await fullPanel.locator("[data-communication-allow]").click();
+      await expect.poll(() => fullWrites).toBe(1);
+      assert.equal(lastWrite.exchangePair, afterReplacement);
+      assert.equal(lastWrite.action, "allow");
+      assert.equal(lastWrite.peer, "example");
+      assert.match(lastWrite.messageId, /^[0-9a-f-]{36}$/);
       await full.close();
       assert.deepEqual(errors, []);
     } finally { await browser.close(); }

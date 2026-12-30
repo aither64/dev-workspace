@@ -56,7 +56,12 @@ application.overrideAttrs (old: {
     previousTarget = if previousPrimary == null then null else
       previousPrimary.legacyTarget or (lib.last previousUpdates);
     # The next generation of CLI reads the current declaration and active link.
-    priorCLI = if previousPrimary != null && previousPrimary ? legacyPrimary then {
+    priorCLI = if previousPrimary != null && previousPrimary ? priorCLI then previousPrimary.priorCLI
+      else if previousPrimary != null && previousPrimary ? legacyPrimary then {
+      primary = previousPrimary;
+      target = lib.last previousUpdates;
+    } else null;
+    selectedCLI = if previousPrimary != null && previousPrimary ? priorCLI then {
       primary = previousPrimary;
       target = lib.last previousUpdates;
     } else null;

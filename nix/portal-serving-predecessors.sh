@@ -152,16 +152,18 @@ if [[ $# -ne 0 ]]; then
     done
     seen_readers+=("$selected_reader")
   done
+  # Consecutive supervisor releases may share the same verified native
+  # executable. Compare distinct runs, keeping unrelated writers separate.
   seen_writers=("$runtime")
+  ordinary_writer=$head
   for original in "${writers[@]}"; do
-    for retained_writer in "${seen_writers[@]}"; do
-      # A supervisor-only release can share the verified native binary
-      # with the immediately preceding primary. Both hashes were checked above.
-      if [[ ( ( "$original" == "${ordinary_apps[0]:-}" && "$retained_writer" == "$head" ) ||
-              ( "$original" == "${ordinary_apps[1]:-}" && "$retained_writer" == "${ordinary_apps[0]:-}" ) ) &&
-            "$(readlink -f "$original/bin/snajpagent")" == "$(readlink -f "$retained_writer/bin/snajpagent")" ]]; then
+    if [[ " ${ordinary_apps[*]} " == *" $original "* ]]; then
+      if [[ "$(readlink -f "$original/bin/snajpagent")" == "$(readlink -f "$ordinary_writer/bin/snajpagent")" ]]; then
         continue
       fi
+      ordinary_writer=$original
+    fi
+    for retained_writer in "${seen_writers[@]}"; do
       test ! "$original/bin/snajpagent" -ef "$retained_writer/bin/snajpagent"
     done
     if [[ ${#ordinary_apps[@]} -ne 0 ]]; then seen_writers+=("$original"); fi

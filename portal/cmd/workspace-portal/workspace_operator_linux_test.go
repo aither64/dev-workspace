@@ -169,3 +169,16 @@ func TestPortalOperatorSeparatesServingAndOriginalPeerInodes(t *testing.T) {
 		t.Fatal("serving executable could inherit original peer identity")
 	}
 }
+
+func TestWorkspaceOperatorRouterGroup(t *testing.T) {
+	const app = "/user.slice/user-1000.slice/user@1000.service/app.slice/"
+	const unit = "workspace-portal@fixture.service"
+	for _, dir := range []string{"", `app-workspace\x2dportal.slice/`} {
+		if got := portalRouterGroup(app + dir + unit); got != app+"workspace-router.service" {
+			t.Fatal(got)
+		}
+	}
+	if portalRouterGroup(app+"other.slice/"+unit) == app+"workspace-router.service" {
+		t.Fatal("unrelated parent granted router privileges")
+	}
+}

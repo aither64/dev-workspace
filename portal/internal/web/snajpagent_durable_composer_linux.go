@@ -103,23 +103,8 @@ func (s *Server) observeSnajpagentDurableComposer(ctx context.Context, lead *sna
 		state.Active && !snajpagentNativeID.MatchString(state.ActiveTurnID) {
 		return zero, sessionlaunch.ErrHeld
 	}
-	selection, err := s.snajpagentComposerSelection(ctx, lead, state)
-	if err != nil {
-		return zero, err
-	}
 	read := func(ctx context.Context) error { return errors.Join(peer(ctx), admit(ctx)) }
-	checkAction := func(ctx context.Context) error {
-		if read(ctx) != nil || s.checkSnajpagentFixedProvider(ctx, lead) != nil ||
-			s.checkSnajpagentEffectiveGoalPolicy(ctx, lead, state) != nil ||
-			services.admitSend(ctx, lead.audience.receipt, custody, selection) != nil {
-			return sessionlaunch.ErrHeld
-		}
-		return ctx.Err()
-	}
-	if err := checkAction(ctx); err != nil {
-		return zero, err
-	}
-	settled, intent, err := s.readSnajpagentLiveSettledStop(ctx, lead, target, group, state, read)
+	selection, settled, intent, checkAction, err := s.admitSnajpagentLeadInput(ctx, lead, target, group, state, read)
 	if err != nil {
 		return zero, err
 	}
@@ -584,4 +569,35 @@ func (s *Server) advanceSnajpagentDurableComposer(ctx context.Context, lead *sna
 	}
 	_, err = store.ReconcileIntake(ctx, current, time.Now().Add(time.Second).UnixMilli())
 	return err
+}
+
+// Peer messages and composer actions share recipient policy and native Stop
+// continuity. The caller holds the destination and checks again at issue.
+func (s *Server) admitSnajpagentLeadInput(ctx context.Context, lead *snajpagentHistoryLead, target stop.Target, group string, state sessionview.State, read func(context.Context) error) (snajpagentFrontierSelection, stop.Settled, stop.Intent, func(context.Context) error, error) {
+	runtime := s.snajpagentHistoryIssuer()
+	if runtime == nil || runtime.services.protected == nil || runtime.services.protected.admitSend == nil {
+		return snajpagentFrontierSelection{}, stop.Settled{}, stop.Intent{}, nil, sessionlaunch.ErrHeld
+	}
+	services, custody := runtime.services.protected, lead.custody
+	selection, err := s.snajpagentComposerSelection(ctx, lead, state)
+	if err != nil {
+		return selection, stop.Settled{}, stop.Intent{}, nil, err
+	}
+	checkAction := func(ctx context.Context) error {
+		if read(ctx) != nil || s.checkSnajpagentFixedProvider(ctx, lead) != nil ||
+			s.checkSnajpagentEffectiveGoalPolicy(ctx, lead, state) != nil ||
+			services.admitSend(ctx, lead.audience.receipt, custody, selection) != nil {
+			return sessionlaunch.ErrHeld
+		}
+		return ctx.Err()
+	}
+	if err := checkAction(ctx); err != nil {
+		return selection, stop.Settled{}, stop.Intent{}, nil, err
+	}
+	settled, intent, err := s.readSnajpagentLiveSettledStop(ctx, lead, target, group, state, read)
+	if err != nil {
+		return selection, stop.Settled{}, stop.Intent{}, nil, err
+	}
+
+	return selection, settled, intent, checkAction, nil
 }

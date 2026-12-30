@@ -97,7 +97,7 @@ func parseTeamMCPBinding(args []string, diagnostics io.Writer) (teamMCPBinding, 
 	stateRoot := flags.String("user-state-root", "", "private user state root")
 	hostProfile := flags.String("host-profile", "", "selected workspace user profile")
 	workspace := flags.String("workspace", "", "canonical workspace root")
-	pairedTasks := flags.String("paired-tasks", "", "serve only tasks from the active paired viewer for this workspace name")
+	pairedTasks := flags.String("paired-tasks", "", "serve tasks and lead communication from the active viewer for this workspace name")
 	slug := flags.String("session-slug", "", "bound session slug")
 	rootThreadID := flags.String("root-thread-id", "", "bound lead thread ID")
 	address := flags.String("member-address", "", "bound member address")
@@ -311,7 +311,10 @@ func (binding teamMCPBinding) serve(ctx context.Context, input io.Reader, output
 		case "tools/list":
 			task := map[string]any{"name": tasks.ToolName, "description": tasks.Description, "inputSchema": tasks.Schema()}
 			if binding.pairedTasks != "" {
-				response.Result = map[string]any{"tools": []any{task}}
+				tool := communicationMCPTool()
+				tool["name"] = "snajpagent_communication"
+				tool["description"] = "Use this tool only for two-way messages and replies with Snajpagent leads. For other peers use session_communication. " + tool["description"].(string)
+				response.Result = map[string]any{"tools": []any{task, tool}}
 				break
 			}
 			response.Result = map[string]any{"tools": []any{map[string]any{
@@ -351,8 +354,8 @@ func (binding teamMCPBinding) call(ctx context.Context, raw json.RawMessage, dia
 	if err := teamMCPDecode(raw, &params); err != nil {
 		return teamMCPToolResult("Invalid tool call.", true)
 	}
-	if binding.pairedTasks != "" && params.Name != tasks.ToolName {
-		return teamMCPToolResult("Only session tasks are available.", true)
+	if binding.pairedTasks != "" && params.Name != tasks.ToolName && params.Name != "snajpagent_communication" {
+		return teamMCPToolResult("Only tasks and lead communication are available.", true)
 	}
 	if params.Name == tasks.ToolName {
 		thread, err := teamMCPNativeThread(params.Meta)
@@ -380,7 +383,7 @@ func (binding teamMCPBinding) call(ctx context.Context, raw json.RawMessage, dia
 		}
 		return teamMCPToolResult(caller.Tool(ctx, request))
 	}
-	if params.Name == "session_communication" {
+	if params.Name == "session_communication" || binding.pairedTasks != "" && params.Name == "snajpagent_communication" {
 		return binding.communicate(ctx, params.Arguments, params.Meta, run)
 	}
 	if params.Name == "monitor_operation" {
@@ -514,8 +517,26 @@ func (binding teamMCPBinding) communicate(ctx context.Context, raw, meta json.Ra
 		return teamMCPToolResult("Only a current session lead can communicate with another session.", true)
 	}
 	var request communication.Request
-	if teamMCPDecode(raw, &request) != nil {
+	if teamMCPDecode(raw, &request) != nil || request.ExchangePair != "" {
 		return teamMCPToolResult("Invalid communication request.", true)
+	}
+	if binding.pairedTasks != "" {
+		release, err := binding.lockPairedTasks(ctx)
+		if err != nil {
+			return teamMCPToolResult("The current workspace package is unavailable.", true)
+		}
+		defer release()
+		native := communication.Native{Workspace: binding.workspace, StateRoot: binding.stateRoot,
+			AuthorityDir: filepath.Join(os.Getenv("XDG_RUNTIME_DIR"), "dev-workspaces", binding.pairedTasks, "authority")}
+		view, err := native.LeadExchange(ctx, caller, thread, request)
+		if err != nil {
+			return teamMCPToolResult("Check the session pair and approval. Retry only with the same message ID and text.", true)
+		}
+		data, err := json.Marshal(view)
+		if err != nil || len(data) > 1024*1024 {
+			return teamMCPToolResult("Check the message in Communication history.", true)
+		}
+		return teamMCPToolResult(string(data), false)
 	}
 	binding.slug = caller.Slug
 	binding.rootThreadID = thread

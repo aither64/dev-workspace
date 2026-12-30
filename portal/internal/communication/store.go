@@ -264,11 +264,16 @@ func (s *Store) admit(value *state) error {
 	}
 	if value.Schema == 2 {
 		for _, g := range value.Pi.Grants {
-			if (g.A.Pi != nil || g.B.Pi != nil || g.nativeContact() || g.FullCodexReport(s.workspace)) && g.RevokedAt == nil {
+			if (g.A.Pi != nil || g.B.Pi != nil || g.nativeContact() || g.LeadExchange() || g.FullCodexReport(s.workspace)) && g.RevokedAt == nil {
 				budget += transitionBytes
 			}
 		}
 		grants := fullCodexReportGrants(s.workspace, value.Pi.Grants)
+		for _, g := range value.Pi.Grants {
+			if g.LeadExchange() {
+				grants[g.ID] = g
+			}
+		}
 		for _, m := range value.Pi.Messages {
 			if m.From.Pi == nil && m.To.Pi == nil && grants[m.GrantID].ID == "" || m.Status == "delivered" || m.Status == "canceled" {
 				continue
@@ -365,8 +370,14 @@ func (s *Store) withPendingSelection(ctx context.Context, project func([]PiMessa
 		pending := []PiMessageRecord{}
 		aggregate := value.aggregate()
 		reportGrants := fullCodexReportGrants(s.workspace, aggregate.Grants)
+		exchanges := map[string]bool{}
+		for _, g := range aggregate.Grants {
+			if g.LeadExchange() {
+				exchanges[g.ID] = true
+			}
+		}
 		for _, m := range aggregate.Messages {
-			if (m.From.Snajpagent != nil || m.To.Snajpagent != nil) && m.SnajpagentDelivery == nil && m.PiDelivery == nil && m.Options == nil && !matchesFullCodexReport(reportGrants[m.GrantID], m) {
+			if !exchanges[m.GrantID] && (m.From.Snajpagent != nil || m.To.Snajpagent != nil) && m.SnajpagentDelivery == nil && m.PiDelivery == nil && m.Options == nil && !matchesFullCodexReport(reportGrants[m.GrantID], m) {
 				continue
 			}
 			if m.SnajpagentDelivery != nil && m.SnajpagentDelivery.Outcome == "refused" {

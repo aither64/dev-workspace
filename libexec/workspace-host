@@ -1918,11 +1918,11 @@ module DevWorkspaceHost
       end
       managed_start = snajpagent_start_intent?(argv)
       managed_update = snajpagent_update_intent(argv)
-      communication_report = argv.first(2) == %w[communication report-pair] ||
-        argv.first(2) == %w[communication send] &&
-          argv.drop(2).any? { |arg| arg == '--grant-id' || arg.start_with?('--grant-id=') || arg == '--request-stdin' } ||
-        argv.first(2) == %w[communication allow] && argv.include?('--request-stdin') && !@env['DEV_WORKSPACE_HOST_HOME'].to_s.empty?
+      communication_report = argv.first == 'communication' && %w[allow revoke send reply report-pair].include?(argv[1])
       command = communication_report ? 'communication-report' : argv.first
+      if !managed_start && %w[start fork].include?(argv.first) && argv.include?('--creation-receipt-id') && argv.include?('--creation-evidence')
+        command = 'portal-creation'
+      end
       paired_daybreak = !managed_start && name && codex_team_start?(argv) && serving_declaration_present? &&
                         portal_serving_declaration(allow_paired_package: true, allow_own_writer: true, allow_primary_package: true).first.key?('primaryPackage')
       auto_archive_scan = argv.first(2) == %w[auto-archive scan]
@@ -2171,7 +2171,8 @@ module DevWorkspaceHost
 
     def portal_serving_declaration(root = File.realpath(package_root), allow_paired_package: false, allow_own_writer: false,
                                    allow_primary_package: false)
-      path = File.join(root, 'share/dev-workspace/portal-serving-selected.json')
+      path = File.join(root, 'share/dev-workspace/portal-serving-latest.json')
+      path = File.join(root, 'share/dev-workspace/portal-serving-selected.json') unless File.file?(path)
       path = File.join(root, 'share/dev-workspace/portal-serving-current.json') unless File.file?(path)
       path = File.join(root, 'share/dev-workspace/portal-serving.json') unless File.file?(path)
       data = parse_strict_json_object(File.binread(path, 16 * 1024 + 1), 'portal serving declaration', 16 * 1024)
@@ -2425,7 +2426,7 @@ module DevWorkspaceHost
       end
       # Use the viewer's selected portal for Update and its service registry
       # for registration and lifecycle cleanup. The portal still uses the primary.
-      viewer_command = primary && (managed_update || %w[tasks service archive archive-check delete revive communication-report].include?(command))
+      viewer_command = primary && (managed_update || %w[tasks service archive archive-check delete revive communication-report portal-creation].include?(command))
       if managed_lifecycle && (!declaration.key?('pairedPackage') || declaration['useOwnWriter'] ||
                                entry.fetch('name') != declaration.fetch('workspaceName'))
         raise Error, 'paired managed lifecycle is not selected for this workspace'
@@ -2483,7 +2484,8 @@ module DevWorkspaceHost
                 File.symlink?(target) && File.readlink(target) == package_root)
       # Retain both legacy lookup slots. Newer CLIs can follow the
       # qualified source list in the current detached package.
-      current = File.join(viewer, 'share/dev-workspace/snajpagent-update-selected')
+      current = File.join(viewer, 'share/dev-workspace/snajpagent-update-latest')
+      current = File.join(viewer, 'share/dev-workspace/snajpagent-update-selected') unless File.symlink?(current)
       current = File.join(viewer, 'share/dev-workspace/snajpagent-update-active') unless File.symlink?(current)
       current = File.join(viewer, 'share/dev-workspace/snajpagent-update-current') unless File.symlink?(current)
       if !served && declared && File.symlink?(current)

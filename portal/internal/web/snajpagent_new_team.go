@@ -40,7 +40,9 @@ func (team *snajpagentNewTeam) addresses() []string {
 	return addresses
 }
 
-const snajpagentContactLeadInstructions = "Send to an approved cross-session contact only when irc_state lists one current peer_session that exactly matches the requested session, using that route's explicit native irc_send target and peer nickname."
+const snajpagentContactLeadInstructions = "Use host_session_communication for approved portal pairs. For IRC contacts, use irc_send with the exact target and nick of the sole matching peer_session in irc_state."
+
+const legacyContactLeadInstructions = "Send to an approved cross-session contact only when irc_state lists one current peer_session that exactly matches the requested session, using that route's explicit native irc_send target and peer nickname."
 
 const snajpagentFullRoomInstructions = "Use irc_state to find the joined #team channel. " +
 	"Use irc_send with the exact channel:<id> target and the recipient's @nick in a regular message for assignments, questions, follow-ups and reports. " +
@@ -54,16 +56,19 @@ func (team *snajpagentNewTeam) renderContext(instructions string, nativeIRC bool
 	return supervisor.TeamHostContext(instructions, team.addresses())
 }
 
-func (team *snajpagentNewTeam) renderLeadContext(nativeIRC bool) (string, string, error) {
+func (team *snajpagentNewTeam) renderLeadContext() (string, string, error) {
 	instructions := team.Preset.LeadInstructions + "\n\n" + snajpagentContactLeadInstructions
-	return team.renderContext(instructions, nativeIRC)
+	return team.renderContext(instructions, true)
 }
 
 // The accepted lead digest selects the same instructions for every seat,
 // including members first started or restored by a newer package.
 func (team *snajpagentNewTeam) leadContext() (packet string, nativeIRC bool, err error) {
+	if packet, digest, err := team.renderLeadContext(); err == nil && digest == team.LeadContextSHA256 {
+		return packet, true, nil
+	}
 	for _, current := range []bool{true, false} {
-		packet, digest, err := team.renderLeadContext(current)
+		packet, digest, err := team.renderContext(team.Preset.LeadInstructions+"\n\n"+legacyContactLeadInstructions, current)
 		if err == nil && digest == team.LeadContextSHA256 {
 			return packet, current, nil
 		}

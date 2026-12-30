@@ -2585,12 +2585,12 @@ func (s *Server) runLifecycleCLI(parent context.Context, timeout time.Duration, 
 
 // Creation alone opts into ephemeral stderr progress. exec.Wait joins the
 // stderr copy goroutine before this returns, so no callback outlives the result.
-func (s *Server) runCreationCommand(parent context.Context, timeout time.Duration, transition *os.File,
+func runCreationCommand(cli string, parent context.Context, timeout time.Duration, transition *os.File,
 	observer creationprogress.Observer, args ...string,
 ) (string, string, error) {
 	commandCtx, cancel := context.WithTimeout(parent, timeout)
 	defer cancel()
-	command := exec.Command(s.config.DevSession, args...)
+	command := exec.Command(cli, args...)
 	command.Env = append(os.Environ(), creationprogress.Environment+"=1")
 	if transition != nil {
 		command.ExtraFiles = []*os.File{transition}

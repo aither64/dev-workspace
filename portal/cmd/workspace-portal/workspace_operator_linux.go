@@ -132,7 +132,7 @@ func installedPortalOperatorConnection(options serveOptions) func(context.Contex
 		return nil
 	}
 	executable := filepath.Join(options.packageRoot, "bin", "workspace-portal")
-	router := filepath.Join(filepath.Dir(group), "workspace-router.service")
+	router := portalRouterGroup(group)
 	serving := executable
 	if selection := options.serving; selection != nil {
 		serving = selection.executable
@@ -204,6 +204,16 @@ func installedPortalOperatorConnection(options serveOptions) func(context.Contex
 		}
 		return ctx
 	}
+}
+
+// systemd puts instantiated units in a per-template slice by default.
+// The non-instantiated router remains in app.slice.
+func portalRouterGroup(group string) string {
+	parent := filepath.Dir(group)
+	if filepath.Base(parent) == `app-workspace\x2dportal.slice` && filepath.Base(filepath.Dir(parent)) == "app.slice" {
+		parent = filepath.Dir(parent)
+	}
+	return filepath.Join(parent, "workspace-router.service")
 }
 
 func installedPortalGroup(group, workspace string) bool {

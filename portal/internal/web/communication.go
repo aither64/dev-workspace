@@ -181,7 +181,10 @@ func (s *Server) communicationAPI(w http.ResponseWriter, r *http.Request, summar
 		grants := make([]presentedGrant, 0, len(view.Grants))
 		for _, grant := range view.Grants {
 			direction := ""
-			if communication.FullCodexReportPair(grant.A, grant.B) {
+			if !grant.LeadExchange() && grant.A.Snajpagent != nil && grant.B.Snajpagent != nil {
+				direction = "irc"
+			}
+			if !grant.LeadExchange() && communication.FullCodexReportPair(grant.A, grant.B) {
 				direction = "historical"
 				if grant.FullCodexReport(s.config.Workspace) {
 					direction = "receive"
@@ -266,7 +269,11 @@ func (s *Server) communicationAPI(w http.ResponseWriter, r *http.Request, summar
 		defer func() { _ = http.NewResponseController(w).Flush() }()
 	}
 	var view communication.EndpointView
-	if reportScope != "" {
+	if request.ExchangePair != "" && request.Action == "allow" && communicationSettings(r.Context()) && !leadCLI {
+		view, err = service.RunSettingsLeadExchange(r.Context(), caller, request)
+	} else if request.ExchangePair != "" {
+		view, err = service.RunLeadExchange(r.Context(), caller, request, request.ExchangePair)
+	} else if reportScope != "" {
 		view, err = service.RunSettingsReportAllow(r.Context(), caller, request, reportScope)
 	} else {
 		view, err = service.RunEndpoint(r.Context(), caller, request)
@@ -275,7 +282,7 @@ func (s *Server) communicationAPI(w http.ResponseWriter, r *http.Request, summar
 		s.writeCommunicationRequestError(w, r, err)
 		return
 	}
-	if leadCLI {
+	if leadCLI && request.ExchangePair == "" {
 		grants := view.Grants[:0]
 		for _, grant := range view.Grants {
 			if grant.ID == request.GrantID || request.Action == "allow" && grant.ApprovedBy == caller.Slug() &&
@@ -289,14 +296,14 @@ func (s *Server) communicationAPI(w http.ResponseWriter, r *http.Request, summar
 			view.Messages = nil
 		}
 	}
-	if leadCLI && len(view.Grants) != 1 {
+	if leadCLI && request.ExchangePair == "" && len(view.Grants) != 1 {
 		s.writeError(w, r, http.StatusConflict, "The other session is unavailable.")
 		return
 	}
 	// RunEndpoint has durably saved the request and released its pair locks.
 	if request.Action == "send" || request.Action == "reply" {
 		for _, message := range view.Messages {
-			if message.ID == request.MessageID && (message.From.Snajpagent == nil && message.To.Snajpagent == nil ||
+			if message.ID == request.MessageID && (request.ExchangePair != "" || message.From.Snajpagent == nil && message.To.Snajpagent == nil ||
 				reportSend && message.GrantID == request.GrantID && (message.Status == "pending" || message.Status == "held" || message.Status == "submitting")) {
 				s.wakeCommunication()
 				break
@@ -346,6 +353,32 @@ func (s *Server) prepareCommunicationRequest(r *http.Request, service communicat
 	if len(values) != 0 && (!settings || request.Action != "allow" || len(values) != 1) ||
 		request.ReportPair != "" && (settings || request.Action != "allow") {
 		return "", false, communication.ErrReportSelectionChanged
+	}
+	if request.ExchangePair != "" {
+		if request.ReportPair != "" || len(values) != 0 || request.GrantID != "" {
+			return "", false, communication.ErrReportSelectionChanged
+		}
+		switch request.Action {
+		case "allow":
+			if settings {
+				if request.Approval != "" {
+					return "", false, communication.ErrReportApproval
+				}
+				request.Approval = communication.ReportSettingsApproval(request.MessageID, caller.Slug())
+				if request.Approval == "" {
+					return "", false, communication.ErrReportApproval
+				}
+			} else if strings.TrimSpace(request.Approval) == "" || strings.HasPrefix(request.Approval, "settings/") {
+				return "", false, communication.ErrReportApproval
+			}
+		case "send", "reply", "revoke":
+			if settings {
+				return "", false, errCommunicationActor
+			}
+		default:
+			return "", false, errCommunicationActor
+		}
+		return "", false, nil
 	}
 	reportPair := false
 	if request.Action == "allow" || request.Action == "send" && request.GrantID != "" {
@@ -400,12 +433,45 @@ type communicationReportCandidate struct {
 // Managed peers receive the same current admission as an endpoint read.
 // Check peers before holding the caller's runtime and Team guards.
 func (s *Server) communicationCandidates(r *http.Request, caller communication.EndpointRecord, managed, reportSettings bool) ([]string, map[string]communicationReportCandidate, error) {
+	if !reportSettings && r.Header.Get("X-Workspace-Communication-Transcript") == "1" {
+		return []string{}, map[string]communicationReportCandidate{}, nil
+	}
 	ordinary, native, err := session.Discover(s.config.Workspace)
 	if err != nil {
 		return nil, nil, err
 	}
 	candidates := []string{}
 	reports := map[string]communicationReportCandidate{}
+	if managed && reportSettings && r.Header.Get("X-Workspace-Lead-Exchange") == "1" && caller.Pi == nil && s.checkSnajpagentTeamOperator(r.Context(), r) == nil {
+		// Only Settings needs peer discovery. Do not start a live runtime
+		// inspection per candidate. Re-resolve the exact pair on approval.
+		add := func(slug string) {
+			if slug == caller.Slug() || r.Context().Err() != nil {
+				return
+			}
+			peer, err := communication.EndpointFor(s.config.Workspace, s.config.UserStateRoot, slug, false)
+			if err != nil || peer.Pi != nil && caller.Snajpagent != nil {
+				return
+			}
+			candidates = append(candidates, slug)
+			if scope := communication.LeadPairScope(caller, peer); scope != "" {
+				direction := "exchange"
+				if caller.Snajpagent != nil && peer.Snajpagent != nil {
+					direction = "managed"
+				}
+				reports[slug] = communicationReportCandidate{Scope: scope, Direction: direction}
+			}
+		}
+		for _, other := range ordinary {
+			if !other.Archived && other.Creation.State != "creating" {
+				add(other.Slug)
+			}
+		}
+		for _, slug := range native {
+			add(slug)
+		}
+		return candidates, reports, r.Context().Err()
+	}
 	ctx, cancel := context.WithTimeout(r.Context(), 200*time.Millisecond)
 	defer cancel()
 	if caller.Snajpagent == nil {

@@ -1648,7 +1648,16 @@ func (s *Server) initializeCreation(receipt *creationReceipt) error {
 	if request.Source != "" {
 		args = append(args, "--expected-source", request.Source, "--expected-source-thread", request.SourceThreadID, "--expected-source-identity", request.SourceIdentity)
 	}
-	stdout, stderr, err := s.runCreationCommand(ctx, 210*time.Second, transition, s.creationProgressObserver(*receipt), args...)
+	// The viewer understands reservations written by the current portal,
+	// including managed preparations alongside Codex sessions.
+	cli := s.config.DevSession
+	if s.config.CodexViewerCLI != nil {
+		cli = s.config.CodexViewerCLI()
+		if cli == "" {
+			return errors.New("Codex creation command selection changed")
+		}
+	}
+	stdout, stderr, err := runCreationCommand(cli, ctx, 210*time.Second, transition, s.creationProgressObserver(*receipt), args...)
 	if err != nil {
 		if s.proveCreation(*receipt) == nil {
 			return s.bindCreationUploads(ctx, *receipt)

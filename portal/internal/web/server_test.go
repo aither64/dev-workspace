@@ -1607,7 +1607,9 @@ func TestSessionCreationPassesOnlyPublicArgumentsToTheInstalledCommand(t *testin
 		t.Fatal(err)
 	}
 	t.Setenv("ARGUMENTS", arguments)
-	server.config.DevSession = fixtureDevSessionCommand(t, server.config.Workspace, helper)
+	viewer := fixtureDevSessionCommand(t, server.config.Workspace, helper)
+	server.config.CodexViewerCLI = func() string { return viewer }
+	server.config.DevSession = filepath.Join(directory, "old-profile")
 	server.config.TransitionLock = filepath.Join(directory, "transition.lock")
 	if err := os.WriteFile(server.config.TransitionLock, nil, 0o600); err != nil {
 		t.Fatal(err)

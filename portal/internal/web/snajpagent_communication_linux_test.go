@@ -16,10 +16,13 @@ import (
 	"github.com/aither64/dev-workspace/portal/internal/agentbackend"
 	"github.com/aither64/dev-workspace/portal/internal/agentteams"
 	"github.com/aither64/dev-workspace/portal/internal/communication"
+	"github.com/aither64/dev-workspace/portal/internal/inputdelivery"
 	"github.com/aither64/dev-workspace/portal/internal/monitoroperation"
 	"github.com/aither64/dev-workspace/portal/internal/session"
 	"github.com/aither64/dev-workspace/portal/internal/snajpruntime/hostcontroller"
 	"github.com/aither64/dev-workspace/portal/internal/snajpruntime/sessionlaunch"
+	"github.com/aither64/dev-workspace/portal/internal/snajpruntime/sessionview"
+	"github.com/aither64/dev-workspace/portal/internal/snajpruntime/stop"
 	"github.com/aither64/dev-workspace/portal/internal/snajpruntime/supervisor"
 	"github.com/aither64/dev-workspace/portal/internal/teamruntime"
 )
@@ -350,5 +353,53 @@ func TestCommunicationSettingsBindsExactReportSelection(t *testing.T) {
 				t.Fatal("existing explicit chat evidence changed")
 			}
 		})
+	}
+}
+
+func TestCommunicationUnissuedRetirement(t *testing.T) {
+	var lead sessionlaunch.LeadCustody
+	lead.Owner.SessionID, lead.Owner.InstanceID = "session", "instance"
+	ref := agentbackend.ConversationRef{NativeID: "session", Incarnation: "lead"}
+	original := communication.SnajpagentLifecycleInput{Selection: "approved pair", Envelope: "test"}
+	original.Record.ID = "message"
+	original.Record.From = communication.EndpointRecord{Codex: &communication.Identity{Slug: "peer"}}
+	id := inputdelivery.Digest([]string{"snajpagent-communication", original.Selection, original.Record.ID})[:32]
+	digest := inputdelivery.ManagedTextSHA256(original.Envelope)
+	row := inputdelivery.ManagedAttempt{
+		Key:    inputdelivery.ManagedKey{Conversation: ref.NativeID, Member: "lead", ExternalID: original.Record.ID},
+		Claim:  &inputdelivery.ManagedClaim{SessionID: lead.Owner.SessionID, InstanceID: lead.Owner.InstanceID, RequestID: id},
+		Intent: inputdelivery.ManagedIntent{Caller: "peer", Incarnation: ref.Incarnation, BindingRevision: lead.Binding.Revision, Selection: original.Selection, Wire: original.Envelope, TextSHA256: digest, Detail: snajpagentCommunicationDetail(lead.Owner, "")},
+	}
+	original.Record.SnajpagentDelivery = &communication.SnajpagentDelivery{Instance: lead.Owner.InstanceID, RequestID: id, Mode: "direct", WireSHA256: digest, Outcome: "refused"}
+	for _, tc := range []struct{ retired, issued, want bool }{{false, false, false}, {true, false, true}, {true, true, false}, {false, true, false}} {
+		row.Retired, row.InputIssued = tc.retired, tc.issued
+		if communicationPreviousTerminal(row) != tc.want || archiveCommunicationMatches(row, original, ref, lead, lead.Binding.Revision) != tc.want {
+			t.Fatal(tc)
+		}
+	}
+}
+
+func TestCommunicationPastStop(t *testing.T) {
+	settled := stop.Settled{OperationID: "stop", FinalIdle: stop.Bound{Sequence: 5, End: 130}}
+	if !communicationPastStop(sessionview.State{}, stop.Settled{}) {
+		t.Fatal("no stop")
+	}
+	for _, state := range []sessionview.State{{Sequence: 5, End: 130}, {Sequence: 6, End: 130}, {Sequence: 5, End: 145}} {
+		if communicationPastStop(state, settled) {
+			t.Fatal("restarted stopped worker")
+		}
+	}
+	if !communicationPastStop(sessionview.State{Sequence: 6, End: 145}, settled) {
+		t.Fatal("worker resumed")
+	}
+}
+
+func TestCommunicationTranscriptSkipsDiscovery(t *testing.T) {
+	r := httptest.NewRequest(http.MethodGet, "/", nil)
+	r.Header.Set("X-Workspace-Communication-Transcript", "1")
+	// An absent server cannot discover sessions or probe peer runtimes.
+	peers, reports, err := (*Server)(nil).communicationCandidates(r, communication.EndpointRecord{}, true, false)
+	if err != nil || len(peers)+len(reports) != 0 {
+		t.Fatal(peers, reports, err)
 	}
 }

@@ -28,7 +28,7 @@ import (
 const (
 	managedDetailLimit     = 64 << 10
 	managedRecordLimit     = 512 << 10
-	managedDirectWireLimit = 20_000
+	ManagedDirectWireLimit = 20_000
 	// Team validates a 20,000-byte message before adding its fixed envelope.
 	// These are the resulting exact maxima for a 64-byte member name.
 	managedAssignmentWireLimit = 20_237
@@ -1240,9 +1240,9 @@ func managedWire(kind ManagedKind, value string) bool {
 	case ManagedReport:
 		limit = managedReportWireLimit
 	case ManagedDirect, ManagedComposer:
-		limit = managedDirectWireLimit
+		limit = ManagedDirectWireLimit
 	case ManagedCommunication:
-		limit = managedDirectWireLimit
+		limit = ManagedDirectWireLimit
 	case ManagedIRC:
 		limit = 64
 	}

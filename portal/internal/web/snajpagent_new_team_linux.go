@@ -31,7 +31,7 @@ func freezeSnajpagentNewTeam(preset teamruntime.Preset, candidate *snajpagentNew
 		}
 		team.AddIDs[i] = id.String()
 	}
-	_, digest, err := team.renderLeadContext(true)
+	_, digest, err := team.renderLeadContext()
 	if err != nil {
 		return nil, err
 	}

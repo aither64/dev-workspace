@@ -117,7 +117,14 @@ func communicationCommand(args []string) error {
 		}
 		return json.NewEncoder(os.Stdout).Encode(selection)
 	}
-	if checkForwarder != nil && (caller.Snajpagent == nil || request.Action != "allow" && request.Action != "send") {
+	if checkForwarder != nil && caller.Codex != nil && *expected != "" && request.ReportPair == "" {
+		view, err := native.LeadExchange(ctx, *caller.Codex, *expected, request)
+		if err != nil {
+			return err
+		}
+		return json.NewEncoder(os.Stdout).Encode(view)
+	}
+	if checkForwarder != nil && caller.Snajpagent == nil {
 		return errCommunicationReportForwarder
 	}
 	if request.ReportPair != "" && (request.Action != "allow" || !*approvalStdin) {
@@ -139,8 +146,11 @@ func communicationCommand(args []string) error {
 			}
 			return err
 		}
+		if request.ReportPair == "" && request.GrantID == "" && request.ExchangePair == "" {
+			request.ExchangePair = communication.LeadPairScope(caller, peer)
+		}
 		reportSend := communication.IsFullCodexReportSend(caller, peer, request)
-		reportAllow := request.Action == "allow" && communication.FullCodexReportPair(caller, peer)
+		reportAllow := request.ExchangePair == "" && request.Action == "allow" && communication.FullCodexReportPair(caller, peer)
 		if (reportAllow || request.ReportPair != "") && (request.ReportPair == "" ||
 			request.ReportPair != communication.ReportPairScope(*workspace, caller, peer)) {
 			return communication.ErrReportSelectionChanged
@@ -148,10 +158,10 @@ func communicationCommand(args []string) error {
 		if reportAllow && (!*approvalStdin || !communication.ExplicitReportApproval(request.Approval)) {
 			return communication.ErrReportApproval
 		}
-		if reportSend && checkForwarder == nil || checkForwarder != nil && !(reportSend || reportAllow && caller.Snajpagent != nil) {
+		if reportSend && checkForwarder == nil || checkForwarder != nil && request.ExchangePair == "" && !(reportSend || reportAllow && caller.Snajpagent != nil) {
 			return errCommunicationReportForwarder
 		}
-		if communication.IsSnajpagentLegacySend(caller, peer, request) {
+		if request.ExchangePair == "" && communication.IsSnajpagentLegacySend(caller, peer, request) {
 			view, err := service.ReadSnajpagentLegacySend(ctx, caller, peer, request)
 			if err != nil {
 				return err

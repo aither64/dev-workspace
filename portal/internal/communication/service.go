@@ -50,14 +50,15 @@ type Message struct {
 }
 
 type Request struct {
-	Action     string `json:"action"`
-	Peer       string `json:"peer,omitempty"`
-	GrantID    string `json:"grantId,omitempty"`
-	Approval   string `json:"approval,omitempty"`
-	Message    string `json:"message,omitempty"`
-	MessageID  string `json:"messageId,omitempty"`
-	ReplyTo    string `json:"replyTo,omitempty"`
-	ReportPair string `json:"reportPair,omitempty"`
+	Action       string `json:"action"`
+	Peer         string `json:"peer,omitempty"`
+	GrantID      string `json:"grantId,omitempty"`
+	Approval     string `json:"approval,omitempty"`
+	Message      string `json:"message,omitempty"`
+	MessageID    string `json:"messageId,omitempty"`
+	ReplyTo      string `json:"replyTo,omitempty"`
+	ExchangePair string `json:"exchangePair,omitempty"`
+	ReportPair   string `json:"reportPair,omitempty"`
 }
 
 type View struct {

@@ -1136,7 +1136,10 @@ class WorkspaceHostTest < Minitest::Test
 
     [
       %w[communication report-pair source --as-is --peer replacement],
-      %w[communication allow source --as-is --request-stdin]
+      %w[communication allow source --as-is --request-stdin],
+      %w[communication reply source --as-is --peer replacement --message-stdin],
+      %w[communication send source --as-is --peer replacement --message-stdin],
+      %w[communication revoke source --as-is --peer replacement]
     ].each do |argv|
       assert_equal(0, host.run('dev-session', ['--workspace', 'fixture', *argv]))
       command, args, environment = dispatch
@@ -1159,6 +1162,15 @@ class WorkspaceHostTest < Minitest::Test
       dispatch.replace([command, args, environment])
     end
     owner_home = host.instance_variable_get(:@home)
+    [%w[start sample --team-preset snapshot.json], %w[fork source sample]].each do |argv|
+      args = argv + %w[--creation-receipt-id id --creation-evidence evidence]
+      assert_equal(0, host.run('dev-session', ['--workspace', 'fixture', *args]))
+      command, actual, = dispatch
+      assert_equal(File.join(viewer, 'libexec/workspace-portal/dev-session'), command)
+      assert_equal(args, actual.drop(actual.index('--') + 1))
+      assert_equal(runtime, actual.fetch(actual.index('--expected-host-generation') + 1))
+      refute_includes(actual, '--paired-codex-daybreak')
+    end
     start = %w[--workspace fixture start sample --daybreak --team solo]
     assert_equal(0, host.run('dev-session', start.dup))
     command, args, environment = dispatch

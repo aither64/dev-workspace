@@ -35,7 +35,10 @@ func (s *portalServingSelection) selectUpdateTarget(executable, target string) e
 		return nil
 	}
 	share := filepath.Join(filepath.Dir(filepath.Dir(executable)), "share/dev-workspace")
-	link, err := os.Readlink(filepath.Join(share, "snajpagent-update-selected"))
+	link, err := os.Readlink(filepath.Join(share, "snajpagent-update-latest"))
+	if os.IsNotExist(err) {
+		link, err = os.Readlink(filepath.Join(share, "snajpagent-update-selected"))
+	}
 	if os.IsNotExist(err) {
 		link, err = os.Readlink(filepath.Join(share, "snajpagent-update-active"))
 	}
@@ -217,7 +220,7 @@ func (s *portalServingSelection) qualifiedUpdateChain(sources []string, native, 
 			return false
 		}
 		digest := snajpagentDirectWriterDigest(writer)
-		if writer != native && !(portalServingOrdinaryWriterSHA256 == imageWriterSHA256 && digest == updateBaseWriterSHA256) && digest != updateGapWriterSHA256 && digest != updateActiveWriterSHA256 && digest != updateCompactWriterSHA256 && digest != updateProviderWriterSHA256 {
+		if writer != native && !(portalServingOrdinaryWriterSHA256 == imageWriterSHA256 && digest == updateBaseWriterSHA256) && digest != updateGapWriterSHA256 && digest != updateActiveWriterSHA256 && digest != updateCompactWriterSHA256 && digest != updateProviderWriterSHA256 && !(portalServingOrdinaryWriterSHA256 == imageWriterSHA256 && digest == imageUpdateSHA256) {
 			return false
 		}
 		retained[source] = retainedNative{writer: writer, digest: digest}

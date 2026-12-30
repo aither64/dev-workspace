@@ -534,7 +534,7 @@ func (s *Server) piTrackingPhase(ctx context.Context, transition *os.File, recei
 	if phase == "prepare-privacy" {
 		args = append(args, "--creation-attempt", fmt.Sprint(receipt.Attempt))
 	}
-	stdout, stderr, err := s.runCreationCommand(ctx, 210*time.Second, transition, s.creationProgressObserver(receipt), args...)
+	stdout, stderr, err := runCreationCommand(s.config.DevSession, ctx, 210*time.Second, transition, s.creationProgressObserver(receipt), args...)
 	if err != nil {
 		return piTrackingResult{}, commandFailure("Pi tracking phase", stdout, stderr, err)
 	}

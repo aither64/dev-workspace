@@ -2663,6 +2663,9 @@ module DevSession
          !WorkspaceSessionBackends.retained_binding(@workspace_state_root, workspace, request['peer'])
         selected_report = true
       end
+      selected_report ||= %w[allow revoke send reply].include?(request['action']) &&
+        !request['grantId'] && (snajpagent_worktree_selected?(slug) ||
+          expected_root && request['peer'].is_a?(String) && request['peer'].match?(SAFE_PART) && snajpagent_worktree_selected?(request['peer']))
       if invocation && selected_report
         selected = DevSession.snajpagent_lifecycle_helper(invocation.package)
         if selected != File.join(invocation.package, 'bin/workspace-portal')

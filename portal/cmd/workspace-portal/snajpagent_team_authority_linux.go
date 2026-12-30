@@ -270,7 +270,7 @@ func installedSnajpagentSupervisorTeam(ctx context.Context, instance, auth, dige
 				}
 				return supervisor.HostResult{Status: "committed", Object: data}
 			}
-			tools = append(tools, monitor)
+			tools = append(tools, monitor, managedCommunicationTool(config, app))
 		}
 		return tools, nil
 	}

@@ -96,7 +96,7 @@ func TestCreationCommandStreamsBeforeExitWithoutReadyEvidence(t *testing.T) {
 	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
 	defer cancel()
 	go func() {
-		stdout, stderr, err := server.runCreationCommand(ctx, 3*time.Second, nil, func(event creationprogress.Event) {
+		stdout, stderr, err := runCreationCommand(server.config.DevSession, ctx, 3*time.Second, nil, func(event creationprogress.Event) {
 			observer(event)
 			if event.Stage == "team_member" {
 				observed <- struct{}{}
@@ -148,14 +148,14 @@ func TestCreationCommandPreservesFailureAndCancellation(t *testing.T) {
 		t.Fatal(err)
 	}
 	server.config.DevSession = fixtureDevSessionCommand(t, server.config.Workspace, helper)
-	_, stderr, err := server.runCreationCommand(context.Background(), time.Second, nil, func(creationprogress.Event) { t.Error("invalid frame reached callback") })
+	_, stderr, err := runCreationCommand(server.config.DevSession, context.Background(), time.Second, nil, func(creationprogress.Event) { t.Error("invalid frame reached callback") })
 	if err == nil || !strings.Contains(stderr, "real diagnostic") {
 		t.Fatalf("failure = %q, %v", stderr, err)
 	}
 	if err := os.WriteFile(helper, []byte("#!/bin/sh\nwhile :; do sleep 1; done\n"), 0o755); err != nil {
 		t.Fatal(err)
 	}
-	_, _, err = server.runCreationCommand(context.Background(), 50*time.Millisecond, nil, nil)
+	_, _, err = runCreationCommand(server.config.DevSession, context.Background(), 50*time.Millisecond, nil, nil)
 	if err == nil {
 		t.Fatal("cancelled creation command succeeded")
 	}

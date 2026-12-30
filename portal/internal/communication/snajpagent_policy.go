@@ -7,6 +7,7 @@ import (
 	"reflect"
 
 	"github.com/aither64/dev-workspace/portal/internal/agentbackend"
+	"github.com/aither64/dev-workspace/portal/internal/inputdelivery"
 	"github.com/aither64/dev-workspace/portal/internal/piruntime"
 )
 
@@ -17,8 +18,25 @@ const (
 	contactDisconnectPending = "Revoked by user. IRC disconnect pending."
 )
 
+// Bind the approval to both current lead identities. Existing IRC and
+// report approvals and their pending records must never acquire a new route.
+func LeadPairScope(a, b EndpointRecord) string {
+	if !FullCodexReportPair(a, b) && !(a.Snajpagent != nil && b.Snajpagent != nil) {
+		return ""
+	}
+	return inputdelivery.Digest([]any{"lead-exchange-v1", a, b})
+}
+
+func (g PiGrantRecord) exchangeID() string {
+	return inputdelivery.Digest([]any{LeadPairScope(g.A, g.B), g.ApprovedBy, g.Approval, g.CreatedAt})[:32]
+}
+
+func (g PiGrantRecord) LeadExchange() bool {
+	return LeadPairScope(g.A, g.B) != "" && g.ID == g.exchangeID()
+}
+
 func (g PiGrantRecord) nativeContact() bool {
-	return g.A.Snajpagent != nil && g.B.Snajpagent != nil
+	return g.A.Snajpagent != nil && g.B.Snajpagent != nil && !g.LeadExchange()
 }
 
 // DisconnectPending uses the existing reason field so older readers retain
@@ -99,7 +117,7 @@ func (s Service) ReadSnajpagentLegacySend(ctx context.Context, caller, peer Endp
 func (s *Store) WithSnajpagentContact(ctx context.Context, grant string, leads [2]agentbackend.ConversationRef, run func() error) error {
 	return s.locked(ctx, false, func(st *state) error {
 		for _, g := range st.aggregate().Grants {
-			if g.ID != grant || g.RevokedAt != nil || g.A.Snajpagent == nil || g.B.Snajpagent == nil {
+			if g.ID != grant || g.RevokedAt != nil || !g.nativeContact() {
 				continue
 			}
 			a, b := g.A.Conversation(), g.B.Conversation()

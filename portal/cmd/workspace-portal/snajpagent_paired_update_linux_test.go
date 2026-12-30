@@ -201,6 +201,12 @@ func TestPortalServingUpdateKeepsDurableComposer(t *testing.T) {
 	if chain.sharedOrdinaryWriter(1) {
 		t.Fatal("substituted predecessor")
 	}
+	current := portalServingOrdinaryPredecessor{App: "retained", writer: "image", WriterSHA256: imageWriterSHA256}
+	chain.ordinaryPredecessors = []portalServingOrdinaryPredecessor{current, current, previous, previous, current}
+	chain.savedR = "legacy"
+	if !chain.sharedOrdinaryWriter(0) || !chain.sharedOrdinaryWriter(1) || chain.sharedOrdinaryWriter(2) || !chain.sharedOrdinaryWriter(3) || chain.sharedOrdinaryWriter(4) || !chain.pairedWriterAllowsFreshDurableComposer("retained", imageWriterSHA256) {
+		t.Fatal("supervisor update lost retained writer or accepted nonadjacent alias")
+	}
 	mixed.primaryWriter = "image"
 	mixed.updateWriter = "image-update"
 	if !mixed.pairedWriterAllowsFreshDurableComposer("update", imageUpdateSHA256) ||

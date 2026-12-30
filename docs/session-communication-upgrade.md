@@ -124,3 +124,19 @@ repair. Answer or resolve a pending approval in the recipient session before
 expecting delivery. Do not copy permission from the former lead, edit message
 records, or resend with a new ID. An older compatible worker can still read the
 state but may restore the original routing failure.
+
+## Two-way messaging with Snajpagent
+
+Upgrade the serving viewer and paired MCP server together before allowing
+pairs. Existing workers can keep running. Their CLI must use the current
+viewer for new exchanges. The viewer can verify both the original message
+text and the new reply guidance. Older viewers cannot verify deliveries
+with the new guidance, attempts retired before native submission or the
+saved lead instructions of a new Full team.
+
+Keep the current or a newer viewer for writes, archive, update and recovery
+as soon as you create a Full team or allow a two-way pair. Earlier viewers interpret a pair of Snajpagent leads as an IRC
+contact and cannot deliver new exchanges. If a rollback is necessary,
+stop the viewer and paired MCP writes first. Retain the ledger and native
+attempt store together, restore a compatible viewer and MCP configuration,
+then check Communication history before retrying with the original ID.

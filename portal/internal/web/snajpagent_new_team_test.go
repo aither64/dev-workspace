@@ -186,7 +186,15 @@ func TestManagedFullTeamNewLeadUsesExactRoomAndContext(t *testing.T) {
 		t.Fatal("unexpected communication guidance in peer context")
 	}
 	old := *team
-	oldLead, oldDigest, err := supervisor.TeamHostContext(team.Preset.LeadInstructions+"\n\n"+snajpagentContactLeadInstructions, team.addresses())
+	previous, previousDigest, err := team.renderContext(team.Preset.LeadInstructions+"\n\n"+legacyContactLeadInstructions, true)
+	if err != nil || !strings.Contains(worker.HostContext, "host_session_communication") || len(snajpagentContactLeadInstructions) > len(legacyContactLeadInstructions) {
+		t.Fatal("missing portal guidance")
+	}
+	old.LeadContextSHA256 = previousDigest
+	if packet, room, err := old.leadContext(); err != nil || !room || packet != previous {
+		t.Fatal("previous room instructions changed")
+	}
+	oldLead, oldDigest, err := supervisor.TeamHostContext(team.Preset.LeadInstructions+"\n\n"+legacyContactLeadInstructions, team.addresses())
 	if err != nil || oldDigest == team.LeadContextSHA256 {
 		t.Fatal("fresh lead reused the older instructions")
 	}
