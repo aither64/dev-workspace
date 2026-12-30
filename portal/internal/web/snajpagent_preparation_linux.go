@@ -58,6 +58,7 @@ func (s *Server) executeManagedNew(ctx context.Context, id string, input prepara
 }
 
 func (s *Server) runAcceptedManagedNew(ctx context.Context, record sessionPreparation, runtime snajpagentNewRuntime, grant *snajpagentProvisionGrant) (sessionlaunch.Progress, error) {
+	s.bindNewFilePolicy(&runtime, record.Managed.Package)
 	runtime.provision = grant
 	runtime.AppStorePath = record.Managed.Package
 	if s.snajpagentGatewayTurns() != "" {
@@ -334,6 +335,7 @@ func (s *Server) handoffManagedNewLocked(ctx context.Context, transition *os.Fil
 		options.discovery != nil && options.discovery.receipt.ReceiptID != "" && options.discovery.packageRoot != record.Managed.Package {
 		return zero, nil, sessionlaunch.ErrConflict
 	}
+	s.bindNewFilePolicy(&runtime, record.Managed.Package)
 	confirmSaved = cli && options.checkRead != nil && options.confirm && options.retryID == "" && s.isSavedManagedNewHandoff(record)
 	if cli && s.checkManagedNewCLIReceipt(ctx, peer, record, confirmSaved) != nil {
 		return zero, nil, sessionlaunch.ErrHeld
@@ -594,6 +596,7 @@ func (s *Server) publishManagedNewLocked(ctx context.Context, transition *os.Fil
 	if err := s.requireSnajpagentWriter(ctx, record.Managed.Package); err != nil {
 		return zero, nil, err
 	}
+	s.bindNewFilePolicy(&runtime, record.Managed.Package)
 	if record.Snapshot.Input.Plan != nil && verifyPlan == nil {
 		return zero, nil, sessionlaunch.ErrHeld
 	}
@@ -633,7 +636,7 @@ func (s *Server) publishManagedNewLocked(ctx context.Context, transition *os.Fil
 		}
 	}
 	if len(record.Snapshot.Input.Attachments) != 0 {
-		if s.checkSnajpagentNewUpload(ctx) != nil {
+		if s.checkSnajpagentNewUpload(ctx, record.Managed.Package) != nil {
 			return zero, nil, sessionlaunch.ErrHeld
 		}
 		input := record.Snapshot.Input

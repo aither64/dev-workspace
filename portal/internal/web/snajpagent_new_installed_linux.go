@@ -77,11 +77,6 @@ func (s *Server) bindInstalledPairedNew(runtime *snajpagentNewRuntime, installed
 			(len(input.AttachmentIDs) == 0 && (text == "" || input.WireSHA256 != planDigest(text))) {
 			return sessionlaunch.ErrHeld
 		}
-		if len(input.AttachmentIDs) != 0 {
-			if err := s.checkSnajpagentNewUpload(ctx); err != nil {
-				return err
-			}
-		}
 		if request.AutomaticGoal && (!receipt.Snajpagent.GoalPolicyV1 || installed.CheckGoalPolicy == nil ||
 			installed.CheckGoalPolicy(ctx) != nil) {
 			return sessionlaunch.ErrHeld
@@ -162,7 +157,6 @@ func (s *Server) checkSnajpagentNewActionPolicy(ctx context.Context, receipt sna
 		request := receipt.Request
 		if installed.GatewayTurns != GatewayTurnsWrite || installed.GatewayTextV1 || policy == nil ||
 			!receipt.matchesInstalledProvider(installed.GatewayProvider) ||
-			len(request.InitialInput.AttachmentIDs) != 0 && s.checkSnajpagentNewUpload(ctx) != nil ||
 			(receipt.Snajpagent.IRCControlVersion != 0 && !s.snajpagentTeamPackageAvailable()) {
 			return sessionlaunch.ErrHeld
 		}

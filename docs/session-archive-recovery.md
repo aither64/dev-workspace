@@ -756,8 +756,8 @@ requires an idle lead with no pending timers.
 
 On a paired portal, new files are available for immediate Send by an active,
 fixed-provider managed lead on the qualified paired writer. Closing fresh
-intake preserves that file action for retained leads. Fresh managed New
-keeps attachments unavailable. Existing file recovery and downloads use
+intake preserves that file action for retained leads. New also accepts files when the selected
+writer has upload and recovery permissions and supports file continuity. Existing file recovery and downloads use
 their own grants and the original saved claim.
 
 Delete verifies that the original managed owner has stopped, then moves

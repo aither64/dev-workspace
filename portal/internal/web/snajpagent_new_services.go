@@ -246,7 +246,7 @@ type SnajpagentPairedWriter struct {
 	// CheckFileContinuity revalidates the retained pair and its writer's file
 	// proof. The caller still joins the exact lead and its upload permission.
 	CheckFileContinuity func(context.Context) error
-	// These optional permissions apply only to the exact active paired lead.
+	// New and active Direct uploads require the exact paired writer.
 	CheckDirectUpload func(context.Context) error
 	CheckFileRecovery func(context.Context) error
 	CheckFileDownload func(context.Context) error

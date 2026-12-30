@@ -421,6 +421,7 @@ func (s *Server) discoverManagedNewModels(ctx context.Context, discovery *manage
 	stop := context.AfterFunc(s.operationContext, cancel)
 	defer stop()
 	receipt := discovery.receipt
+	s.bindNewFilePolicy(&runtime, discovery.packageRoot)
 	check := func(ctx context.Context) error {
 		if err := s.operationContext.Err(); err != nil {
 			return err

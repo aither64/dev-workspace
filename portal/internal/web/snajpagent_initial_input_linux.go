@@ -272,7 +272,7 @@ func (s *Server) dispatchSnajpagentInitialInputLocked(ctx context.Context, contr
 		}
 	}
 	checkFiles := func(ctx context.Context) error {
-		if err := s.checkSnajpagentNewUpload(ctx); err != nil {
+		if err := s.checkSnajpagentNewUpload(ctx, spec.Descriptor.AppStorePath); err != nil {
 			return err
 		}
 		if err := checkSnajpagentAttachmentVisibility(ctx, ref.Owner, files, live); err != nil {

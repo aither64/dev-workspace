@@ -766,23 +766,24 @@ func TestPairedNewSplitWorkerRedecidesOriginalInput(t *testing.T) {
 
 func TestPairedNewSplitWorkerCompletesAndReadReplays(t *testing.T) {
 	for _, test := range []struct {
-		name                       string
-		version, gates             int
-		collision, terminal, files bool
+		name                                    string
+		version, gates                          int
+		collision, terminal, files, pairedFiles bool
 	}{
 		{name: "private v1 opener", version: 1, gates: 13},
 		{name: "file-only", version: 2, gates: 14, files: true},
+		{name: "paired file-only", version: 2, gates: 14, files: true, pairedFiles: true},
 		{name: "v2 pending on another slug", version: 2, gates: 13, collision: true},
 		{name: "v2 terminal exact claim", version: 2, gates: 14, collision: true, terminal: true},
 		{name: "v2 unrelated terminal claim", version: 2, gates: 14, terminal: true},
 	} {
 		t.Run(test.name, func(t *testing.T) {
-			checkPairedNewSplitWorker(t, test.version, int32(test.gates), test.collision, test.terminal, test.files)
+			checkPairedNewSplitWorker(t, test.version, int32(test.gates), test.collision, test.terminal, test.files, test.pairedFiles)
 		})
 	}
 }
 
-func checkPairedNewSplitWorker(t *testing.T, version int, wantGates int32, collision, terminal, files bool) {
+func checkPairedNewSplitWorker(t *testing.T, version int, wantGates int32, collision, terminal, files, pairedFiles bool) {
 	t.Helper()
 	f := newPairedNewSplitFixture(t, GatewayTurnsWrite, version)
 	if files {
@@ -879,7 +880,20 @@ func checkPairedNewSplitWorker(t *testing.T, version int, wantGates int32, colli
 			t.Fatalf("denied fresh upload left a preparation: %v", err)
 		}
 		assertManagedNewFile(t, catalogPath, before)
-		installed.PairedWriter = nil
+		if pairedFiles {
+			installed.CheckAttachmentUpload = nil
+			allow := func(ctx context.Context) error { return ctx.Err() }
+			paired.CheckDirectUpload, paired.CheckFileContinuity = allow, allow
+			if admitName() == nil {
+				t.Fatal("paired upload without recovery")
+			}
+			paired.CheckFileRecovery = allow
+			if err := admitName(); err != nil {
+				t.Fatalf("paired file naming: %v", err)
+			}
+		} else {
+			installed.PairedWriter = nil
+		}
 	}
 	if _, _, err := handoff(); !errors.Is(err, errManagedNewNeedsDiscovery) {
 		t.Fatalf("first handoff decision = %v", err)
@@ -900,7 +914,17 @@ func checkPairedNewSplitWorker(t *testing.T, version int, wantGates int32, colli
 	// fixture omits the installed system-unit guard, which is independently
 	// covered by the existing installed contract.
 	runtime.installedWeb = false
-	if paired != nil {
+	if pairedFiles {
+		if record.Managed.Package != paired.PackageRoot {
+			t.Fatal("wrong file writer")
+		}
+		continuity := paired.CheckFileContinuity
+		paired.CheckFileContinuity = nil
+		if _, err := s.runAcceptedManagedNew(ctx, record, runtime, grant); err == nil || f.peer.started != 0 {
+			t.Fatal("revoked file proof launched worker")
+		}
+		paired.CheckFileContinuity = continuity
+	} else if paired != nil {
 		// Introducing a pair after acceptance must keep the original file
 		// authority available to its already reserved A preparation.
 		paired.Fresh = func(context.Context) (func(), error) { return nil, sessionlaunch.ErrHeld }

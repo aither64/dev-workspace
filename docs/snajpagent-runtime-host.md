@@ -967,15 +967,16 @@ the result is uncertain, keep both packages rooted and recover forward.
 ### Direct file permissions for the paired portal
 
 The paired portal reads the optional root-owned regular file
-`/etc/dev-workspaces/snajpagent-paired-files.json` for immediate Direct files
-on its exact retained writer. Install it with mode `0444`. Schema `1` requires
+`/etc/dev-workspaces/snajpagent-paired-files.json` for New and immediate
+Direct files on its exact writer. Install it with mode `0444`. Schema `1` requires
 `workspace_name` and `workspace_root` from the existing managed New declaration
 and the booleans `direct_upload`, `recovery` and `download`. Each is checked
-independently when used. Upload also requires the qualified native file
-continuity proof and the supported fixed typed lead. Recovery looks up exact
-previously accepted Direct inputs. Download covers proved files for active
-conversations. Ordinary A permissions and accepted New preparations use the
-original authority.
+independently when used. New requires both upload and recovery
+and the native file continuity proof. The portal checks the writer that
+owns the reservation again before dispatch. Direct uploads also require
+the supported fixed typed lead. Recovery looks up exact Direct inputs. Download covers proved files for active
+conversations. Existing reservations on the original writer
+keep their original permissions.
 
 Qualify the paired app and native writer on the installed file lifecycle before
 adding the companion through the site configuration. Preserve the existing

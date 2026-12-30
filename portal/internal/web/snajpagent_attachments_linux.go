@@ -618,20 +618,45 @@ func (f *snajpagentCheckedContent) Seek(offset int64, whence int) (int64, error)
 	return f.ReadSeekCloser.Seek(offset, whence)
 }
 
-func (s *Server) checkSnajpagentNewUpload(ctx context.Context) error {
+func (s *Server) checkSnajpagentNewUpload(ctx context.Context, app string) error {
 	installed := s.config.SnajpagentNew
-	if installed == nil || installed.GatewayTurns != GatewayTurnsWrite ||
-		installed.CheckAttachmentUpload == nil || s.uploadStore == nil {
+	if installed == nil || installed.GatewayTurns != GatewayTurnsWrite || s.uploadStore == nil || app == "" {
 		return sessionlaunch.ErrHeld
 	}
-	return installed.CheckAttachmentUpload(ctx)
+	if app == s.config.PackageRoot && installed.CheckAttachmentUpload != nil {
+		return installed.CheckAttachmentUpload(ctx)
+	}
+	pair := s.snajpagentPairedWriter(app)
+	if pair == nil || pair.CheckDirectUpload == nil || pair.CheckFileRecovery == nil || pair.CheckFileContinuity == nil ||
+		pair.CheckDirectUpload(ctx) != nil || pair.CheckFileRecovery(ctx) != nil {
+		return sessionlaunch.ErrHeld
+	}
+	return pair.CheckFileContinuity(ctx)
 }
 
 func (s *Server) checkFreshSnajpagentNewUpload(ctx context.Context) error {
+	app := s.config.PackageRoot
 	if installed := s.config.SnajpagentNew; installed != nil && installed.PairedWriter != nil {
-		return sessionlaunch.ErrHeld
+		app = installed.PairedWriter.PackageRoot
 	}
-	return s.checkSnajpagentNewUpload(ctx)
+	return s.checkSnajpagentNewUpload(ctx, app)
+}
+
+// The creation receipt identifies the input. Its reservation, not the
+// current fresh intake setting, identifies the writer for each action.
+func (s *Server) bindNewFilePolicy(runtime *snajpagentNewRuntime, app string) {
+	policy := runtime.managedPolicy
+	if policy == nil {
+		return
+	}
+	runtime.managedPolicy = func(ctx context.Context, receipt snajpagentCreationReceipt) error {
+		if len(receipt.Request.InitialInput.AttachmentIDs) != 0 {
+			if err := s.checkSnajpagentNewUpload(ctx, app); err != nil {
+				return err
+			}
+		}
+		return policy(ctx, receipt)
+	}
 }
 
 func managedNewFileClaim(record sessionPreparation) uploads.PreparationClaim {
@@ -643,7 +668,7 @@ func managedNewFileClaim(record sessionPreparation) uploads.PreparationClaim {
 func (s *Server) bindManagedNewFiles(ctx context.Context, record sessionPreparation, admit func(context.Context) error) error {
 	claim := managedNewFileClaim(record)
 	check := func() error {
-		if err := s.checkSnajpagentNewUpload(ctx); err != nil {
+		if err := s.checkSnajpagentNewUpload(ctx, record.Managed.Package); err != nil {
 			return err
 		}
 		return admit(ctx)

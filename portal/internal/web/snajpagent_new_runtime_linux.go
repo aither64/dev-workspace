@@ -491,7 +491,7 @@ func (s *Server) runSnajpagentNewLocked(ctx context.Context, controller *session
 	var fileProof *uploads.UploadClaimProof
 	if len(input.AttachmentIDs) != 0 {
 		if runtime.accepted == nil || !runtime.accepted.managedReceipt().sameRequest(receipt) ||
-			s.checkSnajpagentNewUpload(ctx) != nil {
+			s.checkSnajpagentNewUpload(ctx, spec.Descriptor.AppStorePath) != nil {
 			return progress, sessionlaunch.ErrHeld
 		}
 		fileProof, err = s.uploadStore.VerifyPreparationClaim(ctx, managedNewFileClaim(*runtime.accepted), "")
