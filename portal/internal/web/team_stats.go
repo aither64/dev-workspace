@@ -22,10 +22,12 @@ type teamWorkerModel struct {
 }
 
 type teamWorkerSettings struct {
-	Provider string `json:"provider,omitempty"`
-	Model    string `json:"model,omitempty"`
-	Effort   string `json:"reasoningEffort,omitempty"`
-	Revision string `json:"settingsRevision,omitempty"`
+	Provider    string              `json:"provider,omitempty"`
+	Model       string              `json:"model,omitempty"`
+	Effort      string              `json:"reasoningEffort,omitempty"`
+	Revision    string              `json:"settingsRevision,omitempty"`
+	Pending     *teamWorkerSettings `json:"pending,omitempty"`
+	Unconfirmed bool                `json:"unconfirmed,omitempty"`
 }
 
 type teamActivity struct {

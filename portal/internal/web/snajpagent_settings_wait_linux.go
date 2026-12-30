@@ -114,6 +114,7 @@ func (s *Server) resumeSnajpagentSettings() {
 	if s.snajpagentHistory == nil || s.snajpagentHistory.provider == nil {
 		return
 	}
+	s.resumeMemberSettings()
 	paths, err := filepath.Glob(filepath.Join(s.operationStore.directory, waitingSettings+"-*.json"))
 	if err != nil {
 		s.config.Logger.Printf("find waiting settings: %v", err)
@@ -133,6 +134,15 @@ func (s *Server) resumeSnajpagentSettings() {
 }
 
 func (s *Server) watchSnajpagentSettings(w waitingSelection) {
+	s.watchSettings(func(ctx context.Context) bool {
+		lock := s.snajpagentHistory.settingsLock(w.Lead.Conversation.Session.Slug)
+		lock.Lock()
+		defer lock.Unlock()
+		return s.advanceSnajpagentSettings(ctx, w)
+	})
+}
+
+func (s *Server) watchSettings(advance func(context.Context) bool) {
 	s.operationMu.Lock()
 	defer s.operationMu.Unlock()
 	if s.closing {
@@ -141,19 +151,15 @@ func (s *Server) watchSnajpagentSettings(w waitingSelection) {
 	s.operationWG.Add(1)
 	go func() {
 		defer s.operationWG.Done()
-		slug := w.Lead.Conversation.Session.Slug
-		lock := s.snajpagentHistory.settingsLock(slug)
 		for {
 			select {
 			case <-s.operationContext.Done():
 				return
 			case <-time.After(2 * time.Second):
 			}
-			lock.Lock()
 			ctx, cancel := context.WithTimeout(s.operationContext, snajpagentProviderBudget)
-			done := s.advanceSnajpagentSettings(ctx, w)
+			done := advance(ctx)
 			cancel()
-			lock.Unlock()
 			if done {
 				return
 			}

@@ -2921,19 +2921,25 @@ time zone when available. To assign work in a Full team, open the room in the at
 terminal and send a message with the member's exact `@nick`. Use
 `dev-session team list <slug> --as-is` to see the roster.
 
-The session lead or operator can change an idle worker’s model and reasoning
-effort. In **Team**, select the pencil beside the worker’s model, or run
-the following commands with the session slug in `SESSION`.
+To change one worker’s model and reasoning effort, select that worker
+in **Conversation** and use the pencil in the chat heading. You can also
+use the pencil in the worker’s **Team** row. The portal tries the change
+immediately. If the worker is busy, **Pending** shows the requested settings.
+You can close the tab. The portal applies the change when the same worker
+is ready, provided its settings have stayed the same.
+
+The lead or operator can also run these commands with the session slug
+in `SESSION`.
 
 ```sh
 dev-session team configure "$SESSION" implementer0 --model gpt-6.1-sol --effort xhigh --as-is
 dev-session team list "$SESSION" --compact --as-is
 ```
 
-The worker uses the new settings on its next turn and keeps them on resume.
+The worker uses the new settings on its next request and keeps them on resume.
 The change keeps the same provider, conversation, role, access and room
-connection. Choose a pair from the worker’s launch configuration. A busy
-worker can finish its turn first. If confirmation fails, check the current
+connection. Choose a pair from the worker’s launch configuration. If an older worker declines the CLI
+command while busy, try it again at idle. If confirmation fails, check the current
 settings with `team list` before retrying. A missing model means the portal
 couldn’t verify the worker’s settings.
 

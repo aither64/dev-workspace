@@ -53,6 +53,10 @@
         <div class="chat-heading"><div class="codex-heading-title"><h2>Snajpagent</h2></div>
           {{if .ProtectedTurns}}{{template "session-conversation-filters" .}}{{end}}
           {{if .ProtectedTeam}}{{template "session-conversation-member" .}}{{end}}
+          {{if and .ProtectedTeam .TeamManagement.WorkerModels}}<div id="member-settings" class="composer-settings" hidden>
+            <span id="member-settings-summary" class="settings-summary"></span>
+            <button type="button" class="quiet icon-button" id="member-settings-open" aria-label="Edit member settings" title="Edit member settings" aria-haspopup="dialog" aria-controls="team-settings-dialog">{{template "settings-edit-icon"}}</button>
+          </div>{{end}}
           {{if .ProtectedActivity}}<span id="codex-status" class="badge">Connecting</span>{{end}}
           {{if not .ProtectedSend}}<div class="chat-heading-actions" data-protected-lead-only>
             {{template "session-goal-strip" .}}{{template "session-goal-set" .}}
@@ -91,8 +95,8 @@
       {{if .ProtectedTeam}}
       <section id="team" class="tab-panel" role="tabpanel" aria-labelledby="session-tab-team" data-protected-team="{{.TeamOperatorScope}}" data-protected-roster="{{.TeamManagement.RosterRevision}}"{{if and .TeamIRCAutomatic .TeamIRCGeneration}} data-team-irc="{{.TeamIRCGeneration}}" data-team-irc-automatic{{end}}{{if .TeamIRCClosing}} data-team-irc-closing{{end}}{{with .RoomLanding}} data-room-continuity="{{.Continuity}}" data-room-epoch="{{.Epoch}}" data-room-generation="{{.Generation}}"{{if .PreviousGeneration}} data-room-previous-generation="{{.PreviousGeneration}}"{{end}} data-room-phase="{{.Phase}}"{{end}}>
         <div id="team-member-status">{{template "member-status" .}}</div>
-        {{if .TeamManagement.WorkerModels}}{{template "team-settings-dialog" .}}{{end}}
       </section>
+      {{if .TeamManagement.WorkerModels}}{{template "team-settings-dialog" .}}{{end}}
       {{end}}
       {{if .ProtectedResources}}
       <section id="resources" class="tab-panel" role="tabpanel" aria-labelledby="session-tab-resources">
@@ -313,7 +317,7 @@
   {{if .ProtectedLead}}{{template "session-fork-dialog" .}}{{end}}
   {{if or (not .ProtectedLead) .ProtectedLifecycle}}{{template "session-lifecycle-dialogs" .}}{{end}}
   {{if .HasTasks}}<script src="/static/tasks.js?v=7" defer></script>{{end}}
-  <script src="/static/app.js?v=1775" defer></script>
+  <script src="/static/app.js?v=1776" defer></script>
   {{if not .ProtectedLead}}
   <script src="/static/session-attention-store.js?v=4" defer></script>
   <script src="/static/browser-notifications.js?v=6" defer></script>

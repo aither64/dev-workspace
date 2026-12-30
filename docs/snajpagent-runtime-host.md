@@ -282,8 +282,13 @@ current and proposed versions before confirming. The action restarts
 the lead and all its workers together. It keeps their conversations,
 assignments and model choices. It leaves other sessions running.
 For a Full team, an update can also refresh the available models and
-reasoning efforts. The lead can choose a new pair for each idle worker
-with `dev-session team configure`. Updating the team leaves each worker
+reasoning efforts. The lead can choose a new pair for each worker
+with `dev-session team configure`. A busy worker on an older runtime may
+decline that command. In the portal, use the settings icon in the selected
+worker’s chat or Team row. The portal tries the change immediately. If
+the worker is busy, the portal shows **Pending** and retries on the same
+worker. Closing the tab does not cancel the change. Updating the team
+leaves each worker
 on its last saved model and provider until someone changes it.
 Older workers without the drain protocol cannot use this action.
 

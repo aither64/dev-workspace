@@ -55,7 +55,11 @@ func (s *Server) snajpagentTeamActivity(ctx context.Context, w http.ResponseWrit
 		}
 		if seat.ready != nil && seat.ready.Startup != nil && seat.state.Startup == *seat.ready.Startup &&
 			seat.state.Provider == teamWorkerProvider(op.Custody.Spec.Worker) {
-			rows[index].Settings = &teamWorkerSettings{Provider: seat.state.Provider, Model: seat.state.Model, Effort: seat.state.Effort, Revision: seat.state.SettingsRevision}
+			settings := memberSettings(seat.state)
+			if member, ok := op.member(rows[index].Address); ok && member.Ready != nil {
+				s.observeMemberChange(op, member, &settings)
+			}
+			rows[index].Settings = &settings
 		}
 		var timing *snajpagentHistoryTiming
 		var allowSampled bool

@@ -8611,6 +8611,7 @@ async function checkProtectedTabRetention(page, baseURL, slug, scenario) {
 async function checkProtectedPeerStatus(page, baseURL, slug) {
   const teamScope = "b".repeat(64), memberScope = "a".repeat(64), turn = "1".repeat(32);
   const leadThread = "2".repeat(32);
+  let savesActive = false;
   const errors = [];
   const idleSinceByThread = new Map();
   let leadState = "idle", peerState = "working", heldLead = null, heldActivity = null, peerReads = 0;
@@ -8654,7 +8655,7 @@ async function checkProtectedPeerStatus(page, baseURL, slug) {
       assert.equal(params.get("member"), "implementer0");
       assert.equal(route.request().headers()["x-workspace-session-timing"], "1");
       assert.equal(route.request().headers()["x-workspace-conversation-scope"], memberScope);
-      return route.fulfill({json: {members: [{address: "implementer0", snapshot: await state(memberScope, "idle")}]}});
+      return route.fulfill({json: {members: [{address: "implementer0", settings: workerSettings, snapshot: await state(memberScope, savesActive ? "working" : "idle")}]}});
     }
     assert.equal(route.request().headers()["x-workspace-session-timing"], undefined);
     const focused = params.get("peers");
@@ -8844,6 +8845,29 @@ async function checkProtectedPeerStatus(page, baseURL, slug) {
   await expect(dialog).not.toBeVisible();
   await expect(summary).toHaveText("gpt-6.2-sol · xhigh");
   assert.equal(saves, 2);
+  savesActive = true;
+  await page.locator("#session-tab-codex").click();
+  await selector.selectOption("implementer0");
+  await expect(page.locator("#member-settings-summary")).toHaveText("gpt-6.2-sol · xhigh");
+  await page.locator("#member-settings-open").click();
+  await expect(page.locator("#team-settings-title")).toHaveText("implementer0 settings");
+  await expect(page.locator("#team-model")).toBeEnabled();
+  await page.locator("#team-model").selectOption("gpt-6.1-sol");
+  await page.route("**/team", route => {
+    const body = route.request().postDataJSON();
+    assert.deepEqual(body, {action:"configure", address:"implementer0", memberScope,
+      model:"gpt-6.1-sol", reasoningEffort:"xhigh", settingsRevision:workerSettings.settingsRevision});
+    workerSettings.pending = {model:body.model, reasoningEffort:body.reasoningEffort};
+    return route.fulfill({json:{address:body.address, settings:workerSettings}});
+  });
+  await page.locator("#team-settings-save").click();
+  await expect(dialog).toBeHidden();
+  await expect(page.locator("#member-settings-summary")).toHaveText("gpt-6.1-sol · xhigh · Pending");
+  const returning = page.waitForResponse(response => new URL(response.url()).searchParams.get("peers") === "lead");
+  await selector.selectOption("lead");
+  await expect(page.locator("#member-settings-open")).toBeHidden();
+  await returning;
+  await expect(badge).toHaveText("Working");
   assert.deepEqual(errors, []);
 }
 

@@ -1048,6 +1048,11 @@ func (s *Server) snajpagentMemberActivity(ctx context.Context, w http.ResponseWr
 			}
 			snapshot.WaitUntilMS = grant.memberWake(op.Roster.Revision, scopes[0], row.Address, snapshot, owner, state, nil)
 		}
+		if member.Ready.Startup != nil && state.Startup == *member.Ready.Startup && state.Provider == teamWorkerProvider(op.Custody.Spec.Worker) {
+			settings := memberSettings(state)
+			s.observeMemberChange(op, member, &settings)
+			row.Settings = &settings
+		}
 		row.Snapshot = &snapshot
 		s.publishSnajpagentMemberActivity(ctx, w, row, attached, offer, counts,
 			func(ctx context.Context) error { return errors.Join(op.Check(ctx), peer(ctx)) },
@@ -1193,7 +1198,7 @@ func (s *Server) setSnajpagentTeamPage(ctx context.Context, r *http.Request, dat
 			if !lead.recovered && teamWorkerSelectable(lead.custody.Spec.Descriptor.AppStorePath, lead.custody.Spec.Worker, member) {
 				if view.WorkerModels == nil {
 					view.WorkerModels = teamWorkerModels(s.config.SnajpagentNew.teamMenu(lead.custody.Spec.Descriptor.AppStorePath, lead.receipt), teamWorkerProvider(lead.custody.Spec.Worker))
-					view.SettingsHelp = "Choose a model and reasoning effort for this worker’s next turn. Its provider stays the same."
+					view.SettingsHelp = "The worker uses the new model and reasoning effort on its next request. Its provider stays the same."
 				}
 				row.CanSettings = writable && len(view.WorkerModels) > 0
 				row.Model, row.Effort = "", ""

@@ -6071,6 +6071,11 @@
 
   // The protected page has no thread client. Use its scoped Team reads
   // for both opening the shared dialog and resolving an uncertain save.
+  const memberSettingsText = settings => {
+    const pair = settings.pending || settings;
+    return [pair.model, pair.reasoningEffort, settings.pending ? "Pending" : settings.unconfirmed ? "Change unconfirmed" : ""].filter(Boolean).join(" · ");
+  };
+
   const bindTeamWorkerSettings = ({page, panel, active, send, read, confirm}) => {
     const dialog = page.getElementById("team-settings-dialog");
     if (!dialog) return null;
@@ -6080,12 +6085,12 @@
     let target = null, saving = false;
     const observe = (row, settings) => {
       if (!settings?.settingsRevision) return;
-      row.querySelector("[data-team-settings-summary]").textContent = settings.model + " · " + settings.reasoningEffort;
+      row.querySelector("[data-team-settings-summary]").textContent = memberSettingsText(settings);
       row.querySelector("[data-team-provider-summary]").textContent = settings.provider;
     };
     const update = () => {
       close.disabled = saving;
-      model.disabled = effort.disabled = saving || !target?.settings;
+      model.disabled = effort.disabled = saving || !target?.settings || Boolean(target.settings.pending);
       save.disabled = model.disabled || !model.value || !effort.value ||
         (target.settings.model === model.value && target.settings.reasoningEffort === effort.value);
     };
@@ -6098,8 +6103,7 @@
     model.addEventListener("change", () => showEfforts(effort.value));
     effort.addEventListener("change", update);
     const current = selected => target === selected && active() && selected.button.isConnected && dialog.open;
-    panel.addEventListener("click", async event => {
-      const button = event.target.closest("[data-team-settings]");
+    const open = async button => {
       if (!button || button.disabled || !active() || saving) return;
       const selected = target = {button, address: button.dataset.teamSettings, memberScope: button.dataset.conversationScope};
       page.getElementById("team-settings-title").textContent = selected.address + " settings";
@@ -6114,10 +6118,12 @@
         return;
       }
       selected.settings = settings;
-      status.textContent = "";
-      model.value = settings.model;
-      showEfforts(settings.reasoningEffort);
-    });
+      status.textContent = settings.pending ? "Settings saved. They’ll apply as soon as the worker is ready." :
+        settings.unconfirmed ? "Check the current selection before saving again." : "";
+      model.value = (settings.pending || settings).model;
+      showEfforts((settings.pending || settings).reasoningEffort);
+    };
+    panel.addEventListener("click", event => void open(event.target.closest("[data-team-settings]")));
     close.addEventListener("click", () => dialog.close());
     dialog.addEventListener("cancel", event => { if (saving) event.preventDefault(); });
     dialog.addEventListener("close", () => { target = null; });
@@ -6125,8 +6131,8 @@
       if (!active() || !target || save.disabled || saving) return;
       const selected = target;
       const {address, memberScope, settings} = selected;
-      const matches = saved => saved?.settingsRevision && saved.model === model.value &&
-        saved.reasoningEffort === effort.value && saved.provider === settings.provider;
+      const matches = saved => saved?.settingsRevision && (saved.pending || saved).model === model.value &&
+        (saved.pending || saved).reasoningEffort === effort.value && saved.provider === settings.provider;
       saving = true;
       update();
       status.textContent = "Saving…";
@@ -6149,10 +6155,10 @@
         update();
       }
     });
-    return {observe, pause() { target = null; if (dialog.open) dialog.close(); }};
+    return {open, observe, pause() { target = null; if (dialog.open) dialog.close(); }};
   };
 
-  const mountProtectedTeam = ({body, page, browser, assets, request, currentScope, openMember}) => {
+  const mountProtectedTeam = ({body, page, browser, assets, request, currentScope, openMember, selectedMember, readMember}) => {
     const panel = page.getElementById("team");
     if (!panel?.hasAttribute("data-protected-team")) return null;
     const slug = body.dataset.session;
@@ -6174,10 +6180,29 @@
       browser.clearTimeout(timer);
       timer = null;
     };
-    const settings = bindTeamWorkerSettings({page, panel, active, send,
+    const memberControl = page.getElementById("member-settings");
+    const chatButton = () => {
+      const selected = selectedMember();
+      if (!memberControl || !selected?.scope || !page.getElementById("codex")?.classList.contains("active")) return null;
+      const button = panel.querySelector(`[data-team-settings="${CSS.escape(selected.address)}"]`);
+      return button && !button.disabled && button.dataset.conversationScope === selected.scope ? button : null;
+    };
+    const settings = bindTeamWorkerSettings({page, panel, send,
+      active: () => active() || (currentScope() && !page.hidden && Boolean(chatButton())),
       async read(address) {
         cancelStats();
         reads.resume();
+        if (chatButton()) {
+          const selected = selectedMember();
+          const read = reads.begin(assets.refreshPolicy.detailsDeadlineMs);
+          try {
+            const result = await readMember("team-stats", selected, read.signal);
+            const row = result?.members?.[0];
+            if (read.isCurrent() && selected === selectedMember() && row?.address === address &&
+                row.snapshot?.threadId === selected.scope) return row.settings;
+          } catch (_) {} finally { read.finish(); }
+          return null;
+        }
         const members = await refreshStats();
         return members?.find(row => row.address === address)?.settings;
       },
@@ -6189,7 +6214,10 @@
         if (row) row.settings = saved;
         const element = panel.querySelector(`[data-team-stats="${CSS.escape(address)}"]`);
         if (element) settings.observe(element, saved);
-        timer = browser.setTimeout(refreshStats, 5000);
+        if (chatButton() && selectedMember().address === address) {
+          selectedMember().settings = saved;
+          page.getElementById("member-settings-summary").textContent = memberSettingsText(saved);
+        } else timer = browser.setTimeout(refreshStats, 5000);
       },
     });
     const render = (members, receivedAt) => {
@@ -6282,12 +6310,23 @@
         read.finish();
       }
     };
+    page.getElementById("member-settings-open")?.addEventListener("click", () => void settings?.open(chatButton()));
     const pause = () => {
+      if (memberControl) memberControl.hidden = true;
       cancelStats();
       settings?.pause();
     };
     const resume = () => {
-      if (!active()) { pause(); return; }
+      if (!active()) {
+        pause();
+        if (currentScope() && !page.hidden && chatButton()) {
+          const saved = selectedMember().settings;
+          page.getElementById("member-settings-summary").textContent = saved ? memberSettingsText(saved) : "";
+          memberControl.hidden = false;
+        }
+        return;
+      }
+      if (memberControl) memberControl.hidden = true;
       reads.resume();
       browser.clearTimeout(timer);
       timer = null;
@@ -7458,6 +7497,9 @@
         if (memberScopes.has(control.dataset.teamMemberHistory)) {
           control.dataset.teamMemberScope = memberScopes.get(control.dataset.teamMemberHistory);
         }
+      }
+      for (const control of page.querySelectorAll("#team [data-team-settings]")) {
+        if (memberScopes.has(control.dataset.teamSettings)) control.dataset.conversationScope = memberScopes.get(control.dataset.teamSettings);
       }
       if (member) { member.scope = memberScopes.get(member.address); member.scopeChecked = null; }
       scope = binding.scope;
@@ -9067,9 +9109,15 @@
         return {...snapshot, [protectedActivityRead]: read};
       }
       try {
+        const before = selected.settings;
         const result = await readMember("team-stats", selected, signal);
         const row = result?.members?.length === 1 ? result.members[0] : null;
         if (member !== selected || signal?.aborted || row?.address !== selected.address || row.snapshot?.threadId !== selected.scope) throw changedHistory;
+        if (row.settings?.settingsRevision && before === selected.settings) {
+          selected.settings = row.settings;
+          const summary = page.getElementById("member-settings-summary");
+          if (summary) summary.textContent = memberSettingsText(row.settings);
+        }
         const offer = result[protectedSendFrontier];
         memberFrontier = row.snapshot.currentState === "idle" && /^[0-9a-f]{64}$/.test(offer || "") ? offer : "";
         composer?.update();
@@ -9676,7 +9724,8 @@
       currentTeamScope: () => teamPanel?.dataset.protectedTeam,
       send: (teamScope, payload, signal) => sendProtectedTeamAction(request, slug, teamScope, payload, signal),
     });
-    clearTeam = mountProtectedTeam({body, page, browser, assets, request, currentScope: () => !retired && currentScope(), openMember});
+    clearTeam = mountProtectedTeam({body, page, browser, assets, request, currentScope: () => !retired && currentScope(), openMember,
+      selectedMember: () => member, readMember});
     clearMonitors = mountProtectedMonitors({
       page, browser, assets, request, slug, getScope, current: () => !retired && boundScope(),
     });

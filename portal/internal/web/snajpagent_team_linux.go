@@ -339,7 +339,7 @@ func (s *Server) serveManagedSnajpagentRoster(ctx context.Context, w http.Respon
 		s.writeJSON(w, http.StatusConflict, map[string]string{"error": "Team roster is unavailable."})
 	}
 	configure := request.Action == "configure"
-	if configure && !validTeamConfigure(request) {
+	if configure && (!validTeamConfigure(request) || peer != nil && request.MemberScope != "") {
 		s.writeJSON(w, http.StatusBadRequest, map[string]string{"error": "Choose a team member, model and reasoning effort."})
 		return
 	}
