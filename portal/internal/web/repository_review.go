@@ -204,7 +204,11 @@ func reviewErrorMessage(err error) (int, string) {
 func (s *Server) writeReviewError(w http.ResponseWriter, summary *session.Summary, err error) {
 	status, message := reviewErrorMessage(err)
 	s.config.Logger.Printf("repository review %s: %v", summary.Slug, err)
-	s.writeJSON(w, status, map[string]string{"error": message})
+	payload := map[string]string{"error": message}
+	if errors.Is(err, repository.ErrReviewLimit) {
+		payload["code"] = "review_limit"
+	}
+	s.writeJSON(w, status, payload)
 }
 
 type reviewHistoryResponse struct {

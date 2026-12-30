@@ -624,6 +624,10 @@ For active branches the local and remote heads must match. The card shows
 the push status and any origin error separately. A later nonempty result
 starts a new closed disclosure.
 
+If the comparison exceeds the review limit, the history header suggests
+checking the review base. For a backport or release branch, [select the
+commit where the work starts](dev-sessions.md#select-a-repository-review-base).
+
 Successful comparison responses always include `files` as a JSON array. An
 empty staged or unstaged snapshot, committed branch comparison, or commit diff
 uses `files: []` with zero changed-file statistics and no preview. An empty

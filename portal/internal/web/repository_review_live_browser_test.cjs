@@ -22,7 +22,7 @@ const content = (index, snapshot) => ({before: {kind: "file", text: `before ${in
   const browser = await chromium.launch({headless: true, channel: "chromium"});
   let releaseFirstBatches = () => {}, releaseSlow = () => {}, releaseSummary = () => {};
   let summaryReady = new Promise(resolve => { releaseSummary = resolve; });
-  let summaryRequests = 0, countRequests = 0, countFailure = false;
+  let summaryLimited = false, summaryRequests = 0, countRequests = 0, countFailure = false;
   let releaseHistory = () => {};
   const blockedHistory = new Promise(resolve => { releaseHistory = resolve; });
   const historyReads = new Map();
@@ -49,6 +49,7 @@ const content = (index, snapshot) => ({before: {kind: "file", text: `before ${in
       const operation = url.pathname.split("/").at(-1);
       if (operation === "repository-summary") {
         summaryRequests++;
+        if (summaryLimited) return route.fulfill({status: 422, json: {error: "Limit", code: "review_limit"}});
         await summaryReady;
         return route.fulfill({json: {commitCount: 99, stats: {files: 2, additions: 37, deletions: 8}}});
       }
@@ -238,6 +239,10 @@ const content = (index, snapshot) => ({before: {kind: "file", text: `before ${in
     await expect.poll(() => summaryRequests).toBeGreaterThan(beforeResume);
     releaseSummary();
     await expect(totals).toContainText("99 commits · 2 changed files · +37 · −8");
+    summaryLimited = true;
+    await fixture.locator("[data-review-refresh]").click();
+    await expect(totals).toHaveText("Comparison too large for totals. Check the review base.");
+    summaryLimited = false;
     historyMode = "missing";
     await fixture.locator("[data-review-refresh]").click();
     await expect(totals).toHaveText("Totals unavailable");

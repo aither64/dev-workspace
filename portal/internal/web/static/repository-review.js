@@ -32,7 +32,7 @@ const normalClick = event => event.button === 0 && !event.metaKey && !event.ctrl
 const request = async (url, options = {}) => {
   const response = await fetch(url, {credentials: "same-origin", ...options});
   const payload = await response.json();
-  if (!response.ok) throw Object.assign(new Error(payload.error || "Review request failed (" + response.status + ")"), {status: response.status});
+  if (!response.ok) throw Object.assign(new Error(payload.error || "Review request failed (" + response.status + ")"), {status: response.status, code: payload.code});
   return payload;
 };
 const readMode = () => {
@@ -201,6 +201,8 @@ export function mount({slug, nonce, element, createCopyButton, requestReview = r
         const total = payload.summary.commitCount;
         summary.append(total.toLocaleString() + (total === 1 ? " commit" : " commits") + " · ");
         counts(summary, payload.summary.stats, true);
+      } else if (payload.summaryErrorCode === "review_limit") {
+        summary.textContent = "Comparison too large for totals. Check the review base.";
       } else summary.textContent = payload.summaryDeferred ? "Loading totals…" : "Totals unavailable";
     }
     return available;
@@ -217,7 +219,7 @@ export function mount({slug, nonce, element, createCopyButton, requestReview = r
     } catch (error) {
       if (!destroyed && !paused && generation === readGeneration && state.snapshot === payload.snapshot && state.summaryTicket === ticket && states.has(state.id)) {
         state.pendingSummary = null;
-        renderHistorySummary(state, {summaryError: error.message});
+        renderHistorySummary(state, {summaryError: error.message, summaryErrorCode: error.code});
       }
     }
   };
