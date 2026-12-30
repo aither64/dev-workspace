@@ -182,13 +182,34 @@ func (a *snajpagentProviderRequest) current(ctx context.Context) bool {
 	return a.runtime.grants[a.grant.audience.receipt] == a.grant
 }
 
+// Only a previously admitted Save can create a retry record. The original
+// Unix connection belongs to that Save, not to the worker that finishes it.
+func (s *Server) checkRetainedSettings(ctx context.Context) error {
+	installed := s.config.SnajpagentNew
+	if installed == nil || !installed.ManagedSessionV1 || installed.CheckOperator == nil ||
+		installed.GatewayTurns != GatewayTurnsWrite || installed.CheckAuthority == nil {
+		return sessionlaunch.ErrHeld
+	}
+	return installed.CheckAuthority(ctx)
+}
+
+func (a *snajpagentProviderRequest) checkAuthority(ctx context.Context) error {
+	if a.background {
+		if a.method != http.MethodPost || a.operation != "worker-provider" {
+			return sessionlaunch.ErrHeld
+		}
+		return a.server.checkRetainedSettings(ctx)
+	}
+	return a.server.checkSnajpagentProviderOperator(ctx, a.method == http.MethodPost)
+}
+
 func (a *snajpagentProviderRequest) check(ctx context.Context) error {
 	if !a.current(ctx) {
 		return sessionlaunch.ErrHeld
 	}
 	services := a.runtime.services.protected
 	if (a.operation != "worker-provider/operation" && a.server.config.SnajpagentNew.checkRunningProvider(ctx, a.providerIdentity) != nil) ||
-		a.server.checkSnajpagentProviderOperator(ctx, a.method == http.MethodPost) != nil ||
+		a.checkAuthority(ctx) != nil ||
 		services.checkPair == nil || services.checkPair(ctx) != nil || !a.current(ctx) {
 		return sessionlaunch.ErrHeld
 	}

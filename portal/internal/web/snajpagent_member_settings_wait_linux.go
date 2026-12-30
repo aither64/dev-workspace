@@ -99,7 +99,7 @@ func (s *Server) advanceMemberSettings(ctx context.Context, original memberChang
 	}
 	check := config.Check
 	config.Check = func(ctx context.Context, transition *os.File, write bool) error {
-		return errors.Join(s.checkSnajpagentProviderOperator(ctx, true), check(ctx, transition, write))
+		return errors.Join(s.checkRetainedSettings(ctx), check(ctx, transition, write))
 	}
 	op, err := OpenSnajpagentTeamScope(ctx, config, true, false, "", nil)
 	if err == nil {

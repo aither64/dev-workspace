@@ -101,10 +101,13 @@ func TestSnajpagentWaitingWithoutBrowserGrant(t *testing.T) {
 	f, menu := newSelectableProtectedPagingFixture(t, newSnajpagentCompositionPeer())
 	s := f.server
 	allow := func(ctx context.Context) error { return ctx.Err() }
-	s.config.SnajpagentNew = &SnajpagentNewServices{GatewayTurns: GatewayTurnsWrite, ManagedSessionV1: true, CheckOperator: allow, CheckProviderMenu: allow, SelectionMenu: menu}
+	s.config.SnajpagentNew = &SnajpagentNewServices{GatewayTurns: GatewayTurnsWrite, ManagedSessionV1: true, CheckOperator: RequireWorkspaceOperator, CheckAuthority: allow, CheckProviderMenu: allow, SelectionMenu: menu}
 	runtime := s.snajpagentHistory
 	runtime.services.protected.gatewayTurns = GatewayTurnsWrite
 	ctx := t.Context()
+	if s.checkSnajpagentProviderOperator(ctx, true) == nil || s.checkSnajpagentProviderOperator(WithWorkspaceOperator(ctx, allow), true) != nil {
+		t.Fatal("new saves must still require the authenticated connection")
+	}
 	lead, err := s.openProtectedHistoryLead(ctx, f.audience.receipt)
 	if err != nil {
 		t.Fatal(err)
@@ -124,9 +127,14 @@ func TestSnajpagentWaitingWithoutBrowserGrant(t *testing.T) {
 	if len(runtime.grants) != 0 {
 		t.Fatal("background admission used browser grants")
 	}
-	s.config.SnajpagentNew.CheckOperator = func(context.Context) error { return errors.New("revoked") }
+	s.config.SnajpagentNew.GatewayTurns = GatewayTurnsRead
 	if access.check(ctx) == nil {
-		t.Fatal("ignored operator withdrawal")
+		t.Fatal("ignored write policy withdrawal")
+	}
+	s.config.SnajpagentNew.GatewayTurns = GatewayTurnsWrite
+	s.config.SnajpagentNew.CheckAuthority = func(context.Context) error { return errors.New("revoked") }
+	if access.check(ctx) == nil {
+		t.Fatal("ignored package authority withdrawal")
 	}
 }
 
