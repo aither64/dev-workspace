@@ -12,6 +12,7 @@ import (
 	"reflect"
 	"strings"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/aither64/dev-workspace/portal/internal/inputdelivery"
@@ -563,27 +564,53 @@ func TestArchiveAdoptsAutomaticallyRetiredRoom(t *testing.T) {
 }
 
 func TestArchiveRoomReleaseRetainsRequestAcrossHeldReplies(t *testing.T) {
-	wire := supervisor.IRCWireRequest{Operation: supervisor.IRCRoomRelease, Generation: "generation"}
-	calls := 0
-	got, err := releaseArchiveIRC(t.Context(), wire, func() (supervisor.IRCWireReply, error) {
-		calls++
-		outcome := "held"
-		if calls == 2 {
-			outcome = "released"
+	synctest.Test(t, func(t *testing.T) {
+		wire := supervisor.IRCWireRequest{Operation: supervisor.IRCRoomRelease, Generation: "generation"}
+		calls := 0
+		got, err := releaseArchiveIRC(t.Context(), wire, func() (supervisor.IRCWireReply, error) {
+			calls++
+			outcome := "held"
+			if calls == 5 {
+				outcome = "released"
+			}
+			return supervisor.IRCWireReply{Request: wire, Outcome: outcome}, nil
+		})
+		if err != nil || calls != 5 || got.Outcome != "released" {
+			t.Fatal(calls, got.Outcome, err)
 		}
-		return supervisor.IRCWireReply{Request: wire, Outcome: outcome}, nil
+		calls = 0
+		_, err = releaseArchiveIRC(t.Context(), wire, func() (supervisor.IRCWireReply, error) {
+			calls++
+			return supervisor.IRCWireReply{Request: wire, Outcome: "held"}, context.DeadlineExceeded
+		})
+		if calls != 1 || err == nil {
+			t.Fatal("retried uncertain response", err)
+		}
+		ctx, cancel := context.WithTimeout(t.Context(), time.Second)
+		defer cancel()
+		calls = 0
+		_, err = releaseArchiveIRC(ctx, wire, func() (supervisor.IRCWireReply, error) {
+			calls++
+			return supervisor.IRCWireReply{Request: wire, Outcome: "held"}, nil
+		})
+		if !errors.Is(err, context.DeadlineExceeded) || calls != 3 {
+			t.Fatal("release exceeded the original deadline", calls, err)
+		}
+		for _, request := range []supervisor.IRCWireRequest{wire, {Operation: "irc-release"}} {
+			calls = 0
+			_, err = releaseArchiveIRC(t.Context(), request, func() (supervisor.IRCWireReply, error) {
+				calls++
+				reply := request
+				if request == wire {
+					reply.Generation = "other"
+				}
+				return supervisor.IRCWireReply{Request: reply, Outcome: "held"}, nil
+			})
+			if calls != 1 || err != nil {
+				t.Fatal("retried crossed room or legacy pair", calls, err)
+			}
+		}
 	})
-	if err != nil || calls != 2 || got.Outcome != "released" {
-		t.Fatal(calls, got.Outcome, err)
-	}
-	calls = 0
-	_, err = releaseArchiveIRC(t.Context(), wire, func() (supervisor.IRCWireReply, error) {
-		calls++
-		return supervisor.IRCWireReply{Request: wire, Outcome: "held"}, context.DeadlineExceeded
-	})
-	if calls != 1 || err == nil {
-		t.Fatal("retried uncertain response", err)
-	}
 }
 
 func TestArchiveRoomProjectionRefusalPreservesNativeEvidence(t *testing.T) {

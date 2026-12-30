@@ -317,15 +317,18 @@ func readSnajpagentManagedDrain(workspace, slug string) (*session.LifecycleProgr
 // Repeat only the same acknowledged, held Room request. Each exchange
 // rechecks the exact owner and generation under the original archive budget.
 func releaseArchiveIRC(ctx context.Context, wire supervisor.IRCWireRequest, exchange func() (supervisor.IRCWireReply, error)) (supervisor.IRCWireReply, error) {
-	for attempt := 1; ; attempt++ {
+	for delay := 250 * time.Millisecond; ; delay = min(2*time.Second, delay*2) {
+		if err := ctx.Err(); err != nil {
+			return supervisor.IRCWireReply{}, err
+		}
 		reply, err := exchange()
-		if err != nil || wire.Operation != supervisor.IRCRoomRelease || reply.Request != wire || reply.Outcome != "held" || attempt >= 4 {
+		if err != nil || wire.Operation != supervisor.IRCRoomRelease || reply.Request != wire || reply.Outcome != "held" {
 			return reply, err
 		}
 		select {
 		case <-ctx.Done():
 			return supervisor.IRCWireReply{}, ctx.Err()
-		case <-time.After(time.Duration(attempt) * 250 * time.Millisecond):
+		case <-time.After(delay):
 		}
 	}
 }
