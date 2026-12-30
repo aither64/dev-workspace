@@ -1383,7 +1383,7 @@ func (s *Server) stageSnajpagentWebDirect(w http.ResponseWriter, req *http.Reque
 		ctx = context.WithValue(ctx, snajpagentWebOrdinarySendKey{}, true)
 	}
 	ctx = context.WithValue(ctx, snajpagentWebDirectRetryKey{}, retry)
-	if !queueMutation && retry && snajpagentStagedFileLookup(fields) {
+	if !queueMutation && snajpagentStagedFileLookup(fields) {
 		ctx = context.WithValue(ctx, snajpagentWebDirectFileLookupKey{}, true)
 	}
 	if snajpagentStagedTextDelivery(fields, queueMutation) {

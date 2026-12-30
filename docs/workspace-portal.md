@@ -848,6 +848,9 @@ automatic delivery for **Steer now** and **Queue next**. **Steer now**
 targets only the turn you selected. **Queue next** asks Snajpagent to
 add the message to its queue.
 
+When a lead is idle, you can attach files and choose **Send** as soon
+as the files show **Ready**. You can do this while older messages load.
+
 On a lead with uploads and automatic steering, you can attach files
 to **Steer now**. Wait for the files to show **Ready**. The lead gets
 references to the files and can open them with its tools. If that turn

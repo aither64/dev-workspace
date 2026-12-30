@@ -123,6 +123,27 @@ func (op *snajpagentWebDirect) closeAttachmentStore(ctx context.Context) error {
 	return errors.Join(store.Close(context.WithoutCancel(ctx)), op.recheck(ctx))
 }
 
+// A file Send may arrive before History. Match the same destination,
+// policy and settings as the text inbox, under Direct's destination lock.
+// The caller has already checked the live idle snapshot and file grant.
+func (op *snajpagentWebDirect) idleFileSelection(ctx context.Context, current snajpagentFrontierSelection, stopID string) bool {
+	s := op.server
+	if op.store == nil || !s.snajpagentDurableSendConfigured() || s.snajpagentDurableDirectWriter(op.lead) == nil || s.config.SnajpagentNew.CheckOperator(ctx) != nil {
+		return false
+	}
+	inbox := snajpagentDurableSendRequest{server: s, grant: op.grant, lead: op.lead, store: op.store}
+	dest, err := inbox.destination(ctx)
+	if err != nil {
+		return false
+	}
+	settings, policy, expected, err := s.snajpagentDurableLeadFingerprints(ctx, op.lead, op.store)
+	if err != nil || current.HostProvider != expected.HostProvider || current.Provider != expected.Provider || current.Model != expected.Model || current.Effort != expected.Effort {
+		return false
+	}
+	dest.SettingsSHA256, dest.PolicySHA256, dest.StopOperationID = settings, policy, stopID
+	return op.selection == snajpagentDurableSendSelection(dest)
+}
+
 // Prepare runs under the same request-local destination lock as Send. A
 // preexisting delivery key always wins over a fresh upload claim.
 func (op *snajpagentWebDirect) Prepare(ctx context.Context, kind, attempt, caption string, ids []string) (string, error) {

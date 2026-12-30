@@ -1100,7 +1100,7 @@ func checkProtectedAttachmentHTTPLostReply(t *testing.T, paired, pairOriginal, r
 		{"malformed hint", strings.Replace(fileLookup, file.ID, "bad-id", 1), time.Second, false},
 		{"text retry caller deadline", directHTTPBody(true), 350 * time.Millisecond, true},
 		{"fresh text caller deadline", directHTTPBody(false), 350 * time.Millisecond, true},
-		{"fresh file keeps short wait", strings.Replace(fileLookup, "true", "false", 1), time.Second, false},
+		{"fresh file caller deadline", strings.Replace(fileLookup, "true", "false", 1), 350 * time.Millisecond, true},
 		{"caller deadline", fileLookup, 350 * time.Millisecond, true},
 		{"sustained destination contention", fileLookup, snajpagentSnapshotTimeout + time.Second, false},
 	} {

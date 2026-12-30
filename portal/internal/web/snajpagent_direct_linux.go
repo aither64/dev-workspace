@@ -555,7 +555,8 @@ func (s *Server) resolveSnajpagentWebDirect(ctx context.Context, slug string) (t
 	budget := 200 * time.Millisecond
 	plainDirect, _ := ctx.Value(snajpagentWebPlainDirectKey{}).(bool)
 	plainSend, _ := ctx.Value(snajpagentWebPlainSendKey{}).(bool)
-	if plainDirect || composer && plainSend {
+	fileLookup, _ := ctx.Value(snajpagentWebDirectFileLookupKey{}).(bool)
+	if plainDirect || composer && plainSend || fileLookup {
 		budget = snajpagentSnapshotTimeout
 	}
 	started := time.Now()
@@ -602,7 +603,6 @@ func (s *Server) resolveSnajpagentWebDirect(ctx context.Context, slug string) (t
 	// lock wait only when the verified lead is ready to acquire it.
 	destinationBudget := 200 * time.Millisecond
 	textDelivery, _ := ctx.Value(snajpagentWebTextDeliveryKey{}).(bool)
-	fileLookup, _ := ctx.Value(snajpagentWebDirectFileLookupKey{}).(bool)
 	waitForSnapshot := textDelivery
 	if fileLookup && !queueMutation {
 		pair := s.pairedSnajpagentFileWriter(op.lead)
@@ -918,6 +918,9 @@ func (op *snajpagentWebDirect) send(ctx context.Context, identity backend.Identi
 				}
 				allowGatewayExpiry = snajpagentGatewayDeliveryAllowsExpiry(lead.Spec.Worker, op.lead.receipt, selection)
 				if !hmac.Equal([]byte(current), []byte(op.selection)) {
+					if files != nil && op.idleFileSelection(ctx, selection, issue.stop.OperationID) {
+						return ctx.Err()
+					}
 					if issue.renewableOffer {
 						return errSnajpagentDirectExpiredOffer
 					}

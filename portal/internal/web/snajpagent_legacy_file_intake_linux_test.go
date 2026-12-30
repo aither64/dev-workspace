@@ -281,7 +281,11 @@ func testSnajpagentDurableHeadExcludesLegacyFilesHTTP(t *testing.T, phase string
 	if err != nil || !won {
 		t.Fatalf("settle durable head: %t %v", won, err)
 	}
-	frontier = f.newestFrontier(t, scope)
+	if phase == "waiting" {
+		frontier = collection.Selection
+	} else {
+		frontier = f.newestFrontier(t, scope)
+	}
 	var proved snajpagentDirectFixture
 	f.peer = func(w *initialInputWirePeer) error {
 		wire, err := f.readAttachmentWire(final)

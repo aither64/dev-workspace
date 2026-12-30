@@ -4225,6 +4225,14 @@
       steering = send?.delivery === "steer";
       queueVisible = Boolean(queue);
     };
+    // A verified idle Activity already has a session-bound Send selection.
+    // The file endpoint rechecks it against the current idle native snapshot.
+    const idleFileOffer = () => {
+      if (durableOnly || target.key !== leadKey || steering || !uploads?.count() || !composerOffers?.()?.idle ||
+          !inbox?.usesMode("send")) return null;
+      const selection = deliveryAccess?.()?.selection;
+      return token(selection) ? {selection, idleFiles: true} : null;
+    };
     const canAct = () => !historyDisplayOnly() && currentScope() && ownsScope();
     const canCapture = (current = canAct(), full = outstanding(target) >= limit) =>
       !durableOnly && form && current && !blocked && target.dispatch?.available && !full;
@@ -4349,7 +4357,7 @@
       }
       if (send) {
         const text = freshText(textarea.value), count = uploads?.count() ?? 0;
-        const candidate = captureOffers.send;
+        const candidate = idleFileOffer() || captureOffers.send;
         const canQueue = space && text !== null;
         const portal = portalCapture(text, candidate, count);
         const portalQueue = captureOffers.queue && portalCapture(text, captureOffers.queue, count);
@@ -4358,7 +4366,7 @@
         renderComposerActions(send, queue, {
           steering,
           sendEnabled: portal ? canCapturePortal(portal) :
-            canQueue && Boolean(candidate) && (!portalHold || candidate.delivery !== "steer") && (buffering || inputReady()) &&
+            canQueue && Boolean(candidate) && (!portalHold || candidate.delivery !== "steer") && (buffering || candidate.idleFiles || inputReady()) &&
             (count ? !portalHold && !buffering && !target.dispatch.entries.length && !candidate.delivery && !candidate.ordinary && uploads.ready() :
               Boolean(text && (!candidate.ordinary || !text.startsWith("/")))),
           queueVisible,
@@ -4604,7 +4612,7 @@
       if (historyDisplayOnly()) return;
       const sending = Boolean(active || target.dispatch?.active || automaticHead(target));
       const offers = liveActions();
-      const offer = offers[actionName] || (sending || target.dispatch?.entries.length ? lastActions[actionName] : null);
+      const offer = (!plan && !mutation && actionName === "send" && idleFileOffer()) || offers[actionName] || (sending || target.dispatch?.entries.length ? lastActions[actionName] : null);
       const text = plan ? "Implement the plan." : mutation ? freshText(mutation.message) : freshText(textarea.value);
       if (text === null || mutation?.action === "edit" && !text) return;
       const ids = mutation || plan ? [] : uploads?.ready() ? uploads.ids() : [];
@@ -4636,14 +4644,14 @@
       if (special && (sending || target.dispatch.entries.length || !ids.length && target.attempts.length ||
           ids.some(id => target.attempts.some(entry => entry.attachmentIds?.includes(id)) ||
             target.previews.some(row => !row.failed && row.original.attachmentIds?.includes(id))) ||
-          !token(mutation?.selection ?? plan?.selection ?? offers.send?.selection) ||
-          ids.length && (!inputReady() || offers.send?.ordinary || offers.send?.delivery))) return;
+          !token(mutation?.selection ?? plan?.selection ?? offer?.selection) ||
+          ids.length && (!offer?.idleFiles && !inputReady() || offer?.ordinary || offer?.delivery))) return;
       const id = browser.crypto.randomUUID();
       const state = target;
       capturing = true;
       try {
         if (special) {
-          const original = {id, message: text, selection: mutation?.selection ?? plan?.selection ?? offers.send.selection,
+          const original = {id, message: text, selection: mutation?.selection ?? plan?.selection ?? offer.selection,
             ...(ids.length ? {attachmentIds: ids} : {}), ...(mutation ? {action: mutation.action} : {}),
             ...(plan ? {plan: {turn: plan.turn, digest: plan.digest}} : {})};
           prepare(state, original);
