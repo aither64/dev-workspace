@@ -99,11 +99,30 @@ func proveSnajpagentUpdateIntake(ctx context.Context, store *inputdelivery.Manag
 
 func verifySnajpagentRestartQueue(ctx context.Context, client *sessionview.Client, want sessionview.DirectWatermark) error {
 	page, err := client.ReadQueuePage(ctx, client.Identity(), nil)
-	if err != nil || page.Watermark != want || page.Next != nil {
+	if err != nil {
 		return errSnajpagentRestartIntakeUnproved
 	}
-	if !archiveQueueEmpty(page, want) || page.Armed {
+	if len(page.Entries) != 0 || page.Next != nil || page.Armed {
 		return errSnajpagentRestartIntakeBusy
 	}
+	// A Room append can advance an empty Queue between State and
+	// Queue. Never substitute this newer position for the one requested.
+	if page.Watermark.Sequence > want.Sequence && page.Watermark.End > want.End {
+		return sessionview.ErrQueueChanged
+	}
+	if page.Watermark != want {
+		return errSnajpagentRestartIntakeUnproved
+	}
 	return ctx.Err()
+}
+
+// Only repeat a passive observation. Reservations, interrupts and Stop
+// must stay outside the retry and use the fresh state that passed it.
+func observeSnajpagentStableQueue(ctx context.Context, observe func() error) error {
+	for attempt := 0; ; attempt++ {
+		err := observe()
+		if err != sessionview.ErrQueueChanged || attempt == 2 || ctx.Err() != nil {
+			return err
+		}
+	}
 }

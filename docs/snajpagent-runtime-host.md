@@ -297,8 +297,8 @@ Room before the portal reports completion. When proof is missing, the stopped
 session and its original files remain available for the same request to
 recover.
 
-The portal gives admitted work one five-minute window to finish. A retry uses
-that operation's original deadline. Every owner must advertise SV/1
+A passive update waits up to five minutes from the original request.
+Retries use that same deadline. Every owner must advertise SV/1
 `update_drain_v1` and SnapshotReady. The portal reserves a dedicated
 unbound socket per owner after confirmation. The reservation lets admitted
 work finish and prevents new turns. Closing the socket releases its hold.
@@ -311,13 +311,18 @@ disarmed native Queue at each owner's current watermark.
 An older worker can keep reporting busy after a provider request fails,
 including during compaction. Update can restore the team once Snajpagent
 confirms the turn ended and the portal accounts for the worker’s Room
-messages. If the older worker has media files, the portal cannot tell
+messages. During the wait, a new Room message can advance the journal.
+The portal verifies the new position before admitting the restart. If
+the Queue changes during a read, it checks again. Pending input still
+blocks the update. If the older worker has media files, the portal cannot tell
 whether a terminal attachment is still in draft. It leaves that worker
 running. The turn stays failed. Update never resends the input.
 Check for commands that already ran before you retry the request.
 
 If every owner also advertises SV/1 `update_interrupt_v1`, the first
-confirmation can authorize an interruption at 4 minutes 45 seconds. The
+confirmation can authorize an interruption at 4 minutes 45 seconds.
+This gives the first attempt up to six minutes in total so workers can
+finish closing commands and the portal can verify the whole team. The
 portal rechecks the exact operation, authority, owners, Room and Queue
 before sending the observed turn and goal revision once per affected owner
 on its existing reservation. The original owner pauses active goals and
@@ -405,8 +410,8 @@ The original grace deadline also applies at Codex write admission.
 A subsequent lookup can still confirm an earlier delivery.
 New approvals stay fenced. Stop still requires a clear Communication
 census, including the absence of active approvals. After interruption,
-the original writer must prove a protected close before the same
-five-minute deadline. Missing proof keeps
+the original writer must prove a protected close within six minutes of
+the original request. Missing proof keeps
 the service running with any effects from the interruption intact.
 Original D and H writers cannot meet the reservation and protected
 readiness requirements. A reader upgrade cannot add that
@@ -584,7 +589,7 @@ schema 2 marker still admits only the original N to R pair. Each
 restart must match one exact source and its stopped transfer record.
 
 A live conditional Stop must reach the helper runner before the
-original five-minute admission deadline. After dispatch, the service's
+admission deadline for that attempt. After dispatch, the service's
 shutdown and drain verification use their own bounds. If the Stop
 outcome is uncertain, reconcile the original request. A retry can
 acknowledge the same terminal invocation with an empty cgroup.

@@ -84,21 +84,19 @@ func (s *Server) captureSnajpagentRestartCohort(ctx context.Context, op lifecycl
 				if a.roster == nil || len(s.config.SnajpagentNew.UpdateSources) == 0 {
 					return ctx.Err()
 				}
-				if state.Active || state.ActiveTurnID != "" || state.ActiveGoals.ActiveGoalCount != 0 ||
-					(i == 0 && !lead.Spec.Worker.FixedPrimarySelection) {
+				if i == 0 && !lead.Spec.Worker.FixedPrimarySelection {
 					return ctx.Err()
 				}
-				err := snajpagentRestartSnapshotResult(proveSnajpagentRestartQuiescence(ctx, client, state), true)
-				if i > 0 && err == nil {
-					before[i] = &snajpagentRelayPeer{idle: sessionview.DirectWatermark(snajpagentStopBound(state))}
-				} else if err == sessionview.ErrSnapshotBusy {
-					// Legacy owners stay busy after a provider failure until the
-					// next turn. Keep the failed turn intact across the restart.
-					cut, current, err := ownerlaunch.SnapshotLiveTransferJournal(ctx, seats[i].dotdir, executable, seats[i].Owner, lead.Supervisor.ControlGroup)
-					if err == nil && snajpagentStopBound(current) == snajpagentStopBound(state) &&
-						stop.VerifyFailedTurnEOF(ctx, cut, verifier, i > 0) == nil {
-						before[i] = &snajpagentRelayPeer{failedTurn: true, idle: sessionview.DirectWatermark(snajpagentStopBound(state))}
-					}
+				seat, group := seats[i], lead.Supervisor.ControlGroup
+				before[i] = &snajpagentRelayPeer{verifyFailure: func(ctx context.Context, state sessionview.State) bool {
+					cut, current, err := ownerlaunch.SnapshotLiveTransferJournal(ctx, seat.dotdir, executable, seat.Owner, group)
+					return err == nil && snajpagentStopBound(current) == snajpagentStopBound(state) &&
+						stop.VerifyFailedTurnEOF(ctx, cut, verifier, i > 0) == nil
+				}}
+				// Only a peer ready before reservation can use Room relay alone.
+				if i > 0 && !state.Active && state.ActiveTurnID == "" && state.ActiveGoals.ActiveGoalCount == 0 &&
+					snajpagentRestartSnapshotResult(proveSnajpagentRestartQuiescence(ctx, client, state), true) == nil {
+					before[i].idle = sessionview.DirectWatermark(snajpagentStopBound(state))
 				}
 				return ctx.Err()
 			}
@@ -148,16 +146,24 @@ func reserveSnajpagentRestartCohort(ctx context.Context, seats []snajpagentResta
 		}
 	}()
 	if err := parallelSnajpagentRestartDrain(ctx, len(seats), func(i int) error {
-		client, peer, err := connect(ctx, seats[i])
-		if err != nil {
-			return err
-		}
-		clients[i], drain[i].checkPeer = client, peer
-		return observeSnajpagentRestartView(ctx, client, peer, false, false, nil, func(state sessionview.State) error {
-			if checkState == nil {
-				return nil
+		return observeSnajpagentStableQueue(ctx, func() error {
+			if clients[i] != nil {
+				if err := clients[i].Close(); err != nil {
+					return err
+				}
+				clients[i] = nil
 			}
-			return checkState(ctx, i, client, state, nil)
+			client, peer, err := connect(ctx, seats[i])
+			if err != nil {
+				return err
+			}
+			clients[i], drain[i].checkPeer = client, peer
+			return observeSnajpagentRestartView(ctx, client, peer, false, false, nil, func(state sessionview.State) error {
+				if checkState == nil {
+					return nil
+				}
+				return checkState(ctx, i, client, state, nil)
+			})
 		})
 	}); err != nil {
 		return nil, err

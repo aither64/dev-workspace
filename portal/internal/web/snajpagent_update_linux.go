@@ -165,7 +165,11 @@ func (s *Server) snajpagentUpdateOffer(ctx context.Context, slug string) (snajpa
 			if err == nil {
 				defer closeEnrollment()
 				var goalPause bool
-				offer.InterruptAvailable, goalPause, err = s.observeSnajpagentRestartSeats(ctx, lead, seats, false, checkState, nil)
+				err = observeSnajpagentStableQueue(ctx, func() error {
+					var readErr error
+					offer.InterruptAvailable, goalPause, readErr = s.observeSnajpagentRestartSeats(ctx, lead, seats, false, checkState, nil)
+					return readErr
+				})
 				offer.GoalResumeAvailable = err == nil && goalPause && s.restartUpdateOperator(ctx) &&
 					s.checkSnajpagentUpdateGoalAuthority(ctx, a, lead.Spec.Worker) == nil
 			}
@@ -206,6 +210,10 @@ func (s *Server) runSnajpagentUpdate(ctx context.Context, op lifecycleOperation,
 		if err != nil {
 			return err
 		}
+		if allowInterrupt && op.Attempt == 1 && time.Now().Before(deadline) {
+			deadline = interruption.arm(deadline)
+			interruption.goal = goal
+		}
 		var cancel context.CancelFunc
 		admission, cancel = context.WithDeadline(ctx, deadline)
 		defer cancel()
@@ -214,10 +222,6 @@ func (s *Server) runSnajpagentUpdate(ctx context.Context, op lifecycleOperation,
 		}
 		if snajpagentRestartMayHaveInterrupted(op) {
 			return errSnajpagentRestartInterrupted
-		}
-		if allowInterrupt && op.Attempt == 1 {
-			interruption.cutoff = deadline.Add(-snajpagentRestartInterruptBudget)
-			interruption.goal = goal
 		}
 	}
 	for {

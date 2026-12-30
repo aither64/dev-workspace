@@ -14732,7 +14732,7 @@ module DevSession
                         'Active goals stay paused even if the restart fails.'
                       end
         timing = 'After 4 minutes 45 seconds, the portal can interrupt work that’s still running. ' \
-                 'Commands may already have taken effect. If the portal can’t verify a safe restart within five minutes, ' \
+                 'Commands may already have taken effect. If the portal can’t verify a safe restart within six minutes, ' \
                  "the session keeps running. #{goal_notice}"
       else
         timing = 'Agents have up to five minutes to finish their work. ' \

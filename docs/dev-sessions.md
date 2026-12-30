@@ -134,10 +134,10 @@ dev-session restart SLUG --backend snajpagent --update
 ```
 
 Check the two versions before confirming. Wait for queued messages and
-unconfirmed deliveries to clear before updating. Agents have up to five
+unconfirmed deliveries to clear before updating. Without interruption, agents have up to five
 minutes to finish their work. If you allow interruptions, the portal can
 interrupt active work after 4 minutes 45 seconds. If the portal can’t verify
-a safe restart within five minutes, the session keeps running.
+a safe restart within six minutes, the session keeps running.
 
 The update stops the whole session. You may lose unsaved terminal input or
 media. If recovery fails after shutdown, the session may stay stopped.

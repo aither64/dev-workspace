@@ -147,7 +147,7 @@ class DevSessionTest < Minitest::Test
       assert_equal 0, status, err
       assert_includes err, 'Snajpagent 1.0 → 2.0'
       assert_includes err, 'After 4 minutes 45 seconds, the portal can interrupt work that’s still running. ' \
-                           'Commands may already have taken effect. If the portal can’t verify a safe restart within five minutes, ' \
+                           'Commands may already have taken effect. If the portal can’t verify a safe restart within six minutes, ' \
                            'the session keeps running. Active goals stay paused even if the restart fails. ' \
                            'You may lose unsaved terminal input or media. ' \
                            'If recovery fails after shutdown, the session may stay stopped.'

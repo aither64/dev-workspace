@@ -391,6 +391,10 @@ func TestSnajpagentRestartGraceLateWorkReturnsToOriginalWindow(t *testing.T) {
 	}{
 		{name: "active during an expensive page", failure: ownerlaunch.ErrJournalBoundaryChanged, observed: sessionview.ErrSnapshotBusy, want: errSnajpagentRestartLateWork, probes: 1},
 		{name: "frontier conflicts in final proof", failure: sessionview.ErrSnapshotConflict, observed: sessionview.ErrSnapshotConflict, want: errSnajpagentRestartLateWork, probes: 1},
+		{name: "Queue moved during exclusive observation", observed: sessionview.ErrQueueChanged, want: errSnajpagentRestartLateWork, probes: 1},
+		{name: "Queue moved before Stop and settled", failure: sessionview.ErrQueueChanged, want: errSnajpagentRestartLateWork, probes: 1},
+		{name: "Queue moved then became occupied", failure: sessionview.ErrQueueChanged, observed: errSnajpagentRestartIntakeBusy, want: errSnajpagentRestartIntakeBusy, probes: 1},
+		{name: "unknown Queue is held", failure: errSnajpagentRestartIntakeUnproved, want: errSnajpagentRestartIntakeUnproved},
 		{name: "generic hold is independent", failure: sessionlaunch.ErrHeld, observed: sessionview.ErrSnapshotBusy, want: sessionlaunch.ErrHeld},
 		{name: "missing capability", failure: ownerlaunch.ErrJournalBoundaryChanged, observed: errSnajpagentRestartUnsupportedSeat, want: errSnajpagentRestartUnsupportedSeat, probes: 1},
 		{name: "lost peer", failure: ownerlaunch.ErrJournalBoundaryChanged, observed: sessionview.ErrIdentity, want: sessionview.ErrIdentity, probes: 1},
@@ -452,7 +456,8 @@ func TestSnajpagentRestartOutgoingSnapshotProof(t *testing.T) {
 		{name: "qualified Solo early", readiness: true, status: "ok"},
 		{name: "qualified Solo at expiry", readiness: true, expiry: true, want: context.DeadlineExceeded},
 		{name: "armed Queue", armed: true, want: errSnajpagentRestartIntakeBusy},
-		{name: "changed Queue watermark", moved: true, want: errSnajpagentRestartIntakeUnproved},
+		{name: "changed Queue watermark", moved: true, want: sessionview.ErrQueueChanged},
+		{name: "armed Queue takes priority over movement", moved: true, armed: true, want: errSnajpagentRestartIntakeBusy},
 		{name: "D/H automatic Startup", readiness: true, missing: true, want: errSnajpagentRestartUnsupportedSeat},
 		{name: "D/H resumed", missing: true, want: errSnajpagentRestartUnsupportedSeat},
 		{name: "pending live turn", readiness: true, active: true, want: sessionview.ErrSnapshotBusy},
@@ -529,13 +534,14 @@ func replyRestartQueue(w *initialInputWirePeer, owner sessionview.Identity, acti
 	if err := w.reply(snajpagentGoalState(0, active)); err != nil {
 		return err
 	}
-	sequence := 2
+	sequence, end := 2, 200
 	if moved {
 		sequence++
+		end++
 	}
 	return w.exchange(initialInputFrame{"type": "queue_read", "session": owner.SessionID, "instance": owner.InstanceID, "after": 0},
 		initialInputFrame{"type": "queue_page", "status": "ok", "session": owner.SessionID, "instance": owner.InstanceID,
-			"watermark": initialInputFrame{"seq": sequence, "end": 200, "sha256": strings.Repeat("f", 64)},
+			"watermark": initialInputFrame{"seq": sequence, "end": end, "sha256": strings.Repeat("f", 64)},
 			"armed":     armed, "more": false, "entries": []initialInputFrame{}})
 }
 
@@ -991,7 +997,8 @@ func TestSnajpagentRestartInterruptUsesOriginalCutoffOnce(t *testing.T) {
 	}{
 		{name: "natural finish wins", consent: true, start: 278, quiet: 282, done: 283},
 		{name: "first job at 285", consent: true, start: 280, quiet: 290, done: 290, issue: true},
-		{name: "unproved close at 300", consent: true, start: 280, done: 300, issue: true},
+		{name: "slow command after interruption", consent: true, start: 280, quiet: 326, done: 330, issue: true},
+		{name: "unproved close at 360", consent: true, start: 280, done: 360, issue: true},
 		{name: "legacy or retry waits passively", start: 280, done: 300},
 		{name: "expired receipt cannot issue", consent: true, start: 300, done: 300},
 	} {
@@ -1000,8 +1007,8 @@ func TestSnajpagentRestartInterruptUsesOriginalCutoffOnce(t *testing.T) {
 			now := first.Add(time.Duration(tc.start) * time.Second)
 			deadline := first.Add(snajpagentRestartGrace)
 			window := snajpagentRestartInterruption{}
-			if tc.consent {
-				window.cutoff = deadline.Add(-snajpagentRestartInterruptBudget)
+			if tc.consent && now.Before(deadline) {
+				deadline = window.arm(deadline)
 			}
 			calls := 0
 			clock := func() time.Time { return now }
@@ -1452,5 +1459,60 @@ func TestSnajpagentRestartDisconnectedRoom(t *testing.T) {
 		if !errors.Is(proveDisconnectedRestartRoom(bad, endpoint, nil), sessionlaunch.ErrHeld) {
 			t.Errorf("accepted %s", name)
 		}
+	}
+}
+
+func TestSnajpagentRestartGraceRefreshesOnlyProvedIdleFailures(t *testing.T) {
+	state := sessionview.State{Sequence: 6, End: 93, SHA256: strings.Repeat("b", 64)}
+	active := state
+	active.Active = true
+	calls := 0
+	valid := false
+	p := &snajpagentRelayPeer{verifyFailure: func(_ context.Context, got sessionview.State) bool {
+		calls++
+		return valid && got.Sequence == state.Sequence
+	}}
+	busy := sessionview.ErrSnapshotBusy
+	if p.sample(t.Context(), busy, active) != busy || p.sample(t.Context(), sessionview.ErrIdentity, state) != sessionview.ErrIdentity || calls != 0 {
+		t.Fatal("attempted to override a live turn or identity failure")
+	}
+	if p.sample(t.Context(), busy, state) != busy || p.required.Load() {
+		t.Fatal("accepted an unproved failure")
+	}
+	valid = true
+	if p.sample(t.Context(), busy, state) != nil || !p.required.Load() || !p.failedTurn {
+		t.Fatal("could not recognize a failure after reservation")
+	}
+	state.Sequence++
+	state.End++
+	if p.observe(busy, state) != busy || calls != 2 {
+		t.Fatal("final admission refreshed a changed boundary")
+	}
+	if p.sample(t.Context(), busy, state) != nil || p.observe(busy, state) != nil || calls != 3 {
+		t.Fatal("grace did not reverify the failed turn after a room append")
+	}
+	if snajpagentRestartIntakeVeto(sessionview.ErrQueueChanged) || !snajpagentRestartIntakeVeto(errSnajpagentRestartIntakeUnproved) ||
+		!snajpagentRestartIntakeVeto(errSnajpagentRestartIntakeBusy) {
+		t.Fatal("only a proved change is retryable")
+	}
+}
+
+func TestSnajpagentRestartQueueMovementBeforeInterrupt(t *testing.T) {
+	reads, issues, checks := 0, 0, 0
+	possible, err := interruptSnajpagentRestartSeats(t.Context(), 1, func(int) (snajpagentRestartInterruptTarget, error) {
+		reads++
+		if reads == 1 {
+			return snajpagentRestartInterruptTarget{}, sessionview.ErrQueueChanged
+		}
+		return snajpagentRestartInterruptTarget{turn: "current", needed: true}, nil
+	}, func(bool) error { checks++; return nil }, func(_ int, target snajpagentRestartInterruptTarget) error {
+		issues++
+		if target.turn != "current" {
+			t.Fatal("issued against an obsolete turn")
+		}
+		return sessionview.ErrQueueChanged
+	})
+	if !possible || !errors.Is(err, sessionview.ErrQueueChanged) || reads != 2 || issues != 1 || checks != 1 {
+		t.Fatalf("possible=%v err=%v reads=%d issues=%d checks=%d", possible, err, reads, issues, checks)
 	}
 }

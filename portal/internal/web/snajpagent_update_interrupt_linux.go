@@ -19,7 +19,12 @@ import (
 	"github.com/aither64/dev-workspace/portal/internal/snajpruntime/supervisor"
 )
 
-const snajpagentRestartInterruptBudget = 15 * time.Second
+// Keep the advertised interruption point. A worker can take tens of
+// seconds to close a running command before the team can prove readiness.
+func (i *snajpagentRestartInterruption) arm(deadline time.Time) time.Time {
+	i.cutoff = deadline.Add(-15 * time.Second)
+	return deadline.Add(time.Minute)
+}
 
 const snajpagentRestartPossibleEffects = "The update may have interrupted work. Commands may already have taken effect."
 
@@ -287,8 +292,10 @@ func interruptSnajpagentRestartSeats(ctx context.Context, count int,
 	targets := make([]snajpagentRestartInterruptTarget, count)
 	if err := parallelSnajpagentRestartDrain(ctx, count, func(i int) error {
 		var err error
-		targets[i], err = observe(i)
-		return err
+		return observeSnajpagentStableQueue(ctx, func() error {
+			targets[i], err = observe(i)
+			return err
+		})
 	}); err != nil {
 		return false, err
 	}

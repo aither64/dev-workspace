@@ -310,7 +310,8 @@ func recheckSnajpagentRestartGrace(ctx context.Context, deadline time.Time, now 
 	if !now().Before(deadline) {
 		return errors.Join(failure, observed, context.DeadlineExceeded)
 	}
-	if snajpagentRestartWorkChanged(observed) && probe.Err() == nil {
+	if probe.Err() == nil && (snajpagentRestartWorkChanged(observed) ||
+		observed == nil && errors.Is(failure, sessionview.ErrQueueChanged)) {
 		return errSnajpagentRestartLateWork
 	}
 	return errors.Join(failure, observed, probe.Err())
@@ -364,12 +365,17 @@ func (s *Server) observeSnajpagentRestartSeats(ctx context.Context, lead session
 			}
 			defer client.Close()
 			capable := client.Supports(sessionview.UpdateDrainCapability) && client.Supports(sessionview.UpdateInterruptCapability)
+			var sampled sessionview.State
 			err = observeSnajpagentRestartView(ctx, client, peer, readiness, teamReplay, relay[seat.Owner], func(state sessionview.State) error {
 				if checkState == nil {
+					sampled = state
 					return nil
 				}
 				return checkState(ctx, i, client, state, nil)
 			})
+			if readiness && checkState == nil && sampled.Sequence != 0 && err == sessionview.ErrSnapshotBusy {
+				err = relay[seat.Owner].sample(ctx, err, sampled)
+			}
 			results <- observation{canInterrupt: capable, goalPause: i == 0 && client.Supports(sessionview.UpdateGoalPauseCapability), err: err}
 		}()
 	}
@@ -381,7 +387,7 @@ func (s *Server) observeSnajpagentRestartSeats(ctx context.Context, lead session
 		canInterrupt = canInterrupt && result.canInterrupt
 		goalPause = goalPause || result.goalPause
 		switch err := result.err; {
-		case snajpagentRestartRefused(err):
+		case snajpagentRestartRefused(err), snajpagentRestartIntakeVeto(err):
 			refused = err
 		case snajpagentRestartWorkChanged(err):
 			busy = err
@@ -415,7 +421,8 @@ func observeSnajpagentRestartView(ctx context.Context, client *sessionview.Clien
 			observed = verifySnajpagentRestartQueue(ctx, client, sessionview.DirectWatermark(snajpagentStopBound(state)))
 		}
 		if observed == nil && readiness {
-			observed = relay.observe(snajpagentRestartSnapshotResult(proveSnajpagentRestartQuiescence(ctx, client, state), teamReplay), state)
+			snapshot := snajpagentRestartSnapshotResult(proveSnajpagentRestartQuiescence(ctx, client, state), teamReplay)
+			observed = relay.observe(snapshot, state)
 		}
 	}
 	if err := checkPeer(ctx); err != nil {
@@ -425,7 +432,8 @@ func observeSnajpagentRestartView(ctx context.Context, client *sessionview.Clien
 }
 
 func snajpagentRestartWorkChanged(err error) bool {
-	return errors.Is(err, sessionview.ErrSnapshotBusy) || errors.Is(err, sessionview.ErrSnapshotConflict)
+	return errors.Is(err, sessionview.ErrSnapshotBusy) || errors.Is(err, sessionview.ErrSnapshotConflict) ||
+		errors.Is(err, sessionview.ErrQueueChanged)
 }
 
 func snajpagentRestartRefused(err error) bool {
@@ -462,7 +470,7 @@ func waitSnajpagentRestart(ctx context.Context, deadline time.Time, now func() t
 	wait func(context.Context, time.Duration) error, sample func(context.Context) (bool, error),
 ) error {
 	for ctx.Err() == nil && now().Before(deadline) {
-		probe, cancel := context.WithTimeout(ctx, min(2*time.Second, deadline.Sub(now())))
+		probe, cancel := context.WithTimeout(ctx, min(10*time.Second, deadline.Sub(now())))
 		quiet, err := sample(probe)
 		cancel()
 		if err != nil {

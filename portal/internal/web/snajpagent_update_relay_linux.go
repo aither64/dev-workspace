@@ -20,10 +20,11 @@ import (
 type snajpagentRestartRelay map[ownerlaunch.Owner]*snajpagentRelayPeer
 
 type snajpagentRelayPeer struct {
-	failedTurn bool
-	address    string
-	idle       sessionview.DirectWatermark
-	required   atomic.Bool
+	failedTurn    bool
+	address       string
+	idle          sessionview.DirectWatermark
+	required      atomic.Bool
+	verifyFailure func(context.Context, sessionview.State) bool
 }
 
 var errSnajpagentRoomRelay = errors.New("The portal could not match a worker’s Room messages with the lead’s history. The team is still running.")
@@ -35,6 +36,21 @@ func (p *snajpagentRelayPeer) observe(err error, state sessionview.State) error 
 		return nil
 	}
 	return err
+}
+
+// A worker can finish after reservation, and a Room event can advance
+// a failed lead's journal. Only grace can establish a new proof. Final
+// admission still requires precisely the same cut, including draft checks.
+func (p *snajpagentRelayPeer) sample(ctx context.Context, err error, state sessionview.State) error {
+	if p == nil || p.verifyFailure == nil || err != sessionview.ErrSnapshotBusy ||
+		state.Active || state.ActiveTurnID != "" || state.ActiveGoals.ActiveGoalCount != 0 {
+		return p.observe(err, state)
+	}
+	cut := sessionview.DirectWatermark(snajpagentStopBound(state))
+	if cut != p.idle && p.verifyFailure(ctx, state) {
+		p.failedTurn, p.idle = true, cut
+	}
+	return p.observe(err, state)
 }
 
 type snajpagentRelayRead func(context.Context, ownerlaunch.StoppedJournalSnapshot, string, string, []string, bool) ([]string, error)
