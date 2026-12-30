@@ -790,7 +790,12 @@ pair again.
 
 For a managed Full Team, Archive and active Delete fence the room generation
 and require the original supervisor to acknowledge closure of the host and
-each peer link. They then verify and seal the lead and every saved role in
+each peer link. If the supervisor asks for more time, the command retries
+the same room release within its original deadline. An uncertain reply
+still requires recovery. The portal can read the archived team through
+its original writer while the installed pairing remains valid.
+
+Archive and active Delete verify and seal the lead and every saved role in
 preset order. An idle peer can have only its authenticated startup and passive
 IRC records. Its protected history can be empty, and its startup proof still
 binds the exact stopped journal and saved role context. An incomplete startup,

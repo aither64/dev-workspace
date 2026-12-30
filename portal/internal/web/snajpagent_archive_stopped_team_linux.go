@@ -140,7 +140,7 @@ func proveSnajpagentCohortDrain(ctx context.Context, options SnajpagentArchivePr
 		operation != sample.InitialRequestID || sequence != sample.InitialSequence ||
 		!matchesWholeForkBinding(receipt.Request.WholeFork, lead.Binding, true) ||
 		coldRead && receipt.Request.WholeFork != nil ||
-		lead.Spec.Descriptor.AppStorePath != config.PackageRoot || !record.matchesProvider(lead.Spec.Worker) {
+		server.checkStoppedTeamWriter(ctx, lead.Spec.Descriptor.AppStorePath, coldRead) != nil || !record.matchesProvider(lead.Spec.Worker) {
 		return sessionlaunch.ErrHeld
 	}
 	if record.NeedsArchiveVerifier() && !coldRead && !options.useNativeRoomArchive(installed, receipt, lead) {
@@ -272,6 +272,15 @@ func proveSnajpagentCohortDrain(ctx context.Context, options SnajpagentArchivePr
 		return errors.Join(err, sessionlaunch.ErrHeld)
 	}
 	return finalCheck(ctx)
+}
+
+// Lifecycle commands already selected the exact writer. The History viewer
+// runs from the profile and can also read archives from its paired writers.
+func (s *Server) checkStoppedTeamWriter(ctx context.Context, app string, coldRead bool) error {
+	if !coldRead && app != s.config.PackageRoot {
+		return sessionlaunch.ErrHeld
+	}
+	return s.requireSnajpagentWriter(ctx, app)
 }
 
 func verifySnajpagentArchivedCohortTracking(scope SnajpagentReceiptScope, options SnajpagentArchivePreflightOptions,

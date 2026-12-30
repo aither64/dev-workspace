@@ -613,6 +613,25 @@ func TestArchiveRoomReleaseRetainsRequestAcrossHeldReplies(t *testing.T) {
 	})
 }
 
+func TestStoppedTeamWriterUsesPairedAuthorityOnlyForHistory(t *testing.T) {
+	f := newArchiveFixture(t)
+	s := f.server
+	s.config.PackageRoot = "/profile"
+	pair := &SnajpagentPairedWriter{PackageRoot: "/writer", Check: context.Context.Err}
+	s.config.SnajpagentNew = &SnajpagentNewServices{PairedWriter: pair}
+	for _, cold := range []bool{false, true} {
+		if s.checkStoppedTeamWriter(t.Context(), "/profile", cold) != nil ||
+			s.checkStoppedTeamWriter(t.Context(), "/unknown", cold) == nil ||
+			(s.checkStoppedTeamWriter(t.Context(), "/writer", cold) == nil) != cold {
+			t.Fatal("unexpected stopped Team reader", cold)
+		}
+	}
+	pair.Check = func(context.Context) error { return sessionlaunch.ErrHeld }
+	if s.checkStoppedTeamWriter(t.Context(), "/writer", true) == nil {
+		t.Fatal("withdrawn paired writer still admitted")
+	}
+}
+
 func TestArchiveRoomProjectionRefusalPreservesNativeEvidence(t *testing.T) {
 	f := newArchiveFixture(t)
 	record, _, _ := writeDrainedMixedRoomFixture(t, f)
