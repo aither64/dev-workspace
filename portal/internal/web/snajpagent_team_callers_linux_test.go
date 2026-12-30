@@ -59,6 +59,24 @@ func testSnajpagentTeamDirectAcrossRoomState(t *testing.T, closingRoom bool) {
 			t.Fatalf("held lead: current=%d writer=%d Team lease=%t roster=%t", lead.binding.Revision,
 				lead.writerCustody().Binding.Revision, lead.teamHeld, lead.team != nil)
 		}
+		if hasRoster {
+			admit := lead.admit
+			checks := 0
+			lead.admit = func(ctx context.Context, requested SnajpagentReceiptScope) (SnajpagentReceiptAdmission, error) {
+				checks++
+				if checks == 4 {
+					return SnajpagentReceiptAdmission{}, sessionlaunch.ErrHeld
+				}
+				return admit(ctx, requested)
+			}
+			if got, err := lead.reopenHistoryPage(ctx, scope); err != nil || got.Owner != lead.custody.Owner || checks != 2 {
+				t.Fatalf("page admission checks = %d, err = %v", checks, err)
+			}
+			if _, err := lead.reopenHistoryPage(ctx, scope); err == nil || checks != 4 {
+				t.Fatalf("accepted a withdrawn admission, checks = %d", checks)
+			}
+			lead.admit = admit
+		}
 		ref := lead.audience.handle.Conversation
 		release, err := lead.lockDeliveryDestination(ctx, s, ref)
 		if err != nil {

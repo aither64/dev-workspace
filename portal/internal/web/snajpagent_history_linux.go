@@ -2653,6 +2653,30 @@ func (lead *snajpagentHistoryLead) reopen(ctx context.Context, scope SnajpagentR
 	return lead.reopenAdmitted(ctx, scope, lead.admit)
 }
 
+// A page holds transition, runtime and team read locks until flush.
+// One custody read can walk the same receipt and resume chain many times.
+// Bracket that read with live admission, keeping the result local to this
+// call. The initial open, each publication check and all writes stay separate.
+func (lead *snajpagentHistoryLead) reopenHistoryPage(ctx context.Context, scope SnajpagentReceiptScope) (sessionlaunch.LeadCustody, error) {
+	if lead.transition == nil || !lead.teamHeld || lead.team == nil {
+		return lead.reopen(ctx, scope)
+	}
+	first, err := checkSnajpagentReceiptAdmission(ctx, scope, lead.admit)
+	if err != nil {
+		return sessionlaunch.LeadCustody{}, err
+	}
+	current, err := lead.reopenAdmitted(ctx, scope, func(ctx context.Context, requested SnajpagentReceiptScope) (SnajpagentReceiptAdmission, error) {
+		if requested != scope {
+			return SnajpagentReceiptAdmission{}, sessionlaunch.ErrHeld
+		}
+		return first, ctx.Err()
+	})
+	if err != nil || recheckSnajpagentReceiptAdmission(ctx, scope, lead.admit, first) != nil {
+		return sessionlaunch.LeadCustody{}, sessionlaunch.ErrHeld
+	}
+	return current, nil
+}
+
 func (lead *snajpagentHistoryLead) reopenAdmitted(ctx context.Context, scope SnajpagentReceiptScope, admit SnajpagentReceiptAdmit) (sessionlaunch.LeadCustody, error) {
 	var custody sessionlaunch.LeadCustody
 	var err error
@@ -3117,7 +3141,7 @@ func (s *Server) resolveSnajpagentProtectedHistory(ctx context.Context, slug, re
 	acceptInterval, _ := ctx.Value(snajpagentRecoveryHistoryAcceptKey{}).(bool)
 	seat := SnajpagentRecoveryHistorySeat{Scope: scope, Lead: custody, Conversation: ref,
 		recovered: lead.recovered, check: func(ctx context.Context) error {
-			current, err := lead.reopen(ctx, scope)
+			current, err := lead.reopenHistoryPage(ctx, scope)
 			if err != nil || !reflect.DeepEqual(current, custody) {
 				return sessionlaunch.ErrHeld
 			}
@@ -3310,7 +3334,7 @@ func (s *Server) resolveSnajpagentProtectedHistory(ctx context.Context, slug, re
 				openPublicDirectOffer = display.openDirectOffer
 				if display.attached.check != nil {
 					checkPublicAttachments = func(ctx context.Context) error {
-						current, err := lead.reopen(ctx, scope)
+						current, err := lead.reopenHistoryPage(ctx, scope)
 						resolved, readerErr := services.openReader(ctx, executable)
 						if err != nil || !reflect.DeepEqual(current, custody) || readerErr != nil || resolved != candidate.executable {
 							return sessionlaunch.ErrHeld
@@ -3334,7 +3358,7 @@ func (s *Server) resolveSnajpagentProtectedHistory(ctx context.Context, slug, re
 						installed.CheckOperator(ctx) != nil {
 						return sessionlaunch.ErrHeld
 					}
-					current, err := lead.reopen(ctx, scope)
+					current, err := lead.reopenHistoryPage(ctx, scope)
 					if err != nil || !reflect.DeepEqual(current, custody) || pinned.recheck(ctx) != nil {
 						return sessionlaunch.ErrHeld
 					}
@@ -3373,7 +3397,7 @@ func (s *Server) resolveSnajpagentProtectedHistory(ctx context.Context, slug, re
 		if ctx.Err() != nil || runtime.grants[scope] != grant || services.checkPair(ctx) != nil {
 			return sessionlaunch.ErrHeld
 		}
-		current, err := lead.reopen(ctx, scope)
+		current, err := lead.reopenHistoryPage(ctx, scope)
 		if err != nil || !reflect.DeepEqual(current, custody) {
 			return sessionlaunch.ErrHeld
 		}
@@ -3480,7 +3504,7 @@ func (s *Server) resolveSnajpagentProtectedHistory(ctx context.Context, slug, re
 		if runtime.grants[scope] != grant || ctx.Err() != nil {
 			return sessionlaunch.ErrHeld
 		}
-		current, err := lead.reopen(ctx, scope)
+		current, err := lead.reopenHistoryPage(ctx, scope)
 		if err != nil || !reflect.DeepEqual(current, custody) {
 			retire = ctx.Err() == nil
 			if lead.authorityLost {
@@ -3590,7 +3614,7 @@ func (s *Server) resolveSnajpagentProtectedHistory(ctx context.Context, slug, re
 				break
 			}
 		}
-		current, err = lead.reopen(ctx, scope)
+		current, err = lead.reopenHistoryPage(ctx, scope)
 		if runtime.grants[scope] != grant || grant.audience != audience || err != nil ||
 			!reflect.DeepEqual(current, custody) || ctx.Err() != nil {
 			if err != nil && ctx.Err() == nil {
