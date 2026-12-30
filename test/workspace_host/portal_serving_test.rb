@@ -717,6 +717,14 @@ class WorkspaceHostTest < Minitest::Test
       File.write(web_marker, JSON.generate(update_viewer.merge('updatePackage' => newest)))
       assert_raises(DevWorkspaceHost::Error) { host.send(:update_owner_dispatch, entry) }
       File.unlink(current)
+      selected = File.join(File.dirname(web_marker), 'portal-serving-selected.json')
+      target = File.join(File.dirname(web_marker), 'snajpagent-update-selected')
+      File.write(selected, JSON.generate(update_viewer.merge('updatePackage' => next_app)))
+      File.symlink(update_target, target)
+      assert_equal(web, host.send(:update_owner_dispatch, entry))
+      File.unlink(target)
+      assert_raises(DevWorkspaceHost::Error) { host.send(:update_owner_dispatch, entry) }
+      File.unlink(selected)
       [update_viewer.merge('updatePackage' => next_app), update_viewer.merge('primaryPackage' => newest)].each do |bad|
         File.write(web_marker, JSON.generate(bad))
         assert_raises(DevWorkspaceHost::Error) { host.send(:update_owner_dispatch, entry) }

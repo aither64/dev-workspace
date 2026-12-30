@@ -187,6 +187,12 @@ let
     then proof // {
       sha256 = "424427bdd6c08b36a8a5c0687c0ae6ecf0f7ae48b327bcf34c138e454cdf5935";
       testStoreSHA256 = "9428268f883702c0c3356c5371026c65c200a4ef7245010e99bf980cfa9db4d0";
+    } else if package != null && builtins.elem (toString package) [
+      "/nix/store/ac6dwbw1yi3sy9f72iqrnmbipmjjggia-dev-workspace-0.2.0"
+      "/nix/store/p663rysj7s7b08fvkn3a3q6km4f5hxnm-dev-workspace-0.2.0"
+    ] then proof // {
+      sha256 = "62eb97d31c57a14cfeddd0bfe0873673fc801ca8a0b697bc2c7790a6338a4fdc";
+      testStoreSHA256 = "8c57616b59613a7d78f7a7b5e8dcb2b946a48356a0e7be766f8b7cfa59d79366";
     } else proof;
   ordinaryWriterProof = ordinaryProof primaryPackage ordinarySelectionRevision;
   validOrdinaryPredecessor = pin:
@@ -653,8 +659,8 @@ let
       };
     };
     "8ac06ab1b4c867e4dbd4455118727f95ed6c833b" = {
-      sha256 = "62eb97d31c57a14cfeddd0bfe0873673fc801ca8a0b697bc2c7790a6338a4fdc";
-      testStoreSHA256 = "8c57616b59613a7d78f7a7b5e8dcb2b946a48356a0e7be766f8b7cfa59d79366";
+      sha256 = "b84ea6692bce82516340f8cd7563187a5254e1d9119c0de8a52a70799555df73";
+      testStoreSHA256 = "bd4af2d74cc45d763d8fe52db3bdf0bff2f00e514c26025fd7a278c73518ee8d";
       peerSelection = true;
       teamProvider = true;
       teamFallback = true;
@@ -1958,9 +1964,16 @@ buildGoModule ({
       ${if legacyPrimary == null then ''
         install -Dm444 ${servingDeclaration} "$out/share/dev-workspace/portal-serving.json"
       '' else ''
-        install -Dm444 ${servingDeclaration} "$out/share/dev-workspace/portal-serving-current.json"
         ${jq}/bin/jq -c --arg legacy '${legacyPrimary}' '.primaryPackage = $legacy' ${servingDeclaration} > "$out/share/dev-workspace/portal-serving.json"
-        ln -s ${updatePackage} "$out/share/dev-workspace/snajpagent-update-active"
+        ${if (updatePackage.priorCLI or null) == null then ''
+          install -Dm444 ${servingDeclaration} "$out/share/dev-workspace/portal-serving-current.json"
+          ln -s ${updatePackage} "$out/share/dev-workspace/snajpagent-update-active"
+        '' else ''
+          ${jq}/bin/jq -c --arg prior '${updatePackage.priorCLI.primary}' '.primaryPackage = $prior' ${servingDeclaration} > "$out/share/dev-workspace/portal-serving-current.json"
+          ln -s ${updatePackage.priorCLI.target} "$out/share/dev-workspace/snajpagent-update-active"
+          install -Dm444 ${servingDeclaration} "$out/share/dev-workspace/portal-serving-selected.json"
+          ln -s ${updatePackage} "$out/share/dev-workspace/snajpagent-update-selected"
+        ''}
       ''}
       ${lib.optionalString (ordinaryPredecessorPins != null) ''
         install -Dm444 ${ordinaryPredecessorPins} "$out/share/dev-workspace/portal-serving-ordinary-predecessors.json"

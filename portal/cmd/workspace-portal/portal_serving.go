@@ -155,8 +155,8 @@ func (s *portalServingSelection) openHistoryReader(ctx context.Context, writer s
 	}
 	if err == nil {
 		for _, predecessor := range s.ordinaryPredecessors {
-			if actual == predecessor.writer && actual != s.primaryWriter || writer == filepath.Join(predecessor.App, "bin", "snajpagent") {
-				if actual != predecessor.writer || writer != filepath.Join(predecessor.App, "bin", "snajpagent") ||
+			if writer == filepath.Join(predecessor.App, "bin", "snajpagent") {
+				if actual != predecessor.writer ||
 					!s.supportsPrimaryHistoryReader(s.primaryReader) || s.check() != nil {
 					return "", errPortalServingSelection
 				}
@@ -274,9 +274,8 @@ func (s *portalServingSelection) failedDirectReaderMode(writer, reader string) h
 		return 0
 	}
 	for _, predecessor := range s.ordinaryPredecessors {
-		if actual == predecessor.writer && writer != filepath.Join(s.primaryPackage(), "bin", "snajpagent") {
-			if predecessor.BoundFailedDirect && reader == s.primaryReader &&
-				s.supportsPrimaryHistoryReader(reader) && writer == filepath.Join(predecessor.App, "bin", "snajpagent") {
+		if writer == filepath.Join(predecessor.App, "bin", "snajpagent") {
+			if predecessor.BoundFailedDirect && actual == predecessor.writer && reader == s.primaryReader && s.supportsPrimaryHistoryReader(reader) {
 				return history.FailedDirectBound
 			}
 			return 0

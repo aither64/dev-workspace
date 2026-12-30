@@ -109,6 +109,10 @@ func checkPortalServingPair(args []string) error {
 }
 
 func servingDeclarationFile(root string) string {
+	selected := filepath.Join(root, "share/dev-workspace/portal-serving-selected.json")
+	if _, err := os.Lstat(selected); !os.IsNotExist(err) {
+		return selected
+	}
 	current := filepath.Join(root, "share/dev-workspace/portal-serving-current.json")
 	if _, err := os.Lstat(current); os.IsNotExist(err) {
 		return filepath.Join(root, "share/dev-workspace/portal-serving.json")
@@ -184,13 +188,10 @@ func readPortalServingPair(options serveOptions, allowServeOnly bool) (*portalSe
 	for i := range selection.ordinaryPredecessors {
 		predecessor := &selection.ordinaryPredecessors[i]
 		native, err := snajpagentReadNative(predecessor.App)
-		// A supervisor-only release keeps the exact native writer. Application
-		// roots and the predecessor declaration still distinguish the two owners.
-		sameWriter := i == 0 && native == selection.primaryWriter && predecessor.WriterSHA256 == portalServingOrdinaryWriterSHA256
-		if err != nil || !sameWriter && slices.Contains(writers, native) || slices.Contains(readers, native) {
+		predecessor.writer = native
+		if err != nil || slices.Contains(writers, native) && !selection.sharedOrdinaryWriter(i) || slices.Contains(readers, native) {
 			return nil, errPortalServingSelection
 		}
-		predecessor.writer = native
 		writers = append(writers, native)
 	}
 	if selection.recoveryPackage != "" {
@@ -303,6 +304,20 @@ func (s *portalServingSelection) hasSavedRReaderFlags() bool {
 		portalServingSavedRFailedDirectReaderSHA256 != ""
 }
 
+// A supervisor-only release keeps the exact native executable. Check the
+// same pair when validating both the store links and their binary digests.
+func (s *portalServingSelection) sharedOrdinaryWriter(i int) bool {
+	p := s.ordinaryPredecessors[i]
+	if i == 0 {
+		return p.writer == s.primaryWriter && p.WriterSHA256 == portalServingOrdinaryWriterSHA256
+	}
+	if i == 1 && portalServingOrdinaryWriterSHA256 == imageWriterSHA256 {
+		prev := s.ordinaryPredecessors[0]
+		return p.writer == prev.writer && p.WriterSHA256 == updateBaseWriterSHA256 && prev.WriterSHA256 == p.WriterSHA256
+	}
+	return false
+}
+
 // The successor has an independent native and passive-reader identity. Its
 // proof must never be inferred from that of the retained R owner.
 func (s *portalServingSelection) checkOrdinaryHistoryReaders(digest func(string) string) error {
@@ -316,8 +331,7 @@ func (s *portalServingSelection) checkOrdinaryHistoryReaders(digest func(string)
 	seen := []string{portalServingOrdinaryWriterSHA256, originalBWriterSHA256, rebasedWriterSHA256,
 		originalNWriterSHA256, originalHWriterSHA256, originalDWriterSHA256}
 	for i, predecessor := range s.ordinaryPredecessors {
-		sameWriter := i == 0 && predecessor.writer == s.primaryWriter && predecessor.WriterSHA256 == portalServingOrdinaryWriterSHA256
-		if digest(predecessor.writer) != predecessor.WriterSHA256 || !sameWriter && slices.Contains(seen, predecessor.WriterSHA256) {
+		if digest(predecessor.writer) != predecessor.WriterSHA256 || slices.Contains(seen, predecessor.WriterSHA256) && !s.sharedOrdinaryWriter(i) {
 			return errPortalServingSelection
 		}
 		seen = append(seen, predecessor.WriterSHA256)
@@ -1021,11 +1035,11 @@ func (s *portalServingSelection) pairedWriterAllowsFreshDurableComposer(app, dig
 	if s.isUpdateApp(app) {
 		return len(s.updateSources) != 0 && s.qualifiedUpdateWriter(app, digest) &&
 			s.updateReader != "" && s.updateReader == s.primaryReader && ordinaryBoundDirectProof() &&
-			portalServingOrdinaryWriterSHA256 == updateBaseWriterSHA256
+			qualifiedBaseWriter(portalServingOrdinaryWriterSHA256)
 	}
 	ordinaryPrimary := s.hasSeparatePrimary() && s.savedR != "" && app == s.primaryPackage()
 	// The installed New writer also anchors the qualified update line.
-	if ordinaryPrimary && digest == updateBaseWriterSHA256 && portalServingOrdinaryWriterSHA256 == digest && ordinaryBoundDirectProof() {
+	if ordinaryPrimary && qualifiedBaseWriter(digest) && portalServingOrdinaryWriterSHA256 == digest && ordinaryBoundDirectProof() {
 		return true
 	}
 	// Only qualified writers with their exact predecessor chain may use
@@ -1039,6 +1053,8 @@ func (s *portalServingSelection) pairedWriterAllowsFreshDurableComposer(app, dig
 		chain = chain[index+1:]
 	}
 	switch digest {
+	case updateBaseWriterSHA256:
+		return portalServingOrdinaryWriterSHA256 == imageWriterSHA256 && ordinaryBoundDirectProof()
 	case composerSWriterSHA256:
 		return len(chain) == 0
 	case composerSuccessorWriterSHA256:
@@ -1074,7 +1090,7 @@ func (s *portalServingSelection) pairedWriterDirectCapabilities(app, digest stri
 	primary := s.savedPrimary != "" && app == s.primaryPackage()
 	if s.savedR != "" {
 		savedR, savedN := app == s.savedR, app == s.savedN
-		if prior := s.ordinaryPredecessor(app); prior != nil && prior.writer == s.primaryWriter && digest == portalServingOrdinaryWriterSHA256 && digest != "" && prior.WriterSHA256 == digest {
+		if prior := s.ordinaryPredecessor(app); prior != nil && prior.WriterSHA256 == digest && (prior.writer == s.primaryWriter && digest == portalServingOrdinaryWriterSHA256 && digest != "" || portalServingOrdinaryWriterSHA256 == imageWriterSHA256 && digest == updateBaseWriterSHA256) {
 			return prior.BoundFailedDirect && s.supportsPrimaryHistoryReader(s.primaryReader), false, nil
 		}
 		if primary != (digest != "" && digest == portalServingOrdinaryWriterSHA256) ||

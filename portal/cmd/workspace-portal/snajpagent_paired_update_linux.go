@@ -12,6 +12,8 @@ import (
 )
 
 const (
+	imageWriterSHA256          = "b84ea6692bce82516340f8cd7563187a5254e1d9119c0de8a52a70799555df73"
+	imageUpdateSHA256          = "82d5793808aafceaba167fcc50d542bf8583b479e05976b06fdf61382f97ac7f"
 	updateProviderWriterSHA256 = "78f2f3380463a03cc4da9c718a94bfa8bc36a5f03a7703bf40b5e01073eb5b61"
 	updateCompactWriterSHA256  = "c98d20d2a46b88271a91bfbad31c9323b4de7f0c5359fc7b4b4d65a737b2eb37"
 	updateActiveWriterSHA256   = "310bd96fb925b95f223bcbc09f3b70082fceb7b8eaaa785851c2a0116d4fe082"
@@ -22,6 +24,10 @@ const (
 	updateGapWriterSHA256      = "3751c86e8855c12979e9a378ba15977e788ae1e086c51df6a83872077ff73fc4"
 )
 
+func qualifiedBaseWriter(digest string) bool {
+	return digest == updateBaseWriterSHA256 || digest == imageWriterSHA256
+}
+
 // Old worker CLIs require their own package in portal-serving.json. Bind
 // the successor to the compiled target and that exact predecessor.
 func (s *portalServingSelection) selectUpdateTarget(executable, target string) error {
@@ -29,7 +35,10 @@ func (s *portalServingSelection) selectUpdateTarget(executable, target string) e
 		return nil
 	}
 	share := filepath.Join(filepath.Dir(filepath.Dir(executable)), "share/dev-workspace")
-	link, err := os.Readlink(filepath.Join(share, "snajpagent-update-active"))
+	link, err := os.Readlink(filepath.Join(share, "snajpagent-update-selected"))
+	if os.IsNotExist(err) {
+		link, err = os.Readlink(filepath.Join(share, "snajpagent-update-active"))
+	}
 	if os.IsNotExist(err) {
 		link, err = os.Readlink(filepath.Join(share, "snajpagent-update-current"))
 	}
@@ -62,13 +71,16 @@ func (s *portalServingSelection) qualifiedUpdateWriter(app, digest string) bool 
 	if writer == s.primaryWriter {
 		return digest != "" && digest == portalServingOrdinaryWriterSHA256
 	}
-	if portalServingOrdinaryWriterSHA256 != updateBaseWriterSHA256 {
+	if !qualifiedBaseWriter(portalServingOrdinaryWriterSHA256) {
 		return false
 	}
 	if app != s.updatePackage {
 		return digest != "" && digest == s.retainedNatives[app].digest
 	}
 	if portalServingOrdinaryViewerReaderSHA256 == updateActiveReaderSHA256 || portalServingOrdinaryViewerReaderSHA256 == updatePrefixReaderSHA256 {
+		if portalServingOrdinaryWriterSHA256 == imageWriterSHA256 {
+			return digest == imageUpdateSHA256
+		}
 		return digest == updateProviderWriterSHA256
 	}
 	return digest == updateGapWriterSHA256
@@ -114,15 +126,21 @@ func readSnajpagentUpdateTarget(app string) (string, supervisor.GracefulUpdateMa
 		if err != nil {
 			return "", marker, errPortalServingSelection
 		}
-		expected = portalServingOrdinaryWriterSHA256
+		expected = snajpagentDirectWriterDigest(primary)
+		if expected != portalServingOrdinaryWriterSHA256 && !(portalServingOrdinaryWriterSHA256 == imageWriterSHA256 && expected == updateBaseWriterSHA256) {
+			return "", marker, errPortalServingSelection
+		}
 		if primary != writer {
-			if expected != updateBaseWriterSHA256 || snajpagentDirectWriterDigest(primary) != expected {
+			reader := snajpagentDirectWriterDigest(marker.Reader)
+			switch {
+			case expected == imageWriterSHA256 && reader == updateActiveReaderSHA256:
+				expected = imageUpdateSHA256
+			case expected != updateBaseWriterSHA256:
 				return "", marker, errPortalServingSelection
-			}
-			switch snajpagentDirectWriterDigest(marker.Reader) {
-			case updatePeerReaderSHA256:
+
+			case reader == updatePeerReaderSHA256:
 				expected = updateGapWriterSHA256
-			case updateActiveReaderSHA256:
+			case reader == updateActiveReaderSHA256:
 				expected = updateActiveWriterSHA256
 				if digest == updateCompactWriterSHA256 || digest == updateProviderWriterSHA256 {
 					expected = digest
@@ -183,11 +201,12 @@ func (s *portalServingSelection) qualifiedUpdateChain(sources []string, native, 
 		writer, marker, err := readSnajpagentUpdateTarget(source)
 		// Retained detached applications can precede a supervisor-only
 		// primary change. The original primary must be a named source, with
-		// exactly the same qualified native executable as its successor.
+		// its original writer or the qualified transition to image support.
 		samePrimary := marker.Primary == s.primaryPackage()
 		if !samePrimary && s.ordinaryPredecessor(marker.Primary) != nil && slices.Contains(sources[i+1:], marker.Primary) {
 			prior, readErr := snajpagentReadNative(marker.Primary)
-			samePrimary = readErr == nil && prior == native
+			samePrimary = readErr == nil && (prior == native ||
+				portalServingOrdinaryWriterSHA256 == imageWriterSHA256 && snajpagentDirectWriterDigest(prior) == updateBaseWriterSHA256)
 		}
 		if err != nil || marker.Primary == "" || !samePrimary ||
 			!slices.Equal(marker.Sources, sources[:i]) {
@@ -198,7 +217,7 @@ func (s *portalServingSelection) qualifiedUpdateChain(sources []string, native, 
 			return false
 		}
 		digest := snajpagentDirectWriterDigest(writer)
-		if writer != native && digest != updateGapWriterSHA256 && digest != updateActiveWriterSHA256 && digest != updateCompactWriterSHA256 && digest != updateProviderWriterSHA256 {
+		if writer != native && !(portalServingOrdinaryWriterSHA256 == imageWriterSHA256 && digest == updateBaseWriterSHA256) && digest != updateGapWriterSHA256 && digest != updateActiveWriterSHA256 && digest != updateCompactWriterSHA256 && digest != updateProviderWriterSHA256 {
 			return false
 		}
 		retained[source] = retainedNative{writer: writer, digest: digest}

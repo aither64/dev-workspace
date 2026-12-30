@@ -83,5 +83,6 @@ pkgs.stdenv.mkDerivation ({
     ./patches/snajpagent-peer-writer.patch
     ./patches/snajpagent-update-replay.patch
     ./patches/snajpagent-display-scan.patch
+    ./patches/snajpagent-image-history.patch
   ];
 })

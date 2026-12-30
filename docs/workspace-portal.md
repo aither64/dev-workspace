@@ -857,6 +857,11 @@ references to the files and can open them with its tools. If that turn
 ends first, the portal does not send the files to a later turn.
 **Queue next** still requires text without files.
 
+Use a current worker to inspect an image. Older Snajpagent builds can
+stop publishing chat history after using `view_image`. For an existing
+Full team, use **Update and restart** before inspecting the first image.
+An update keeps earlier journal entries as they were.
+
 Once the portal accepts a message, you can close the tab. The portal
 forwards saved messages in order and continues after a restart if
 automatic delivery is still enabled. To withdraw one message before

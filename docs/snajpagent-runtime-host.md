@@ -509,16 +509,30 @@ At launch, the supervisor replaces only the model limits in a private copy
 of the original configuration. The package supplies the same choices on
 later resumes. Changing the workspace defaults leaves running workers alone.
 
+The image handling check runs `view_image` on both the primary and the
+update target. It checks that the provider receives the image and the
+passive reader still shows the answer and the next turn. Keep the
+original writer and verifier available for prior sessions. The patch
+applies at launch. A viewer restart alone leaves the running binary
+unchanged.
+
 For a subsequent update, append the previous target to its ordered
 `sources` list and pass all the detached targets in that list as
-`previousUpdates`, oldest first. Keep the same primary. Each predecessor
+`previousUpdates`, oldest first. If the primary also changes, include the former
+primary as the last source and the first predecessor. Preserve its
+original CLI declaration and link through `legacyPrimary` and
+`legacyTarget` on that predecessor. Each predecessor
 keeps its own writer. Qualify the current reader against both the
 previous journals and those written by the new target.
 
 Older worker commands locate their application through the viewer’s
 `updatePackage` declaration or its `snajpagent-update-target` link.
-Keep those entries for the installed predecessors. The compiled target
-and `snajpagent-update-current` link identify the only update on offer.
+Keep those entries and `snajpagent-update-current` for older CLIs.
+When retaining two generations of primary packages, the previous
+workers still read `portal-serving-current.json` and
+`snajpagent-update-active`. The new viewer and CLI use
+`portal-serving-selected.json` and `snajpagent-update-selected` for
+the primary and update on offer.
 The viewer checks the order and source list of each retained target.
 
 The new writer can change model and reasoning on the current provider

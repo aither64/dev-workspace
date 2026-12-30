@@ -191,6 +191,25 @@ func TestPortalServingUpdateKeepsDurableComposer(t *testing.T) {
 		mixed.pairedWriterAllowsFreshDurableComposer("update", updateGapWriterSHA256) {
 		t.Fatal("wrong detached writer with incremental history reader")
 	}
+	portalServingOrdinaryWriterSHA256, portalServingBoundFailedDirectWriterSHA256 = imageWriterSHA256, imageWriterSHA256
+	previous := portalServingOrdinaryPredecessor{writer: "previous", WriterSHA256: updateBaseWriterSHA256}
+	chain := portalServingSelection{primaryWriter: "image", ordinaryPredecessors: []portalServingOrdinaryPredecessor{previous, previous, previous}}
+	if chain.sharedOrdinaryWriter(0) || !chain.sharedOrdinaryWriter(1) || chain.sharedOrdinaryWriter(2) {
+		t.Fatal("wrong supervisor pair")
+	}
+	chain.ordinaryPredecessors[1].writer = "unrelated"
+	if chain.sharedOrdinaryWriter(1) {
+		t.Fatal("substituted predecessor")
+	}
+	mixed.primaryWriter = "image"
+	mixed.updateWriter = "image-update"
+	if !mixed.pairedWriterAllowsFreshDurableComposer("update", imageUpdateSHA256) ||
+		mixed.pairedWriterAllowsFreshDurableComposer("update", updateProviderWriterSHA256) ||
+		!mixed.pairedWriterAllowsFreshDurableComposer("provider", updateProviderWriterSHA256) ||
+		!mixed.pairedWriterAllowsFreshDurableComposer("previous", digest) {
+		t.Fatal("wrong detached composer after image upgrade")
+	}
+	portalServingOrdinaryWriterSHA256, portalServingBoundFailedDirectWriterSHA256 = digest, digest
 	portalServingBoundFailedDirectReaderSHA256 = ""
 	if s.pairedWriterAllowsFreshDurableComposer("update", digest) {
 		t.Fatal("lost proof")
