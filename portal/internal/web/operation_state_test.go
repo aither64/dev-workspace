@@ -2003,3 +2003,63 @@ func TestLifecycleAuxiliaryOwnersRefuseFreshAndFailedSupersession(t *testing.T) 
 		}
 	}
 }
+
+func TestLifecycleOperationManagedArchiveMove(t *testing.T) {
+	s := newTestServer(t)
+	const slug = "2026-12-29-example"
+	work := filepath.Join(s.config.Workspace, "work", slug)
+	archive := filepath.Join(s.config.Workspace, "archive", slug)
+	id, incarnation := planDigest("operation"), planDigest("session")
+	write := func(dir, identity, operation string) {
+		t.Helper()
+		if err := os.MkdirAll(dir, 0755); err != nil {
+			t.Fatal(err)
+		}
+		state := "active"
+		manifest := "schema: 8\nslug: " + slug + "\nbackend:\n  kind: snajpagent\n  contract: 1\n  session_incarnation: " + identity +
+			"\ncreation:\n  state: ready\n  initial_goal_sent: true\n  goal_sha256: " + planDigest("goal") + "\nrepositories: []\nartifacts: []\n"
+		if operation != "" {
+			state = "archived"
+			manifest += "archive_operation_id: " + operation + "\nfinalized_at: '2026-12-29T10:52:45Z'\n"
+		}
+		writeWebTrackingFiles(t, dir, state)
+		if err := os.WriteFile(filepath.Join(dir, "portal.yml"), []byte(manifest), 0644); err != nil {
+			t.Fatal(err)
+		}
+	}
+	write(work, incarnation, "")
+	source, err := s.findLifecycleTracking(slug, "archive")
+	if err != nil {
+		t.Fatal(err)
+	}
+	target, err := lifecycleTargetIdentityAt(source, "work")
+	if err != nil {
+		t.Fatal(err)
+	}
+	op := lifecycleOperation{Slug: slug, Kind: "archive", State: "failed", Options: lifecycleOperationOptions{
+		Mode: "archived", JournalID: id, JournalEvidence: planDigest("journal"), JournalTargetID: target, JournalTargetLocation: "work"}}
+	check := func(want bool) {
+		t.Helper()
+		if got, err := s.lifecycleOperationSucceeded(slug, op); err != nil || got != want {
+			t.Fatalf("completion = %v, %v, want %v", got, err, want)
+		}
+	}
+	check(false)
+	if err := os.MkdirAll(filepath.Dir(archive), 0755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Rename(work, archive); err != nil {
+		t.Fatal(err)
+	}
+	write(archive, incarnation, planDigest("different journal"))
+	check(false)
+	write(archive, planDigest("different session"), id)
+	check(false)
+	write(archive, incarnation, id)
+	check(true)
+	if err := os.Rename(archive, archive+".old"); err != nil {
+		t.Fatal(err)
+	}
+	write(archive, incarnation, id)
+	check(false)
+}

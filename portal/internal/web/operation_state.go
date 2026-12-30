@@ -650,6 +650,20 @@ func (s *Server) lifecycleOperationSucceeded(slug string, operation lifecycleOpe
 		if identityErr != nil {
 			return false, identityErr
 		}
+		// Moving work to archive adds this journal's ID to the managed
+		// manifest. Match the original directory and incarnation as well
+		// as receipts captured after the ID had already been written.
+		if actual != target && operation.Kind == "archive" && location == "work" &&
+			summary.Archived && summary.Terminal && summary.Schema == 8 &&
+			summary.Backend != nil && summary.Backend.Kind == snajpagentNewBackend &&
+			summary.ArchiveOperationID != "" && summary.ArchiveOperationID == operation.Options.JournalID {
+			source := *summary
+			source.ArchiveOperationID = ""
+			actual, identityErr = lifecycleTargetIdentityAt(&source, location)
+			if identityErr != nil {
+				return false, identityErr
+			}
+		}
 		if actual != target {
 			return false, nil
 		}
