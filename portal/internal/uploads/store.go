@@ -1786,10 +1786,22 @@ func (store *Store) ClaimSend(ctx context.Context, claim SendClaim) (string, Pro
 // proved refused before input (empty item). It checks only the retained claim,
 // so passive receipt recovery works after loss of the file payload.
 func (store *Store) SettleSendClaim(ctx context.Context, claim SendClaim, item string) error {
+	return store.settleSendClaim(ctx, claim, item, false)
+}
+
+// SettleSteerClaim can also prove nonissue before an upload claim was acquired.
+func (store *Store) SettleSteerClaim(ctx context.Context, claim SendClaim, item string) error {
+	return store.settleSendClaim(ctx, claim, item, item == "")
+}
+
+func (store *Store) settleSendClaim(ctx context.Context, claim SendClaim, item string, allowAbsent bool) error {
 	return store.transaction(ctx, func(data *catalog) (bool, error) {
 		scope := data.Scopes[claim.ScopeID]
 		key := claim.ScopeID + "/send/" + claim.Attempt
 		entry, ok := data.Submissions[key]
+		if !ok && allowAbsent {
+			return false, nil
+		}
 		if !ok || scope.ID != claim.ScopeID || scope.Deleted || scope.Draft || scope.Slug != claim.Slug ||
 			scope.Thread != claim.Thread || scope.Epoch != claim.Epoch || entry.Scope != scope.ID ||
 			entry.Kind != "send" || entry.Attempt != claim.Attempt || entry.QueueID != "" ||

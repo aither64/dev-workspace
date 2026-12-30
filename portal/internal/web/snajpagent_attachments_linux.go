@@ -44,7 +44,7 @@ func snajpagentUploadThread(ref agentbackend.ConversationRef) string {
 	return "snajpagent:" + ref.Session.Incarnation + "/" + ref.Incarnation + "/" + ref.NativeID
 }
 
-// Only an active, fixed typed lead on the exact paired writer may stage
+// Only an active typed lead on the exact paired writer may stage
 // or issue new files. Callers hold and recheck the protected lead custody.
 func (s *Server) checkPairedSnajpagentDirectFiles(ctx context.Context, lead *snajpagentHistoryLead) error {
 	installed := s.config.SnajpagentNew
@@ -56,7 +56,8 @@ func (s *Server) checkPairedSnajpagentDirectFiles(ctx context.Context, lead *sna
 		return sessionlaunch.ErrHeld
 	}
 	spec := lead.custody.Spec
-	if spec.Worker.Member != "lead" || spec.Worker.ManagedNewV1 == "" || spec.Worker.AllowPrimarySelection {
+	if spec.Worker.Member != "lead" || spec.Worker.ManagedNewV1 == "" ||
+		spec.Worker.AllowPrimarySelection && (lead.receipt.Request.Team != nil || !pair.AllowsFreshDurableComposer) {
 		return sessionlaunch.ErrHeld
 	}
 	if lead.receipt.Request.Team != nil {

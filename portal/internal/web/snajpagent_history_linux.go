@@ -3442,6 +3442,7 @@ func (s *Server) resolveSnajpagentProtectedHistory(ctx context.Context, slug, re
 			}
 		}
 
+		s.presentSteerFiles(ctx, grant, lead, page)
 		var stopCut stop.Settled
 		var checkStop bool
 		stopTarget := stop.Target{
@@ -3894,6 +3895,7 @@ func (s *Server) resolveSnajpagentArchivedHistory(ctx context.Context, scope Sna
 	}
 	page := &snajpagentProtectedHistoryPage{Reader: reader.Reader, ctx: ctx, paging: true, turns: admission.Turns,
 		present: func(page *backend.TranscriptPage) {
+			s.presentSteerFiles(ctx, grant, nil, page)
 			s.presentSnajpagentHistory(page)
 			transport.Header().Set(snajpagentHistoryMarkdownHeader, "1")
 		}}

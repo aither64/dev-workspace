@@ -1746,11 +1746,14 @@ func TestSnajpagentArchivedHistoryJoinsTerminalStoppedProof(t *testing.T) {
 
 func TestSnajpagentIntakeRetirementRequiresTerminalArchive(t *testing.T) {
 	for _, mode := range []inputdelivery.ManagedIntakeMode{inputdelivery.ManagedIntakeSend, inputdelivery.ManagedIntakeSteer, inputdelivery.ManagedIntakeQueue} {
-		t.Run(string(mode), func(t *testing.T) { checkSnajpagentIntakeRetirementRequiresTerminalArchive(t, mode) })
+		t.Run(string(mode), func(t *testing.T) { checkSnajpagentIntakeRetirementRequiresTerminalArchive(t, mode, false) })
 	}
 }
 
-func checkSnajpagentIntakeRetirementRequiresTerminalArchive(t *testing.T, mode inputdelivery.ManagedIntakeMode) {
+func TestSnajpagentIntakeRetirementFileSteer(t *testing.T) {
+	checkSnajpagentIntakeRetirementRequiresTerminalArchive(t, inputdelivery.ManagedIntakeSteer, true)
+}
+func checkSnajpagentIntakeRetirementRequiresTerminalArchive(t *testing.T, mode inputdelivery.ManagedIntakeMode, files bool) {
 	t.Helper()
 	ctx := t.Context()
 	peer := newSnajpagentCompositionPeer()
@@ -1776,6 +1779,11 @@ func checkSnajpagentIntakeRetirementRequiresTerminalArchive(t *testing.T, mode i
 	request := inputdelivery.ManagedIntakeRequest{Mode: mode, Message: "fixture Send", SelectionSHA256: planDigest("fixture selection")}
 	if mode == inputdelivery.ManagedIntakeSteer {
 		request.TurnID = strings.Repeat("a", 32)
+		if files {
+			request.AttachmentIDs = []string{"00000000-0000-4000-8000-000000000057"}
+			request.WireSHA256 = planDigest("wire")
+			request.UploadClaimSHA256 = planDigest("claim")
+		}
 	}
 	row, err := store.AdmitIntake(ctx, key, dest, request, context.Context.Err)
 	if err != nil {
@@ -1841,7 +1849,10 @@ func checkSnajpagentIntakeRetirementRequiresTerminalArchive(t *testing.T, mode i
 	crossedKey.ID = "00000000-0000-4000-8000-000000000002"
 	crossedDest.OwnerInstance = strings.Repeat("9", 32)
 	crossedDest.Handle.Generation = crossedDest.OwnerInstance
-	crossed, err := store.AdmitIntake(ctx, crossedKey, crossedDest, *row.Request,
+	if files {
+		request = inputdelivery.ManagedIntakeRequest{Mode: inputdelivery.ManagedIntakeSend, Message: "follow", SelectionSHA256: planDigest("new selection")}
+	}
+	crossed, err := store.AdmitIntake(ctx, crossedKey, crossedDest, request,
 		func(ctx context.Context) error { return ctx.Err() })
 	if err != nil {
 		t.Fatal(err)

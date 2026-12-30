@@ -22,7 +22,7 @@ func (s *Server) settleRetiredSnajpagentIntake(ctx context.Context, row inputdel
 	ref := row.Destination.Handle.Conversation
 	scope := s.snajpagentHistoryScope(row.Key.Session.Slug)
 	if !scope.valid() || s.config.TransitionLock == "" || !row.Head || row.State != inputdelivery.ManagedIntakeQueued ||
-		row.Request == nil || len(row.Request.AttachmentIDs) != 0 ||
+		row.Request == nil || len(row.Request.AttachmentIDs) != 0 && row.Request.Mode != inputdelivery.ManagedIntakeSteer ||
 		row.Request.Mode != inputdelivery.ManagedIntakeSend && !snajpagentDurableComposerHead(row) ||
 		row.Key.Member != "lead" || ref.Session != row.Key.Session || ref.Backend != snajpagentNewBackend ||
 		ref.Member != "lead" || ref.Incarnation != row.Key.Conversation || ref.Session.Workspace != scope.Workspace ||

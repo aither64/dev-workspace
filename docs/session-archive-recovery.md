@@ -754,11 +754,12 @@ writer can answer the passive timer readiness check after the current Room
 is in RUN. This check uses the exact current lead and journal boundary and
 requires an idle lead with no pending timers.
 
-On a paired portal, new files are available for immediate Send by an active,
-fixed-provider managed lead on the qualified paired writer. Closing fresh
-intake preserves that file action for retained leads. New also accepts files when the selected
-writer has upload and recovery permissions and supports file continuity. Existing file recovery and downloads use
-their own grants and the original saved claim.
+On a paired portal, managed leads on qualified writers can receive files
+through Send and, during a turn, through Steer now. Closing fresh intake
+preserves Send for retained leads. New accepts files when the selected
+writer has upload and recovery permissions and supports file continuity.
+Existing file recovery and downloads use their own grants and the
+original saved claim.
 
 Delete verifies that the original managed owner has stopped, then moves
 the session’s tracking data and private selectors into removal recovery.

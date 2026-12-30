@@ -13,15 +13,16 @@ import (
 )
 
 type snajpagentComposerDetail struct {
-	Boot          string                   `json:"boot"`
-	PID           int32                    `json:"pid"`
-	Queue         *sessionview.QueueTarget `json:"queue,omitempty"`
-	ReceiptID     string                   `json:"receipt_id"`
-	ReceiptSHA256 string                   `json:"receipt_sha256"`
-	Schema        int                      `json:"schema"`
-	Settings      snajpagentSavedSelection `json:"settings"`
-	Start         uint64                   `json:"start"`
-	StopOperation string                   `json:"stop_operation,omitempty"`
+	Boot              string                   `json:"boot"`
+	PID               int32                    `json:"pid"`
+	Queue             *sessionview.QueueTarget `json:"queue,omitempty"`
+	ReceiptID         string                   `json:"receipt_id"`
+	ReceiptSHA256     string                   `json:"receipt_sha256"`
+	Schema            int                      `json:"schema"`
+	Settings          snajpagentSavedSelection `json:"settings"`
+	Start             uint64                   `json:"start"`
+	StopOperation     string                   `json:"stop_operation,omitempty"`
+	UploadClaimSHA256 string                   `json:"upload_claim_sha256,omitempty"`
 }
 
 // The store checks canonical JSON recursively, including settings.

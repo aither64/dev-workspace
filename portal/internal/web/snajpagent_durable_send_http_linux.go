@@ -433,7 +433,8 @@ func (op *snajpagentDurableSendRequest) composerAllowed(mode backend.DeliveryMod
 	writer := installed.primaryPairedWriter(custody.Spec.Descriptor.AppStorePath)
 	return installed.DurableSendComposer && op.server.snajpagentProtectedComposer() &&
 		writer != nil && writer.AllowsFreshDurableComposer &&
-		snajpagentFixedGatewayFallback(custody.Spec.Worker, op.lead.receipt) &&
+		(snajpagentFixedGatewayFallback(custody.Spec.Worker, op.lead.receipt) ||
+			mode == backend.DeliverySteer && op.lead.receipt.Request.Team == nil && op.lead.receipt.Request.Fork == nil && op.lead.receipt.Request.WholeFork == nil) &&
 		(mode != backend.DeliveryQueue || installed.composerEnqueueAllowed(custody))
 }
 
@@ -461,6 +462,33 @@ func (op *snajpagentDurableSendRequest) admitComposer(ctx context.Context, key i
 	dest, err := op.destination(ctx)
 	if err != nil {
 		return zero, err
+	}
+	if len(input.AttachmentIDs) > 0 {
+		request.AttachmentIDs = slices.Clone(input.AttachmentIDs)
+		if op.resolveComposer {
+			// Exclude the late POST before the exact lookup. A proved miss has
+			// no file claim or native frame and never needs upload authority.
+			if err := op.lockClaims(ctx); err != nil {
+				return zero, err
+			}
+		}
+		// Looking up a saved request must work even after payload loss.
+		if saved, err := op.store.LoadIntake(ctx, key); err == nil {
+			if saved.Request != nil {
+				request.UploadClaimSHA256, request.WireSHA256 = saved.Request.UploadClaimSHA256, saved.Request.WireSHA256
+			}
+			return op.savedComposerIntake(ctx, key, request)
+		} else if !errors.Is(err, inputdelivery.ErrNotFound) {
+			return zero, err
+		}
+		if op.resolveComposer {
+			marker := inputdelivery.Digest([]any{"unissued-steer-files", key, request})
+			request.WireSHA256, request.UploadClaimSHA256 = marker, marker
+			return op.store.ResolveComposerIntake(ctx, key, dest, request, op.admitLocked)
+		}
+		if !op.composerAllowed(input.Mode) || op.server.previewSteerFiles(ctx, op.lead, key.ID, &request) != nil {
+			return zero, &backend.DeliveryError{Code: "delivery_invalid"}
+		}
 	}
 	if op.resolveComposer {
 		if err := op.lockClaims(ctx); err != nil {
@@ -543,9 +571,9 @@ func composerIntakeOfferError(err error) error {
 }
 
 func (op *snajpagentDurableSendRequest) AdmitDeliveryV2(ctx context.Context, _ backend.Identity, input backend.DeliveryRequestV2) (backend.DeliveryStatusV2, error) {
-	if op.composerPost && len(input.AttachmentIDs) == 0 &&
+	if op.composerPost && (len(input.AttachmentIDs) == 0 || input.Mode == backend.DeliverySteer) &&
 		snajpagentDurableComposerAction(inputdelivery.ManagedIntakeMode(input.Mode), input.TurnID) != "" &&
-		input.Message != "" && snajpagentPlainDirectCaption(input.Message) &&
+		(input.Message != "" || len(input.AttachmentIDs) > 0) && snajpagentPlainDirectCaption(input.Message) &&
 		(op.server.uploadStore == nil || op.server.uploadStore.ValidateInitialText(input.Message) == nil) {
 		return op.respond(ctx, func(ctx context.Context, key inputdelivery.ManagedIntakeKey) (inputdelivery.ManagedIntake, error) {
 			return op.admitComposer(ctx, key, input)

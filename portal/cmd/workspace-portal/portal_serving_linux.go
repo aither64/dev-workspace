@@ -1024,6 +1024,10 @@ func (s *portalServingSelection) pairedWriterAllowsFreshDurableComposer(app, dig
 			portalServingOrdinaryWriterSHA256 == updateBaseWriterSHA256
 	}
 	ordinaryPrimary := s.hasSeparatePrimary() && s.savedR != "" && app == s.primaryPackage()
+	// The installed New writer also anchors the qualified update line.
+	if ordinaryPrimary && digest == updateBaseWriterSHA256 && portalServingOrdinaryWriterSHA256 == digest && ordinaryBoundDirectProof() {
+		return true
+	}
 	// Only qualified writers with their exact predecessor chain may use
 	// the durable composer. Retained owners keep the same check as New.
 	chain := s.ordinaryPredecessors

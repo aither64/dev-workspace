@@ -136,6 +136,10 @@ func (s *Server) readSnajpagentForkInputs(ctx context.Context, lead *snajpagentH
 		if row.Intent.ComposerAction != inputdelivery.ComposerSteer || row.InputProof.Event != "steering_added" {
 			return false
 		}
+		// Fork has no transfer protocol for the source session's uploads.
+		if !snajpagentForkPlainSteer(row) {
+			return false
+		}
 		text := row.Intent.Wire
 		if len(text) > 0 && text[0] == '/' {
 			if len(text) < 2 || text[1] != '/' {
@@ -194,6 +198,11 @@ func snajpagentForkDeliverySettled(row inputdelivery.ManagedAttempt, bound uint6
 		return !row.InputIssued
 	}
 	return row.InputIssued && archiveTeamTerminal(row) && row.InputProof.Sequence <= bound
+}
+
+func snajpagentForkPlainSteer(row inputdelivery.ManagedAttempt) bool {
+	var detail snajpagentComposerDetail
+	return json.Unmarshal(row.Intent.Detail, &detail) == nil && detail.UploadClaimSHA256 == ""
 }
 
 func putSnajpagentForkInput(inputs snajpagentForkInputs, row inputdelivery.ManagedAttempt, turn, text string) bool {

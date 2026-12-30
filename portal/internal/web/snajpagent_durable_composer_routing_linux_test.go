@@ -149,6 +149,9 @@ func TestSnajpagentDurableComposerRouting(t *testing.T) {
 			missing := input
 			missing.ClientUserMessageID = "aeaeaeae-0000-4000-8000-000000000001"
 			missing.Selection = offer
+			if test.mode == backend.DeliverySteer {
+				missing.AttachmentIDs = []string{"12345678-0000-4000-8000-000000000057"}
+			}
 			var resolved backend.DeliveryStatusV2
 			for _, suffix := range []string{"?resolve=missing", ""} {
 				response := call(http.MethodPost, suffix, &missing, false)
@@ -423,6 +426,9 @@ func TestSnajpagentDurableComposerFreshWriterScope(t *testing.T) {
 			w := f.mountedRequest(t, base+"/deliveries", grant.scope, nil)
 			var collection backend.DeliveryCollectionV2
 			want := []backend.DeliveryMode{backend.DeliverySend}
+			if name == "qualified writer with Solo" {
+				want = append(want, backend.DeliverySteer)
+			}
 			if allowed {
 				want = append(want, backend.DeliverySteer, backend.DeliveryQueue)
 			}
@@ -450,6 +456,7 @@ func TestSnajpagentDurableComposerFreshWriterScope(t *testing.T) {
 				{Version: 2, ClientUserMessageID: "24242424-2424-4424-8424-242424242424", Mode: backend.DeliveryQueue,
 					Message: "after this turn", Selection: queue},
 			} {
+				allowed := allowed || name == "qualified writer with Solo" && input.Mode == backend.DeliverySteer
 				before := f.connects.Load()
 				if allowed {
 					peer(t, f, turn, true, features, (*initialInputWirePeer).closed)

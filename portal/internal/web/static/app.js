@@ -2957,8 +2957,11 @@
     const validTarget = row => (row.mode === "steer" ? validTurn(row.turn) :
       (row.mode === "queue" || freshOnly && row.mode === undefined) && row.turn === undefined) &&
       api.validSelection(row.scope) && Number.isSafeInteger(row.sequence) && row.sequence > 0;
+    const validSteerFiles = row => row.mode === "steer" && Array.isArray(row.attachmentIds) &&
+      row.attachmentIds.length > 0 && row.attachmentIds.length <= 50 && row.attachmentIds.every(validID) &&
+      new Set(row.attachmentIds).size === row.attachmentIds.length;
     const validRows = (entries, validRow) => Array.isArray(entries) && entries.length <= limit &&
-      entries.every(row => validID(row?.id) && row.message && validText(row.message) === row.message && validRow(row)) &&
+      entries.every(row => validID(row?.id) && (row.message || validSteerFiles(row)) && validText(row.message) === row.message && validRow(row)) &&
       new Set(entries.map(row => row.id)).size === entries.length;
     const validDropIntent = row => row.dropRequested === undefined || row.dropRequested === true;
     const validOwnedDraft = draft => draft?.owner === owner && validDraft(draft.text);
@@ -3095,7 +3098,7 @@
       const {id, message} = entry;
       const saved = savedRefusal(binding, id);
       if (saved) return saved.message === message && (!proof || inInbox(saved, binding) && matchesReceipt(saved, proof));
-      const row = {id, owner: binding.owner, message, ...(proof ? {
+      const row = {id, owner: binding.owner, message, ...(validSteerFiles(entry) && {mode: entry.mode, attachmentIds: entry.attachmentIds}), ...(proof ? {
         mode: entry.mode, turn: entry.turn, scope: proof.scope, sequence: proof.sequence,
       } : {requestedMode: deliveryMode(entry)})};
       return save(retained, {entries: [...retained.value.entries.slice(1 - limit), row],
@@ -3107,8 +3110,8 @@
       if (terminal(row)) return !saved || save(pending, {entries: pendingRows().filter(entry => entry !== saved)});
       if (saved) return !waiting?.dropRequested || markPendingDrop(saved);
       if (pendingRows().length >= limit) return false;
-      const {id, mode, turn, message} = waiting;
-      return save(pending, {entries: [...pendingRows(), {id, mode, turn, message,
+      const {id, mode, turn, message, attachmentIds} = waiting;
+      return save(pending, {entries: [...pendingRows(), {id, mode, turn, message, ...(attachmentIds?.length && {attachmentIds}),
         owner: binding.owner, scope: row.scope, sequence: row.sequence,
         ...(waiting.dropRequested && {dropRequested: true})}]});
     };
@@ -3244,11 +3247,11 @@
       !matchesReceipt(entry, statuses.get(entry.id));
     const expiredDeferredSteer = entry => entry?.mode === "steer" && deferredAdmission(entry) &&
       !statuses.has(entry.id) && endedSteer(entry);
-    const validateWaiting = entry => entry.state === "waiting" && !entry.attachmentIds.length &&
+    const validateWaiting = entry => entry.state === "waiting" && (!entry.attachmentIds.length ? entry.message : validSteerFiles(entry)) &&
         entry.action === (entry.mode === "queue" ? "queue" : "send") &&
         (entry.mode === "steer" ? validTurn(entry.turn) :
           (entry.mode === undefined || entry.mode === "queue") && entry.turn === undefined) &&
-        entry.message && !entry.message.startsWith("/") && validText(entry.message) === entry.message &&
+        !entry.message.startsWith("/") && validText(entry.message) === entry.message &&
         validDropIntent(entry) &&
         (entry.deferred === undefined || entry.deferred === true) &&
         Number.isSafeInteger(entry.generation) && entry.generation > 0 && api.validSelection(deliverySelection(entry)) &&
@@ -4235,7 +4238,9 @@
         if (!inbox?.usesMode(mode)) return null;
         // An older plain-only reader must hold a saved Composer head
         // rather than interpret its signed offer as a plain selector.
-        return {binding, entry: {mode, offer: plain ? offer.selection : "", ...(mode === "steer" ? {turn: offer.turn} : {})}};
+        const files = mode === "steer" && count && text !== null && !text.startsWith("/") &&
+          uploads?.ready() && !inbox.holdsComposer() && !earlierLegacy();
+        return {binding, entry: {mode, offer: plain || files ? offer.selection : "", ...(mode === "steer" ? {turn: offer.turn} : {})}};
       }
       return plain && !steering ? {binding, entry: {selection: binding.selection}} : null;
     };
@@ -4604,12 +4609,15 @@
       if (text === null || mutation?.action === "edit" && !text) return;
       const ids = mutation || plan ? [] : uploads?.ready() ? uploads.ids() : [];
       const special = mutation || plan || ids.length;
-      const portal = !special && (actionName === "send" || offer) && portalCapture(text, offer, uploads?.count());
+      const fileSteer = ids.length && actionName === "send" && offer?.delivery === "steer";
+      const portal = (!special || fileSteer) && (actionName === "send" || offer) && portalCapture(text, offer, uploads?.count());
       if (portal) {
         try {
           if (!canCapturePortal(portal)) return;
           const id = browser.crypto.randomUUID();
-          if (!inbox.capture(portal.binding, {...portal.entry, id, message: text, generation: draftGeneration + 1})) return;
+          if (!inbox.capture(portal.binding, {...portal.entry, id, message: text, generation: draftGeneration + 1,
+            ...(fileSteer && {attachmentIds: ids})})) return;
+          if (fileSteer) uploads.clear();
           draftGeneration++;
           target.capturedDraft = id;
           textarea.value = "";
@@ -7589,8 +7597,10 @@
     };
     const openToolEntry = entry => entry?.kind === "tool" && validToolEntry(entry) &&
       /^[0-9a-f]{32}$/.test(entry.turnId) && entry.turnStatus === undefined;
+    const fileInput = entry => firstInput(entry) || entry?.kind === "userMessage" &&
+      /^event\/[1-9][0-9]*\/steering_added$/.test(entry.itemId);
     const validHistoryAttachments = entry => entry.attachments === undefined ||
-      (firstInput(entry) && Array.isArray(entry.attachments) && entry.attachments.length <= 50 &&
+      (fileInput(entry) && Array.isArray(entry.attachments) && entry.attachments.length <= 50 &&
         entry.attachments.every(file => file && typeof file.id === "string" &&
           /^[0-9a-f-]{36}$/.test(file.id) && typeof file.name === "string" &&
           Number.isSafeInteger(file.size) && file.size >= 0 && file.state === "ready" &&
@@ -7614,17 +7624,15 @@
           Object.keys(entry).some(key => key !== "itemId" && key !== "kind" && key !== "text" && key !== "timestamp" && key !== "html" &&
             !(monitorOutcome(entry) && ["activity", "summary", "details", "displayText"].includes(key)) &&
             !(tool && (key === "summary" || key === "activity" || key === "details")) &&
-            !(leadFiles && key === "attachments" && firstInput(entry))) ||
+            !(leadFiles && key === "attachments" && fileInput(entry))) ||
           (entry.text !== undefined && typeof entry.text !== "string")) return false;
-      if (firstInput(entry)) {
+      if (fileInput(entry)) {
         const files = entry.attachments;
         if (files === undefined) return Boolean(entry.text);
         return validHistoryAttachments(entry) && files.length > 0 &&
           new Set(files.map(file => file.id)).size === files.length &&
           files.every(file => Object.keys(file).every(key => ["id", "name", "size", "state", "downloadUrl"].includes(key)));
       }
-      if (entry.kind === "userMessage") return typeof entry.text === "string" && entry.text.length > 0 &&
-        /^event\/[1-9][0-9]*\/steering_added$/.test(entry.itemId);
       if (entry.kind === "agentMessage") return /^[0-9a-f]{32}\/(0|[1-9][0-9]*)$/.test(entry.itemId);
       return tool && validToolEntry(entry) &&
         (entry.details !== undefined || entry.summary === "Tool" && toolObject(entry.activity));
@@ -9415,6 +9423,7 @@
           const value = verifyInbox(binding, await deliveryClient(binding, false, resolveOnly).admitDeliveryV2({
             version: 2, clientUserMessageId: entry.id, message: entry.message, selection: deliverySelection(entry),
             mode: deliveryMode(entry), ...(entry.turn ? {turnId: entry.turn} : {}),
+            ...(entry.attachmentIds?.length && {attachmentIds: entry.attachmentIds}),
           }, deliveryOptions(binding)));
           return deliveryRecord(value);
         },

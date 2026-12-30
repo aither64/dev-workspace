@@ -266,6 +266,7 @@ func (s snajpagentRecoveryHistorySource) ReadHistoryPage(ctx context.Context, re
 // boundary. The native helper never sees permission or an old prefix cursor.
 type snajpagentRecoveryHistoryPage struct {
 	*history.Reader
+	server    *Server
 	ctx       context.Context
 	step      *history.ReadStep
 	check     func(context.Context) error
@@ -304,6 +305,9 @@ func (p *snajpagentRecoveryHistoryPage) ReadPage(_ context.Context, id backend.I
 	p.transport.checkPublication = check
 	p.transport.stageBody, p.transport.checkBodyFirst = true, true
 	p.transport.Header().Set(snajpagentPublicHistoryHeader, snajpagentRecoveryHistoryVersion)
+	if p.server != nil {
+		p.server.presentSteerFiles(p.ctx, p.grant, nil, &result)
+	}
 	return result, nil
 }
 
@@ -419,7 +423,7 @@ func (s *Server) bindSnajpagentRecoveryHistory(ctx context.Context, seat Snajpag
 	if err != nil {
 		return nil, err
 	}
-	return &snajpagentRecoveryHistoryPage{Reader: page, ctx: ctx, step: step, runtime: runtime, grant: grant, transport: transport,
+	return &snajpagentRecoveryHistoryPage{Reader: page, server: s, ctx: ctx, step: step, runtime: runtime, grant: grant, transport: transport,
 		check: func(ctx context.Context) error {
 			if check(ctx) != nil || admission.Pin.Recheck(ctx) != nil {
 				return sessionlaunch.ErrHeld

@@ -848,6 +848,12 @@ automatic delivery for **Steer now** and **Queue next**. **Steer now**
 targets only the turn you selected. **Queue next** asks Snajpagent to
 add the message to its queue.
 
+On a lead with uploads and automatic steering, you can attach files
+to **Steer now**. Wait for the files to show **Ready**. The lead gets
+references to the files and can open them with its tools. If that turn
+ends first, the portal does not send the files to a later turn.
+**Queue next** still requires text without files.
+
 Once the portal accepts a message, you can close the tab. The portal
 forwards saved messages in order and continues after a restart if
 automatic delivery is still enabled. To withdraw one message before

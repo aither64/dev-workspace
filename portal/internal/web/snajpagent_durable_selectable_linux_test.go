@@ -92,6 +92,53 @@ func TestSnajpagentDurableSendSelectableSoloRestart(t *testing.T) {
 		lead.receipt.Request.Team != nil || lead.selection.Selectable || lead.selectionLaunch != nil {
 		t.Fatal("fixture did not reopen the unbound production selectable Solo launch")
 	}
+	t.Run("paired uploads", func(t *testing.T) {
+		installed := f.server.config.SnajpagentNew
+		original := f.server.config.PackageRoot
+		writer := installed.PairedWriter
+		defer func() { installed.PairedWriter = writer; f.server.config.PackageRoot = original }()
+		f.server.config.PackageRoot = t.TempDir()
+		pair := &SnajpagentPairedWriter{PackageRoot: custody.Spec.Descriptor.AppStorePath, CheckFileContinuity: context.Context.Err}
+		installed.PairedWriter = pair
+		if f.server.checkPairedSnajpagentDirectFiles(ctx, lead) == nil {
+			t.Fatal("unqualified selectable writer admitted files")
+		}
+		pair.AllowsFreshDurableComposer = true
+		if err := f.server.checkPairedSnajpagentDirectFiles(ctx, lead); err != nil {
+			t.Fatalf("file grant on selectable Solo: %v", err)
+		}
+	})
+	t.Run("active Composer selection", func(t *testing.T) {
+		active := *lead
+		state := sessionview.State{
+			Active: true, ActiveTurnID: strings.Repeat("a", 32),
+			Provider: settings.Provider, Model: settings.Model, Effort: settings.Effort,
+			SettingsRevision: planDigest("active settings"),
+			GoalPolicy:       sessionview.ManagedGoalPolicy{Selectable: true, Phase: sessionview.GoalPolicyActive},
+		}
+		selectCurrent := func() (snajpagentFrontierSelection, error) {
+			return f.server.snajpagentComposerSelection(ctx, &active, state)
+		}
+		got, err := selectCurrent()
+		if err != nil || !got.Selectable || got.CatalogRevision == "" || got.AuthorityRevision == "" || got.Model != settings.Model {
+			t.Fatalf("active selectable Solo lost its Composer selection: %+v, %v", got, err)
+		}
+		state.Model = "outside-menu"
+		if _, err := selectCurrent(); err == nil {
+			t.Fatal("accepted changed model")
+		}
+		state.Model = settings.Model
+		state.ProtectedDirectRevision = state.SettingsRevision
+		if _, err := selectCurrent(); err == nil {
+			t.Fatal("accepted idle revision on an active turn")
+		}
+		state.ProtectedDirectRevision = ""
+		state.Active = false
+		state.ActiveTurnID = ""
+		if _, err := selectCurrent(); err == nil {
+			t.Fatal("accepted idle Solo without Direct revision")
+		}
+	})
 	ref := audience.handle.Conversation
 	key := inputdelivery.ManagedIntakeKey{Session: ref.Session, Member: ref.Member, Conversation: ref.Incarnation, ID: directHTTPBrowserID}
 	var queued inputdelivery.ManagedIntake

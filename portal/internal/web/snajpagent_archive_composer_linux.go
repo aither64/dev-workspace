@@ -158,7 +158,7 @@ func (s archiveComposerScope) matches(row inputdelivery.ManagedAttempt) bool {
 		return false
 	}
 	fields, err := snajpagentReceiptFields(intent.Detail,
-		[]string{"boot", "pid", "receipt_id", "receipt_sha256", "schema", "settings", "start"}, "queue", "stop_operation")
+		[]string{"boot", "pid", "receipt_id", "receipt_sha256", "schema", "settings", "start"}, "queue", "stop_operation", "upload_claim_sha256")
 	if err != nil {
 		return false
 	}
@@ -175,6 +175,12 @@ func (s archiveComposerScope) matches(row inputdelivery.ManagedAttempt) bool {
 		detail.Start != s.owner.StartTicks || detail.ReceiptID != s.receipt.ExpectedReceiptID || detail.ReceiptSHA256 != s.receipt.ExpectedReceiptSHA256 ||
 		!s.matchesSettings(fields["settings"]) {
 		return false
+	}
+	if raw := fields["upload_claim_sha256"]; raw != nil {
+		var digest string
+		if intent.ComposerAction != inputdelivery.ComposerSteer || json.Unmarshal(raw, &digest) != nil || !messageDigestPattern.MatchString(digest) {
+			return false
+		}
 	}
 	if fields["stop_operation"] != nil {
 		if !snajpagentNativeID.MatchString(detail.StopOperation) || !s.matchesStop(detail.StopOperation, intent.Frontier, proof.Sequence) {

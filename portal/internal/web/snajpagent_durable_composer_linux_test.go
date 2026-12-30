@@ -15,6 +15,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/aither64/codex-web/conversation"
 	"github.com/aither64/codex-web/conversation/backend"
 	"github.com/aither64/dev-workspace/portal/internal/agentteams"
 	"github.com/aither64/dev-workspace/portal/internal/inputdelivery"
@@ -22,6 +23,7 @@ import (
 	"github.com/aither64/dev-workspace/portal/internal/snajpruntime/sessionlaunch"
 	"github.com/aither64/dev-workspace/portal/internal/snajpruntime/sessionview"
 	"github.com/aither64/dev-workspace/portal/internal/snajpruntime/stop"
+	"github.com/aither64/dev-workspace/portal/internal/uploads"
 )
 
 func installDurableComposerPeer(t *testing.T, f *protectedDirectHTTPFixture, turn string, observe bool, features []string,
@@ -156,6 +158,9 @@ func TestSnajpagentDurableComposerIssueAndLookup(t *testing.T) {
 		{"settled Stop supersedes Queue", "", "", "settled", inputdelivery.ManagedIntakeQueue, errSnajpagentDurableComposerStopChanged},
 		{"unresolved Stop holds ended Steer", "", "", "pending", inputdelivery.ManagedIntakeSteer, stop.ErrHeld},
 		{"missing saved Stop holds ended Steer", "", "", "missing", inputdelivery.ManagedIntakeSteer, sessionlaunch.ErrHeld},
+		{"cancel before frame with file", turn, "steering_added", "", inputdelivery.ManagedIntakeSteer, nil},
+		{"pending Steer with file", turn, "steering_added", "", inputdelivery.ManagedIntakeSteer, nil},
+		{"lost Steer with file", turn, "steering_added", "", inputdelivery.ManagedIntakeSteer, nil},
 		{"pending Steer", turn, "steering_added", "", inputdelivery.ManagedIntakeSteer, nil},
 		{"pending Queue", turn, "future_turn_queued", "", inputdelivery.ManagedIntakeQueue, nil},
 		{"lost Steer reply", turn, "steering_added", "", inputdelivery.ManagedIntakeSteer, nil},
@@ -163,7 +168,9 @@ func TestSnajpagentDurableComposerIssueAndLookup(t *testing.T) {
 	} {
 		t.Run(test.name, func(t *testing.T) {
 			ctx := t.Context()
-			f := newProtectedDirectHTTPFixture(t, true)
+			host := newSnajpagentCompositionPeer()
+			host.owner.PID = int32(os.Getpid())
+			f := newProtectedDirectHTTPFixtureWithPeer(t, true, host)
 			f.reopenPaired(t, GatewayTurnsWrite)
 			var operatorCalls atomic.Int32
 			f.server.config.SnajpagentNew.CheckOperator = func(context.Context) error {
@@ -198,6 +205,60 @@ func TestSnajpagentDurableComposerIssueAndLookup(t *testing.T) {
 			request := inputdelivery.ManagedIntakeRequest{Mode: test.mode, Message: text, SelectionSHA256: planDigest("verified offer digest")}
 			if test.mode == inputdelivery.ManagedIntakeSteer {
 				request.TurnID = turn
+			}
+			wire := text
+			if strings.HasSuffix(test.name, "with file") {
+				services := f.server.snajpagentHistory.services.protected
+				allow := func(ctx context.Context) error { return ctx.Err() }
+				services.checkUpload, services.checkFileRecovery, services.checkFileDownload = allow, allow, allow
+				scope, err := f.server.uploadStore.SessionScope(ctx, ref.Session.Slug, snajpagentUploadThread(ref), dest.DeletionEpoch)
+				if err != nil {
+					t.Fatal(err)
+				}
+				files := uploads.Backend{Store: f.server.uploadStore, ScopeID: scope.ID}
+				const content = "steer file contents"
+				file, err := files.Create(ctx, conversation.UploadRequest{ClientID: "00000000-0000-4000-8000-000000000057", Name: "Attached file selection sample.png", Size: int64(len(content))})
+				if err != nil {
+					t.Fatal(err)
+				}
+				if _, err := files.Append(ctx, file.ID, 0, planDigest(content), strings.NewReader(content)); err != nil {
+					t.Fatal(err)
+				}
+				if _, err := files.Complete(ctx, file.ID); err != nil {
+					t.Fatal(err)
+				}
+				request.AttachmentIDs = []string{file.ID}
+				// Native Steer removes one slash, which would change the saved wire.
+				for _, caption := range []string{"//escaped", " //escaped", "padding "} {
+					invalid := request
+					invalid.Message = caption
+					if f.server.previewSteerFiles(ctx, lead, key.ID, &invalid) == nil {
+						t.Fatal("accepted noncanonical file caption")
+					}
+				}
+				if err := f.server.previewSteerFiles(ctx, lead, key.ID, &request); err != nil {
+					t.Fatal(err)
+				}
+				claim, err := f.server.steerFileClaim(ctx, lead, key.ID, &request)
+				if err != nil {
+					t.Fatal(err)
+				}
+				claim.Wire, err = f.server.uploadStore.PreviewSend(ctx, claim)
+				if err != nil {
+					t.Fatal(err)
+				}
+				wire = uploads.SteerPrompt(claim)
+				if f.server.uploadStore.ValidateInitialText(wire) == nil {
+					t.Fatal("unclaimed file footer accepted")
+				}
+				if !strings.Contains(wire, file.ID+"/file.png") {
+					t.Fatal("missing image path")
+				}
+				services.checkUpload = nil
+				if f.server.previewSteerFiles(ctx, lead, key.ID, &request) == nil {
+					t.Fatal("accepted after revocation")
+				}
+				services.checkUpload = allow
 			}
 			f.withStore(t, func(store *inputdelivery.ManagedStore) error {
 				if err := store.InitializeIntake(ctx); err != nil {
@@ -251,6 +312,18 @@ func TestSnajpagentDurableComposerIssueAndLookup(t *testing.T) {
 					}
 					return ctx.Err()
 				}
+				cancelFile := test.name == "cancel before frame with file"
+				issueCtx, cancel := context.WithCancel(ctx)
+				defer cancel()
+				if cancelFile {
+					f.server.snajpagentHistory.services.protected.checkUpload = func(checkCtx context.Context) error {
+						if saved, err := store.LoadIntake(checkCtx, key); err == nil && saved.State == inputdelivery.ManagedIntakeDispatching {
+							cancel()
+							return context.Canceled
+						}
+						return checkCtx.Err()
+					}
+				}
 				var nativeID string
 				installDurableComposerPeer(t, f, test.activeTurn, true, features, func(w *initialInputWirePeer) error {
 					if test.unissued != nil {
@@ -281,7 +354,10 @@ func TestSnajpagentDurableComposerIssueAndLookup(t *testing.T) {
 					if err := w.reply(initialInputFrame{"type": "result", "id": nativeID, "status": "unknown"}); err != nil {
 						return err
 					}
-					frame := initialInputFrame{"type": string(test.mode), "id": nativeID, "generation": 7, "text": text}
+					if cancelFile {
+						return w.closed()
+					}
+					frame := initialInputFrame{"type": string(test.mode), "id": nativeID, "generation": 7, "text": wire}
 					if request.TurnID != "" {
 						frame["turn_id"] = request.TurnID
 					}
@@ -307,13 +383,20 @@ func TestSnajpagentDurableComposerIssueAndLookup(t *testing.T) {
 					// Drop the first native reply after receiving the one frame.
 					return nil
 				})
-				issueErr := f.server.executeSnajpagentDurableComposer(ctx, lead, store, queued, admit, verifySelection)
+				issueErr := f.server.executeSnajpagentDurableComposer(issueCtx, lead, store, queued, admit, verifySelection)
 				if err := <-f.done; err != nil {
 					return fmt.Errorf("issue peer: %w", err)
 				}
 				current, err := store.LoadIntake(ctx, key)
 				if err != nil {
 					return err
+				}
+				if cancelFile {
+					attempt, err := store.LoadIntakeAttempt(ctx, current)
+					if err != nil || !snajpagentIssuedNonissue(attempt) || issueErr == nil || !errors.Is(issueCtx.Err(), context.Canceled) {
+						return fmt.Errorf("lost cancellation proof: %v / %v", issueErr, err)
+					}
+					return f.server.settleSteerFiles(ctx, current, attempt)
 				}
 				if test.unissued != nil {
 					if !errors.Is(issueErr, test.unissued) || !reflect.DeepEqual(current, queued) {
@@ -323,6 +406,31 @@ func TestSnajpagentDurableComposerIssueAndLookup(t *testing.T) {
 				}
 				if strings.HasPrefix(test.name, "pending ") {
 					attempt, err := store.LoadIntakeAttempt(ctx, current)
+					if len(request.AttachmentIDs) != 0 {
+						if err := f.server.settleSteerFiles(ctx, current, attempt); err != nil {
+							t.Fatal(err)
+						}
+						var page backend.TranscriptPage
+						page.Entries = []backend.TranscriptEntry{{Kind: "userMessage", ItemID: "event/121/steering_added", Text: wire}}
+						if snajpagentForkPlainSteer(attempt) {
+							t.Fatal("fork accepted a file-bearing steer")
+						}
+						var recovery backend.TranscriptPage
+						recovery.Entries = []backend.TranscriptEntry{page.Entries[0]}
+						f.server.presentSteerFiles(ctx, &snajpagentHistoryGrant{audience: lead.audience}, nil, &recovery)
+						if recovery.Entries[0].Text != text {
+							t.Fatal("recovery exposed steer paths")
+						}
+						f.server.presentSteerFiles(ctx, &snajpagentHistoryGrant{audience: lead.audience, scope: planDigest("scope")}, lead, &page)
+						if entry := page.Entries[0]; entry.Text != text || len(entry.Attachments) != 1 || entry.Attachments[0].ID != request.AttachmentIDs[0] {
+							t.Fatal("failed to restore caption and attachment")
+						}
+						page.Entries[0] = backend.TranscriptEntry{Kind: "userMessage", ItemID: "event/122/steering_added", Text: wire}
+						f.server.presentSteerFiles(ctx, &snajpagentHistoryGrant{audience: lead.audience}, lead, &page)
+						if page.Entries[0].Text != wire || len(page.Entries[0].Attachments) > 0 {
+							t.Fatal("modified unrelated plain steer")
+						}
+					}
 					if issueErr != nil || err != nil || attempt.InputProof.State != inputdelivery.ManagedProofAccepted ||
 						attempt.InputProof.Sequence != 121 || attempt.InputProof.Event != test.event || attempt.InputProof.RequestID != nativeID {
 						return fmt.Errorf("terminal receipt lost after pending: %v, %v, %s", issueErr, err, attempt.InputProof.State)

@@ -602,7 +602,13 @@ func (s *Server) snajpagentComposerSelection(ctx context.Context, lead *snajpage
 		if err := s.bindSnajpagentDeliverySelection(ctx, lead); err != nil {
 			return selection, err
 		}
-		current, err := currentSnajpagentSelection(lead, state)
+		// An active turn has no idle Direct revision. Its settings and
+		// launch catalog still bind the offer and the targeted dispatch.
+		resolve := currentSnajpagentSelection
+		if state.Active && lead.custody.Spec.Worker.AllowPrimarySelection {
+			resolve = observedSnajpagentSelection
+		}
+		current, err := resolve(lead, state)
 		if err != nil {
 			return selection, err
 		}

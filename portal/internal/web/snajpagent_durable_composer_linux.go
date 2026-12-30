@@ -13,7 +13,6 @@ import (
 
 	"github.com/aither64/codex-web/conversation/backend"
 	"github.com/aither64/dev-workspace/portal/internal/inputdelivery"
-	"github.com/aither64/dev-workspace/portal/internal/session"
 	"github.com/aither64/dev-workspace/portal/internal/snajpruntime/sessionlaunch"
 	"github.com/aither64/dev-workspace/portal/internal/snajpruntime/sessionview"
 	"github.com/aither64/dev-workspace/portal/internal/snajpruntime/stop"
@@ -21,6 +20,7 @@ import (
 )
 
 var (
+	errSnajpagentSteerFilesUnavailable       = errors.New("steer attachments unavailable")
 	errSnajpagentDurableComposerOfferChanged = errors.New("saved composer offer changed")
 	errSnajpagentDurableComposerTargetEnded  = errors.New("saved steer turn ended")
 	errSnajpagentDurableComposerStopChanged  = errors.New("saved composer stop barrier superseded")
@@ -38,9 +38,11 @@ func snajpagentDurableComposerAction(mode inputdelivery.ManagedIntakeMode, turn 
 }
 
 func snajpagentDurableComposerHead(row inputdelivery.ManagedIntake) bool {
-	return row.Head && row.Key.Member == "lead" && row.Request != nil && len(row.Request.AttachmentIDs) == 0 &&
-		snajpagentDurableComposerAction(row.Request.Mode, row.Request.TurnID) != "" && row.Request.Message != "" &&
-		validCreationRequestText(row.Request.Message, session.MaxMessageBytes) && snajpagentPlainDirectCaption(row.Request.Message)
+	return row.Head && row.Key.Member == "lead" && row.Request != nil &&
+		snajpagentDurableComposerAction(row.Request.Mode, row.Request.TurnID) != "" &&
+		(len(row.Request.AttachmentIDs) == 0 && row.Request.Message != "" ||
+			len(row.Request.AttachmentIDs) > 0 && row.Request.Mode == inputdelivery.ManagedIntakeSteer) &&
+		snajpagentPlainDirectCaption(row.Request.Message)
 }
 
 func snajpagentDurableComposerTarget(lead *snajpagentHistoryLead, dest inputdelivery.ManagedIntakeDestination) (stop.Target, error) {
@@ -167,9 +169,8 @@ func (s *Server) verifySnajpagentDurableComposerOffer(ctx context.Context, lead 
 func (s *Server) executeSnajpagentDurableComposer(ctx context.Context, lead *snajpagentHistoryLead, store *inputdelivery.ManagedStore,
 	row inputdelivery.ManagedIntake, admit func(context.Context) error, verifySelection func(context.Context, snajpagentFrontierSelection) error,
 ) error {
-	if store == nil || !row.Head || row.State != inputdelivery.ManagedIntakeQueued || row.Request == nil ||
-		verifySelection == nil || len(row.Request.AttachmentIDs) != 0 ||
-		!validCreationRequestText(row.Request.Message, session.MaxMessageBytes) || !snajpagentPlainDirectCaption(row.Request.Message) ||
+	if store == nil || !snajpagentDurableComposerHead(row) || row.State != inputdelivery.ManagedIntakeQueued ||
+		verifySelection == nil ||
 		s.uploadStore != nil && s.uploadStore.ValidateInitialText(row.Request.Message) != nil {
 		return sessionlaunch.ErrHeld
 	}
@@ -242,6 +243,17 @@ func (s *Server) executeSnajpagentDurableComposer(ctx context.Context, lead *sna
 		(observed.state.Sequence <= observed.settled.FinalIdle.Sequence || observed.state.End <= observed.settled.FinalIdle.End) {
 		return sessionlaunch.ErrHeld
 	}
+	wire := row.Request.Message
+	var checkFiles func(context.Context) error
+	if len(row.Request.AttachmentIDs) != 0 {
+		wire, checkFiles, err = s.openSteerFiles(ctx, lead, row)
+		if err != nil {
+			if ctx.Err() != nil {
+				return ctx.Err()
+			}
+			return errSnajpagentSteerFilesUnavailable
+		}
+	}
 	controller, err := client.AcquireControllerWithReserveRefusal(ctx)
 	if err != nil {
 		return err
@@ -255,7 +267,7 @@ func (s *Server) executeSnajpagentDurableComposer(ctx context.Context, lead *sna
 	owner, dest := lead.custody.Owner, row.Destination
 	detail := snajpagentComposerDetail{Schema: 1, Boot: owner.BootID, PID: owner.PID, Start: owner.StartTicks,
 		ReceiptID: dest.ReceiptID, ReceiptSHA256: dest.ReceiptSHA256, Settings: savedSnajpagentComposerSelection(observed.selection),
-		StopOperation: observed.settled.OperationID}
+		StopOperation: observed.settled.OperationID, UploadClaimSHA256: row.Request.UploadClaimSHA256}
 	detailJSON, err := json.Marshal(detail)
 	if err != nil {
 		return err
@@ -268,9 +280,9 @@ func (s *Server) executeSnajpagentDurableComposer(ctx context.Context, lead *sna
 		Claim: &inputdelivery.ManagedClaim{SessionID: owner.SessionID, InstanceID: owner.InstanceID, RequestID: requestID},
 		Intent: inputdelivery.ManagedIntent{Mode: inputdelivery.ManagedComposer, ComposerAction: action, Caller: key.Member,
 			Target: key.Conversation, Incarnation: key.Conversation, BindingRevision: dest.BindingRevision,
-			Selection: row.Request.SelectionSHA256, Operation: attemptID, Wire: row.Request.Message, TurnID: row.Request.TurnID,
+			Selection: row.Request.SelectionSHA256, Operation: attemptID, Wire: wire, TurnID: row.Request.TurnID,
 			ControllerGeneration: controller.Generation, Frontier: inputdelivery.ManagedFrontier(snajpagentStopBound(observed.state)),
-			TextSHA256: inputdelivery.ManagedTextSHA256(row.Request.Message), Detail: detailJSON},
+			TextSHA256: inputdelivery.ManagedTextSHA256(wire), Detail: detailJSON},
 	}
 	exchange, err := bindSnajpagentComposerNative(client, attempt, detail)
 	if err != nil {
@@ -323,6 +335,11 @@ func (s *Server) executeSnajpagentDurableComposer(ctx context.Context, lead *sna
 	if err := checkEnrollment(ctx); err != nil {
 		return s.finishUnwrittenSnajpagentComposer(ctx, store, row, attempt, delivery, err)
 	}
+	if checkFiles != nil {
+		if err := checkFiles(ctx); err != nil {
+			return s.finishUnwrittenSnajpagentComposer(ctx, store, row, attempt, delivery, err)
+		}
+	}
 	return s.dispatchSnajpagentIssuedComposer(ctx, store, row, attempt, delivery, exchange, controller)
 }
 
@@ -370,8 +387,12 @@ func (s *Server) dispatchSnajpagentIssuedComposer(ctx context.Context, store *in
 func (s *Server) finishUnwrittenSnajpagentComposer(ctx context.Context, store *inputdelivery.ManagedStore,
 	row inputdelivery.ManagedIntake, issued inputdelivery.ManagedAttempt, delivery snajpagentDirectDelivery, veto error,
 ) error {
-	if errors.Is(veto, errSnajpagentDurableSendSuperseded) {
-		return errors.Join(veto, saveSnajpagentIssuedNonissue(ctx, issued, delivery.save))
+	if len(row.Request.AttachmentIDs) != 0 || errors.Is(veto, errSnajpagentDurableSendSuperseded) {
+		// Stop or the pass deadline may have cancelled the issuer already.
+		// Persist the proof before relinquishing the destination guard.
+		cleanup, cancel := context.WithTimeout(s.operationContext, time.Second)
+		defer cancel()
+		return errors.Join(veto, saveSnajpagentIssuedNonissue(cleanup, issued, delivery.save))
 	}
 	return errors.Join(veto, s.requeueSnajpagentIssuedNonissue(store, row, issued, delivery.checkRead))
 }
@@ -389,7 +410,7 @@ func snajpagentDurableComposerClaim(row inputdelivery.ManagedIntake, attempt inp
 		attempt.Intent.ComposerAction != action || attempt.Intent.Selection != row.Request.SelectionSHA256 || attempt.Claim == nil ||
 		attempt.Claim.SessionID != dest.Handle.Conversation.NativeID || attempt.Claim.InstanceID != dest.OwnerInstance ||
 		json.Unmarshal(attempt.Intent.Detail, &detail) != nil || detail.Schema != 1 || detail.Queue != nil ||
-		detail.Boot == "" || detail.PID <= 0 || detail.Start == 0 || !detail.Settings.valid() ||
+		detail.UploadClaimSHA256 != row.Request.UploadClaimSHA256 || detail.Boot == "" || detail.PID <= 0 || detail.Start == 0 || !detail.Settings.valid() ||
 		detail.ReceiptID != dest.ReceiptID || detail.ReceiptSHA256 != dest.ReceiptSHA256 || detail.StopOperation != dest.StopOperationID {
 		return detail, inputdelivery.ErrConflict
 	}
@@ -537,7 +558,7 @@ func (s *Server) advanceSnajpagentDurableComposer(ctx context.Context, lead *sna
 				return nil
 			}
 			if errors.Is(issueErr, errSnajpagentDurableSendSuperseded) ||
-				errors.Is(issueErr, errSnajpagentDurableComposerStopChanged) || errors.Is(issueErr, errSnajpagentDurableComposerTargetEnded) {
+				errors.Is(issueErr, errSnajpagentSteerFilesUnavailable) || errors.Is(issueErr, errSnajpagentDurableComposerStopChanged) || errors.Is(issueErr, errSnajpagentDurableComposerTargetEnded) {
 				return s.refuseSnajpagentDurableSend(ctx, store, current, admit)
 			}
 			return issueErr
@@ -556,6 +577,9 @@ func (s *Server) advanceSnajpagentDurableComposer(ctx context.Context, lead *sna
 		return err
 	}
 	if err := admit(ctx); err != nil {
+		return err
+	}
+	if err := s.settleSteerFiles(ctx, current, attempt); err != nil {
 		return err
 	}
 	_, err = store.ReconcileIntake(ctx, current, time.Now().Add(time.Second).UnixMilli())

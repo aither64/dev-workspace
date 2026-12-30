@@ -492,7 +492,7 @@ func (s *Server) advanceSnajpagentDurableSend(ctx context.Context, lead *snajpag
 		if err != nil {
 			return err
 		}
-	} else if row.Request != nil && len(row.Request.AttachmentIDs) == 0 &&
+	} else if row.Request != nil &&
 		snajpagentDurableComposerAction(row.Request.Mode, row.Request.TurnID) != "" {
 		return s.advanceSnajpagentDurableComposer(ctx, lead, store, row, admit)
 	}
@@ -703,6 +703,9 @@ func (s *Server) reconcileRetainedSnajpagentDurableSend(ctx context.Context, row
 		return false, err
 	}
 	if err := admit(); err != nil {
+		return false, err
+	}
+	if err := s.settleSteerFiles(ctx, row, attempt); err != nil {
 		return false, err
 	}
 	return store.ReconcileIntake(ctx, row, time.Now().UnixMilli())

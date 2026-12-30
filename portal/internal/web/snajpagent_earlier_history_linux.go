@@ -166,6 +166,7 @@ func (s *Server) readSnajpagentEarlierHistory(ctx context.Context, grant *snajpa
 	if err != nil {
 		return empty, true, err
 	}
+	s.presentSteerFiles(ctx, grant, nil, &page)
 	if !projectSnajpagentEarlierMessages(&page) {
 		return empty, true, history.ErrInvalidPage
 	}

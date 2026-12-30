@@ -196,7 +196,7 @@ func (r ManagedIntakeRequest) valid(k ManagedIntakeKey) bool {
 	}
 	files := len(r.AttachmentIDs) > 0
 	if files {
-		if r.Mode != ManagedIntakeSend || !managedHex(r.UploadClaimSHA256, 64) || !managedHex(r.WireSHA256, 64) {
+		if (r.Mode != ManagedIntakeSend && r.Mode != ManagedIntakeSteer) || !managedHex(r.UploadClaimSHA256, 64) || !managedHex(r.WireSHA256, 64) {
 			return false
 		}
 		seen := make(map[string]bool, len(r.AttachmentIDs))

@@ -311,6 +311,10 @@ func (s *Server) captureSnajpagentFork(ctx context.Context, grant *snajpagentHis
 	if err != nil {
 		return result, nil, err
 	}
+	// A single-pair seed cannot transfer local file authority.
+	if s.uploadStore != nil && s.uploadStore.ReferencesInitialUploads(snapshot.User) {
+		return result, nil, sessionlaunch.ErrHeld
+	}
 	if goals != "" {
 		err = client.GoalSnapshotReady(ctx, watermark, revision)
 	} else {

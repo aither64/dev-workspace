@@ -782,6 +782,13 @@ commands that can read their saved outcomes and pre-frame refusals.
 Keep the browser SDK that understands Queue creation sequence receipts.
 These readers are required after the inbox drains.
 
+Once a workspace accepts a Steer with files, keep a viewer and lifecycle
+commands that understand attached Steer requests, file receipts and
+history. Earlier viewers can reject saved entries or show private file
+paths. Draining the inbox leaves those entries in place. To stop new
+requests during rollback, disable automatic steering on a compatible
+viewer and retain the delivery database and upload catalog together.
+
 Before disabling a mode, verify that the inbox has drained under the
 same serving fence. Select a compatible portal with that mode disabled.
 Preserve the inbox and its receipts. The portal returns a compatible list
@@ -973,10 +980,11 @@ Direct files on its exact writer. Install it with mode `0444`. Schema `1` requir
 and the booleans `direct_upload`, `recovery` and `download`. Each is checked
 independently when used. New requires both upload and recovery
 and the native file continuity proof. The portal checks the writer that
-owns the reservation again before dispatch. Direct uploads also require
-the supported fixed typed lead. Recovery looks up exact Direct inputs. Download covers proved files for active
-conversations. Existing reservations on the original writer
-keep their original permissions.
+owns the reservation again before dispatch. Direct uploads require a managed
+lead. A Solo lead with provider selection also needs a writer that
+supports automatic steering. Recovery looks up exact Direct inputs.
+Download covers proved files for active conversations. Existing
+reservations on the original writer keep their original permissions.
 
 Qualify the paired app and native writer on the installed file lifecycle before
 adding the companion through the site configuration. Preserve the existing
