@@ -95,9 +95,14 @@ func TestRepositorySummaryLimitDoesNotHideHistory(t *testing.T) {
 	if result.Summary != nil || !result.SummaryDeferred || len(result.History.Commits) != 2 {
 		t.Fatalf("history was lost or totals misreported: %#v", result)
 	}
+	commands := traceReviewGit(t)
 	failure := reviewRequest(t, s, "GET", "/api/sessions/example/repository-summary"+query+"&snapshot="+result.Snapshot, "", 422)
 	if string(failure["code"]) != `"review_limit"` {
 		t.Fatalf("missing summary limit cause: %s", failure)
+	}
+	data, err := os.ReadFile(commands)
+	if err != nil || !strings.Contains(string(data), "diff --raw") || strings.Contains(string(data), "rev-list --count") {
+		t.Fatalf("expected file limit before commit walk: %v %s", err, data)
 	}
 	var batch struct {
 		Repositories []reviewHistoryResponse `json:"repositories"`

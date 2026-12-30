@@ -104,8 +104,8 @@ func decodeReview(t *testing.T, value any, target any) {
 	}
 }
 
-func TestRepositoryReviewBatchesAndDirectRegistrationAvoidDiscovery(t *testing.T) {
-	s, _, _, _ := reviewWebFixture(t)
+func traceReviewGit(t *testing.T) string {
+	t.Helper()
 	realGit, err := exec.LookPath("git")
 	if err != nil {
 		t.Fatal(err)
@@ -118,6 +118,12 @@ func TestRepositoryReviewBatchesAndDirectRegistrationAvoidDiscovery(t *testing.T
 	t.Setenv("REVIEW_REAL_GIT", realGit)
 	t.Setenv("REVIEW_GIT_LOG", commands)
 	t.Setenv("PATH", tools+string(os.PathListSeparator)+os.Getenv("PATH"))
+	return commands
+}
+
+func TestRepositoryReviewBatchesAndDirectRegistrationAvoidDiscovery(t *testing.T) {
+	s, _, _, _ := reviewWebFixture(t)
+	commands := traceReviewGit(t)
 	id := repository.ReviewID("project")
 	query := "?repository=" + id
 	endpoint := "/api/sessions/example/repository-"

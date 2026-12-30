@@ -569,9 +569,10 @@ The repository overview puts each card on its own row. The review controls
 stay visible above **Local commits**. Its closed summary shows the commit count
 and changed-file count for the complete frozen base/head comparison. History
 and summary use separate requests, so **Compare** and commit navigation are
-available while the summary loads. The summary shows **Loading totals…** until the
-totals arrive, or **Totals unavailable** if they cannot be loaded. If only the
-totals fail, the commit list and **Compare** remain usable. The disclosure stays
+available while the summary loads. If the comparison is too large for totals,
+check the review base. If the base goes back years, select the commit where
+the work began and refresh the comparison. You can still browse commits and
+use **Compare** when only the totals fail. The disclosure stays
 open during status refreshes while the card is retained; a full page reload
 closes it. Capture failures appear next to the actions even when history is
 closed.

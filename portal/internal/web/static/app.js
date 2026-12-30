@@ -5106,7 +5106,7 @@
     };
     const loadReview = () => {
       if (review || reviewLoading) return;
-      reviewLoading = import("/static/repository-review.js?v=17").then(module => {
+      reviewLoading = import("/static/repository-review.js?v=18").then(module => {
         if (!active() || listCount === null || listFailedAt !== -Infinity) return;
         review = module.mount({slug, element, requestReview: scopedRequest, createCopyButton: assets.createCopyButton,
           nonce: page.querySelector('meta[name="style-nonce"]')?.content || ""});
@@ -14134,7 +14134,7 @@
     if (repositoryReview || repositoryReviewLoading) return repositoryReviewLoading;
     const element = document.getElementById("repositories");
     if (!element) return;
-    repositoryReviewLoading = import("/static/repository-review.js?v=17").then((module) => {
+    repositoryReviewLoading = import("/static/repository-review.js?v=18").then((module) => {
       repositoryReview = module.mount({
         slug, element, nonce: document.querySelector('meta[name="style-nonce"]')?.content || "",
         createCopyButton: conversationAssets.createCopyButton,

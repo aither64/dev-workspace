@@ -187,7 +187,7 @@ export function mount({slug, nonce, element, createCopyButton, requestReview = r
   };
   const historyFailure = (state, error) => {
     const summary = historySummaryTarget(state);
-    if (summary) { summary.classList.add("muted"); summary.textContent = "Totals unavailable"; }
+    if (summary) { summary.classList.add("muted"); summary.textContent = ""; }
     showFailure(state.card.querySelector("[data-repository-commits]"), error);
   };
   const renderHistorySummary = (state, payload) => {
@@ -203,9 +203,8 @@ export function mount({slug, nonce, element, createCopyButton, requestReview = r
         counts(summary, payload.summary.stats, true);
       } else if (payload.summaryErrorCode === "review_limit") {
         summary.textContent = "Comparison too large for totals. Check the review base.";
-      } else summary.textContent = payload.summaryDeferred ? "Loading totals…" : "Totals unavailable";
+      } else summary.textContent = payload.summaryDeferred ? "Loading totals…" : payload.summaryError || "";
     }
-    return available;
   };
   const loadHistorySummary = async (state, payload) => {
     state.pendingSummary = payload;
@@ -267,10 +266,9 @@ export function mount({slug, nonce, element, createCopyButton, requestReview = r
       }
       row.append(subjectGroup, identity); item.prepend(row); list.append(item);
     }
-    const available = renderHistorySummary(state, payload);
+    renderHistorySummary(state, payload);
     target.replaceChildren(node("p", "muted repository-history-base", short(payload.pair.base) + " → " +
       short(payload.pair.head) + " · " + payload.pair.baseLabel));
-    if (!available && !payload.summaryDeferred) target.append(node("p", "notice warning", payload.summaryError || "Comparison totals are unavailable."));
     if (payload.pair.warning) target.append(node("p", "notice warning", payload.pair.warning));
     target.append(list);
     if (!payload.history.commits.length) target.append(node("p", "muted", "No commits in this comparison."));

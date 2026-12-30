@@ -578,11 +578,12 @@ func (s *Server) reviewHistory(ctx context.Context, summary *session.Summary, re
 
 func (service *repositoryReviewService) reviewSummary(ctx context.Context, snapshot *repositoryReviewSnapshot) (reviewHistorySummary, error) {
 	return cachedReview(ctx, service, repositoryIncarnationKey(snapshot.Incarnation, fmt.Sprintf("summary:%t\x00", snapshot.LegacyFiles)+snapshot.Repo.Directory+"\x00"+snapshot.Pair.Base+"\x00"+snapshot.Pair.Head), func(ctx context.Context) (reviewHistorySummary, error) {
-		count, err := service.reader.CommitCount(ctx, snapshot.Repo, snapshot.Pair)
+		// Enforce the file limit before walking a potentially years-long commit range.
+		files, err := service.countedComparisonFiles(ctx, snapshot)
 		if err != nil {
 			return reviewHistorySummary{}, err
 		}
-		files, err := service.countedComparisonFiles(ctx, snapshot)
+		count, err := service.reader.CommitCount(ctx, snapshot.Repo, snapshot.Pair)
 		if err != nil {
 			return reviewHistorySummary{}, err
 		}
