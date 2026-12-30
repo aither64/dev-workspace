@@ -16,6 +16,7 @@ import (
 	"time"
 
 	"github.com/aither64/dev-workspace/portal/internal/codexproviders"
+	"github.com/aither64/dev-workspace/portal/internal/repository"
 	"github.com/aither64/dev-workspace/portal/internal/session"
 	"github.com/aither64/dev-workspace/portal/internal/snajpruntime/providerconfig"
 	"golang.org/x/sys/unix"
@@ -230,9 +231,11 @@ func TestProtectedSidebarBrowser(t *testing.T) {
 				return
 			}
 			summary := &session.Summary{Manifest: session.Manifest{Slug: "sidebar-fixture"}}
+			statuses := s.repository.Skeleton(summary.Slug, current, false)
+			statuses[0].PushStatus = repository.PushStatusExactlyPushed
 			var list strings.Builder
 			if err := s.templates.ExecuteTemplate(&list, "repositories", pageData{
-				Session: summary, Repositories: s.repository.Skeleton(summary.Slug, current, false),
+				Session: summary, Repositories: statuses,
 			}); err != nil {
 				http.Error(w, "fixture render failed", http.StatusInternalServerError)
 				return

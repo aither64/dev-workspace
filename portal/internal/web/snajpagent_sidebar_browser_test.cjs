@@ -176,7 +176,7 @@ async function foregroundHistory(browser, origin) {
         await route.continue();
       };
       await page.route(reviewModule, holdReview);
-      if (compareOrdinary) await page.route(ordinaryDetails, holdDetails);
+      await page.route(ordinaryDetails, holdDetails);
       const repositories = page.locator("#session-tab-repositories");
       const card = page.locator("#repositories [data-repository-name=fixture-app]");
       await expect(card).toBeHidden();
@@ -191,16 +191,22 @@ async function foregroundHistory(browser, origin) {
           await page.unroute(reviewModule, holdReview);
         }
         await expect(page.locator("#repositories .repository-overview")).toBeVisible();
+        if (!compareOrdinary) {
+          const refreshed = page.waitForResponse(reply => new URL(reply.url()).pathname + new URL(reply.url()).search === detailsPath);
+          releaseDetails();
+          await refreshed;
+          await expect(card.locator(".badge")).toHaveText("Pushed");
+        }
         const firstCard = await card.elementHandle();
         await page.getByRole("tab", {name: "Handoff", exact: true}).click();
         await expect(card).toBeHidden();
         await repositories.click();
         assert(await card.isVisible(), `${slug} waited before painting its warm list`);
         assert(await firstCard.evaluate(node => node === document.querySelector("#repositories [data-repository-name=fixture-app]")));
-        if (!compareOrdinary) assert.equal(readCount(detailsPath), reads, `${slug} repeated the scoped list read`);
+        if (!compareOrdinary) assert.equal(readCount(detailsPath), reads + 1, `${slug} repeated the scoped list read`);
       } finally {
         releaseDetails();
-        if (compareOrdinary) await page.unroute(ordinaryDetails, holdDetails);
+        await page.unroute(ordinaryDetails, holdDetails);
       }
     };
     const initialCount = page.waitForResponse(reply => new URL(reply.url()).pathname + new URL(reply.url()).search === countPath);
@@ -212,6 +218,7 @@ async function foregroundHistory(browser, origin) {
     const count = repositories.locator(".rail-label");
     await expect(count).toHaveText("Repositories (3)");
     assert.equal(readCount(countPath), 1);
+    assert.equal(readCount(listPath), 0);
     await instantCards("Snajpagent", listPath);
     await page.getByRole("tab", {name: "Handoff", exact: true}).click();
     const latestCount = async (state, expected, reads) => {
@@ -224,7 +231,7 @@ async function foregroundHistory(browser, origin) {
       await expect(page.locator("#repositories")).toBeHidden();
       await expect(page.locator("#repositories [data-repository-name=fixture-app]")).toBeHidden();
       assert.equal(readCount(countPath), reads);
-      assert.equal(readCount(listPath), 0);
+      assert.equal(readCount(listPath), 1);
     };
     await latestCount("added", "4", 2);
     await latestCount("removed", "2", 3);
@@ -248,7 +255,7 @@ async function foregroundHistory(browser, origin) {
     await expect(page.locator("#repositories [data-repository-name=fixture-successor]")).toBeVisible();
     await expect(page.locator("#repositories [data-repository-name=fixture-app]")).toHaveCount(0);
     await expect(page.getByRole("tab", {name: "Repositories (3)", exact: true})).toBeVisible();
-    assert.equal(readCount(listPath), 1);
+    assert.equal(readCount(listPath), 2);
     assert.equal(readCount("/api/sessions/sidebar-fixture/team-stats?roster=1"), 1);
     assert.equal(readCount("/api/sessions/sidebar-fixture/team"), 0);
     const hiddenReads = readCount(countPath);
@@ -258,7 +265,7 @@ async function foregroundHistory(browser, origin) {
     await expect(count).toHaveText("Repositories (2)", {timeout: 2_000});
     await expect(successor).toHaveCount(0);
     await expect(page.locator("#repositories [data-repository-name=fixture-tools]")).toBeVisible();
-    assert.equal(readCount(listPath), 2);
+    assert.equal(readCount(listPath), 3);
 
     await page.setExtraHTTPHeaders({"X-Fixture-Repository-List": "unavailable"});
     await page.clock.fastForward(65_000);
@@ -270,7 +277,7 @@ async function foregroundHistory(browser, origin) {
     await page.evaluate(() => document.dispatchEvent(new CustomEvent("session-section-change", {detail: "repositories"})));
     assert(await retainedCard.evaluate(card => Boolean(card.closest("[inert]"))), "a sync reactivated retained repository controls after a failed list refresh");
     assert(await listError.evaluate(notice => !notice.closest("[inert]")), "the repository warning must remain accessible");
-    assert.equal(readCount(listPath), 3);
+    assert.equal(readCount(listPath), 4);
 
     await page.setExtraHTTPHeaders({"X-Fixture-Repository-List": "changed"});
     await page.clock.fastForward(65_000);
@@ -278,7 +285,7 @@ async function foregroundHistory(browser, origin) {
     await expect(listError).toHaveCount(0);
     assert(await successor.evaluate(card => !card.closest("[inert]")), "a verified list refresh did not restore repository controls");
     await expect(count).toHaveText("Repositories (3)");
-    assert.equal(readCount(listPath), 4);
+    assert.equal(readCount(listPath), 5);
     assert.equal(readCount(countPath), hiddenReads);
 
     let releaseList, finishList;
@@ -309,7 +316,7 @@ async function foregroundHistory(browser, origin) {
     await expect(page.locator("#repositories")).toBeHidden();
     await expect.poll(() => readCount(countPath)).toBeGreaterThan(hiddenReads);
     await expect(count).toHaveText("Repositories (3)");
-    assert.equal(readCount(listPath), 5);
+    assert.equal(readCount(listPath), 6);
     await page.setExtraHTTPHeaders({"X-Fixture-Limits": "unavailable"});
     await page.reload();
     await expect(limits).toContainText("?");
@@ -321,7 +328,7 @@ async function foregroundHistory(browser, origin) {
     await expect(page.locator("#repositories")).toBeHidden();
     assert.equal(readCount("/api/sessions/sidebar-codex-fixture/details?section=repository-count"), 0);
     await instantCards("Codex", "/api/sessions/sidebar-codex-fixture/details", true);
-    console.log("Both backends painted real cards without waiting for details or the review module. Fresh Snajpagent entries used zero list GETs.");
+    console.log("Both backends painted real cards without waiting for details or the review module. One scoped refresh populated the initial Snajpagent cards.");
 
     const repositoryPanel = page.locator("#repositories");
     const card = repositoryPanel.locator("[data-repository-name=fixture-app]");

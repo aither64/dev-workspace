@@ -5060,7 +5060,8 @@
       value: Number(tab?.dataset.repositoryCountValue)};
     const initialList = initialCount.known && element.querySelector(".repo-grid");
     let listCount = initialList ? initialCount.value : null;
-    let listAt = initialList ? Date.now() : -Infinity;
+    // Initial cards have registration data only. Refresh on first display.
+    let listAt = -Infinity;
     // A failed refresh delays the next read without authorizing retained controls.
     let listFailedAt = -Infinity;
     let repositoryCount = resourceCountPresentation(initialCount);

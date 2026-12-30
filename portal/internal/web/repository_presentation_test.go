@@ -62,9 +62,9 @@ func TestWorkflowSummaryAvailability(t *testing.T) {
 		compact   string
 	}{
 		{"local only", repository.Status{}, false, false, false, ""},
-		{"origin skeleton", repository.Status{Origin: origin}, true, false, false, "Workflows · unavailable"},
-		{"legacy origin skeleton", repository.Status{GitHub: "example/project"}, true, false, false, "Workflows · unavailable"},
-		{"lookup failed", repository.Status{Origin: origin, OriginError: "unavailable", Runs: []repository.Run{{Conclusion: "success"}}}, true, false, false, "Workflows · unavailable"},
+		{"origin skeleton", repository.Status{Origin: origin}, false, false, false, ""},
+		{"legacy origin skeleton", repository.Status{GitHub: "example/project"}, false, false, false, ""},
+		{"lookup failed", repository.Status{Origin: origin, OriginError: "unavailable", Runs: []repository.Run{{Conclusion: "success"}}}, false, false, false, ""},
 		{"successful zero", repository.Status{Origin: origin, Runs: []repository.Run{}}, true, true, false, "Workflows · 0 total"},
 		{"local supplied runs", repository.Status{Runs: []repository.Run{{Conclusion: "success"}}}, true, true, true, ""},
 	} {
@@ -107,16 +107,16 @@ func TestWorkflowCardsShowClosedCountersAndRunDetails(t *testing.T) {
 		{"local only", repository.Status{Name: "local"}, nil,
 			[]string{`data-repository-workflows`, `repository-workflows-compact`}},
 		{"archived skeleton", repository.Status{Name: "project", Origin: origin},
-			[]string{`Workflows · unavailable`, `role="note"`, `Workflow runs are unavailable for the exact selected revision`},
-			[]string{`data-repository-workflows`, `repository-workflow-counters`, `Workflows · 0 total`}},
+			nil,
+			[]string{`data-repository-workflows`, `repository-workflow-counters`, `repository-workflows-compact`}},
 		{"successful zero", repository.Status{Name: "project", Origin: origin, Runs: []repository.Run{}},
 			[]string{`Workflows · 0 total`, `role="note"`, `Workflows: 0 runs returned for this revision`,
 				`No workflow runs were returned for this revision. The lookup returns up to 100 runs.`},
 			[]string{`data-repository-workflows`, `repository-workflow-counters`, `Workflows · unavailable`}},
 		{"lookup error", repository.Status{Name: "project", Origin: origin, OriginError: "<timeout>",
 			Runs: []repository.Run{{Conclusion: "success"}}},
-			[]string{`GitHub: &lt;timeout&gt;`, `Workflows · unavailable`},
-			[]string{`data-repository-workflows`, `repository-workflow-counters`, `Workflows · 0 total`}},
+			[]string{`GitHub: &lt;timeout&gt;`},
+			[]string{`data-repository-workflows`, `repository-workflow-counters`, `repository-workflows-compact`}},
 		{"returned runs", repository.Status{Name: "project", Origin: origin, Runs: []repository.Run{
 			{WorkflowName: "<build>", Status: "completed", Conclusion: "success", HeadSHA: strings.Repeat("a", 40),
 				URL: "https://github.com/example/project/actions/runs/123"},

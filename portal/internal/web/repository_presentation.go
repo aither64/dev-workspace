@@ -27,21 +27,16 @@ type workflowSummaryView struct {
 // workflowSummary describes only the runs returned for the selected revision.
 // A nil run slice means that no successful lookup has supplied run data yet.
 func workflowSummary(status repository.Status) workflowSummaryView {
-	if status.Origin == nil && status.GitHub == "" && status.OriginError == "" && status.Runs == nil {
+	// Pending and mismatched heads have no runs to show. The card already
+	// reports push status and any origin error.
+	if status.Runs == nil || status.OriginError != "" {
 		return workflowSummaryView{}
 	}
-	view := workflowSummaryView{Show: true, Available: status.Runs != nil && status.OriginError == ""}
-	view.HasRuns = view.Available && len(status.Runs) > 0
+	view := workflowSummaryView{Show: true, Available: true, HasRuns: len(status.Runs) > 0}
 	if !view.HasRuns {
-		if view.Available {
-			view.CompactText = "Workflows · 0 total"
-			view.CompactLabel = "Workflows: 0 runs returned for this revision"
-			view.CompactTitle = "No workflow runs were returned for this revision. The lookup returns up to 100 runs."
-		} else {
-			view.CompactText = "Workflows · unavailable"
-			view.CompactLabel = "Workflow runs are unavailable for the exact selected revision"
-			view.CompactTitle = "Workflow run data for the exact selected revision is unavailable."
-		}
+		view.CompactText = "Workflows · 0 total"
+		view.CompactLabel = "Workflows: 0 runs returned for this revision"
+		view.CompactTitle = "No workflow runs were returned for this revision. The lookup returns up to 100 runs."
 		return view
 	}
 	var total, queued, running, successful, failed int

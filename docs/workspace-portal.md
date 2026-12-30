@@ -617,9 +617,12 @@ including completed runs without a successful conclusion. Skipped and neutral
 runs count only toward Total. Expanding the disclosure keeps each returned
 run's original status, conclusion, workflow name and link. Its open state
 survives refreshes of the same card and resets on a full page reload. A
-successful empty lookup shows **Workflows · 0 total** without a disclosure;
-missing or failed lookup data shows **Workflows · unavailable**, with any origin
-error shown on the card. A later nonempty result starts a new closed disclosure.
+successful empty lookup shows **Workflows · 0 total** without a disclosure.
+All backends use the same status lookup. The portal displays the registered
+cards immediately and adds workflow results once it verifies the revision.
+For active branches the local and remote heads must match. The card shows
+the push status and any origin error separately. A later nonempty result
+starts a new closed disclosure.
 
 Successful comparison responses always include `files` as a JSON array. An
 empty staged or unstaged snapshot, committed branch comparison, or commit diff

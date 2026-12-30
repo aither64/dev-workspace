@@ -2315,6 +2315,9 @@ func (s *Server) repositories(ctx context.Context, summary *session.Summary) []r
 			}
 		})
 	}
+	if ctx.Err() != nil {
+		return statuses
+	}
 	s.repositoryMu.Lock()
 	s.repositoryCache[summary.Slug] = cachedRepositories{
 		statuses: append([]repository.Status(nil), statuses...), created: time.Now(), repositories: string(repositoryJSON),

@@ -251,8 +251,8 @@ The Repositories tab shows one full-width card per repository. **Compare**,
 above **Local commits**, which starts closed while history loads in the
 background. History loads independently of its summary. The summary shows the full
 base-to-head commit count and changed-file count, including unpushed commits.
-It shows **Loading totals…** until these arrive, or **Totals unavailable** if
-they cannot be loaded. The commit list and **Compare** remain usable when
+It shows **Loading totals…** while counting and identifies comparisons
+that exceed the size limit. The commit list and **Compare** remain usable when
 summary calculation fails. The disclosure stays
 open during status refreshes for the same card; a full page reload closes it.
 Use the ellipsis after a subject to expand its message, select the subject to
@@ -270,19 +270,9 @@ from binary files; incomplete line totals are not shown. **Refresh commits**
 updates the list and totals together.
 Pagination appears only when there is another page to visit.
 
-When a repository with an origin has workflow runs, its card shows a closed
-**Workflows** disclosure. Its counters read Total, Queued, Running, Successful
-and Failed. Total counts
-the runs returned for the exact selected revision, up to 100, including skipped
-and neutral results. Queued includes requested, waiting and pending runs; Failed
-includes cancelled and other unsuccessful terminal results. Skipped and neutral
-runs appear only in Total, so the other counters need not add up to Total.
-Expanding the disclosure shows each run's original status, conclusion, workflow
-name and link. Its open state survives a same-card refresh and resets on a full
-page reload. A successful lookup with no runs shows **Workflows · 0 total** in
-place of the disclosure. A pending or failed lookup shows **Workflows ·
-unavailable**, with any origin error shown on the card. When runs return after
-either compact state, the disclosure starts closed again.
+Expand **Workflows** to see GitHub runs for the selected revision. For
+unpushed changes, check the branch status. The [portal guide](docs/workspace-portal.md#repository-comparisons)
+explains when results appear and how the counters work.
 
 Parent hashes open the parent's full commit page. Merge commits link each parent
 and show their diff against the first parent. Parent navigation can continue
@@ -317,7 +307,8 @@ Back and Forward restore previous views. Links survive portal restarts and
 branch movement, while the session, repository and required Git objects remain
 available. They do not fetch or retain Git objects.
 
-Active comparisons use the merge base with the locally available default branch.
+An explicit [review base](docs/dev-sessions.md#select-a-repository-review-base)
+takes precedence over the merge base with the local default branch.
 Repository status refreshes and history views save the exact base and head.
 Before merging, capture the final comparison explicitly with
 `dev-session worktree capture-comparison <slug> <repository> --as-is`. After

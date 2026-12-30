@@ -414,3 +414,73 @@ func TestSnajpagentReviewScopeRetainsArchiveAndIsolatesSession(t *testing.T) {
 		t.Fatalf("replacement scope = %s, %v", got, err)
 	}
 }
+
+func TestSnajpagentProtectedRepositoryStatus(t *testing.T) {
+	f := newProtectedHistoryFixture(t, true, false)
+	scope := f.audience.receipt
+	_, worktree, _ := reviewWorktreeFixture(t, scope.Workspace, scope.Slug)
+	head := strings.TrimSpace(webGitOutput(t, "-C", worktree, "rev-parse", "HEAD"))
+	manifest := filepath.Join(scope.Workspace, "work", scope.Slug, session.ManifestName)
+	data, err := os.ReadFile(manifest)
+	if err != nil {
+		t.Fatal(err)
+	}
+	data = []byte(strings.Replace(string(data), "repositories: []", "repositories:\n  - name: project\n    project: project\n    branch: feature\n    github: example/project", 1))
+	if err := os.WriteFile(manifest, data, 0644); err != nil {
+		t.Fatal(err)
+	}
+	current := func(ctx context.Context) error { return ctx.Err() }
+	f.openMounted(t, current, current)
+	log := filepath.Join(t.TempDir(), "calls")
+	f.server.repository.GH = ciTestExecutable(t, `
+echo "$1" >> '`+log+`'
+while [ ! -e '`+log+`.ready' ]; do sleep 0.02; done
+case "$1" in
+  api) echo '{"data":{"repository":{"ref":{"target":{"oid":"`+head+`"}}}}}' ;;
+  run) echo '[{"headSha":"`+head+`","workflowName":"Check branch","status":"completed","conclusion":"success"}]' ;;
+esac`)
+	token := f.mountedLanding(t)
+	path := "/api/sessions/" + scope.Slug + "/details?section="
+	f.mountedRequest(t, path+"repository-count", token, nil)
+	if _, err := os.Stat(log); !errors.Is(err, os.ErrNotExist) {
+		t.Fatal("landing or count queried GitHub")
+	}
+	first := make(chan *protectedHistoryResponse, 1)
+	go func() { first <- f.mountedRequest(t, path+"repositories", token, nil) }()
+	for {
+		if _, err := os.Stat(log); err == nil {
+			break
+		}
+		select {
+		case <-first:
+			t.Fatal("inspection ended before GitHub")
+		case <-time.After(10 * time.Millisecond):
+		}
+	}
+	runtime := f.server.snajpagentHistory
+	free := runtime.publication.TryLock()
+	if free {
+		runtime.publication.Unlock()
+	}
+	lock, lockErr := session.LockRuntimeExclusive(f.server.config.AuthorityDir, scope.Slug)
+	if lock != nil {
+		lock.Close()
+	}
+	if err := os.WriteFile(log+".ready", nil, 0600); err != nil {
+		t.Fatal(err)
+	}
+	response := <-first
+	if !free || lockErr != nil {
+		t.Fatalf("GitHub held session locks: %v %v", free, lockErr)
+	}
+	for _, w := range []*protectedHistoryResponse{response, f.mountedRequest(t, path+"repositories", token, nil)} {
+		var result struct{ RepositoriesHTML string }
+		if w.Code != 200 || json.Unmarshal(w.Body.Bytes(), &result) != nil ||
+			!strings.Contains(result.RepositoriesHTML, ">Pushed<") || !strings.Contains(result.RepositoriesHTML, "Check branch") {
+			t.Fatalf("repository refresh: %d %s", w.Code, w.Body)
+		}
+	}
+	if calls, err := os.ReadFile(log); err != nil || string(calls) != "api\nrun\n" {
+		t.Fatalf("expected one branch and workflow lookup across warm reads: %q, %v", calls, err)
+	}
+}

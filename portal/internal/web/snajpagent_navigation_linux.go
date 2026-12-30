@@ -50,12 +50,8 @@ func (s *Server) dispatchSnajpagentNavigation(w http.ResponseWriter, r *http.Req
 				return
 			}
 			if route == "details" {
-				if request.URL.RawQuery == snajpagentRepositoryCountQuery {
-					count := s.snajpagentRepositoryCount(request.Context(), summary)
-					s.writeJSON(writer, http.StatusOK, map[string]any{"conversationScope": scope, "repositoryCountSnapshot": count})
-					return
-				}
-				s.snajpagentRepositories(writer, request, summary, scope)
+				count := s.snajpagentRepositoryCount(request.Context(), summary)
+				s.writeJSON(writer, http.StatusOK, map[string]any{"conversationScope": scope, "repositoryCountSnapshot": count})
 				return
 			}
 			if route == "provider-limits" {
@@ -139,35 +135,63 @@ func (s *Server) withSnajpagentNavigation(w http.ResponseWriter, req *http.Reque
 	var audience snajpagentHistoryAudience
 	var tracking *session.Summary
 	var recheck func(context.Context) error
-	if found != nil && found.Archived {
-		var archived *snajpagentArchivedHistory
-		archived, err = s.openSnajpagentArchivedHistory(ctx, scope)
-		if err == nil {
-			defer archived.release()
-			audience, tracking, recheck = archived.audience, &archived.tracking, archived.recheck
+	var release func()
+	defer func() {
+		if release != nil {
+			release()
 		}
-	} else if err == nil {
-		lead, err = s.openProtectedHistoryLead(ctx, scope)
-		if err == nil {
-			defer lead.release()
-			audience = lead.audience
-			tracking, err = readySnajpagentNavigationTracking(lead)
-			recheck = func(ctx context.Context) error {
-				current, err := lead.reopen(ctx, scope)
-				if err != nil {
-					if lead.authorityLost {
-						return errSnajpagentHistoryAuthority
+	}()
+	open := func() {
+		if found != nil && found.Archived {
+			var archived *snajpagentArchivedHistory
+			archived, err = s.openSnajpagentArchivedHistory(ctx, scope)
+			if err == nil {
+				release = archived.release
+				audience, tracking, recheck = archived.audience, &archived.tracking, archived.recheck
+			}
+		} else if err == nil {
+			lead, err = s.openProtectedHistoryLead(ctx, scope)
+			if err == nil {
+				release = lead.release
+				audience = lead.audience
+				tracking, err = readySnajpagentNavigationTracking(lead)
+				recheck = func(ctx context.Context) error {
+					current, err := lead.reopen(ctx, scope)
+					if err != nil {
+						if lead.authorityLost {
+							return errSnajpagentHistoryAuthority
+						}
+						return err
 					}
-					return err
+					if !reflect.DeepEqual(current, lead.custody) {
+						return errSnajpagentNavigationScopeChanged
+					}
+					currentTracking, err := readySnajpagentNavigationTracking(lead)
+					if err != nil || !reflect.DeepEqual(currentTracking, tracking) {
+						return sessionlaunch.ErrHeld
+					}
+					return nil
 				}
-				if !reflect.DeepEqual(current, lead.custody) {
-					return errSnajpagentNavigationScopeChanged
-				}
-				currentTracking, err := readySnajpagentNavigationTracking(lead)
-				if err != nil || !reflect.DeepEqual(currentTracking, tracking) {
-					return sessionlaunch.ErrHeld
-				}
-				return nil
+			}
+		}
+	}
+	open()
+	// GitHub may take seconds. Keep both the publication lock and the
+	// session locks free during inspection, then verify the same audience
+	// and tracking again before publishing any card.
+	if err == nil && path == "/api/sessions/"+slug+"/details" && req.URL.RawQuery == snajpagentRepositoriesQuery && scoped && grant.audience == audience {
+		if current, _ := runtime.observedHistoryGrant(scope); current != grant {
+			retired()
+			return true
+		}
+		if err = recheck(ctx); err == nil {
+			original := tracking
+			release()
+			release = nil
+			handler = s.prepareSnajpagentRepositories(ctx, original)
+			open()
+			if err == nil && !reflect.DeepEqual(original, tracking) {
+				err = sessionlaunch.ErrHeld
 			}
 		}
 	}
@@ -257,21 +281,27 @@ func (s *Server) loadSnajpagentRepositoryPage(ctx context.Context, data *pageDat
 	s.loadRepositoryCheckoutPresence(data)
 }
 
-func (s *Server) snajpagentRepositories(w http.ResponseWriter, r *http.Request, summary *session.Summary, scope string) {
-	repositories, err := s.snajpagentRepositoryInventory(r.Context(), summary)
-	if err != nil {
-		s.writeReviewError(w, summary, err)
-		return
+func (s *Server) prepareSnajpagentRepositories(ctx context.Context, summary *session.Summary) func(http.ResponseWriter, *http.Request, *session.Summary, string, *snajpagentHistoryLead) {
+	inspection := *summary
+	repositories, err := s.snajpagentRepositoryInventory(ctx, summary)
+	inspection.Repositories = repositories
+	var data pageData
+	if err == nil {
+		data = pageData{Session: summary, Repositories: s.repositories(ctx, &inspection)}
+		s.loadRepositoryCheckoutPresence(&data)
 	}
-	statuses := s.repository.Skeleton(summary.Slug, repositories, summary.Archived)
-	data := pageData{Session: summary, Repositories: statuses}
-	s.loadRepositoryCheckoutPresence(&data)
-	var fragment strings.Builder
-	if err := s.templates.ExecuteTemplate(&fragment, "repositories", data); err != nil {
-		s.writeReviewError(w, summary, err)
-		return
+	return func(w http.ResponseWriter, _ *http.Request, summary *session.Summary, scope string, _ *snajpagentHistoryLead) {
+		if err != nil {
+			s.writeReviewError(w, summary, err)
+			return
+		}
+		var fragment strings.Builder
+		if err := s.templates.ExecuteTemplate(&fragment, "repositories", data); err != nil {
+			s.writeReviewError(w, summary, err)
+			return
+		}
+		s.writeJSON(w, http.StatusOK, map[string]any{"repositoriesHTML": fragment.String(), "conversationScope": scope, "repositoryCount": len(data.Repositories)})
 	}
-	s.writeJSON(w, http.StatusOK, map[string]any{"repositoriesHTML": fragment.String(), "conversationScope": scope, "repositoryCount": len(statuses)})
 }
 
 // The protected picker writes exactly one canonical member query.
