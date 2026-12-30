@@ -642,6 +642,14 @@ func TestSnajpagentInventoryForeignStoppedSoloNew(t *testing.T) {
 		reads      int
 	}{
 		{name: "cold coverage", want: true, reads: 1},
+		{name: "scoped archive refusal", want: true, reads: 1, alter: func(_ *snajpagentCreationReceipt, r *SnajpagentArchiveRecord) {
+			r.Receipt = &sessionview.PrepareShutdownReceipt{Status: sessionview.Rejected, Scoped: true,
+				Detail: "subscription credential protection is unavailable"}
+		}},
+		{name: "unscoped refusal", alter: func(_ *snajpagentCreationReceipt, r *SnajpagentArchiveRecord) {
+			r.Receipt = &sessionview.PrepareShutdownReceipt{Status: sessionview.Rejected,
+				Detail: "subscription credential protection is unavailable"}
+		}},
 		{name: "direct coverage", want: true, reads: 1, alter: func(_ *snajpagentCreationReceipt, r *SnajpagentArchiveRecord) {
 			r.Receipt.Proof.DirectCovered = true
 		}},

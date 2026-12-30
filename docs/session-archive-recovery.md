@@ -189,8 +189,13 @@ Keep the original application, the compatible verifier and the session
 directory together for recovery. Never replace the refusal with a
 successful shutdown receipt.
 
-A Solo worker can also refuse to certify subscription credential
-protection. Archive can finish in this case after checking the empty
+For a selectable Solo session, Archive verifies the native journal even
+when the portal cannot display the conversation. For archived Delete
+and package inventory, the original writer can verify the stopped
+journal without displaying chat. Keep that writer available.
+
+A Solo worker can refuse to certify subscription credential protection.
+Archive can finish in this case after checking the empty
 queue, idle worker and unchanged journal. It preserves the refusal.
 As with the Team case, the refusal cannot authorize a restart. Keep
 the updated portal available to read this record during recovery.

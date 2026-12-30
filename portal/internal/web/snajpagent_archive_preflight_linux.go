@@ -63,6 +63,32 @@ func (o SnajpagentArchivePreflightOptions) useNativeRoomArchive(installed *Snajp
 		lead.Spec.Descriptor.AppStorePath == o.Config.PackageRoot
 }
 
+// A selectable Solo can also lose display coverage after a tool call.
+// Use the same sealed native boundary for Archive. Resume still requires
+// its own proof and never inherits an archive-only refusal.
+func (o SnajpagentArchivePreflightOptions) soloVerifier(installed *SnajpagentNewServices, receipt snajpagentCreationReceipt, lead sessionlaunch.LeadCustody) string {
+	if !installed.ManagedSessionV1 {
+		return ""
+	}
+	if o.Operation == "delete" && o.ArchivedFrom != "" {
+		return stoppedSoloVerifier(receipt, lead)
+	}
+	if o.Operation == "archive" && lead.Spec.Descriptor.AppStorePath == o.Config.PackageRoot && stoppedSoloVerifier(receipt, lead) != "" {
+		return o.ArchiveVerifier
+	}
+	return ""
+}
+
+// After Stop the original qualified writer can verify its own settled EOF.
+// Live archive_eof still requires the separate paired verifier.
+func stoppedSoloVerifier(receipt snajpagentCreationReceipt, lead sessionlaunch.LeadCustody) string {
+	if receipt.Request.Team == nil && receipt.Request.Kind == "new" && receipt.Request.Fork == nil &&
+		receipt.Request.WholeFork == nil && lead.Spec.Worker.AllowPrimarySelection {
+		return filepath.Join(lead.Spec.Descriptor.AppStorePath, "bin", "snajpagent")
+	}
+	return ""
+}
+
 // PreflightSnajpagentArchive samples the original owner without changing it.
 func PreflightSnajpagentArchive(ctx context.Context, options SnajpagentArchivePreflightOptions) (SnajpagentArchiveSample, error) {
 	return preflightSnajpagentArchiveCommand(ctx, options, nil, nil)
@@ -324,6 +350,11 @@ func preflightSnajpagentArchiveCommand(ctx context.Context, options SnajpagentAr
 		recovery: installed.CheckReleasedRecovery, boundaries: installed.RecoveryWriterBoundaries,
 		authDirectory: installed.AuthDirectory, storeVersion: installed.deliveryStoreVersion(), turns: installed.ManagedSessionV1,
 		restart: options.Operation == snajpagentRestartOperation, restartInitialFiles: options.restartInitialFiles}
+	if verifier := options.soloVerifier(installed, receipt, lead); verifier != "" {
+		services.verifyArchive = func(ctx context.Context, snapshot ownerlaunch.StoppedJournalSnapshot) error {
+			return stop.VerifyArchiveEOF(ctx, snapshot, verifier, true)
+		}
+	}
 	var teamCheck func(context.Context) error
 	if services.restart && team != nil && len(installed.UpdateSources) != 0 {
 		if installed.UpdateWriter == nil || !snajpagentUpdatePackageRoot(installed.UpdateWriter.PackageRoot) {
@@ -421,7 +452,7 @@ func preflightSnajpagentArchiveCommand(ctx context.Context, options SnajpagentAr
 			return zero, err
 		}
 		if installed.ManagedSessionV1 {
-			if err := proveSnajpagentTerminalLeadPage(ctx, scope, lead, *options.ExpectedRecord, check); err != nil {
+			if err := proveSnajpagentTerminalLeadPage(ctx, scope, lead, *options.ExpectedRecord, check, options.soloVerifier(installed, receipt, lead)); err != nil {
 				return zero, err
 			}
 		}
@@ -676,7 +707,7 @@ func recoverSnajpagentArchiveDrain(ctx context.Context, options SnajpagentArchiv
 		if options.ExpectedRecord == nil {
 			return sessionlaunch.ErrHeld
 		}
-		if err := proveSnajpagentTerminalLeadPage(ctx, scope, lead, *options.ExpectedRecord, check); err != nil {
+		if err := proveSnajpagentTerminalLeadPage(ctx, scope, lead, *options.ExpectedRecord, check, options.soloVerifier(installed, receipt, lead)); err != nil {
 			return err
 		}
 	}
@@ -709,7 +740,7 @@ func readForeignSoloDelete(options SnajpagentArchivePreflightOptions, app, nativ
 }
 
 func proveSnajpagentTerminalLeadPage(ctx context.Context, scope SnajpagentReceiptScope, lead sessionlaunch.LeadCustody,
-	record SnajpagentArchiveRecord, check func(context.Context) error,
+	record SnajpagentArchiveRecord, check func(context.Context) error, verifier string,
 ) error {
 	sample := record.LeadCut()
 	var fork *history.ForkPageOrigin
@@ -727,7 +758,7 @@ func proveSnajpagentTerminalLeadPage(ctx context.Context, scope SnajpagentReceip
 	if err != nil {
 		return err
 	}
-	return proveSnajpagentStoppedProtectedPage(ctx, archiveCommunicationRef(sample), sample.Journal, writers, sample.InitialSequence, sample.InitialRequestID, fork, check)
+	return proveSnajpagentStoppedCut(ctx, verifier, archiveCommunicationRef(sample), sample.Journal, writers, sample.InitialSequence, sample.InitialRequestID, fork, check)
 }
 
 func proveSnajpagentStoppedProtectedPage(ctx context.Context, ref agentbackend.ConversationRef, journal ownerlaunch.StoppedJournalSnapshot,

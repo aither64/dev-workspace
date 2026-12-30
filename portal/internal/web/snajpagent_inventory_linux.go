@@ -1383,7 +1383,7 @@ func (inv *retainedInventory) inspectArchivedRecovery(scope SnajpagentReceiptSco
 		if resume, err := controller.CompletedResume(inv.ctx, *lead); err != nil || resume != nil {
 			return retainedInventoryUnsafe
 		}
-		if err := proveSnajpagentTerminalLeadPage(inv.ctx, scope, *lead, record, func(ctx context.Context) error { return ctx.Err() }); err != nil {
+		if err := proveSnajpagentTerminalLeadPage(inv.ctx, scope, *lead, record, func(ctx context.Context) error { return ctx.Err() }, stoppedSoloVerifier(receipt, *lead)); err != nil {
 			return retainedInventoryUnsafe
 		}
 		inv.verifiedForeignSolo = true
@@ -1392,8 +1392,8 @@ func (inv *retainedInventory) inspectArchivedRecovery(scope SnajpagentReceiptSco
 	return nil
 }
 
-// canRecoverArchivedApp applies to a verified terminal record, whose prepared
-// receipt carries the stopped lead's coverage. Keep the existing same-native
+// canRecoverArchivedApp applies to a verified terminal record, without
+// inferring resume coverage from a stopped lead. Keep the existing same-native
 // policy for archives outside the original solo New read path.
 func (inv *retainedInventory) canRecoverArchivedApp(app string, record SnajpagentArchiveRecord) bool {
 	return app == inv.RecoveryApp || (record.Cohort == nil && !record.nativeDirect() && !record.Receipt.Proof.DirectCovered)
@@ -1413,7 +1413,7 @@ func readForeignStoppedSoloNew(app, native string, receipt snajpagentCreationRec
 	readNative func(string) (string, error),
 ) bool {
 	if receipt.Schema != snajpagentNewReceiptSchema || !receipt.hasInitialInput() || receipt.Snajpagent.NativeDirect || record.nativeDirect() ||
-		record.Phase != "drained" || record.Receipt == nil || record.Receipt.Status != sessionview.Prepared ||
+		record.Phase != "drained" || record.Receipt == nil || (record.Receipt.Status != sessionview.Prepared && !record.subscriptionRefused()) ||
 		record.Cohort != nil || record.CompletedResume != nil || readNative == nil ||
 		record.Sample.Journal.Executable != filepath.Join(app, "bin", "snajpagent") {
 		return false

@@ -2963,6 +2963,26 @@ func TestArchiveRoomSealedJournalAcrossArchivedPreflights(t *testing.T) {
 			t.Fatal(action, err)
 		}
 	}
+	receipt.Request.Team = nil
+	receipt.Request.Kind = "new"
+	lead.Spec.Worker.FixedPrimarySelection = false
+	lead.Spec.Worker.AllowPrimarySelection = true
+	options.Operation, options.ArchivedFrom = "archive", ""
+	if path := options.soloVerifier(services, receipt, lead); path != verifier || prove(path) != nil {
+		t.Fatal("missing sealed Solo verification")
+	}
+	options.Operation = "delete"
+	if options.soloVerifier(services, receipt, lead) != "" {
+		t.Fatal("used archive proof for live Delete")
+	}
+	options.ArchivedFrom = f.request.OperationID
+	if options.soloVerifier(services, receipt, lead) != filepath.Join(lead.Spec.Descriptor.AppStorePath, "bin", "snajpagent") {
+		t.Fatal("archived Delete lost the original settled journal verifier")
+	}
+	options.Operation = "revive"
+	if options.soloVerifier(services, receipt, lead) != "" {
+		t.Fatal("archive verification used for Solo resume")
+	}
 	j.SHA256 = planDigest("crossed")
 	if prove(verifier) == nil {
 		t.Fatal("accepted another sealed journal")
