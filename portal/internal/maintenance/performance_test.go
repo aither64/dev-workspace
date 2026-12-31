@@ -190,3 +190,45 @@ func BenchmarkMaintenanceOperationRead(b *testing.B) {
 		}
 	})
 }
+
+func TestRepeatedAdmissionReadsCurrentPhase(t *testing.T) {
+	store, data := performanceFixture(t, 100)
+	check := func() error { return RequireAdmission(store.Root, store.Profile, "/workspace") }
+	complete := bytes.Replace(data, []byte(`"pausing"`), []byte(`"complete"`), 1)
+	write := func(body []byte) {
+		t.Helper()
+		if err := os.WriteFile(store.Path(testID), body, 0600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	write(complete)
+	warm := testing.AllocsPerRun(5, func() {
+		if err := check(); err != nil {
+			t.Fatal(err)
+		}
+	})
+	if warm > 500 {
+		t.Errorf("redecoded participant inventory on admission: %.0f allocations", warm)
+	}
+	if err := os.Chmod(store.Path(testID), 0644); err != nil {
+		t.Fatal(err)
+	}
+	if check() == nil {
+		t.Fatal("accepted non-private operation")
+	}
+	if err := os.Chmod(store.Path(testID), 0600); err != nil {
+		t.Fatal(err)
+	}
+	write(bytes.Replace(complete, []byte(`"complete"`), []byte(`"badphase"`), 1))
+	if check() == nil {
+		t.Fatal("accepted changed invalid phase")
+	}
+	write(data)
+	if check() == nil {
+		t.Fatal("missed pending operation")
+	}
+	write(complete)
+	if err := check(); err != nil {
+		t.Fatal(err)
+	}
+}

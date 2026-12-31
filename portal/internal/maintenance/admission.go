@@ -9,6 +9,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	syncatomic "sync/atomic"
 )
 
 // RequireAdmission is a passive execution fence. It never creates a record or
@@ -22,7 +23,7 @@ func RequireAdmission(root, profile, workspace string) error {
 	if _, e := store.Startup(); e != nil {
 		return e
 	}
-	o, e := store.Active()
+	o, e := store.active(store.admissionStatus)
 	if errors.Is(e, os.ErrNotExist) {
 		return nil
 	}
@@ -41,6 +42,44 @@ func RequireAdmission(root, profile, workspace string) error {
 		}
 	}
 	return nil
+}
+
+// Keep only the phase of one fully decoded current-schema record. Every
+// caller still reads the private pointer and operation, checks identity
+// and applies the fence. Historical status stays with its original owner.
+var lastPhase syncatomic.Pointer[operationPhase]
+
+type operationPhase struct {
+	data               []byte
+	id, profile, phase string
+}
+
+func (s Store) admissionStatus(id string) (Operation, error) {
+	if !uuid.MatchString(id) || !filepath.IsAbs(s.Root) {
+		return Operation{}, errors.New("invalid maintenance store identity")
+	}
+	data, err := privateRead(s.Path(id))
+	if err != nil {
+		return Operation{}, err
+	}
+	if item := lastPhase.Load(); item != nil && item.profile == s.Profile && item.id == id && bytes.Equal(item.data, data) {
+		return Operation{Schema: Schema, Phase: item.phase}, nil
+	}
+	identity, err := s.operationIdentity(id, data)
+	if err != nil {
+		return Operation{}, err
+	}
+	if identity.Schema != Schema {
+		return s.loadStatus(id)
+	}
+	o, err := s.decodeCurrentOperation(id, data)
+	if err != nil {
+		return Operation{}, err
+	}
+	if len(data) <= 1<<20 {
+		lastPhase.Store(&operationPhase{data, id, s.Profile, o.Phase})
+	}
+	return o, nil
 }
 
 var errWorkAdmissionHeld = errors.New("maintenance availability could not be verified")

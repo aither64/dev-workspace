@@ -243,8 +243,12 @@ func (s Store) Load(id string) (Operation, error) {
 	if err != nil {
 		return Operation{}, err
 	}
+	return s.decodeCurrentOperation(id, data)
+}
+
+func (s Store) decodeCurrentOperation(id string, data []byte) (Operation, error) {
 	var o Operation
-	if err = decodeOperation(data, &o); err != nil {
+	if err := decodeOperation(data, &o); err != nil {
 		return o, err
 	}
 	if o.OperationID != id {
@@ -332,6 +336,10 @@ func (s Store) activeOperationID(data []byte) (string, error) {
 }
 
 func (s Store) Active() (Operation, error) {
+	return s.active(s.loadStatus)
+}
+
+func (s Store) active(status func(string) (Operation, error)) (Operation, error) {
 	data, err := privateRead(filepath.Join(s.directory(), "active.json"))
 	if err != nil {
 		if errors.Is(err, os.ErrNotExist) {
@@ -355,7 +363,7 @@ func (s Store) Active() (Operation, error) {
 	if err != nil {
 		return Operation{}, err
 	}
-	o, e := s.loadStatus(id)
+	o, e := status(id)
 	if errors.Is(e, os.ErrNotExist) {
 		if e == nil && o.Schema != Schema {
 			after, err := privateRead(filepath.Join(s.directory(), "active.json"))
@@ -514,13 +522,17 @@ func (s Store) Identity(id string) (Identity, error) {
 	if err != nil {
 		return Identity{}, err
 	}
+	return s.operationIdentity(id, data)
+}
+
+func (s Store) operationIdentity(id string, data []byte) (Identity, error) {
 	var fields map[string]json.RawMessage
-	if err = decodeOperation(data, &fields); err != nil {
+	if err := decodeOperation(data, &fields); err != nil {
 		return Identity{}, err
 	}
 	var o Identity
 	for key, value := range map[string]any{"schema": &o.Schema, "operationId": &o.OperationID, "profile": &o.Profile, "sourcePackage": &o.SourcePackage} {
-		if err = json.Unmarshal(fields[key], value); err != nil {
+		if err := json.Unmarshal(fields[key], value); err != nil {
 			return Identity{}, err
 		}
 	}
