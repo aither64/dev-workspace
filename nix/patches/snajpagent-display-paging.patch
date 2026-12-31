@@ -1,0 +1,298 @@
+--- a/src/store.c
++++ b/src/store.c
+@@ -6127,7 +6127,7 @@
+ {
+     const struct snag_binary_anchor *prefix = &scan->comparison.prefix;
+     if (!snag_history_scan_index_verified(scan) || !scan->comparison.prefix_matched ||
+-        scan->cursor.next_seq != 1u || prefix->next_seq >= scan->target.next_seq)
++        scan->cursor.next_seq != 1u || prefix->next_seq > scan->target.next_seq)
+         return false;
+     scan->cursor = (struct snag_binary_cursor){.before = *prefix, .next_seq = prefix->next_seq,
+         .record_offset = SNAG_BINARY_BATCH_HEADER_SIZE};
+--- a/src/history_helper.c
++++ b/src/history_helper.c
+@@ -4532,7 +4532,24 @@
+     bool tool;
+ };
+
++/* Short undo log of the visible window. Each entry was visible from
++ * group.seq until the insertion at removed. Never retain live previews. */
++#define DISPLAY_PAST_GROUPS (10u * SNAG_HISTORY_ROWS)
++struct display_past {
++    struct display_group groups[DISPLAY_PAST_GROUPS];
++    uint64_t removed[DISPLAY_PAST_GROUPS];
++    size_t start, count, bytes;
++    uint64_t floor, first_more;
++    struct display_cut {
++        struct snag_binary_anchor boundary;
++        char final_id[SNAG_ID_HEX_LEN + 24u];
++    } cuts[16];
++    size_t next;
++    bool different_budget;
++};
++
+ struct display_rows {
++    struct display_past *past;
+     struct display_group groups[SNAG_HISTORY_ROWS];
+     size_t count, rows, bytes;
+     bool more;
+@@ -4615,6 +4632,31 @@
+     bool timer_due_valid, collect_totals, preview;
+ };
+
++static void
++display_forget_first(struct display_past *past)
++{
++    size_t i = past->start;
++    past->floor = past->removed[i];
++    past->bytes -= past->groups[i].bytes;
++    json_decref(past->groups[i].rows);
++    past->start = (i + 1u) % DISPLAY_PAST_GROUPS;
++    --past->count;
++}
++
++static void
++display_evict(struct display_past *past, const struct display_group *group, uint64_t seq)
++{
++    while (past->count == DISPLAY_PAST_GROUPS ||
++        past->bytes + group->bytes > 4u * SNAG_HISTORY_PAGE_BYTES)
++        display_forget_first(past);
++    size_t i = (past->start + past->count++) % DISPLAY_PAST_GROUPS;
++    past->groups[i] = *group;
++    json_incref(group->rows);
++    past->removed[i] = seq;
++    past->bytes += group->bytes;
++    if (!group->tool && !past->first_more) past->first_more = seq;
++}
++
+ static int
+ display_add(struct display_rows *window, uint64_t seq, json_t *rows, bool timed)
+ {
+@@ -4641,6 +4683,11 @@
+     if (size > budget || count > SNAG_HISTORY_ROWS) return snag_errno(E2BIG);
+     bool tool = count == 1u && string_is(json_array_get(rows, 0u), "role", "tool");
+     while (window->rows + count > SNAG_HISTORY_ROWS || window->bytes + size > budget) {
++        /* Older lacks timing and activity. Fall back if its larger byte
++         * allowance could have led to a different eviction decision. */
++        if (window->past && window->rows + count <= SNAG_HISTORY_ROWS &&
++            window->bytes + size <= SNAG_HISTORY_PAGE_BYTES - SNAG_HISTORY_REQUEST_BYTES * 2u)
++            window->past->different_budget = true;
+         /* Keep substantive rows visible during tool-heavy turns. */
+         if (tool) return 0;
+         size_t marker = window->count;
+@@ -4648,6 +4695,7 @@
+         if (!marker) window->more = true;
+         size_t index = marker ? marker - 1u : 0u;
+         struct display_group *group = &window->groups[index];
++        if (window->past) display_evict(window->past, group, seq);
+         window->rows -= json_array_size(group->rows);
+         window->bytes -= group->bytes;
+         json_decref(group->rows);
+@@ -6053,6 +6101,7 @@
+     struct display_rows saved = page->visible;
+     json_t *reply = NULL;
+     if (save) {
++        page->visible.past = NULL;
+         page->visible.count = 0u;
+         for (size_t i = 0u; i < saved.count; ++i) {
+             json_t *rows = json_deep_copy(saved.groups[i].rows);
+@@ -6093,7 +6142,7 @@
+ static bool
+ display_newest_matches(const struct display_newest *newest, const json_t *request)
+ {
+-    if (!newest->request) return false;
++    if (!newest->projection) return false;
+     if (json_equal(newest->request, request)) return true;
+
+     /* An exact v1 page already has the latest-turn timing. Keep that page
+@@ -6110,19 +6159,65 @@
+     return true;
+ }
+
+-static bool
+-display_newest_extends(const struct display_newest *newest, const json_t *request, uint64_t through)
+-{
+-    if (!newest->prefix || through <= newest->prefix->through ||
+-        json_object_size(newest->request) != json_object_size(request))
++static const struct display_cut *
++display_find_cut(const struct display_past *past, uint64_t through, uint64_t before)
++{
++    if (!past || past->different_budget || before <= past->floor) return NULL;
++    for (size_t i = 0u; i < 16u; ++i)
++        if (past->cuts[i].boundary.next_seq == through + 1u) return &past->cuts[i];
++    return NULL;
++}
++
++/* Source setup is fixed for the child. Every suffix recomputes the input
++ * digest and verifies it against the current request before publication. */
++static bool
++display_can_resume(const struct display_newest *newest, const json_t *request,
++    const struct display_page *page)
++{
++    const struct display_page *prefix = newest->prefix;
++    if (!prefix || !json_equal(json_object_get(newest->request, "directory"),
++            json_object_get(request, "directory")) ||
++        !json_equal(json_object_get(newest->request, "journal"), json_object_get(request, "journal")) ||
++        !!json_object_get(newest->request, "timer_wakes") != !!json_object_get(request, "timer_wakes"))
+         return false;
+-    const char *key;
+-    const json_t *value;
+-    json_object_foreach((json_t *)request, key, value) {
+-        if (strcmp(key, "watermark") && strcmp(key, "through") &&
+-            !json_equal(value, json_object_get(newest->request, key)))
+-            return false;
+-    }
++    if (page->before)
++        return display_find_cut(prefix->visible.past, page->through, page->before) != NULL;
++    return page->timed && page->sampled == prefix->sampled &&
++        page->collect_totals == prefix->collect_totals && page->through >= prefix->through;
++}
++
++static int
++display_group_order(const void *left, const void *right)
++{
++    const struct display_group *a = left, *b = right;
++    return (a->seq > b->seq) - (a->seq < b->seq);
++}
++
++static bool
++display_restore_rows(struct display_page *page, const struct display_rows *window)
++{
++    const struct display_past *past = window->past;
++    const struct display_cut *cut = display_find_cut(past, page->through, page->before);
++    if (!cut) return false;
++    page->boundary = cut->boundary;
++    memcpy(page->final_id, cut->final_id, sizeof(page->final_id));
++    struct display_rows *out = &page->visible;
++    out->more = past->first_more && past->first_more < page->before;
++    for (size_t n = 0u; n < past->count + window->count; ++n) {
++        size_t i = (past->start + n) % DISPLAY_PAST_GROUPS;
++        if (n < past->count && past->removed[i] < page->before) continue;
++        const struct display_group *group = n < past->count ?
++            &past->groups[i] : &window->groups[n - past->count];
++        if (group->seq >= page->before) continue;
++        if (out->count >= SNAG_HISTORY_ROWS) return false;
++        json_t *rows = json_deep_copy(group->rows);
++        if (!rows) return false;
++        out->groups[out->count] = *group;
++        out->groups[out->count++].rows = rows;
++        out->bytes += group->bytes;
++        out->rows += json_array_size(rows);
++    }
++    qsort(out->groups, out->count, sizeof(*out->groups), display_group_order);
+     return true;
+ }
+
+@@ -6345,7 +6440,7 @@
+ }
+
+ struct display_read {
+-    struct display_page *page;
++    struct display_page *page, *older;
+     struct snag_session view;
+     struct snag_history_scan *scan;
+     struct protected_initial identity;
+@@ -6368,6 +6463,10 @@
+     history_activity_clear(&page->activity);
+     json_decref(page->corrections);
+     json_decref(page->room.one_shot_seen);
++    if (page->visible.past) {
++        while (page->visible.past->count) display_forget_first(page->visible.past);
++        free(page->visible.past);
++    }
+     display_clear(&page->room.pending);
+     display_clear(&page->visible);
+     if (page->goals) {
+@@ -6385,6 +6484,7 @@
+ display_read_close(struct display_read *read)
+ {
+     if (!read) return;
++    display_page_free(read->older);
+     display_page_free(read->page);
+     json_decref(read->request);
+     snag_history_scan_close(read->scan);
+@@ -6629,7 +6729,9 @@
+         page->peer_scan = read->scan;
+     }
+     if (stepped) {
+-        if (display_newest_extends(newest, request, page->through))
++        bool lead = !windowed && !source->startup && !source->room && !goal;
++        if (lead && page->timed) page->visible.past = calloc(1u, sizeof(struct display_past));
++        if (lead && display_can_resume(newest, request, page))
+             snag_history_scan_expect_prefix(read->scan, &newest->prefix->boundary);
+         if (snag_history_scan_recheck(read->scan, &read->watermark) < 0) goto done;
+         snag_history_scan_set_yield(read->scan, display_slice_due, read);
+@@ -6648,15 +6750,21 @@
+         result = display_newest_reply(newest, id, request);
+         goto publish;
+     }
+-    if (proved_newest && newest->prefix && snag_history_scan_resume_prefix(read->scan)) {
++    if (!rc && newest->prefix && snag_history_scan_resume_prefix(read->scan)) {
+         struct display_page *prefix = newest->prefix;
++        if (page->before) {
++            if (!display_restore_rows(page, &prefix->visible)) goto done;
++            page->response.secrets = NULL;
++            read->older = page;
++            proved_newest = true;
++        }
+         newest->prefix = NULL;
+         prefix->scan = read->scan;
+-        prefix->through = page->through;
+-        prefix->preview = false;
++        if (prefix->through != read->watermark.next_seq - 1u) prefix->preview = false;
++        prefix->through = read->watermark.next_seq - 1u;
+         prefix->response.deadline = page->response.deadline;
+         prefix->response.secrets = prefix->masks.values ? &prefix->masks.wire : &baseline.wire;
+-        display_page_free(page);
++        if (!read->older) display_page_free(page);
+         read->page = page = prefix;
+         read->view.history_cancel_opaque = &page->response;
+     }
+@@ -6729,6 +6837,15 @@
+                 &page->response, future_timer ? &future_due : NULL))) {
+         hold = forward_timed_out(&page->response) ? "limit" : "contradiction";
+         goto done;
++    }
++    if (read->older) {
++        /* Use the original cursor cut with the latest verified masks. */
++        read->older->response.secrets = page->response.secrets;
++        read->older->response.deadline = page->response.deadline;
++        result = display_reply(read->older, id, request);
++        read->older->response.secrets = NULL;
++        remember = proved_newest && page->turn_started;
++        goto publish;
+     }
+     result = future_timer ?
+         json_pack("{s:s,s:s,s:O,s:o,s:I}", "type", "protected_future_timer",
+@@ -6750,13 +6867,20 @@
+         !forward_timed_out(&page->response) && (!future_due || future_due > snag_time_ms())) {
+         hold = NULL;
+         if (remember) {
+-            /* Preserve one reducer only for stepped lead Newest. It never
+-             * owns a scan or an exchange-local baseline between requests. */
++            /* Older can advance the same lead reducer. Never retain its
++             * reply as Newest, or keep a scan or exchange-local baseline. */
+             if (stepped && page->timed && !page->irc.input &&
+                 json_object_size(page->corrections) <= SNAG_HISTORY_ACTIVITY_ITEMS &&
+                 json_object_size(page->irc.steers) <= SNAG_HISTORY_ACTIVITY_ITEMS) {
+                 page->scan = NULL;
+                 page->response.secrets = NULL;
++                struct display_past *past = page->visible.past;
++                if (past && !read->older &&
++                    !display_find_cut(past, page->through, UINT64_MAX)) {
++                    struct display_cut *cut = &past->cuts[past->next++ % 16u];
++                    cut->boundary = page->boundary;
++                    memcpy(cut->final_id, page->final_id, sizeof(cut->final_id));
++                }
+                 newest->prefix = page;
+                 read->page = NULL;
+             }
+@@ -6765,7 +6889,7 @@
+             (void)json_object_del(result, "request");
+             (void)json_object_del(result, "timer_due_ms");
+             newest->request = json_incref(request);
+-            newest->projection = json_incref(result);
++            if (!read->older) newest->projection = json_incref(result);
+             newest->due = page->timer_due_valid ? page->timers->timer_due_ms : 0u;
+         }
+     }

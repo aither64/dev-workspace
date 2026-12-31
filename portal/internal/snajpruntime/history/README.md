@@ -223,10 +223,20 @@ The incremental display reader can reuse a stepped, timed lead page
 during a turn. It keeps one reducer in the warm child. Every read
 still verifies the journal and index. An unchanged request can reuse
 the masked page. After an append the reader can resume at the previous
-batch if the sequence, offset and digest match and all other request
-fields are unchanged. It renders previews and tool details on a copy
-so later records can replace partial output. A different input inventory,
-a windowed setup or an unverified prefix requires a fresh projection.
+batch if the sequence, offset and digest match under the same source
+and timer settings. The accumulated input digest must match the new
+request. The helper renders previews and tool details on a copy so later
+records can replace partial output.
+
+For Older the same reducer can reconstruct the window at an exclusive
+cursor from the current groups and up to 1,000 evicted groups, limited
+to 2 MiB of row charges plus bounded tool details. It keeps the last 16
+published lead boundaries and final row IDs in memory. Newly appended
+events still advance the reducer and its masks before publication.
+A missing boundary, an expired cursor in that window, a difference in
+timed and untimed byte limits that could affect eviction, a windowed input
+setup or an unverified prefix requires the normal replay. The retained
+rows never establish delivery or grant access.
 The portal can use this reader with the previous active reader's
 detached target. The original target still owns update verification.
 
