@@ -579,6 +579,7 @@ func (c *Controller) continueManagedResumeHost(ctx context.Context, record *cont
 		ctx, cancel = context.WithTimeout(ctx, hostcontroller.HelperTimeout)
 		defer cancel()
 	}
+	observe := c.Host.ObserveReady
 	var running hostcontroller.HostObservation
 	var err error
 	if r.Phase == Accepted {
@@ -618,6 +619,9 @@ func (c *Controller) continueManagedResumeHost(ctx context.Context, record *cont
 				host, ok := c.Host.(updateResumeHost)
 				if !ok {
 					return running, supervisor.Observation{}, ErrHeld
+				}
+				if firstInstalledObservation {
+					ctx, observe = startCtx, host.ObserveUpdateReady
 				}
 				running, err = host.StartUpdate(startCtx, spec.Descriptor, ref, source.update.Predecessor)
 			} else {
@@ -694,8 +698,7 @@ func (c *Controller) continueManagedResumeHost(ctx context.Context, record *cont
 	} else if r.Running == nil || *r.Running != running {
 		return running, supervisor.Observation{}, ErrConflict
 	}
-	observe := c.Host.ObserveReady
-	if firstInstalledObservation && r.Phase == HostRunning {
+	if firstInstalledObservation && source.update == nil && r.Phase == HostRunning {
 		first, ok := c.Host.(newSupervisorObserver)
 		if !ok {
 			return running, supervisor.Observation{}, ErrHeld

@@ -25,7 +25,13 @@ const observeFixtureRequest = "{\"version\":1,\"operation\":\"observe\"}\n"
 
 func observeFixture(t *testing.T) (*Controller, supervisor.Observation, HostObservation, string, uint32) {
 	t.Helper()
+	return observeFixtureReplacing(t, "")
+}
+
+func observeFixtureReplacing(t *testing.T, replaces string) (*Controller, supervisor.Observation, HostObservation, string, uint32) {
+	t.Helper()
 	c, d, _ := testLayout(t)
+	d.ReplacesRequestID = replaces
 	uid := uint32(os.Geteuid())
 	if uid == 0 {
 		t.Skip("supervisor protocol requires a non-root workspace UID")
@@ -316,30 +322,42 @@ func TestObserveInitialReadyWaitsForPublication(t *testing.T) {
 }
 
 func TestObserveNewReadyWaitsForLatePublication(t *testing.T) {
-	for _, bindEarly := range []bool{false, true} {
-		t.Run(fmt.Sprintf("bind-early=%t", bindEarly), func(t *testing.T) {
+	for _, tc := range []struct {
+		name, replaces string
+		delay          time.Duration
+		bindEarly      bool
+	}{
+		{"late", "", 1200 * time.Millisecond, false},
+		{"early bind", "", 1200 * time.Millisecond, true},
+		{"replacement", previous, 4 * time.Second, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
 			synctest.Test(t, func(t *testing.T) {
-				c, reply, host, socket, uid := observeFixture(t)
+				c, reply, host, socket, uid := observeFixtureReplacing(t, tc.replaces)
 				var listener *net.UnixListener
-				if bindEarly {
+				if tc.bindEarly {
 					listener = observeSocket(t, socket, 0o700)
 				}
 				result := make(chan error, 1)
 				go func() {
-					got, err := c.ObserveNewReady(t.Context(), reply.Descriptor, host, socket, uid)
+					observe := c.ObserveNewReady
+					if tc.replaces != "" {
+						observe = c.ObserveUpdateReady
+					}
+					got, err := observe(t.Context(), reply.Descriptor, host, socket, uid)
 					if err == nil && got != reply {
 						err = fmt.Errorf("observation changed: %+v", got)
 					}
 					result <- err
 				}()
-				time.Sleep(1200 * time.Millisecond)
+				time.Sleep(tc.delay)
 				synctest.Wait()
 				select {
 				case err := <-result:
 					t.Fatalf("observed an unpublished socket: %v", err)
 				default:
 				}
-				if bindEarly {
+				if tc.bindEarly {
 					assertNoObservationConnection(t, listener)
 					if err := os.Chmod(socket, 0o600); err != nil {
 						t.Fatal(err)
@@ -467,7 +485,8 @@ func TestObserveNewReadyBoundsPublication(t *testing.T) {
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			synctest.Test(t, func(t *testing.T) {
-				c, reply, host, socket, uid := observeFixture(t)
+				// Archive also supplies a replacement ID but uses the New deadline.
+				c, reply, host, socket, uid := observeFixtureReplacing(t, previous)
 				ctx := t.Context()
 				start := time.Now()
 				switch tc.wantErr {

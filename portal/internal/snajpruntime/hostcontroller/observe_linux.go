@@ -42,6 +42,14 @@ func (c *Controller) ObserveNewReady(ctx context.Context, d supervisor.Descripto
 	return c.observeReady(ctx, d, fresh, socketPath, workspaceUID, observeNewSupervisor)
 }
 
+// ObserveUpdateReady shares the installed StartUpdate deadline for socket
+// publication. The single exchange retains its own one-second cap.
+func (c *Controller) ObserveUpdateReady(ctx context.Context, d supervisor.Descriptor, fresh HostObservation, socketPath string, workspaceUID uint32) (supervisor.Observation, error) {
+	ctx, cancel := context.WithTimeout(ctx, HelperTimeout)
+	defer cancel()
+	return c.observeReady(ctx, d, fresh, socketPath, workspaceUID, observeNewSupervisor)
+}
+
 // ObserveInitialReady observes the supervisor for a newly started installed
 // session, which can publish its socket just after the host reports Running.
 func (c *Controller) ObserveInitialReady(ctx context.Context, d supervisor.Descriptor, fresh HostObservation, socketPath string, workspaceUID uint32) (supervisor.Observation, error) {

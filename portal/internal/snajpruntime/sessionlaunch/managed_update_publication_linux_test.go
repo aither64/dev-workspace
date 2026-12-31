@@ -7,6 +7,7 @@ import (
 	"errors"
 	"os"
 	"testing"
+	"time"
 
 	"github.com/aither64/dev-workspace/portal/internal/snajpruntime/hostcontroller"
 	"github.com/aither64/dev-workspace/portal/internal/snajpruntime/supervisor"
@@ -16,11 +17,13 @@ type firstUpdatePublicationPeer struct {
 	updateResumePeer
 	scenario string
 	cancel   context.CancelFunc
+	deadline time.Time
 }
 
-func (p firstUpdatePublicationPeer) StartUpdate(ctx context.Context, d supervisor.Descriptor, ref hostcontroller.RequestRef,
+func (p *firstUpdatePublicationPeer) StartUpdate(ctx context.Context, d supervisor.Descriptor, ref hostcontroller.RequestRef,
 	prior hostcontroller.InvocationRef,
 ) (hostcontroller.HostObservation, error) {
+	p.deadline, _ = ctx.Deadline()
 	running, err := p.updateResumePeer.StartUpdate(ctx, d, ref, prior)
 	if p.scenario == "running" {
 		return running, err
@@ -28,17 +31,24 @@ func (p firstUpdatePublicationPeer) StartUpdate(ctx context.Context, d superviso
 	return startingReply(p.peers, true), err
 }
 
-func (p firstUpdatePublicationPeer) ObserveReady(ctx context.Context, d supervisor.Descriptor, host hostcontroller.HostObservation,
+func (p *firstUpdatePublicationPeer) ObserveReady(ctx context.Context, d supervisor.Descriptor, host hostcontroller.HostObservation,
 	path string, uid uint32,
 ) (supervisor.Observation, error) {
 	_, _ = p.peers.ObserveReady(ctx, d, host, path, uid)
 	return supervisor.Observation{}, os.ErrNotExist
 }
 
-func (p firstUpdatePublicationPeer) ObserveNewReady(ctx context.Context, d supervisor.Descriptor, host hostcontroller.HostObservation,
+func (p updateResumePeer) ObserveUpdateReady(ctx context.Context, d supervisor.Descriptor, host hostcontroller.HostObservation, path string, uid uint32) (supervisor.Observation, error) {
+	return p.peers.ObserveNewReady(ctx, d, host, path, uid)
+}
+
+func (p *firstUpdatePublicationPeer) ObserveUpdateReady(ctx context.Context, d supervisor.Descriptor, host hostcontroller.HostObservation,
 	path string, uid uint32,
 ) (supervisor.Observation, error) {
-	got, err := p.peers.ObserveNewReady(ctx, d, host, path, uid)
+	if deadline, ok := ctx.Deadline(); !ok || !deadline.Equal(p.deadline) {
+		p.t.Fatal("observation did not share the update start deadline")
+	}
+	got, err := p.updateResumePeer.ObserveUpdateReady(ctx, d, host, path, uid)
 	switch p.scenario {
 	case "wrong_peer":
 		got.PID++
@@ -87,7 +97,7 @@ func testFreshInstalledUpdateSupervisor(t *testing.T, c *Controller, peer *peers
 	// The production caller has already bound the installed controller
 	// at this boundary. Script its transport while using the real checkpoints.
 	c.RequireInstalledStartAdmission = scenario != "uninstalled"
-	c.Host = firstUpdatePublicationPeer{updateResumePeer: c.Host.(updateResumePeer), scenario: scenario, cancel: cancel}
+	c.Host = &firstUpdatePublicationPeer{updateResumePeer: c.Host.(updateResumePeer), scenario: scenario, cancel: cancel}
 
 	running, ready, err := c.continueManagedResumeHost(ctx, record, prior, source)
 	calls := []string{"host-prepare", "host-start-update"}

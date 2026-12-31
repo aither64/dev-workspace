@@ -43,6 +43,7 @@ func (s ManagedUpdateResumeSource) valid() bool {
 }
 
 type updateResumeHost interface {
+	ObserveUpdateReady(context.Context, supervisor.Descriptor, hostcontroller.HostObservation, string, uint32) (supervisor.Observation, error)
 	StartUpdate(context.Context, supervisor.Descriptor, hostcontroller.RequestRef, hostcontroller.InvocationRef) (hostcontroller.HostObservation, error)
 }
 
