@@ -203,11 +203,13 @@ func decodeState(reply message, previous stateObservation, goalOwner Identity, s
 		return stateObservation{}, protocolField("journal boundary regressed")
 	}
 	if selectPrimary {
+		// Managed selection revisions track settings independently of journal
+		// progress. The journal boundary is checked separately above.
 		settings := PrimarySettings{Provider: state.Provider, Model: state.Model, Effort: state.Effort}
 		if !inner.read("settings_revision", &state.SettingsRevision) ||
 			!lowerHex(state.SettingsRevision, 64) || !settings.valid() ||
 			(state.SettingsRevision == previous.SettingsRevision &&
-				(state.Sequence != previous.Sequence || state.Provider != previous.Provider ||
+				(state.Provider != previous.Provider ||
 					state.Model != previous.Model || state.Effort != previous.Effort)) {
 			return stateObservation{}, protocolField("primary settings")
 		}

@@ -63,11 +63,12 @@ func TestSelectPrimaryPassiveStateOnSameConnection(t *testing.T) {
 		o.hello(SelectPrimaryCapability, GoalPauseCapability)
 		o.reply(selectionState(25, strings.Repeat("a", 64)))
 		o.reply(selectionState(25, strings.Repeat("b", 64)))
-		o.reply(selectionState(26, strings.Repeat("c", 64)))
+		o.reply(selectionState(26, strings.Repeat("b", 64)))
+		o.reply(selectionState(27, strings.Repeat("c", 64)))
 		o.wantClose()
 	})
 	client := dialTestOwner(t, socket)
-	for index, revision := range []string{"a", "b", "c"} {
+	for index, revision := range []string{"a", "b", "b", "c"} {
 		state, err := client.NextState(t.Context())
 		if err != nil || state.SettingsRevision != strings.Repeat(revision, 64) ||
 			state.ActiveGoals.Owner != testIdentity || state.Provider != "fixture" ||
@@ -78,10 +79,12 @@ func TestSelectPrimaryPassiveStateOnSameConnection(t *testing.T) {
 }
 
 func TestSelectPrimaryStateRejectsContradictions(t *testing.T) {
+	changed := selectionState(26, strings.Repeat("a", 64))
+	changed["state"].(wireObject)["model"] = "different-model"
 	for name, next := range map[string]wireObject{
-		"malformed revision": selectionState(25, strings.Repeat("B", 64)),
-		"repeated revision":  selectionState(26, strings.Repeat("a", 64)),
-		"missing revision":   goalState(25, 0, 0, nil),
+		"malformed revision":             selectionState(25, strings.Repeat("B", 64)),
+		"changed model without revision": changed,
+		"missing revision":               goalState(25, 0, 0, nil),
 	} {
 		t.Run(name, func(t *testing.T) {
 			socket := startOwner(t, func(o ownerFixture) {
