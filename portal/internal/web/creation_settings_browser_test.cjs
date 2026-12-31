@@ -152,7 +152,24 @@ async function managedNewControls(page, mode) {
           await expect(retry).toBeDisabled();
         } finally { recovery.release(); }
         await expect(phase).not.toHaveAttribute("title");
-        response = "offline";
+        // Startup can keep the receipt busy across many polls. A transient
+        // network failure after that must not inherit the entire wait.
+        response = "busy";
+        let pending = heldPoll = holdReply();
+        await pending.ready;
+        for (const kind of ["busy", "offline", "offline"]) {
+          const next = heldPoll = holdReply();
+          await page.clock.setSystemTime(new Date(await page.evaluate(() => Date.now()) + (response === "busy" ? 65000 : 5500)));
+          response = kind;
+          pending.release();
+          pending = next;
+          await next.ready;
+          await expect(phase).toHaveAttribute("title", "Last confirmed progress");
+          await expect(statusError).toBeHidden();
+          await expect(retry).toBeDisabled();
+        }
+        await page.clock.setSystemTime(new Date(await page.evaluate(() => Date.now()) + 65000));
+        pending.release();
         await expect(statusError).toHaveText(retrying, {timeout: 8000});
         await expect(phase).toHaveText(running);
         await expect(retry).toBeDisabled();

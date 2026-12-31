@@ -118,9 +118,11 @@
   }).catch(() => {});
   let receipt, statusCurrent = false, retrying = false, stopped = false, pollGeneration = 0;
   const managedProgress = requestId && identity.backend === "snajpagent";
-  const pollInterval = 1000, transientGrace = 3000, statusDeadline = 10000;
+  const pollInterval = 1000, transientGrace = 60000, statusDeadline = 10000;
   const unavailableStatusRead = "Unable to read initialization status.";
+  const retryNotice = "Can’t refresh session progress. Retrying…";
   const transientStatusRead = new Error(unavailableStatusRead);
+  const busyStatusRead = new Error("preparation_status_busy");
   let statusRead, missedStatus = 0, firstMissStarted, hardStatusFailure = false;
   function showError(message) {
     // Replacing an unchanged text node clears the user's selection each poll.
@@ -152,8 +154,11 @@
         throw new Error(unavailableStatusRead);
       }
       if (!response.ok) {
+        if (response.status === 503 && result?.requestId === requestId && result.code === "preparation_status_busy") {
+          throw busyStatusRead;
+        }
         if (response.status === 503 &&
-            (result?.requestId === requestId && ["preparation_status_busy", "preparation_persistence_unconfirmed"].includes(result.code) ||
+            (result?.requestId === requestId && result.code === "preparation_persistence_unconfirmed" ||
              result?.error === "Service Unavailable" && result.code === undefined && result.requestId === undefined)) {
           throw transientStatusRead;
         }
@@ -190,14 +195,19 @@
     }
     showError(message);
   }
-  function missManagedStatus(started) {
+  function missManagedStatus(started, busy) {
     withdrawActions();
-    firstMissStarted ??= started;
     missedStatus = Math.min(missedStatus + 1, 3);
     if (hardStatusFailure) return;
-    const sustained = Date.now() - firstMissStarted >= transientGrace;
     if (receipt) phase.title = "Last confirmed progress";
-    if (sustained) showError("Can’t refresh session progress. Retrying…");
+    // A matching busy receipt confirms the portal is still handling the request.
+    if (busy) {
+      firstMissStarted = undefined;
+      if (error.textContent === retryNotice) showError("");
+      return;
+    }
+    firstMissStarted ??= started;
+    if (missedStatus >= 3 && Date.now() - firstMissStarted >= transientGrace && !error.textContent) showError(retryNotice);
   }
   function render(next, actionsCurrent = true) {
     const presentation = requestId ? preparationProgress(next, identity, sessionPreparation) : null;
@@ -259,8 +269,9 @@
       if (generation === pollGeneration) render(next);
     } catch (failure) {
       if (generation !== pollGeneration) return;
-      if (managedProgress && failure === transientStatusRead) missManagedStatus(started);
-      else suspendStatus(managedProgress ? failure.message : unavailableStatusRead);
+      if (managedProgress && (failure === transientStatusRead || failure === busyStatusRead)) {
+        missManagedStatus(started, failure === busyStatusRead);
+      } else suspendStatus(managedProgress ? failure.message : unavailableStatusRead);
     } finally {
       if (!stopped) window.setTimeout(poll, pollInterval * 2 ** Math.max(0, missedStatus - 1));
     }
