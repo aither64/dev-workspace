@@ -1046,7 +1046,7 @@ func (s *Server) snajpagentMemberActivity(ctx context.Context, w http.ResponseWr
 			if selected && snajpagentWantsSessionTiming(r) {
 				current.timing.applySessionTiming(&snapshot, owner, state, runtime.services.protected)
 			}
-			snapshot.WaitUntilMS = grant.memberWake(op.Roster.Revision, scopes[0], row.Address, snapshot, owner, state, nil)
+			snapshot.WaitUntilMS = grant.memberWake(op.Roster.Revision, scopes[0], row.Address, snapshot, owner, state, nil, "")
 		}
 		if member.Ready.Startup != nil && state.Startup == *member.Ready.Startup && state.Provider == teamWorkerProvider(op.Custody.Spec.Worker) {
 			settings := memberSettings(state)

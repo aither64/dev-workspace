@@ -1247,6 +1247,11 @@ assert.equal(activityWaitLabel({...timing,waitReason:"sleep"}),"Sleeping · wake
 assert.equal(activityWaitLabel({...timing,waitReason:"subagents"}),"Waiting for team members · resumes automatically");
 const teamView = teamActivityPresentation({state:"ready", snapshot:{...timing,sentMessages:42,receivedMessages:9,totalToolCalls:100}});
 assert.equal(teamView.sent, 42); assert.equal(teamView.received, 9); assert.equal(teamView.tools, 100);
+const cumulativeTeam = teamActivityPresentation({state:"ready",
+  observed:{currentState:"idle", sent:1, tools:2, turn:"last", idleMs:7000},
+  snapshot:{...timing, currentState:"idle", sentMessages:42, receivedMessages:9, totalToolCalls:100}});
+assert.deepEqual([cumulativeTeam.sent, cumulativeTeam.received, cumulativeTeam.tools,
+  cumulativeTeam.working, cumulativeTeam.idle], [42, 9, 100, "1m 00s", "2m 00s"]);
 const uncertainTeam = teamActivityPresentation({state:"ready", snapshot:{currentState:"unclassified",latestTurnStatus:"inProgress",coverageComplete:false,unclassifiedMs:5000}});
 assert.equal(uncertainTeam.activity, "Turn in progress"); assert.equal(uncertainTeam.partial, true);
 assert.match(uncertainTeam.detail, /5s unclassified/);

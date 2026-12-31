@@ -147,7 +147,10 @@ func (sample *snajpagentHistoryTiming) applySessionTiming(snapshot *backend.Acti
 	sampled := bound != evidence.bound
 	if sampled {
 		age := time.UnixMilli(observed).Sub(evidence.observedAt)
-		if state.ActiveTurnID == "" || !timingBoundAdvances(bound, evidence.bound) ||
+		// Team can also report the frozen idle totals after an append.
+		// Leave the tail at provedAt and mark the sample partial below.
+		idleTeam := !state.Active && snapshot.CurrentState == "idle" && evidence.totals.Counts != nil && evidence.totals.Tail == "idle"
+		if (state.ActiveTurnID == "" && !idleTeam) || !timingBoundAdvances(bound, evidence.bound) ||
 			age < 0 || age > snajpagentTurnCountsMaxAge {
 			return
 		}
@@ -348,11 +351,15 @@ func (s *Server) snajpagentTeamSeatWake(op *SnajpagentTeamScope, grant *snajpage
 		return 0
 	}
 	scope := s.snajpagentTeamMemberScope(op.Roster, member, op.Custody.Owner.InstanceID)
-	return grant.memberWake(op.Roster.Revision, scope, address, seat.snapshot, seat.owner, seat.state, fresh)
+	var reader string
+	if s.config.SnajpagentNew != nil {
+		reader = s.config.SnajpagentNew.TeamTotalsReader
+	}
+	return grant.memberWake(op.Roster.Revision, scope, address, seat.snapshot, seat.owner, seat.state, fresh, reader)
 }
 
 func (g *snajpagentHistoryGrant) memberWake(revision uint64, scope, address string, snapshot backend.ActivitySnapshot,
-	owner ownerlaunch.Owner, state sessionview.State, fresh *snajpagentHistoryTiming,
+	owner ownerlaunch.Owner, state sessionview.State, fresh *snajpagentHistoryTiming, teamReader string,
 ) int64 {
 	if scope == "" || snapshot.CurrentState != "idle" || g.ctx.Err() != nil {
 		return 0
@@ -369,7 +376,16 @@ func (g *snajpagentHistoryGrant) memberWake(revision uint64, scope, address stri
 	// new timing or counts. Never fall back merely because a minimum is due.
 	team := g.teamTiming.load(revision, address)
 	for _, sample := range []*snajpagentHistoryTiming{team, fresh} {
-		if current := sample.wakeAt(owner, state, selected.display); current.observedAt.After(wake.observedAt) {
+		display := selected.display
+		if sample != nil && sample.session.totals != nil && sample.session.totals.Counts != nil {
+			// The totals reader proves the journal directly, without a Chat
+			// display witness. Only Team may use that proof at the exact cut.
+			if teamReader == "" || sample.session.reader != teamReader || display != nil && display.executable != teamReader {
+				continue
+			}
+			display = &snajpagentPublicHistoryReader{executable: teamReader}
+		}
+		if current := sample.wakeAt(owner, state, display); current.observedAt.After(wake.observedAt) {
 			wake = current
 		}
 	}

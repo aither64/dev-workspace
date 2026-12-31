@@ -91,6 +91,7 @@ type SnajpagentNewServices struct {
 	SupportsHistoryReadSteps func(string) bool
 	// SupportsHistorySessionTiming enables timing v2 only for the paired executable.
 	SupportsHistorySessionTiming func(string) bool
+	TeamTotalsReader             string
 	// SupportsHistoryTimerDue opts an exact passive reader in to wake metadata.
 	SupportsHistoryTimerDue func(string) bool
 	// SupportsHistoryEarlier qualifies only the exact retained passive reader.

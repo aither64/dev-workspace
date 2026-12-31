@@ -546,7 +546,7 @@ func TestSnajpagentMemberWakeReusesOnlyPublishedExactSource(t *testing.T) {
 	sample := snajpagentHistoryTiming{owner: owner, bound: snajpagentTeamStateCut(state), observedAt: now,
 		wake: snajpagentHistoryWake{dueMS: due, reader: reader, observedAt: now}}
 	const revision, scope, address = 3, "member scope", "worker"
-	wake := func(rev uint64) int64 { return grant.memberWake(rev, scope, address, snapshot, owner, state, nil) }
+	wake := func(rev uint64) int64 { return grant.memberWake(rev, scope, address, snapshot, owner, state, nil, "") }
 	grant.teamTiming.remember(revision, address, sample)
 	if wake(revision) != due || wake(revision+1) != 0 {
 		t.Fatal("Team wake did not stay tied to the published roster")
@@ -735,5 +735,38 @@ func TestSnajpagentHistoryTimingKeepsFrozenObservation(t *testing.T) {
 	if err != nil || sample == nil || !sample.session.observedAt.Equal(frozenAt) ||
 		sample.session.activeTurn != "original" || !sample.observedAt.Equal(frozenAt) {
 		t.Fatalf("stepped sample lost its original observation: %+v, %v", sample, err)
+	}
+}
+
+func TestSnajpagentTeamWakeAfterMemberChat(t *testing.T) {
+	grant := &snajpagentHistoryGrant{ctx: t.Context()}
+	now := time.Now()
+	owner := ownerlaunch.Owner{PID: 4}
+	state := sessionview.State{Sequence: 5, End: 130, SHA256: "cut"}
+	snapshot := backend.ActivitySnapshot{CurrentState: "idle", ObservedAtMS: now.UnixMilli()}
+	reader := snajpagentPublicHistoryReader{executable: "paired", witness: snajpagentPublicHistoryWitness{Schema: 1}}
+	grant.memberTiming.selectDisplay(1, "scope", reader)
+	due := now.Add(time.Minute).UnixMilli()
+	sample := snajpagentHistoryTiming{owner: owner, bound: snajpagentTeamStateCut(state),
+		session: snajpagentHistorySessionTiming{reader: "paired", totals: &history.SessionTiming{Counts: &history.SessionCounts{}}},
+		wake:    snajpagentHistoryWake{dueMS: due, observedAt: now, reader: snajpagentPublicHistoryReader{executable: "paired"}}}
+	wake := func(fresh *snajpagentHistoryTiming, teamReader string) int64 {
+		return grant.memberWake(1, "scope", "peer", snapshot, owner, state, fresh, teamReader)
+	}
+	if wake(&sample, "paired") != due || wake(&sample, "") != 0 || wake(&sample, "other") != 0 {
+		t.Fatal("fresh Team wake did not respect reader scope")
+	}
+	grant.teamTiming.remember(1, "peer", sample)
+	if wake(nil, "paired") != due {
+		t.Fatal("Team lost the timer after opening Chat")
+	}
+	state.Sequence++
+	if wake(nil, "paired") != 0 {
+		t.Fatal("stale timer survived a changed cut")
+	}
+	state.Sequence--
+	grant.memberTiming.selectStrict(1, "scope", &reader)
+	if wake(nil, "paired") != 0 {
+		t.Fatal("strict selection retained public wake evidence")
 	}
 }

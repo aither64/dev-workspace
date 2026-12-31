@@ -193,3 +193,77 @@ func readSnajpagentTeamTimingPage(ctx context.Context, source history.Source, re
 		observedAt: time.UnixMilli(seat.snapshot.ObservedAtMS),
 		wake:       snajpagentHistoryWake{dueMS: page.TimerDueMS}}, nil
 }
+
+// Team measures totals at a frozen point. An idle worker may append IRC
+// events while its numbers are being read. Only a monotonic advance between
+// equivalent idle observations can retain that earlier measurement.
+func (seat snajpagentTeamSeatObservation) atTotalsState(state sessionview.State, at time.Time) (snajpagentTeamSeatObservation, error) {
+	if !seat.state.Active && !state.Active && seat.state.ActiveTurnID == "" && state.ActiveTurnID == "" &&
+		state.ActiveGoals == seat.state.ActiveGoals && timingBoundAdvances(snajpagentTeamStateCut(state), snajpagentTeamStateCut(seat.state)) {
+		seat.state = state
+		seat.snapshot.ObservedAtMS = at.UnixMilli()
+		return seat, nil
+	}
+	return seat.atTimingState(state, at)
+}
+
+// The Team tab can be the first and only view opened. Pin the same admitted
+// owner for lead and peers, independently of any selected Chat cursor.
+func (s *Server) readSnajpagentTeamTotals(ctx context.Context, op *SnajpagentTeamScope,
+	seat snajpagentTeamSeatObservation, reader string, prior *snajpagentHistoryTiming,
+) (result *snajpagentTeamTimingRead) {
+	services := s.snajpagentHistory.services.protected
+	executable := filepath.Join(op.config.PackageRoot, "bin", "snajpagent")
+	caller := op.leadCaller()
+	if seat.ready != nil {
+		if seat.ready.Worker.Owner != seat.owner {
+			return nil
+		}
+		caller = seat.ready.Caller
+	} else if seat.owner != op.Custody.Owner {
+		return nil
+	}
+	pin, state, err := ownerlaunch.PinActivityJournal(ctx, caller.Identity.Directory, executable, seat.owner, op.Custody.Supervisor.ControlGroup)
+	if err != nil {
+		return nil
+	}
+	defer func() {
+		if result == nil || result.drift {
+			pin.Close()
+		}
+	}()
+	observed := time.Now()
+	pinned, err := seat.atTotalsState(state, observed)
+	if err != nil {
+		return &snajpagentTeamTimingRead{drift: true}
+	}
+	dir, journal, err := pin.EvidenceFiles()
+	if err != nil {
+		return nil
+	}
+	dir.Close()
+	defer journal.Close()
+	cut := snajpagentTeamStateCut(state)
+	var counts *history.SessionCounts
+	if prior != nil && prior.owner == seat.owner && prior.session.reader == reader && prior.session.totals != nil && timingBoundAdvances(cut, prior.bound) {
+		counts = prior.session.totals.Counts
+	}
+	page, fork, err := history.ReadTeamTotals(ctx, reader, journal, cut, seat.ready == nil, counts)
+	if err != nil || ctx.Err() != nil || (state.Active && page.Timing.TurnID != state.ActiveTurnID) {
+		return nil
+	}
+	timing := snajpagentHistoryTiming{owner: seat.owner, bound: cut, turn: page.Timing, activeTurn: state.ActiveTurnID, observedAt: observed,
+		session: snajpagentHistorySessionTiming{reader: reader, bound: cut, totals: page.Totals, activeTurn: state.ActiveTurnID, observedAt: observed, fork: fork},
+		wake:    snajpagentHistoryWake{dueMS: page.TimerDueMS, observedAt: observed, reader: snajpagentPublicHistoryReader{executable: reader}}}
+	return &snajpagentTeamTimingRead{timing: timing, close: pin.Close, observe: func(ctx context.Context) (snajpagentTeamSeatObservation, error) {
+		current, err := services.openReader(ctx, executable)
+		if err != nil || current != reader {
+			return snajpagentTeamSeatObservation{}, history.ErrSourceLost
+		}
+		latest, err := pin.RecheckState(ctx)
+		if err != nil {
+			return snajpagentTeamSeatObservation{}, err
+		}
+		return pinned.atTotalsState(latest, time.Now())
+	}}
+}

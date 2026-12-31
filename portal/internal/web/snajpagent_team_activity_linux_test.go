@@ -314,8 +314,8 @@ func TestSnajpagentTeamTimingCacheRotatesAndReusesExactCut(t *testing.T) {
 			row := &rows[index+1]
 			row.Observed = snajpagentTeamObservedMetrics(seat.snapshot, seat.owner, seat.state, cache.load(revision, row.Address), false)
 		}
-		selected := cache.begin(revision, rows, seats)
-		if !slices.Equal(selected, want) || len(cache.begin(revision, rows, seats)) != 0 {
+		selected := cache.begin(revision, rows, seats, false)
+		if !slices.Equal(selected, want) || len(cache.begin(revision, rows, seats, false)) != 0 {
 			t.Fatalf("selected optional seats %v, want %v with no concurrent batch", selected, want)
 		}
 		var pending []snajpagentTeamTimingPublication
@@ -356,7 +356,7 @@ func TestSnajpagentTeamTimingCacheRotatesAndReusesExactCut(t *testing.T) {
 	rows[2].Observed.Sampled = true
 	seats[5].owner.SessionID = "replacement"
 	rows[5].Observed.Sent = nil
-	if got := cache.begin(revision, rows, seats); !slices.Equal(got, []int{2, 5}) || cache.load(revision+1, rows[2].Address) != nil {
+	if got := cache.begin(revision, rows, seats, false); !slices.Equal(got, []int{2, 5}) || cache.load(revision+1, rows[2].Address) != nil {
 		t.Fatalf("sampled count or old owner hid a changed cut, or another roster inherited it: %v", got)
 	}
 }
@@ -682,7 +682,7 @@ func TestSnajpagentTeamTimingPublicationKeepsPartialProof(t *testing.T) {
 			rows := []teamActivity{{Address: "implementer0", State: "ready",
 				Observed: snajpagentTeamObservedMetrics(seat.snapshot, owner, seat.state, &selected, true)}}
 			var cache snajpagentTeamTimingCache
-			if got := cache.begin(4, rows, []snajpagentTeamSeatObservation{seat}); !slices.Equal(got, []int{0}) {
+			if got := cache.begin(4, rows, []snajpagentTeamSeatObservation{seat}, false); !slices.Equal(got, []int{0}) {
 				t.Fatal("the selected sample suppressed the optional exact read")
 			}
 			defer cache.end()
@@ -825,5 +825,115 @@ func TestSnajpagentTeamTimingPublicationRechecksCachedProof(t *testing.T) {
 				}
 			}
 		})
+	}
+}
+
+func TestSnajpagentTeamSessionTotals(t *testing.T) {
+	services := &snajpagentProtectedHistoryServices{sessionTimingReader: func(r string) bool { return r == "reader" }}
+	seat := snajpagentTeamSeatObservation{
+		owner:    ownerlaunch.Owner{SessionID: "worker"},
+		state:    sessionview.State{Sequence: 4, End: 10, SHA256: "cut", Active: true, ActiveTurnID: "private-turn"},
+		snapshot: backend.ActivitySnapshot{ThreadID: "private", CurrentTurnID: "private-turn", CurrentState: "working", ObservedAtMS: 500},
+	}
+	sample := &snajpagentHistoryTiming{owner: seat.owner, session: snajpagentHistorySessionTiming{
+		bound: snajpagentTeamStateCut(seat.state), observedAt: time.UnixMilli(400), activeTurn: "private-turn", reader: "reader",
+		totals: &history.SessionTiming{CoverageStartMS: 100, WorkingMS: 100, IdleMS: 100, Tail: "working", TailAtMS: 300, Complete: true,
+			Counts: &history.SessionCounts{Sent: 7, Received: 4, Tools: 35}},
+	}}
+	got := seat.totals(sample, services)
+	if got == nil || got.WorkingMS != 300 || got.IdleMS != 100 || !got.CountsComplete || got.SentMessages != 7 ||
+		got.ReceivedMessages != 4 || got.TotalToolCalls != 35 || got.ThreadID != "" || got.CurrentTurnID != "" {
+		t.Fatalf("wrong team totals: %+v", got)
+	}
+	seat.state.Sequence++
+	seat.state.End++
+	seat.state.SHA256 = "later"
+	if got := seat.totals(sample, services); got == nil || got.CountsComplete || got.WorkingMS != 200 {
+		t.Fatalf("expected partial totals bounded at sample: %+v", got)
+	}
+	seat.owner.SessionID = "different"
+	if seat.totals(sample, services) != nil {
+		t.Fatal("different owner inherited totals")
+	}
+	seat.owner = sample.owner
+	sample.session.totals.Counts = nil
+	if seat.totals(sample, services) != nil {
+		t.Fatal("invented counts")
+	}
+}
+
+func TestSnajpagentTeamTotalsColdLandingAndChangedLead(t *testing.T) {
+	for _, n := range []int{1, 10} {
+		var cache snajpagentTeamTimingCache
+		rows := make([]teamActivity, n)
+		seats := make([]snajpagentTeamSeatObservation, n)
+		for i := range rows {
+			address := "worker" + strconv.Itoa(i)
+			if i == 0 {
+				address = "lead"
+			} else {
+				seats[i].ready = &teamruntime.SnajpagentReadyMember{}
+			}
+			rows[i] = teamActivity{Address: address, Observed: &teamObservedMetrics{}}
+			seats[i].owner.SessionID = address
+			seats[i].state = sessionview.State{Sequence: 1, End: 20, SHA256: "initial"}
+		}
+		poll := func(revision uint64, want int) {
+			t.Helper()
+			selected := cache.begin(revision, rows, seats, true)
+			if len(selected) != want || want > 0 && !slices.Contains(selected, 0) {
+				t.Fatalf("selected %v, want %d including lead on change", selected, want)
+			}
+			if len(selected) > 0 && len(cache.begin(revision, rows, seats, true)) != 0 {
+				t.Fatal("overlapping refresh")
+			}
+			for _, i := range selected {
+				sample := snajpagentHistoryTiming{owner: seats[i].owner, bound: snajpagentTeamStateCut(seats[i].state)}
+				sample.session.totals = &history.SessionTiming{Counts: &history.SessionCounts{}}
+				cache.remember(revision, rows[i].Address, sample)
+			}
+			cache.end()
+		}
+		poll(1, n)
+		poll(1, 0)
+		seats[0].state = sessionview.State{Sequence: 2, End: 40, SHA256: "active", Active: true, ActiveTurnID: "new"}
+		poll(1, 1)
+		poll(1, 0)
+		seats[0].owner.InstanceID = "replacement"
+		poll(1, 1)
+		poll(2, n)
+	}
+}
+
+func TestSnajpagentTeamTotalsDuringIdleAppend(t *testing.T) {
+	services := &snajpagentProtectedHistoryServices{sessionTimingReader: func(r string) bool { return r == "reader" }}
+	seat := snajpagentTeamSeatObservation{owner: ownerlaunch.Owner{PID: 4},
+		state:    sessionview.State{Sequence: 1, End: 150, SHA256: "old"},
+		snapshot: backend.ActivitySnapshot{CurrentState: "idle", ObservedAtMS: 500}}
+	timing := &snajpagentHistoryTiming{owner: seat.owner, bound: snajpagentTeamStateCut(seat.state)}
+	timing.session = snajpagentHistorySessionTiming{reader: "reader", bound: timing.bound, observedAt: time.UnixMilli(500),
+		totals: &history.SessionTiming{CoverageStartMS: 100, WorkingMS: 100, IdleMS: 100, Tail: "idle", TailAtMS: 300, Complete: true, Counts: &history.SessionCounts{Sent: 5, Received: 2, Tools: 22}}}
+	latest := sessionview.State{Sequence: 2, End: 250, SHA256: "new"}
+	if _, err := seat.atTimingState(latest, time.UnixMilli(900)); err == nil {
+		t.Fatal("legacy timing accepted idle append")
+	}
+	advanced, err := seat.atTotalsState(latest, time.UnixMilli(900))
+	if err != nil {
+		t.Fatal(err)
+	}
+	got := advanced.totals(timing, services)
+	if got == nil || got.IdleMS != 300 || got.WorkingMS != 100 || got.SentMessages != 5 || got.ReceivedMessages != 2 || got.TotalToolCalls != 22 || got.CoverageComplete || got.CountsComplete || !got.TimingApproximate || got.StateSinceMS != 0 {
+		t.Fatalf("expected frozen partial sample, got %+v", got)
+	}
+	advanced.snapshot.ObservedAtMS += snajpagentTurnCountsMaxAge.Milliseconds()
+	if advanced.totals(timing, services) != nil {
+		t.Fatal("expired sample retained")
+	}
+	if _, err := advanced.atTotalsState(seat.state, time.Now()); err == nil {
+		t.Fatal("accepted rollback")
+	}
+	latest.Active, latest.ActiveTurnID = true, "new turn"
+	if _, err := seat.atTotalsState(latest, time.Now()); err == nil {
+		t.Fatal("accepted changed turn")
 	}
 }

@@ -627,6 +627,26 @@ func TestProtectedTurnsSessionTimingRequiresExactOption(t *testing.T) {
 	if err != nil || got.page.Totals == nil || got.page.Totals.TailAtMS != 100 {
 		t.Fatalf("idle startup totals = %+v, %v", got, err)
 	}
+	if got.page.Totals.Counts != nil {
+		t.Fatal("older reader invented message counts")
+	}
+	withCounts := func(counts string) json.RawMessage {
+		return json.RawMessage(strings.Replace(string(valid), "{", "{"+counts+",", 1))
+	}
+	page["totals"] = withCounts(`"sent":3,"received":2,"tools":0`)
+	got, err = read(req)
+	if err != nil || got.page.Totals == nil || got.page.Totals.Counts == nil ||
+		*got.page.Totals.Counts != (SessionCounts{Sent: 3, Received: 2}) {
+		t.Fatalf("session counts: %+v, %v", got, err)
+	}
+	for _, bad := range []string{`"sent":1`, `"sent":0,"received":-1,"tools":0`,
+		`"sent":0,"received":1,"tools":9007199254740992`, `"sent":0,"received":1,"other":0`} {
+		page["totals"] = withCounts(bad)
+		if _, err := read(req); err == nil {
+			t.Fatalf("invalid counts accepted: %s", bad)
+		}
+	}
+	page["totals"] = valid
 	legacy := req
 	legacy.Timing = 1
 	page["request"] = legacy
@@ -658,5 +678,26 @@ func TestProtectedTurnsSessionTimingRequiresExactOption(t *testing.T) {
 	delete(page, "totals")
 	if got, err := read(req); err != nil || got.page.Totals != nil {
 		t.Fatalf("timing option with omitted totals = %+v, %v", got, err)
+	}
+}
+
+func TestSnajpagentTeamTotalsDecoder(t *testing.T) {
+	cut := Watermark{Sequence: 1, End: 500, SHA256: strings.Repeat("a", 64)}
+	reply := map[string]any{"fork": false, "timing": nil, "cut": helperWatermark(cut), "offset": 96,
+		"totals": map[string]any{"sent": 0, "received": 0, "tools": 0, "working_ms": 0, "idle_ms": 0, "unclassified_ms": 0, "coverage_start_ms": 100, "complete": true, "tail": "idle", "tail_at_ms": 100}}
+	data, _ := json.Marshal(reply)
+	page, fork, err := decodeTeamTotals(data, cut)
+	if err != nil || fork || page.Totals.Counts.checkpoint != string(data) {
+		t.Fatal("empty worker did not retain a verified checkpoint", err)
+	}
+	moved := cut
+	moved.Sequence++
+	if _, _, err := decodeTeamTotals(data, moved); err == nil {
+		t.Fatal("different cut reused a checkpoint")
+	}
+	delete(reply, "offset")
+	data, _ = json.Marshal(reply)
+	if _, _, err := decodeTeamTotals(data, cut); err == nil {
+		t.Fatal("incomplete checkpoint accepted")
 	}
 }

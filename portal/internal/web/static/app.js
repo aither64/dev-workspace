@@ -1812,7 +1812,7 @@
       view.state === "waiting" ? activityWaitLabel(snapshot) : "", partial ? "Partial statistics" : "",
       snapshot.coverageReason || "", snapshot.countsComplete === false ? "Message or tool history is incomplete." : "",
       view.unclassified ? `${formatElapsed(view.unclassified)} unclassified` : ""].filter(Boolean).join(" · ");
-    if (row.observed) {
+    if (row.observed && !row.snapshot) {
       const {sent, tools, idleMs, turn, startedAtMs, observedAtMs, sampled} = row.observed;
       const hasCounts = [sent, tools].every(count => Number.isSafeInteger(count) && count >= 0);
       const open = activity === "Active" && row.state === "ready" && !row.error &&
@@ -6230,7 +6230,7 @@
       let wakeExpiry = Infinity;
       panel.querySelectorAll("[data-team-stats]").forEach(element => {
         const row = rows.get(element.dataset.teamStats) || {};
-        const wake = receivedAt && row.state === "ready" && !row.error && !row.snapshot ?
+        const wake = receivedAt && row.state === "ready" && !row.error && row.observed ?
           scheduledWakePresentation(row.observed, now,
             Math.min(row.observed?.observedAtMs, receivedAt) + assets.refreshPolicy.activityIdleFreshMs) : null;
         if (wake) wakeExpiry = Math.min(wakeExpiry, wake.expiresAt);

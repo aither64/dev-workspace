@@ -12,26 +12,27 @@ import (
 )
 
 const (
-	steerWriterSHA256          = "41b76897de9e284d752d3ee7536c4bfbcabb38ed0761f861bddabd3dc07d4933"
-	steerUpdateSHA256          = "28807f93ffe2e93346752852b8222b3bce7ad97d3ac65c73dabf8e6c70ff02b0"
-	cycleWriterSHA256          = "0c608b471f3a6d545521f28dac036a71a9ea7b782bcddaf1c16837b9fcdf300d"
-	cycleUpdateSHA256          = "d22213046de16c29a23b98ffaab1aff64a6edad8250c0dd4cea42817185f2a2d"
-	imageWriterSHA256          = "b84ea6692bce82516340f8cd7563187a5254e1d9119c0de8a52a70799555df73"
-	imageUpdateSHA256          = "82d5793808aafceaba167fcc50d542bf8583b479e05976b06fdf61382f97ac7f"
-	updateProviderWriterSHA256 = "78f2f3380463a03cc4da9c718a94bfa8bc36a5f03a7703bf40b5e01073eb5b61"
-	updateCompactWriterSHA256  = "c98d20d2a46b88271a91bfbad31c9323b4de7f0c5359fc7b4b4d65a737b2eb37"
-	updateActiveWriterSHA256   = "310bd96fb925b95f223bcbc09f3b70082fceb7b8eaaa785851c2a0116d4fe082"
-	updatePagingReaderSHA256   = "f00e8e1ee329d3b4dd78f188030d3038cfc401b384020b8195de13a28bfce734"
-	updateDeferredReaderSHA256 = "b580c5f1f2bad9a19ed732cfd18bbbc7618546c0e48569663c51d65f628380db"
-	updatePrefixReaderSHA256   = "295c65c80b2ea19c2d87e7403da6fad0b346dc76523d47517fad0c074511f102"
-	updateActiveReaderSHA256   = "249a925895b7bc1ab30e607d5485e6630325fcfeaaa830918a2a8b8a0f924b6e"
-	updatePeerReaderSHA256     = "d66559a713c11539de07d193fd5ff7d6cd573d32c82b82448ab83f57266f02a7"
-	updateBaseWriterSHA256     = "62eb97d31c57a14cfeddd0bfe0873673fc801ca8a0b697bc2c7790a6338a4fdc"
-	updateGapWriterSHA256      = "3751c86e8855c12979e9a378ba15977e788ae1e086c51df6a83872077ff73fc4"
+	steerWriterSHA256            = "41b76897de9e284d752d3ee7536c4bfbcabb38ed0761f861bddabd3dc07d4933"
+	steerUpdateSHA256            = "28807f93ffe2e93346752852b8222b3bce7ad97d3ac65c73dabf8e6c70ff02b0"
+	cycleWriterSHA256            = "0c608b471f3a6d545521f28dac036a71a9ea7b782bcddaf1c16837b9fcdf300d"
+	cycleUpdateSHA256            = "d22213046de16c29a23b98ffaab1aff64a6edad8250c0dd4cea42817185f2a2d"
+	imageWriterSHA256            = "b84ea6692bce82516340f8cd7563187a5254e1d9119c0de8a52a70799555df73"
+	imageUpdateSHA256            = "82d5793808aafceaba167fcc50d542bf8583b479e05976b06fdf61382f97ac7f"
+	updateProviderWriterSHA256   = "78f2f3380463a03cc4da9c718a94bfa8bc36a5f03a7703bf40b5e01073eb5b61"
+	updateCompactWriterSHA256    = "c98d20d2a46b88271a91bfbad31c9323b4de7f0c5359fc7b4b4d65a737b2eb37"
+	updateActiveWriterSHA256     = "310bd96fb925b95f223bcbc09f3b70082fceb7b8eaaa785851c2a0116d4fe082"
+	updateAccountingReaderSHA256 = "48500f3718eaf7c08064648dc9adc67359d190d4d3100972414442befbf6dd4e"
+	updatePagingReaderSHA256     = "f00e8e1ee329d3b4dd78f188030d3038cfc401b384020b8195de13a28bfce734"
+	updateDeferredReaderSHA256   = "b580c5f1f2bad9a19ed732cfd18bbbc7618546c0e48569663c51d65f628380db"
+	updatePrefixReaderSHA256     = "295c65c80b2ea19c2d87e7403da6fad0b346dc76523d47517fad0c074511f102"
+	updateActiveReaderSHA256     = "249a925895b7bc1ab30e607d5485e6630325fcfeaaa830918a2a8b8a0f924b6e"
+	updatePeerReaderSHA256       = "d66559a713c11539de07d193fd5ff7d6cd573d32c82b82448ab83f57266f02a7"
+	updateBaseWriterSHA256       = "62eb97d31c57a14cfeddd0bfe0873673fc801ca8a0b697bc2c7790a6338a4fdc"
+	updateGapWriterSHA256        = "3751c86e8855c12979e9a378ba15977e788ae1e086c51df6a83872077ff73fc4"
 )
 
 func incrementalDisplayReader(digest string) bool {
-	return digest == updatePrefixReaderSHA256 || digest == updateDeferredReaderSHA256 || digest == updatePagingReaderSHA256
+	return digest == updatePrefixReaderSHA256 || digest == updateDeferredReaderSHA256 || digest == updatePagingReaderSHA256 || digest == updateAccountingReaderSHA256
 }
 
 func qualifiedBaseWriter(digest string) bool {

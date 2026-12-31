@@ -55,9 +55,22 @@ func readSessionTiming(raw json.RawMessage, requested uint8, latest TurnTiming) 
 	if requested != sessionTimingVersion {
 		return nil, false
 	}
-	fields := readProtectedObject(raw, 7)
+	fields := readProtectedObject(raw, 10)
 	var timing SessionTiming
-	if len(fields) != 7 || !fields.read("coverage_start_ms", &timing.CoverageStartMS) ||
+	switch len(fields) {
+	case 7:
+	case 10:
+		var counts SessionCounts
+		if !fields.read("sent", &counts.Sent) || !fields.read("received", &counts.Received) ||
+			!fields.read("tools", &counts.Tools) || min(counts.Sent, counts.Received, counts.Tools) < 0 ||
+			int64(max(counts.Sent, counts.Received, counts.Tools)) > maxTimingMS {
+			return nil, false
+		}
+		timing.Counts = &counts
+	default:
+		return nil, false
+	}
+	if !fields.read("coverage_start_ms", &timing.CoverageStartMS) ||
 		!fields.read("complete", &timing.Complete) || !fields.read("working_ms", &timing.WorkingMS) ||
 		!fields.read("idle_ms", &timing.IdleMS) || !fields.read("unclassified_ms", &timing.UnclassifiedMS) ||
 		!fields.read("tail", &timing.Tail) || !fields.read("tail_at_ms", &timing.TailAtMS) ||

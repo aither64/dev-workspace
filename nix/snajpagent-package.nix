@@ -69,6 +69,7 @@ pkgs.stdenv.mkDerivation ({
     ./patches/snajpagent-display-scan.patch
     ./patches/snajpagent-display-decode.patch
     ./patches/snajpagent-display-paging.patch
+    ./patches/snajpagent-display-accounting.patch
   ];
   buildInputs = development.buildInputs ++ [ pkgs.nettle ];
   NIX_LDFLAGS = "-lnettle";

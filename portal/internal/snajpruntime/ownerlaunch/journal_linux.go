@@ -315,7 +315,7 @@ type JournalPin struct {
 	*journalSource
 }
 
-// ActiveJournalPin retains a working History source and its frozen watermark.
+// ActiveJournalPin retains an appendable source and its frozen watermark.
 // Snapshot still needs the native History helper to verify journal ancestry.
 type ActiveJournalPin struct {
 	pin  JournalPin
@@ -369,6 +369,17 @@ func PinHistoryJournal(ctx context.Context, dotdir, executable string, expected 
 		return nil, &ActiveJournalPin{pin: JournalPin{journalSource: source}, last: state}, state, nil
 	}
 	return &JournalPin{journalSource: source}, nil, state, nil
+}
+
+// PinActivityJournal permits a passive Team sample to outlive a journal
+// append even while the worker is idle (for example, an IRC event). The
+// caller must verify the frozen prefix and never infer later events from it.
+func PinActivityJournal(ctx context.Context, dotdir, executable string, expected Owner, controlGroup string) (*ActiveJournalPin, sessionview.State, error) {
+	source, state, err := openJournalSource(ctx, dotdir, executable, expected, controlGroup, journalHistory)
+	if err != nil {
+		return nil, sessionview.State{}, err
+	}
+	return &ActiveJournalPin{pin: JournalPin{journalSource: source}, last: state}, state, nil
 }
 
 // ExactHistoryJournalPin holds the same owner and exact cut for a live room

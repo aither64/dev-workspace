@@ -92,11 +92,18 @@ type TurnTiming struct {
 // SessionTiming contains disjoint, verified local spans at a Newest watermark.
 // The current tail has an anchor but no duration until a matching STATE observation.
 type SessionTiming struct {
+	// Earlier paired readers report durations without message counts.
+	Counts                            *SessionCounts
 	CoverageStartMS                   int64
 	Complete                          bool
 	WorkingMS, IdleMS, UnclassifiedMS int64
 	Tail                              string
 	TailAtMS                          int64
+}
+
+type SessionCounts struct {
+	checkpoint            string // bounded private reducer state, never sent to the browser
+	Sent, Received, Tools int
 }
 
 // TurnActivity reports counts proved for one turn at the page watermark.

@@ -3047,12 +3047,18 @@ has no measurement, rather than zero activity. Pi timing covers the current work
 attachment and remains partial; its [native activity mapping](pi-runtime.md#activity-timing)
 defines the counters and observation boundary.
 
-For managed Snajpagent, the Team tab samples the current activity of each
-ready member while the tab is visible. When History has already verified the
-same journal position, **Sent** and **Tools** can show counts for the current
-turn and **Idle** can show time since the last turn. **Partial** marks this
-coverage. A dash means the metric is unavailable. Select **Conversation** on
-a member's row to open that conversation.
+For managed Snajpagent, the Team tab shows totals for each ready worker
+as the portal reads its retained history. **Sent** counts assistant replies
+and refusals in completed responses. **Received** counts direct and queued
+prompts that started a turn and steers, including team input. Automatic goal and
+timer turns do not count as prompts. **Tools** counts calls that started.
+**Working** includes provider and tool execution. **Idle** accumulates time
+between turns. Snajpagent includes waits within a turn in its working time.
+
+**Partial** marks incomplete coverage. When only a single turn is available,
+including with older readers, **Sent** and **Tools** cover that turn and
+**Idle** shows the time since it ended. A dash means the portal has no
+measurement. Select **Conversation** on a member's row to open its chat.
 
 The selected conversation shows a separate work sample with its time. An idle
 writer can still have active goals. Member Send requires a writer that

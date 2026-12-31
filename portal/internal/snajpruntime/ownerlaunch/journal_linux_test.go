@@ -153,7 +153,7 @@ func TestPinHistoryJournal(t *testing.T) {
 		mode         string
 		observations int
 	}{
-		{"idle", 2}, {"timeline", 4}, {"missing turn", 1},
+		{"idle", 2}, {"idle activity append", 2}, {"timeline", 4}, {"missing turn", 1},
 		{"changed digest", 2}, {"changed turn", 2}, {"unchanged end", 2},
 		{"beyond EOF", 2}, {"rollback", 3}, {"lost writer", 1}, {"journal replaced", 1},
 		{"direct tail", 2}, {"direct tail moved", 2}, {"direct tail closed", 2},
@@ -170,6 +170,22 @@ func TestPinHistoryJournal(t *testing.T) {
 				t.Fatal(err)
 			}
 			owner, stopWriter := startJournalFixture(t, executable, dir, "history "+tc.mode, boot, tc.observations)
+			if tc.mode == "idle activity append" {
+				pin, initial, err := PinActivityJournal(ctx, dotdir, executable, owner, group)
+				if err != nil || initial.Active {
+					t.Fatalf("pin idle activity: %v", err)
+				}
+				defer pin.Close()
+				latest, err := pin.RecheckState(ctx)
+				if err != nil || latest.Active || latest.Sequence <= initial.Sequence {
+					t.Fatalf("idle append: %v", err)
+				}
+				frozen, err := pin.Snapshot()
+				if err != nil || frozen.Sequence != initial.Sequence || frozen.End != initial.End || frozen.SHA256 != initial.SHA256 {
+					t.Fatal("append replaced frozen sample")
+				}
+				return
+			}
 			idle, active, initial, err := PinHistoryJournal(ctx, dotdir, executable, owner, group)
 			if tc.mode == "missing turn" {
 				if idle != nil || active != nil || initial != (sessionview.State{}) ||
@@ -1024,6 +1040,9 @@ func serveJournalFixture(t *testing.T, conn *net.UnixConn, mode string, observat
 		active = mode != "stable idle" && (mode != "idle" || observation > 0)
 		turn := "dddddddddddddddddddddddddddddddd"
 		switch {
+		case mode == "idle activity append":
+			active = false
+			sequence, end = 4+observation, 128+32*observation
 		case mode == "timeline":
 			sequence, end = 4+observation, 128+32*observation
 			active = observation != 2

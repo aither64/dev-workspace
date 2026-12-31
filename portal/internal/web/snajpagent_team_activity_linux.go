@@ -6,6 +6,7 @@ import (
 	"context"
 	"errors"
 	"net/http"
+	"path/filepath"
 	"slices"
 	"strconv"
 	"sync"
@@ -48,6 +49,16 @@ func (s *Server) snajpagentTeamActivity(ctx context.Context, w http.ResponseWrit
 	if runtime != nil {
 		grant = runtime.memberHistoryGrant(op.config.Scope, op.leadCaller().Session, op.Custody.Owner.InstanceID, false)
 	}
+	var totalsReader string
+	if grant != nil && s.config.SnajpagentNew != nil && s.config.SnajpagentNew.TeamTotalsReader != "" {
+		services := runtime.services.protected
+		if services != nil && services.openReader != nil {
+			reader, err := services.openReader(ctx, filepath.Join(op.config.PackageRoot, "bin", "snajpagent"))
+			if err == nil && reader == s.config.SnajpagentNew.TeamTotalsReader && services.historySessionTiming(reader) {
+				totalsReader = reader
+			}
+		}
+	}
 	var cached []snajpagentTeamCachedTiming
 	for index, seat := range seats {
 		if seat.snapshot.ObservedAtMS == 0 {
@@ -64,10 +75,15 @@ func (s *Server) snajpagentTeamActivity(ctx context.Context, w http.ResponseWrit
 		var timing *snajpagentHistoryTiming
 		var allowSampled bool
 		var checkSource func() bool
-		if grant != nil {
+		if grant != nil && totalsReader == "" {
 			timing, allowSampled, checkSource = s.snajpagentTeamSeatTiming(op, grant, rows[index].Address, seat)
 		}
 		rows[index].Observed = snajpagentTeamObservedMetrics(seat.snapshot, seat.owner, seat.state, timing, allowSampled)
+		if totalsReader != "" {
+			if prior := grant.teamTiming.load(rev, rows[index].Address); prior != nil && prior.session.reader == totalsReader {
+				rows[index].Snapshot = seat.totals(prior, runtime.services.protected)
+			}
+		}
 		if checkSource != nil {
 			cached = append(cached, snajpagentTeamCachedTiming{index: index, seat: seat, timing: timing, checkSource: checkSource})
 		}
@@ -75,16 +91,26 @@ func (s *Server) snajpagentTeamActivity(ctx context.Context, w http.ResponseWrit
 
 	var pending []snajpagentTeamTimingPublication
 	if grant != nil {
-		selected := grant.teamTiming.begin(rev, rows, seats)
+		selected := grant.teamTiming.begin(rev, rows, seats, totalsReader != "")
 		if len(selected) != 0 {
 			defer grant.teamTiming.end()
 			optional, cancel := snajpagentOptionalMemberRead(ctx)
 			defer cancel()
-			batch, stop := context.WithTimeout(optional, snajpagentMemberStateTimeout)
+			// Cold accounting uses the existing Team request budget. Subsequent
+			// reads resume from the last verified cut or skip the reader entirely.
+			budget := snajpagentMemberStateTimeout
+			if totalsReader != "" {
+				budget = snajpagentTeamReadTimeout
+			}
+			batch, stop := context.WithTimeout(optional, budget)
 			defer stop()
 			stopGrant := context.AfterFunc(grant.ctx, stop)
 			defer stopGrant()
 			samples := sampleSnajpagentTeamTimings(batch, selected, func(ctx context.Context, index int) *snajpagentTeamTimingRead {
+				if totalsReader != "" {
+					prior := grant.teamTiming.load(rev, rows[index].Address)
+					return s.readSnajpagentTeamTotals(ctx, op, seats[index], totalsReader, prior)
+				}
 				return s.readSnajpagentTeamTiming(ctx, op, grant, seats[index])
 			})
 			for slot, sample := range samples {
@@ -110,6 +136,7 @@ func (s *Server) snajpagentTeamActivity(ctx context.Context, w http.ResponseWrit
 			cached, pending = nil, nil
 			for index, seat := range seats {
 				if rows[index].Observed != nil {
+					rows[index].Snapshot = nil
 					rows[index].Observed = snajpagentTeamObservedMetrics(seat.snapshot, seat.owner, seat.state, nil, false)
 				}
 			}
@@ -126,14 +153,34 @@ func (s *Server) snajpagentTeamActivity(ctx context.Context, w http.ResponseWrit
 			for _, sample := range pending {
 				row := &rows[sample.index]
 				if sample.drift {
+					row.Snapshot = nil
 					row.Observed.WaitUntilMS = 0
 				} else if sample.valid {
+					row.Snapshot = sample.seat.totals(&sample.timing, runtime.services.protected)
 					row.Observed.WaitUntilMS = s.snajpagentTeamSeatWake(op, grant, row.Address, sample.seat, &sample.timing)
 				}
 			}
 		}
 	}
 	s.publishSnajpagentTeamActivity(ctx, w, scope, rev, rows, op.Check, pending, cached, prepareWake)
+}
+
+// Only emit a full Team snapshot when the same History sample accounts
+// for both messages and time. Older readers retain the per-turn display.
+func (seat snajpagentTeamSeatObservation) totals(timing *snajpagentHistoryTiming, services *snajpagentProtectedHistoryServices) *backend.ActivitySnapshot {
+	if timing.session.totals == nil || timing.session.totals.Counts == nil {
+		return nil
+	}
+	snapshot := seat.snapshot
+	timing.applySessionTiming(&snapshot, seat.owner, seat.state, services)
+	if snapshot.CoverageStartMS == 0 {
+		return nil
+	}
+	counts := timing.session.totals.Counts
+	snapshot.SentMessages, snapshot.ReceivedMessages, snapshot.TotalToolCalls = counts.Sent, counts.Received, counts.Tools
+	snapshot.CountsComplete = timing.session.bound == snajpagentTeamStateCut(seat.state)
+	snapshot.ThreadID, snapshot.CurrentTurnID = "", ""
+	return &snapshot
 }
 
 func sampleSnajpagentTeamTimings(batch context.Context, selected []int, read func(context.Context, int) *snajpagentTeamTimingRead) []*snajpagentTeamTimingRead {
@@ -143,11 +190,17 @@ func sampleSnajpagentTeamTimings(batch context.Context, selected []int, read fun
 	defer cancel()
 	samples := make([]*snajpagentTeamTimingRead, len(selected))
 	var workers sync.WaitGroup
+	slots := make(chan struct{}, snajpagentPeerSampleWorkers)
 	workers.Add(len(selected))
 	for slot, index := range selected {
 		go func() {
 			defer workers.Done()
-			samples[slot] = read(readCtx, index)
+			select {
+			case slots <- struct{}{}:
+				defer func() { <-slots }()
+				samples[slot] = read(readCtx, index)
+			case <-readCtx.Done():
+			}
 		}()
 	}
 	workers.Wait()
@@ -197,6 +250,7 @@ func (s *Server) publishSnajpagentTeamActivity(ctx context.Context, w http.Respo
 				current := prior.checkSource()
 				if !current {
 					seat := prior.seat
+					rows[prior.index].Snapshot = nil
 					rows[prior.index].Observed = snajpagentTeamObservedMetrics(seat.snapshot, seat.owner, seat.state, nil, false)
 				}
 				for index := range pending {
@@ -234,7 +288,7 @@ func (s *Server) publishSnajpagentTeamActivity(ctx context.Context, w http.Respo
 	if len(pending) != 0 {
 		rememberTiming = func() {
 			for _, sample := range pending {
-				if sample.valid && sample.timing.bound == snajpagentTeamStateCut(sample.seat.state) {
+				if sample.valid && (sample.timing.bound == snajpagentTeamStateCut(sample.seat.state) || sample.timing.session.totals != nil) {
 					sample.cache.remember(revision, rows[sample.index].Address, sample.timing)
 				}
 			}
@@ -265,6 +319,7 @@ func fillSnajpagentTeamObservedMetrics(observed, selected *teamObservedMetrics, 
 }
 
 func dropSnajpagentTeamTiming(row *teamActivity) {
+	row.Snapshot = nil
 	if observed := row.Observed; observed != nil {
 		row.Observed = &teamObservedMetrics{CurrentState: observed.CurrentState, ObservedAtMS: observed.ObservedAtMS}
 	}
@@ -285,7 +340,7 @@ type snajpagentTeamTimingCache struct {
 	seats    map[string]snajpagentHistoryTiming
 }
 
-func (cache *snajpagentTeamTimingCache) begin(revision uint64, rows []teamActivity, seats []snajpagentTeamSeatObservation) []int {
+func (cache *snajpagentTeamTimingCache) begin(revision uint64, rows []teamActivity, seats []snajpagentTeamSeatObservation, totals bool) []int {
 	cache.mu.Lock()
 	defer cache.mu.Unlock()
 	if cache.reading {
@@ -297,10 +352,16 @@ func (cache *snajpagentTeamTimingCache) begin(revision uint64, rows []teamActivi
 		index := (cache.last + offset) % len(seats)
 		seat, observed := seats[index], rows[index].Observed
 		if sample, ok := cache.seats[rows[index].Address]; ok && cache.revision == revision &&
-			sample.owner == seat.owner && sample.bound == snajpagentTeamStateCut(seat.state) {
+			sample.owner == seat.owner && sample.bound == snajpagentTeamStateCut(seat.state) && (!totals || sample.session.totals != nil) {
 			continue
 		}
-		if seat.ready == nil || seat.ready.Startup == nil || seat.ready.Worker.PreviousOwner != (ownerlaunch.Owner{}) ||
+		if totals {
+			if observed != nil && (rows[index].Address == "lead" || seat.ready != nil) {
+				selected = append(selected, index)
+			}
+			continue
+		}
+		if seat.ready == nil || seat.ready.Startup == nil ||
 			observed == nil || observed.Sent != nil && !observed.Sampled {
 			continue
 		}

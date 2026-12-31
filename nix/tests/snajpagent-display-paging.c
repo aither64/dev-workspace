@@ -19,9 +19,45 @@ check(struct display_rows *window, uint64_t before)
     display_page_free(page);
 }
 
+static void
+check_totals(void)
+{
+    struct team_sample sample = {0};
+    struct snag_binary_record event = {.kind = SNAG_BINARY_SESSION_CREATED, .timestamp_ms = 1};
+    assert(team_event(&sample, &event, 1) == 0);
+    event.kind = SNAG_BINARY_STEERING_ADDED;
+    assert(team_event(&sample, &event, 2) == 0);
+    event.kind = SNAG_BINARY_TOOL_STARTED;
+    assert(team_event(&sample, &event, 3) == 0);
+    event.kind = SNAG_BINARY_RESPONSE_OUTPUT;
+    assert(team_event(&sample, &event, 4) == 0);
+    event.kind = SNAG_BINARY_FUTURE_TURN_QUEUED;
+    assert(team_event(&sample, &event, 5) == 0);
+    assert(sample.received == 1 && sample.tools == 1 && !sample.sent);
+    event.kind = SNAG_BINARY_TURN_STARTED;
+    assert(team_event(&sample, &event, 6) < 0);
+    struct snag_binary_event turn = {.kind = SNAG_BINARY_TURN_STARTED};
+    for (unsigned i = 0; i < 4; ++i) {
+        turn.data.started.origin = (enum snag_binary_turn_origin)i;
+        event.timestamp_ms += 10;
+        event.kind = SNAG_BINARY_TURN_STARTED;
+        assert(team_decoded(&sample, &event, 6 + 2 * i, &turn) == 0);
+        event.timestamp_ms += 20;
+        event.kind = SNAG_BINARY_TURN_COMPLETED;
+        struct snag_binary_event end = {.kind = SNAG_BINARY_TURN_COMPLETED};
+        assert(team_decoded(&sample, &event, 7 + 2 * i, &end) == 0);
+    }
+    /* Only direct and consumed queued inputs, plus the steer above. */
+    assert(sample.received == 3 && sample.totals.work == 80 && sample.totals.idle == 40);
+    struct snag_binary_event irc = {.kind = SNAG_BINARY_IRC_ADMITTED};
+    irc.data.irc_admitted.input.kind = SNAG_BINARY_STEERING_ADDED;
+    assert(team_decoded(&sample, &event, 14, &irc) == 0 && sample.received == 4);
+}
+
 int
 main(void)
 {
+    check_totals();
     struct display_page *page = calloc(1u, sizeof(*page));
     assert(page);
     struct display_rows *window = &page->visible;
