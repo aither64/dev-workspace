@@ -1,0 +1,289 @@
+--- a/src/base.c
++++ b/src/base.c
+@@ -546,6 +546,16 @@
+ snag_utf8_valid(const unsigned char *s, size_t len, bool reject_nul)
+ {
+     for (size_t i = 0u; i < len;) {
++        if (len - i >= sizeof(uint64_t)) {
++            uint64_t word;
++            memcpy(&word, s + i, sizeof(word));
++            uint64_t high = UINT64_C(0x8080808080808080);
++            if (!(word & high) && (!reject_nul ||
++                    !((word - UINT64_C(0x0101010101010101)) & ~word & high))) {
++                i += sizeof(word);
++                continue;
++            }
++        }
+         if (s[i] < 0x80u) {
+             if (reject_nul && !s[i]) return false;
+             ++i;
+--- a/src/json.h
++++ b/src/json.h
+@@ -29,6 +29,7 @@
+     const unsigned char *data, size_t len, size_t max_len, char *error, size_t error_size);
+ json_t *snag_json_load_arguments(
+     const unsigned char *data, size_t len, size_t max_len, char *error, size_t error_size);
++void snag_json_projection(bool);
+ json_t *snag_json_load_canonical_bounded(
+     const unsigned char *data, size_t len, size_t max_len, char *error, size_t error_size);
+ /* Sorted wire JSON permits finite reals; native host canonical values do not. */
+--- a/src/json.c
++++ b/src/json.c
+@@ -42,6 +42,19 @@
+     if (snag_buf_putc(out, '"') < 0) return -1;
+     size_t start = 0u;
+     for (size_t i = 0; i < len;) {
++        /* Skip plain ASCII in blocks. A borrow can force a scalar check,
++         * never hide a control, quote, backslash or non-ASCII byte. */
++        if (len - i >= sizeof(uint64_t)) {
++            uint64_t word;
++            memcpy(&word, s + i, sizeof(word));
++            const uint64_t ones = UINT64_C(0x0101010101010101);
++            const uint64_t high = ones * 128u;
++            if (!((word | (word - ones * 32u) | ((word ^ (ones * '"')) - ones) |
++                    ((word ^ (ones * '\\')) - ones)) & high)) {
++                i += sizeof(word);
++                continue;
++            }
++        }
+         unsigned char c = (unsigned char)s[i];
+         if (!c && !ascii) return snag_errno(EILSEQ);
+         if (c >= 0x80u) {
+@@ -377,12 +390,40 @@
+     return load_json(data, len, max_len, 0, error, error_size);
+ }
+
++/* A native graph is decoded, checked and projected in separate passes.
++ * Keep successful parses only for the lifetime of one record. */
++struct canonical_entry {
++    struct snag_buf bytes;
++    json_t *value;
++};
++static _Thread_local struct canonical_entry entries[8];
++static _Thread_local size_t used;
++static _Thread_local bool projecting;
++
++void
++snag_json_projection(bool start)
++{
++    while (used) {
++        struct canonical_entry *entry = &entries[--used];
++        json_decref(entry->value);
++        snag_buf_free(&entry->bytes);
++    }
++    projecting = start;
++}
++
+ json_t *
+ snag_json_load_canonical_bounded(
+     const unsigned char *data, size_t len, size_t max_len, char *error, size_t error_size)
+ {
+     json_t *value;
+
++    bool reuse = projecting && len >= 32u && len <= max_len && len <= 65536u;
++    if (reuse) {
++        for (size_t i = 0u; i < used; ++i) {
++            if (entries[i].bytes.len == len && !memcmp(data, entries[i].bytes.data, len))
++                return json_deep_copy(entries[i].value);
++        }
++    }
+     value = snag_json_load_strict(data, len, max_len, error, error_size);
+     if (!value) return NULL;
+     struct snag_buf encoded = {.max = max_len};
+@@ -393,6 +434,13 @@
+         json_decref(value);
+         errno = EINVAL;
+         return NULL;
++    }
++    if (reuse && used < 8u) {
++        json_t *copy = json_deep_copy(value);
++        if (copy) {
++            entries[used++] = (struct canonical_entry){encoded, copy};
++            return value;
++        }
+     }
+     snag_buf_free(&encoded);
+     return value;
+--- a/src/store.c
++++ b/src/store.c
+@@ -6067,7 +6067,7 @@
+     struct snag_binary_identity *identity)
+ {
+     int64_t size;
+-    bool native;
++    bool native = false;
+     if (history_source_open(store, view, id, &size, &native, NULL, 0u) < 0) return NULL;
+     if (!native) {
+         errno = ENOTSUP;
+@@ -6618,7 +6618,24 @@
+     return rc < 0 ? -1 : 0;
+ }
+
++struct history_item {
++    struct snag_binary_record record;
++    struct snag_binary_cursor after;
++    uint64_t seq;
++    const char *type;
++    json_t *data;
++    size_t bytes;
++};
++
++struct history_chunk {
++    struct history_item items[64];
++    unsigned char payload[256u * 1024u];
++    size_t count, used;
++};
++
+ struct native_history_cut {
++    struct history_chunk *chunk;
++    struct history_item *ready;
+     struct native_history history;
+     struct snag_binary_cursor accepted;
+     snag_history_record_fn visit;
+@@ -6653,21 +6670,31 @@
+     if (bytes > history->remaining) return 1;
+     const char *type = NULL;
+     json_t *data = NULL;
+-    /* The projection receipt stays at its physical position.
+-     * Checkpoint markers and required records use the same projector. */
+-    int projected = cut->raw || record->kind == SNAG_BINARY_PUBLIC_PROJECTION ? 1 :
+-        native_history_project(history, record, sequence, cut->host, &type, &data);
+-    if (projected < 0) return -1;
+-    if (!projected) {
+-        struct snag_buf expanded = {.max = cut->budget};
+-        int rc = snag_json_diagnostic(data, &expanded);
+-        if (expanded.len > bytes) bytes = expanded.len;
+-        int saved = errno;
+-        snag_buf_free(&expanded);
+-        if (rc < 0 || bytes > history->remaining) {
+-            json_decref(data);
+-            if (rc < 0) return snag_errno(saved == EOVERFLOW ? E2BIG : saved);
+-            return 1;
++    if (cut->ready && cut->ready->data) {
++        if (cut->ready->bytes > bytes) bytes = cut->ready->bytes;
++        if (bytes > history->remaining) return 1;
++        data = cut->ready->data;
++        cut->ready->data = NULL;
++        type = cut->ready->type;
++    } else {
++        /* The projection receipt stays at its physical position.
++         * Checkpoint markers and required records use the same projector. */
++        snag_json_projection(record->kind == SNAG_BINARY_RESPONSE_COMPLETED);
++        int projected = cut->raw || record->kind == SNAG_BINARY_PUBLIC_PROJECTION ? 1 :
++            native_history_project(history, record, sequence, cut->host, &type, &data);
++        snag_json_projection(false);
++        if (projected < 0) return -1;
++        if (!projected) {
++            struct snag_buf expanded = {.max = cut->budget};
++            int rc = snag_json_diagnostic(data, &expanded);
++            if (expanded.len > bytes) bytes = expanded.len;
++            int saved = errno;
++            snag_buf_free(&expanded);
++            if (rc < 0 || bytes > history->remaining) {
++                json_decref(data);
++                if (rc < 0) return snag_errno(saved == EOVERFLOW ? E2BIG : saved);
++                return 1;
++            }
+         }
+     }
+     int rc = cut->visit(cut->opaque, record, sequence, &cut->accepted, after, type, data);
+@@ -6676,6 +6703,84 @@
+     cut->accepted = *after;
+     history->remaining -= bytes;
+     return rc == SNAG_JOURNAL_STOP_AFTER || !history->remaining ? 1 : 0;
++}
++
++/* Only prepare independent records. Hydration, reference checks, cursor
++ * advancement and reduction stay ordered. Misses take the regular path. */
++static void
++history_prepare(struct history_item *item, const struct native_history *history, size_t limit)
++{
++    const struct snag_binary_record *record = &item->record;
++    int rc;
++    switch (record->kind) {
++    case SNAG_BINARY_RESPONSE_COMPLETED:
++        /* put_graph_items rejects references. Literal argument and text
++         * bytes are disjoint parts of this bounded payload, so project_graph's
++         * aggregate limit is already met. Hydrate references in order. */
++        snag_json_projection(true);
++        rc = snag_binary_legacy_decode(record, &item->type, &item->data);
++        snag_json_projection(false);
++        break;
++    case SNAG_BINARY_TOOL_FINISHED:
++    case SNAG_BINARY_PROCESS_OUTPUT:
++    case SNAG_BINARY_IRC_EVENT_V2:
++    case SNAG_BINARY_TOOL_STARTED:
++    case SNAG_BINARY_RESPONSE_OUTPUT:
++        rc = snag_binary_checkpoint_record_project(history->fd, &history->through,
++            &history->available, record, item->seq, NULL, &item->type, &item->data);
++        break;
++    default:
++        return;
++    }
++    if (rc) return;
++    struct snag_buf expanded = {.max = limit};
++    if (snag_json_diagnostic(item->data, &expanded) < 0) {
++        json_decref(item->data);
++        item->data = NULL;
++    }
++    item->bytes = expanded.len;
++    snag_buf_free(&expanded);
++}
++
++static int
++history_flush(struct native_history_cut *cut)
++{
++    struct history_chunk *chunk = cut->chunk;
++    if (!chunk->count) return 0;
++    #pragma omp parallel for num_threads(4) schedule(dynamic) if(chunk->count >= 16u)
++    for (size_t i = 0u; i < chunk->count; ++i)
++        history_prepare(&chunk->items[i], &cut->history, cut->budget);
++    int rc = 0;
++    for (size_t i = 0u; i < chunk->count; ++i) {
++        struct history_item *item = &chunk->items[i];
++        cut->ready = item;
++        if (!rc && native_history_cut_cancelled(cut)) rc = snag_errno(ECANCELED);
++        if (!rc) rc = native_history_cut_visit(cut, &item->record, item->seq, &item->after);
++        json_decref(item->data);
++    }
++    cut->ready = NULL;
++    chunk->count = chunk->used = 0u;
++    return rc;
++}
++
++static int
++history_queue(void *opaque, const struct snag_binary_record *record, uint64_t seq,
++    const struct snag_binary_cursor *after)
++{
++    struct native_history_cut *cut = opaque;
++    struct history_chunk *chunk = cut->chunk;
++    if (chunk->count == 64u || record->size > sizeof(chunk->payload) - chunk->used) {
++        int rc = history_flush(cut);
++        if (rc) return rc;
++    }
++    if (record->size > sizeof(chunk->payload))
++        return native_history_cut_visit(cut, record, seq, after);
++    struct history_item *item = &chunk->items[chunk->count++];
++    *item = (struct history_item){.record = *record, .seq = seq, .after = *after};
++    item->record.payload = chunk->payload + chunk->used;
++    if (record->size) memcpy(chunk->payload + chunk->used, record->payload, record->size);
++    chunk->used += record->size;
++    return 0;
+ }
+
+ static int
+@@ -6694,8 +6799,13 @@
+     if (!rc) {
+         struct snag_binary_cursor work = *cursor;
+         if (scan->sequential) {
++            if (scan->yield.ready && !raw && end > cursor->next_seq &&
++                end - cursor->next_seq >= 64u)
++                cut.chunk = calloc(1u, sizeof(*cut.chunk));
+             rc = snag_binary_cursor_read(cut.history.fd, &cut.history.through, end, &work,
+-                native_history_cut_visit, native_history_cut_cancelled, &cut);
++                cut.chunk ? history_queue : native_history_cut_visit, native_history_cut_cancelled, &cut);
++            if (!rc && cut.chunk) rc = history_flush(&cut);
++            free(cut.chunk);
+         } else {
+             rc = snag_binary_checkpoint_query_cursor_read(cut.history.fd, cut.history.index_fd,
+                 &cut.history.through, &cut.history.available, &cut.history.frontier, end, &work,

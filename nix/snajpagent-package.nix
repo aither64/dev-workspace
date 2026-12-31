@@ -58,7 +58,7 @@ pkgs.stdenv.mkDerivation ({
     platforms = pkgs.lib.platforms.linux;
   };
 } // pkgs.lib.optionalAttrs (revision == "ad9f7708577e7394db2a16f4f55287a0d11aa9de") {
-  # The passive reader walks the entire journal for a display page.
+  # Only the passive reader projects stepped display pages.
   patches = [
     ./patches/snajpagent-display-selection.patch
     ./patches/snajpagent-peer-reader.patch
@@ -67,19 +67,28 @@ pkgs.stdenv.mkDerivation ({
     ./patches/snajpagent-display-prefix.patch
     ./patches/snajpagent-display-irc.patch
     ./patches/snajpagent-display-scan.patch
+    ./patches/snajpagent-display-decode.patch
   ];
   buildInputs = development.buildInputs ++ [ pkgs.nettle ];
   NIX_LDFLAGS = "-lnettle";
+  postConfigure = ''
+    # Prefer throughput over the upstream size profile in the passive reader.
+    echo 'override CFLAGS += -O3 -fopenmp' >> config.mk
+    echo 'override LDFLAGS += -fopenmp' >> config.mk
+  '';
   postBuild = ''
     $CC -Isrc -ffunction-sections -finstrument-functions -c src/base.c -o scan-base.o
     $CC -Isrc -Wl,--gc-sections ${./tests/snajpagent-display-scan.c} scan-base.o -o scan-test
     ./scan-test
-    make $makeFlags -f Makefile -f - irc-test <<'MAKE'
+    make $makeFlags -f Makefile -f - irc-test decode-test <<'MAKE'
     .RECIPEPREFIX := >
     irc-test: $(filter-out src/history_helper.o,$(COMMON_OBJ))
     >$(CC) $(OBJECT_CPPFLAGS) $(JANSSON_CFLAGS) $(CURL_CFLAGS) $(CFLAGS) -UNDEBUG -Isrc $(LDFLAGS) -o $@ ${./tests/snajpagent-display-irc.c} $^ $(LDLIBS) $(CURL_LIBS)
+    decode-test: $(filter-out src/store.o,$(COMMON_OBJ))
+    >$(CC) $(OBJECT_CPPFLAGS) $(JANSSON_CFLAGS) $(CURL_CFLAGS) $(CFLAGS) -UNDEBUG -Isrc $(LDFLAGS) -Wl,--wrap=json_loadb -o $@ ${./tests/snajpagent-display-decode.c} $^ $(LDLIBS) $(CURL_LIBS)
     MAKE
     ./irc-test
+    ./decode-test
   '';
 } // pkgs.lib.optionalAttrs (revision == "8ac06ab1b4c867e4dbd4455118727f95ed6c833b") {
   # Replay uses the same bounded UTF-8 scan and SHA-256 implementation as the reader.

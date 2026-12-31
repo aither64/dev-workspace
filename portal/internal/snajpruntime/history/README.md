@@ -210,6 +210,15 @@ portal validates progress against the previous frame and rechecks the
 pin before each extra exchange. It yields the usual continuation when
 fewer than six seconds remain in the helper or caller budget.
 
+On a cold stepped display read, the passive reader prepares independent
+records in batches of at most 64 records and 256 KiB of input on up to
+four threads. It can reuse up to eight canonical JSON values of at most
+64 KiB each during a single response projection per thread. Referenced
+output, source resolution and failed speculative decodes take the ordinary
+ordered path. The reader still checks the entire journal and index. It
+charges expanded bytes, applies masks and advances the cursor in order.
+There are no background reads between requests.
+
 The incremental display reader can reuse a stepped, timed lead page
 during a turn. It keeps one reducer in the warm child. Every read
 still verifies the journal and index. An unchanged request can reuse
