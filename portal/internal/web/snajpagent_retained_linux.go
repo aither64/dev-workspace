@@ -170,8 +170,8 @@ func openSnajpagentLeadCustodyWithResume(ctx context.Context, scope SnajpagentRe
 		return zero, nil, sessionlaunch.ErrHeld
 	}
 	tracking, err := session.FindSnajpagentTracking(scope.Workspace, scope.Slug)
-	if err != nil || !matchesSnajpagentTracking(tracking, retained.receipt, "ready") ||
-		tracking.ArchiveOperationID != "" || !matchesRetainedSnajpagentPrivacy(scope, retained.facts.Sensitive) {
+	if err != nil || !snajpagentLiveWork(tracking) ||
+		!matchesSnajpagentCreation(tracking, retained.receipt, "ready") || !matchesRetainedSnajpagentPrivacy(scope, retained.facts.Sensitive) {
 		return zero, nil, sessionlaunch.ErrHeld
 	}
 

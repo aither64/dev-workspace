@@ -36,6 +36,7 @@ import (
 
 func TestSnajpagentDurableSendHTTPAdmissionBeforeNative(t *testing.T) {
 	f := newProtectedDirectHTTPFixture(t, true)
+	prepareCompletedChat(t, f)
 	operator := true
 	f.server.config.SnajpagentNew = &SnajpagentNewServices{
 		DurableSend: true, GatewayTurns: GatewayTurnsWrite,
@@ -116,6 +117,7 @@ func TestSnajpagentDurableSendHTTPAdmissionBeforeNative(t *testing.T) {
 		}
 		return string(body)
 	}
+	checkChatLifecycle(t, f, "complete")
 	input := makeInput(id, "ordinary message", collection.Selection)
 	delayed = true
 	response = call(http.MethodPost, "", scope, input)
@@ -128,6 +130,12 @@ func TestSnajpagentDurableSendHTTPAdmissionBeforeNative(t *testing.T) {
 		first.Scope != collection.Scope || strings.Contains(response.Body.String(), "ordinary message") {
 		t.Fatalf("durable admission without native readiness failed: %d %s %v", response.Code, response.Body, err)
 	}
+	checkChatLifecycle(t, f, "active")
+	prepareCompletedChat(t, f)
+	if response := call(http.MethodPost, "", scope, input); response.Code != 202 {
+		t.Fatalf("receipt recovery: %d", response.Code)
+	}
+	checkChatLifecycle(t, f, "complete")
 	if response := call(http.MethodPost, "", scope, makeInput(id, "changed", collection.Selection)); response.Code != 409 {
 		t.Fatalf("same ID changed request: %d", response.Code)
 	}

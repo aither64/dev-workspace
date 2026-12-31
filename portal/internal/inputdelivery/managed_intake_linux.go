@@ -557,6 +557,13 @@ func (s *ManagedStore) insertIntake(ctx context.Context, k ManagedIntakeKey, d M
 // AdmitIntake commits before returning a public delivery receipt. admit
 // rechecks authority already held by the caller, without locks or native I/O.
 func (s *ManagedStore) AdmitIntake(ctx context.Context, k ManagedIntakeKey, d ManagedIntakeDestination, r ManagedIntakeRequest, admit func(context.Context) error) (ManagedIntake, error) {
+	row, _, err := s.AdmitIntakeOnce(ctx, k, d, r, admit)
+	return row, err
+}
+
+// AdmitIntakeOnce also reports whether this transaction created the row.
+// Receipt recovery must not reopen work that has since completed.
+func (s *ManagedStore) AdmitIntakeOnce(ctx context.Context, k ManagedIntakeKey, d ManagedIntakeDestination, r ManagedIntakeRequest, admit func(context.Context) error) (ManagedIntake, bool, error) {
 	return s.admitIntake(ctx, k, d, r, ManagedIntakeQueued, admit)
 }
 
@@ -573,7 +580,8 @@ func (s *ManagedStore) ResolvePlainIntake(ctx context.Context, k ManagedIntakeKe
 	if selectionChanged {
 		onMiss = ManagedIntakeNotSent
 	}
-	return s.admitIntake(ctx, k, d, r, onMiss, admit)
+	row, _, err := s.admitIntake(ctx, k, d, r, onMiss, admit)
+	return row, err
 }
 
 // ResolveComposerIntake never enqueues. If the original POST is still in
@@ -583,19 +591,21 @@ func (s *ManagedStore) ResolveComposerIntake(ctx context.Context, k ManagedIntak
 	if k.Member != "lead" || r.Mode != ManagedIntakeSteer && r.Mode != ManagedIntakeQueue {
 		return ManagedIntake{}, ErrInvalid
 	}
-	return s.admitIntake(ctx, k, d, r, ManagedIntakeNotSent, admit)
+	row, _, err := s.admitIntake(ctx, k, d, r, ManagedIntakeNotSent, admit)
+	return row, err
 }
 
 func (s *ManagedStore) admitIntake(ctx context.Context, k ManagedIntakeKey, d ManagedIntakeDestination,
-	r ManagedIntakeRequest, onMiss ManagedIntakeState, admit func(context.Context) error) (ManagedIntake, error) {
+	r ManagedIntakeRequest, onMiss ManagedIntakeState, admit func(context.Context) error) (ManagedIntake, bool, error) {
 	if admit == nil || !k.valid(s.workspace, true) || !d.valid(k) || !r.valid(k) {
-		return ManagedIntake{}, ErrInvalid
+		return ManagedIntake{}, false, ErrInvalid
 	}
 	r.AttachmentIDs = slices.Clone(r.AttachmentIDs)
 	if len(r.AttachmentIDs) == 0 {
 		r.AttachmentIDs = nil
 	}
 	var out ManagedIntake
+	var inserted bool
 	err := s.writeIntake(ctx, func(ctx context.Context) error {
 		if err := admit(ctx); err != nil {
 			return err
@@ -606,6 +616,7 @@ func (s *ManagedStore) admitIntake(ctx context.Context, k ManagedIntakeKey, d Ma
 			if onMiss == "" {
 				return err
 			}
+			inserted = true
 			out, err = s.insertIntake(ctx, k, d, &r, onMiss)
 			return err
 		case err != nil:
@@ -625,9 +636,9 @@ func (s *ManagedStore) admitIntake(ctx context.Context, k ManagedIntakeKey, d Ma
 		return nil
 	})
 	if err != nil {
-		return ManagedIntake{}, err
+		return ManagedIntake{}, false, err
 	}
-	return out, nil
+	return out, inserted, nil
 }
 
 // DropIntake creates a tombstone even if the first POST has not arrived.

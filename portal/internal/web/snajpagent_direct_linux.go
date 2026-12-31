@@ -1016,6 +1016,9 @@ func (op *snajpagentWebDirect) send(ctx context.Context, identity backend.Identi
 				filepath.Join(lead.Spec.Descriptor.AppStorePath, "bin", "snajpagent"), lead.Owner, group)
 		},
 	}, issue)
+	if sentFresh && err == nil && result.Outcome == backend.Accepted {
+		op.server.continueSnajpagentWork(op.grant.audience.handle.Conversation.Session)
+	}
 	filesReleased := err == errSnajpagentLegacyFileHeadRefused
 	if filesReleased {
 		result, err = backend.SendResult{Outcome: backend.NotSubmitted}, nil

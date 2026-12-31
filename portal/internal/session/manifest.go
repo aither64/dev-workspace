@@ -390,7 +390,7 @@ func DiscoverSnajpagentNavigation(workspace string, archived bool) []string {
 	values, _ := discoverSummaries(workspace)
 	var slugs []string
 	for _, value := range values {
-		if value.Schema == snajpagentManifestSchema && value.Archived == archived && value.Terminal == archived {
+		if value.Schema == snajpagentManifestSchema && value.Archived == archived && (value.Terminal == archived || value.Lifecycle == "complete") {
 			slugs = append(slugs, value.Slug)
 		}
 	}

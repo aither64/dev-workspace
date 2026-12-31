@@ -148,3 +148,41 @@ func TestSnajpagentTrackingRefusesMalformedProjectionAndWrongScope(t *testing.T)
 		}
 	})
 }
+
+func TestContinueCompletedWork(t *testing.T) {
+	workspace := t.TempDir()
+	path := writeSchema8Tracking(t, workspace, "work", fixtureSlug, "complete", schema8Fixture(t))
+	state := filepath.Join(filepath.Dir(path), "state.md")
+	common := filepath.Join(t.TempDir(), "common")
+	runGit(t, "init", "-q", "--separate-git-dir", common, workspace)
+	original := "---\r\nlifecycle: complete\r\n---\r\nKeep this complete record.\n"
+	if err := os.WriteFile(state, []byte(original), 0640); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Chmod(state, 0640); err != nil {
+		t.Fatal(err)
+	}
+	check := func(want string) {
+		t.Helper()
+		got, err := os.ReadFile(state)
+		if err != nil || string(got) != want {
+			t.Fatalf("unexpected state %q %v", got, err)
+		}
+		if info, err := os.Stat(state); err != nil || info.Mode().Perm() != 0640 {
+			t.Fatal("state permissions changed")
+		}
+	}
+	if err := ContinueCompletedWork(workspace, fixtureSlug, strings.Repeat("c", 64)); err != nil {
+		t.Fatal(err)
+	}
+	check(original)
+	for range 2 {
+		if err := ContinueCompletedWork(workspace, fixtureSlug, strings.Repeat("a", 64)); err != nil {
+			t.Fatal(err)
+		}
+		check(strings.Replace(original, "complete", "active", 1))
+	}
+	if _, err := os.Stat(filepath.Join(common, "dev-session-tracking.lock")); err != nil {
+		t.Fatal(err)
+	}
+}

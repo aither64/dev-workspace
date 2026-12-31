@@ -556,8 +556,15 @@ func (op *snajpagentDurableSendRequest) admitComposer(ctx context.Context, key i
 	if !op.composerAllowed(input.Mode) {
 		return zero, sessionlaunch.ErrHeld
 	}
-	row, err := op.store.AdmitIntake(ctx, key, dest, request, op.admitLocked)
+	return op.enqueue(ctx, key, dest, request)
+}
+
+func (op *snajpagentDurableSendRequest) enqueue(ctx context.Context, key inputdelivery.ManagedIntakeKey, dest inputdelivery.ManagedIntakeDestination, request inputdelivery.ManagedIntakeRequest) (inputdelivery.ManagedIntake, error) {
+	row, fresh, err := op.store.AdmitIntakeOnce(ctx, key, dest, request, op.admitLocked)
 	if err == nil && row.State == inputdelivery.ManagedIntakeQueued {
+		if fresh {
+			op.server.continueSnajpagentWork(key.Session)
+		}
 		op.server.wakeSnajpagentDurableSend()
 	}
 	return row, err
@@ -616,11 +623,7 @@ func (op *snajpagentDurableSendRequest) AdmitDeliveryV2(ctx context.Context, _ b
 		if input.Selection != snajpagentDurableSendSelection(selected) {
 			return op.store.ResolvePlainIntake(ctx, key, selected, request, true, op.admitLocked)
 		}
-		row, err := op.store.AdmitIntake(ctx, key, selected, request, op.admitLocked)
-		if err == nil && row.State == inputdelivery.ManagedIntakeQueued {
-			op.server.wakeSnajpagentDurableSend()
-		}
-		return row, err
+		return op.enqueue(ctx, key, selected, request)
 	}, op.key(input.ClientUserMessageID), false)
 }
 

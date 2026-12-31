@@ -177,7 +177,27 @@ func (s *Server) writeSnajpagentTracking(ctx context.Context, receipt snajpagent
 	return nil
 }
 
+// Input has already been accepted. A tracking failure must never turn a
+// successful delivery into a request to resubmit the same message.
+func (s *Server) continueSnajpagentWork(ref agentbackend.SessionRef) {
+	if err := session.ContinueCompletedWork(ref.Workspace, ref.Slug, ref.Incarnation); err != nil && s.config.Logger != nil {
+		s.config.Logger.Printf("snajpagent: could not reopen completed work after message admission")
+	}
+}
+
 func matchesSnajpagentTracking(summary *session.Summary, receipt snajpagentCreationReceipt, phase string) bool {
+	return summary.Lifecycle == "active" && matchesSnajpagentCreation(summary, receipt, phase)
+}
+
+// Completing work leaves its existing conversation in work/ until archival.
+// Existing ready workers can continue. Creation still requires active tracking.
+func snajpagentLiveWork(summary *session.Summary) bool {
+	return summary != nil && !summary.Archived && summary.Root == "work" &&
+		summary.ArchiveOperationID == "" && summary.FinalizedAt == "" &&
+		(summary.Lifecycle == "active" || summary.Lifecycle == "complete")
+}
+
+func matchesSnajpagentCreation(summary *session.Summary, receipt snajpagentCreationReceipt, phase string) bool {
 	want := "creating"
 	if phase == "ready" {
 		want = "ready"
@@ -187,7 +207,7 @@ func matchesSnajpagentTracking(summary *session.Summary, receipt snajpagentCreat
 	if source := receipt.retainedForkSource(); source != "" {
 		forkedFrom, goalSHA, initialSent = source, "", false
 	}
-	return !summary.Archived && summary.Root == "work" && summary.Workspace == receipt.Workspace && summary.Lifecycle == "active" &&
+	return !summary.Archived && summary.Root == "work" && summary.Workspace == receipt.Workspace &&
 		summary.ForkedFrom == forkedFrom && summary.Sensitive == request.Sensitive && summary.Backend != nil &&
 		summary.Backend.SessionIncarnation == receipt.Snajpagent.SessionIncarnation &&
 		summary.Creation.State == want && summary.Creation.GoalSHA256 == goalSHA &&

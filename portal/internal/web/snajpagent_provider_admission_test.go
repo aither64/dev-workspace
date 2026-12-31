@@ -112,6 +112,13 @@ func TestSnajpagentProviderAdmissionUsesExactReadyTracking(t *testing.T) {
 	if err := s.requireSnajpagentProviderAdmission(scope.Slug); err == nil {
 		t.Fatal("terminal tracking admitted")
 	}
+	if err := s.requireSnajpagentTeamAdmission(scope.Slug); err != nil {
+		t.Fatalf("completed live team: %v", err)
+	}
+	writeWebTrackingFiles(t, filepath.Dir(path), "abandoned")
+	if err := s.requireSnajpagentTeamAdmission(scope.Slug); err == nil {
+		t.Fatal("abandoned team admitted")
+	}
 	if err := os.Remove(state); err != nil {
 		t.Fatal(err)
 	}

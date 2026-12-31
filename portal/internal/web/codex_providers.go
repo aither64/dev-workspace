@@ -546,13 +546,22 @@ func (s *Server) requireProviderAdmission(slugs ...string) error {
 // Managed callers have their own authority and use schema-8 tracking only
 // to select the exact target of the workspace provider-state checks.
 func (s *Server) requireSnajpagentProviderAdmission(slug string) error {
+	return s.checkSnajpagentProviderTracking(slug, false)
+}
+
+// Only controls for the existing live team accept completed work. Background
+// dispatch, cross-session communication and cold starts still require active work.
+func (s *Server) requireSnajpagentTeamAdmission(slug string) error {
+	return s.checkSnajpagentProviderTracking(slug, true)
+}
+
+func (s *Server) checkSnajpagentProviderTracking(slug string, liveTeam bool) error {
 	summary, err := session.FindSnajpagentTracking(s.config.Workspace, slug)
 	if err != nil {
 		return err
 	}
-	if summary.Archived || summary.Terminal || summary.Lifecycle != "active" ||
-		summary.ArchiveOperationID != "" || summary.Creation.State != "ready" {
-		return errors.New("managed provider admission requires active Ready tracking")
+	if !snajpagentLiveWork(summary) || !liveTeam && summary.Lifecycle != "active" || summary.Creation.State != "ready" {
+		return errors.New("managed provider admission requires ready work")
 	}
 	observation := providerAdmissionObservation{summaries: map[string]*session.Summary{slug: summary}}
 	_, err = s.observeUnmarkedProviderAdmission(observation, slug)

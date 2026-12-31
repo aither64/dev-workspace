@@ -211,6 +211,10 @@ its retained entry. **Files** and **Repositories** load when selected.
 Use your browser’s Find command to search the conversation already displayed.
 Select **Load older** before searching earlier messages.
 
+A completed Snajpagent session stays in **Work** until archival. You can
+keep reading the conversation or send another message while the team
+is running. A new message marks the work active again.
+
 A file bookmark or download checks current access each time it opens.
 Following a repository comparison link after archival opens its saved commits.
 Archived sessions show retained tracking files and committed repository content.

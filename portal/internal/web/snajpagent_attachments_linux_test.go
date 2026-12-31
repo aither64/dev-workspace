@@ -607,6 +607,15 @@ func checkProtectedAttachmentHTTPLostReply(t *testing.T, paired, pairOriginal, r
 		t.Fatalf("download: %d %s", w.Code, w.Body)
 	}
 
+	t.Run("completed attachment", func(t *testing.T) {
+		tracking := filepath.Join(f.config.Workspace, "work", f.audience.receipt.Slug)
+		writeWebTrackingFiles(t, tracking, "complete")
+		defer writeWebTrackingFiles(t, tracking, "active")
+		if w := request(http.MethodGet, contentURL, "", nil); w.Code != http.StatusOK || w.Body.String() != payload {
+			t.Fatalf("completed download status %d", w.Code)
+		}
+	})
+
 	var unclaimed conversation.Upload
 	if pairOriginal {
 		staged := stage("00000000-0000-4000-8000-000000000060", "unclaimed attachment")

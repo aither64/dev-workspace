@@ -25,7 +25,7 @@ func (s *Server) dispatchSnajpagentActivityRoutes(w http.ResponseWriter, r *http
 	if trackingErr != nil && !errors.Is(trackingErr, session.ErrIncompleteSnajpagentTracking) && !s.retainedSnajpagentTeam(slug) {
 		return false
 	}
-	if r.URL.EscapedPath() != "/api/sessions/"+slug+"/"+action || tracking == nil || tracking.Archived || tracking.Terminal {
+	if r.URL.EscapedPath() != "/api/sessions/"+slug+"/"+action || !snajpagentLiveWork(tracking) {
 		http.NotFound(w, r)
 		return true
 	}

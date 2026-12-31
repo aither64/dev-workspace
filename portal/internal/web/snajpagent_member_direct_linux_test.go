@@ -487,6 +487,7 @@ func testSnajpagentMemberActivityOffer(t *testing.T, terminal sessionview.Receip
 			t.Fatal(err)
 		}
 		op.request.selection = want
+		prepareCompletedChat(t, f)
 		reply, marker, err := send(request)
 		if marker != "" {
 			t.Fatalf("fresh request returned a lookup-only refusal marker: %q", marker)
@@ -500,12 +501,19 @@ func testSnajpagentMemberActivityOffer(t *testing.T, terminal sessionview.Receip
 			f.host.hostInspects.Load() != hostBeforePOST+1 || f.host.inspections.Load() != leadBeforePOST+1 {
 			t.Fatalf("fresh member delivery: outcome=%v err=%v pins=%d connects=%d room=%d enrollment=%d", reply.Outcome, err, pins, connections, roomCalls, enrollmentSamples)
 		}
+		if outcome == backend.Accepted {
+			checkChatLifecycle(t, f, "active")
+			prepareCompletedChat(t, f)
+		} else {
+			checkChatLifecycle(t, f, "complete")
+		}
 		checks := writeChecks
 		// Treat the original response as lost at the browser. The saved
 		// attempt can be confirmed even after new delivery is barred.
 		enrollmentState = EnrollmentAbsent
 		denyWrite, room.State, request.Retry = true, "revoked", true
 		reply, marker, err = send(request)
+		checkChatLifecycle(t, f, "complete")
 		awaitInitialInputPeer(t, nativeDone)
 		wantMarker := ""
 		if terminal == sessionview.Rejected {

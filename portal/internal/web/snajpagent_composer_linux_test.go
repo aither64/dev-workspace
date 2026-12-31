@@ -899,6 +899,9 @@ func testProtectedComposerHTTP(t *testing.T, action, event, text, overlapWriter,
 		f = newProtectedDirectHTTPFixture(t, true)
 		f.reopenPaired(t, GatewayTurnsWrite)
 	}
+	if sharedLockWait {
+		prepareCompletedChat(t, f)
+	}
 	if overlapWriter == "paired" {
 		pairSendQueueFixture(t, f)
 	}
@@ -1360,6 +1363,9 @@ func testProtectedComposerHTTP(t *testing.T, action, event, text, overlapWriter,
 			return nil
 		})
 		return
+	}
+	if sharedLockWait {
+		checkChatLifecycle(t, f, "active")
 	}
 	settled := immediateCommit || recovery == "lost-dispatch" || recovery == "lost-pending" || recovery == "canceled-http"
 	if recovery == "canceled-http" || disconnectedReply {

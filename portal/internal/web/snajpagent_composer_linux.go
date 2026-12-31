@@ -153,6 +153,10 @@ func (op *snajpagentWebDirect) composer(ctx context.Context, id backend.Identity
 			return held, sessionlaunch.ErrConflict
 		}
 		result, err = op.issueComposer(ctx, input, delivery)
+		if err == nil && result.Outcome == backend.Accepted &&
+			(input.action == inputdelivery.ComposerEnqueue || input.action == inputdelivery.ComposerSteer) {
+			op.server.continueSnajpagentWork(ref.Session)
+		}
 	}
 	busy := !input.retry && result.Outcome == backend.NotSubmitted && errors.Is(err, sessionview.ErrControllerBusy)
 	if err != nil && !busy {

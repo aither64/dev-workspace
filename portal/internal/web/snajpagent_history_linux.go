@@ -805,7 +805,7 @@ func (s *Server) resolveSnajpagentProtectedGoals(ctx context.Context, slug strin
 func (s *Server) openSnajpagentHistoryLead(ctx context.Context, transition *os.File, store session.BackendBindingStore, binding session.BackendBinding) (sessionlaunch.LeadCustody, error) {
 	slug := binding.Slug
 	tracking, err := session.FindSnajpagentTracking(store.Workspace, slug)
-	if err != nil || tracking.Archived || tracking.Lifecycle != "active" || tracking.ForkedFrom != "" ||
+	if err != nil || !snajpagentLiveWork(tracking) || tracking.ForkedFrom != "" ||
 		tracking.Creation.State != "ready" || tracking.Backend.SessionIncarnation != binding.SessionIncarnation {
 		return sessionlaunch.LeadCustody{}, sessionlaunch.ErrHeld
 	}
@@ -1682,13 +1682,13 @@ func (s *Server) snajpagentHistoryLanding(w http.ResponseWriter, req *http.Reque
 	data.ConversationScope = grant.scope
 	data.ProtectedMonitors = s.supportsManagedMonitors(lead)
 	data.ProtectedResources = grant.resources != nil && lead.custody.Spec.Worker.ManagedNewV1 != ""
-	if member == "" && s.snajpagentTeamPackageAvailable() {
+	if member == "" && !summary.Terminal && s.snajpagentTeamPackageAvailable() {
 		data.CommunicationScope = PiConversationScope(lead.audience.handle.Conversation)
 	}
 	if trackingErr == nil {
 		s.loadSnajpagentRepositoryPage(ctx, &data)
 		s.setSnajpagentLifecyclePage(ctx, &data, summary)
-		data.RestartUpdateAvailable = data.ProtectedLifecycle && restartUpdateAvailable
+		data.RestartUpdateAvailable = !summary.Terminal && data.ProtectedLifecycle && restartUpdateAvailable
 	}
 	data.ProtectedOriginalPrevious = directKey != "" && originalSnajpagentPreviousPrimary(installed, lead.custody)
 	data.ProtectedSendLookupRenewal = member == "" && data.ProtectedComposer && data.ProtectedSend &&

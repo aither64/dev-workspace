@@ -1578,10 +1578,26 @@ func TestSnajpagentProtectedHistoryMountedLandingAndColdRead(t *testing.T) {
 
 	tracking := filepath.Join(f.config.Workspace, "work", slug)
 	writeWebTrackingFiles(t, tracking, "complete")
+	if links := indexStatus(); !slices.Equal(links, []string{slug}) {
+		t.Fatalf("missing completed work link: %v", links)
+	}
+	assertProtectedHistoryPage(t, f.mountedRequest(t, f.path, scope, nil), f)
+	scope = f.mountedLanding(t)
+	assertProtectedHistoryPage(t, f.mountedRequest(t, f.path, scope, nil), f)
+	if got, err := session.FindSnajpagentTracking(f.config.Workspace, slug); err != nil || got.Lifecycle != "complete" {
+		t.Fatalf("history changed completion: %v, %v", got, err)
+	}
+	lead, err := f.server.openProtectedHistoryLead(t.Context(), f.audience.receipt)
+	if err != nil {
+		t.Fatalf("completed work lost its live lead: %v", err)
+	}
+	lead.release()
+	writeWebTrackingFiles(t, tracking, "abandoned")
 	if links := indexStatus(); len(links) != 0 {
-		t.Fatalf("status exposed an inactive lead: %v", links)
+		t.Fatalf("status exposed an abandoned lead: %v", links)
 	}
 	assertProtectedHistoryHeld(t, f.mountedRequest(t, f.path, scope, nil).ResponseRecorder)
+	assertProtectedHistoryHeld(t, f.mountedRequest(t, "/"+slug+"/", "", nil).ResponseRecorder)
 	writeWebTrackingFiles(t, tracking, "active")
 	scope = f.mountedLanding(t)
 	if err := os.Remove(lockPath); err != nil {

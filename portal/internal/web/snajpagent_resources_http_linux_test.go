@@ -50,6 +50,17 @@ func checkResourcePayload(t *testing.T, status int, body []byte, scope string) s
 	return got["resourcesHTML"]
 }
 
+func TestSnajpagentResourcesCompletedWork(t *testing.T) {
+	f := mountResourceFixture(t, resourceFixtureAllow)
+	scope := f.mountedLanding(t)
+	writeWebTrackingFiles(t, filepath.Join(f.config.Workspace, "work", f.audience.receipt.Slug), "complete")
+	w := f.mountedRequest(t, f.path, scope, nil)
+	checkResourcePayload(t, w.Code, w.Body.Bytes(), scope)
+	if f.mountedLanding(t) != scope {
+		t.Fatal("reading resources retired the completed conversation")
+	}
+}
+
 func TestSnajpagentResourcesHTTPAdmissionAndCosts(t *testing.T) {
 	f := mountResourceFixture(t, resourceFixtureAllow)
 	slug := f.audience.receipt.Slug

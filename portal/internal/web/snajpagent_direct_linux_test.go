@@ -2183,10 +2183,25 @@ func TestSnajpagentProtectedDirectHTTPFreshNoEffect(t *testing.T) {
 	}
 }
 
+func prepareCompletedChat(t *testing.T, f *protectedDirectHTTPFixture) {
+	t.Helper()
+	runWebGit(t, "init", "-q", f.config.Workspace)
+	writeWebTrackingFiles(t, filepath.Join(f.config.Workspace, "work", f.audience.receipt.Slug), "complete")
+}
+
+func checkChatLifecycle(t *testing.T, f *protectedDirectHTTPFixture, want string) {
+	t.Helper()
+	got, err := session.FindSnajpagentTracking(f.config.Workspace, f.audience.receipt.Slug)
+	if err != nil || got.Lifecycle != want {
+		t.Fatalf("want work %s, got %+v, %v", want, got, err)
+	}
+}
+
 func TestSnajpagentProtectedDirectHTTPReceipts(t *testing.T) {
 	for _, mode := range []string{"committed", "refused", "lost reply", "pending", "send withdrawn", "read withdrawn", "browser canceled"} {
 		t.Run(mode, func(t *testing.T) {
 			f := newProtectedDirectHTTPFixture(t, true)
+			prepareCompletedChat(t, f)
 			f.server.config.SnajpagentNew = &SnajpagentNewServices{PairedWriter: &SnajpagentPairedWriter{PackageRoot: f.config.PackageRoot}}
 			scope := f.directLanding(t)
 			frontier := f.newestFrontier(t, scope)
@@ -2259,6 +2274,11 @@ func TestSnajpagentProtectedDirectHTTPReceipts(t *testing.T) {
 						w.Code, w.Body.String(), w.deadline, f.pins.Load(), f.connects.Load())
 				}
 				return
+			}
+			if mode == "committed" {
+				checkChatLifecycle(t, f, "active")
+			} else if mode == "refused" {
+				checkChatLifecycle(t, f, "complete")
 			}
 			if !before || w.Code != want || f.pins.Load() != 1 || f.connects.Load() != 1 {
 				t.Fatalf("direct result = %d (%s), pins %d, connections %d", w.Code, w.Body, f.pins.Load(), f.connects.Load())

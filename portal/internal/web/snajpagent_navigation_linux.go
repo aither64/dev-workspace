@@ -253,7 +253,7 @@ func (s *Server) withSnajpagentNavigation(w http.ResponseWriter, req *http.Reque
 func readySnajpagentNavigationTracking(lead *snajpagentHistoryLead) (*session.Summary, error) {
 	scope := lead.audience.receipt
 	tracking, err := session.FindSnajpagentTracking(scope.Workspace, scope.Slug)
-	if err != nil || !matchesSnajpagentTracking(tracking, lead.receipt, "ready") {
+	if err != nil || !snajpagentLiveWork(tracking) || !matchesSnajpagentCreation(tracking, lead.receipt, "ready") {
 		return nil, sessionlaunch.ErrHeld
 	}
 	return tracking, nil

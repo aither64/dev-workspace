@@ -196,6 +196,23 @@ func TestManagedSnajpagentRosterRead(t *testing.T) {
 			t.Fatalf("pending lifecycle status=%d, peer checks=%d", w.Code, checks-checked)
 		}
 	})
+	t.Run("completed work", func(t *testing.T) {
+		tracking := filepath.Join(scope.Workspace, "work", scope.Slug)
+		writeWebTrackingFiles(t, tracking, "complete")
+		defer writeWebTrackingFiles(t, tracking, "active")
+		for _, caller := range []context.Context{peer, operator} {
+			if w := read(request(caller, http.MethodGet, path, nil)); w.Code != http.StatusOK || !strings.Contains(w.Body.String(), "members") {
+				t.Fatalf("completed roster status=%d", w.Code)
+			}
+			if w := read(request(caller, http.MethodPost, path, strings.NewReader(`{"action":"configure","address":"lead","model":"gpt-6.1-sol"}`))); w.Code != http.StatusBadRequest {
+				t.Fatalf("completed configure skipped target validation: %d", w.Code)
+			}
+		}
+		writeWebTrackingFiles(t, tracking, "abandoned")
+		if w := read(request(peer, http.MethodGet, path, nil)); w.Code != http.StatusNotFound {
+			t.Fatalf("abandoned roster status=%d", w.Code)
+		}
+	})
 	t.Run("withdrawn at publication", func(t *testing.T) {
 		checks := 0
 		withdrawn := WithManagedTeamRosterPeer(t.Context(), func(context.Context, CommunicationLeadOrigin) error {

@@ -132,6 +132,20 @@ func TestSnajpagentProtectedMemberLanding(t *testing.T) {
 	if after != before || current != order {
 		t.Fatal("member landing installed an additional grant")
 	}
+	writeWebTrackingFiles(t, filepath.Join(scope.Workspace, "work", scope.Slug), "complete")
+	completed := f.mountedRequest(t, landing, "", nil)
+	body := completed.Body.String()
+	if completed.Code != http.StatusOK || !strings.Contains(body, option) {
+		t.Fatalf("completed landing lost member history: %d", completed.Code)
+	}
+	if strings.Contains(body, `id="settings-tab-communication"`) {
+		t.Fatal("completed work advertised cross-session communication")
+	}
+	for _, control := range []string{`id="message-form"`, "data-member-direct-key", "data-provider-settings"} {
+		if strings.Contains(plain.Body.String(), control) != strings.Contains(body, control) {
+			t.Fatalf("completion changed %s", control)
+		}
+	}
 }
 
 func TestSnajpagentProtectedMemberLandingBrowser(t *testing.T) {

@@ -545,7 +545,11 @@ func (op *snajpagentMemberDirect) deliver(ctx context.Context, request backend.S
 	live := snajpagentDirectLive{client: client, controller: controller, pin: pin, idle: idle,
 		ready: team.Check, recheck: delivery.recheck, checkEnrollment: checkEnrollment,
 		checkAction: func(ctx context.Context) error { return errors.Join(checkAction(ctx), peer(ctx)) }}
-	return delivery.issue(ctx, snajpagentDirectIssue{RequestID: requestID}, live, nil)
+	result, err := delivery.issue(ctx, snajpagentDirectIssue{RequestID: requestID}, live, nil)
+	if err == nil && result.Outcome == backend.Accepted {
+		op.server.continueSnajpagentWork(ref.Session)
+	}
+	return result, err
 }
 
 func (op *snajpagentMemberDirect) path() (string, string, string) {
