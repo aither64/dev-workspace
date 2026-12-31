@@ -1554,6 +1554,9 @@
       abortReadingRestore?.();
       inputUntil = Date.now() + 800;
       if (upward && getView().follows) pauseFollowing();
+      // A passive wheel listener may run after the browser has already
+      // scrolled to the top. There may be no further scroll event.
+      if (upward && transcript.scrollTop <= 96) onIntent(true);
     };
     transcript.tabIndex = 0;
     transcript.addEventListener("wheel", event => {

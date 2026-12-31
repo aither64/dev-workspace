@@ -377,6 +377,10 @@ test("protected viewport keeps the latest visible survivor through a held reply 
   scrollTop = 92;
   transcript.dispatchEvent(new Event("scroll"));
   assert.equal(intents.at(-1), false);
+  view.follows = true;
+  scrollTop = 0;
+  transcript.dispatchEvent(Object.assign(new Event("wheel"), {deltaY: -500}));
+  assert.equal(intents.at(-1), true, "one wheel jump can reach the top before the passive listener runs");
 });
 
 test("protected composer schedules exact original receipts and fences their results", async t => {
