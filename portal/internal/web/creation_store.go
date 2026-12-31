@@ -3,6 +3,7 @@ package web
 import (
 	"bytes"
 	"context"
+	"crypto/sha256"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -12,6 +13,7 @@ import (
 	"runtime"
 	"sort"
 	"strings"
+	"sync"
 	"syscall"
 	"time"
 	"unicode/utf8"
@@ -531,7 +533,38 @@ func decodeCreationJSON(data []byte, target any) error {
 	return nil
 }
 
+// Repeated reads of a creation receipt check exactly the same JSON tree.
+// Retain only successful syntax checks. The caller still decodes the current
+// bytes and checks the scope and all of the receipt's typed fields.
+var uniqueCreationKeys = struct {
+	sync.Mutex
+	valid map[[sha256.Size]byte]struct{}
+}{valid: make(map[[sha256.Size]byte]struct{})}
+
 func rejectDuplicateCreationJSONKeys(data []byte) error {
+	digest := sha256.Sum256(data)
+	uniqueCreationKeys.Lock()
+	_, ok := uniqueCreationKeys.valid[digest]
+	uniqueCreationKeys.Unlock()
+	if ok {
+		return nil
+	}
+	if err := checkCreationJSONKeys(data); err != nil {
+		return err
+	}
+	uniqueCreationKeys.Lock()
+	if len(uniqueCreationKeys.valid) >= 256 {
+		for k := range uniqueCreationKeys.valid {
+			delete(uniqueCreationKeys.valid, k)
+			break
+		}
+	}
+	uniqueCreationKeys.valid[digest] = struct{}{}
+	uniqueCreationKeys.Unlock()
+	return nil
+}
+
+func checkCreationJSONKeys(data []byte) error {
 	decoder := json.NewDecoder(bytes.NewReader(data))
 	var value func() error
 	value = func() error {

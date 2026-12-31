@@ -163,6 +163,9 @@ Repeated admission still reads the private maintenance files on every
 check. Reuse one validated phase for identical bytes up to 1 MiB.
 Team checks also reuse up to 256 exact stage references for managed
 requests up to 32 KiB. Always inspect current stage files on disk.
+For repeated receipt reads, the duplicate key check keeps up to 256
+SHA-256 digests of successfully checked JSON. The portal still decodes
+the current record and verifies its fields and caller scope on each read.
 
 A small, versioned position in the current browser history entry can
 restore a matching row or the tail before the first fresh History frame.
