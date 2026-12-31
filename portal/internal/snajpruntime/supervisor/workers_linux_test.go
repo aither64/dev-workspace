@@ -1052,3 +1052,37 @@ func TestInterruptedWorkerIntentRemainsHeld(t *testing.T) {
 		t.Fatalf("retry of interrupted request returned %+v, %v", result, err)
 	}
 }
+
+func TestRepeatedStageReferenceMatchesExactRequest(t *testing.T) {
+	scope, request, _ := workerFixture(t)
+	request.ManagedNewV1, request.IRCControl = strings.Repeat("a", 64), true
+	request.HostContext, request.HostContextSHA256, _ = TeamHostContext("Lead", []string{"lead", "peer"})
+	_, expected, err := encodeWorkerStage(scope.Host, request, WorkerWireVersion)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if n := testing.AllocsPerRun(10, func() {
+		if ref, err := LeadStageRef(scope.Host, request); err != nil || ref != expected {
+			t.Fatal(ref, err)
+		}
+	}); n > 2 {
+		t.Errorf("re-encoded unchanged stage: %.0f allocations", n)
+	}
+	if _, err := MemberStageRef(scope.Host, request); err == nil {
+		t.Fatal("accepted wrong stage version")
+	}
+	host := scope.Host
+	host.Descriptor.Workspace = "/other"
+	if _, err := LeadStageRef(host, request); err == nil {
+		t.Fatal("accepted wrong workspace")
+	}
+	host = scope.Host
+	host.PID++
+	if ref, err := LeadStageRef(host, request); err != nil || ref == expected {
+		t.Fatal("missed changed host", err)
+	}
+	request.HostContext += " "
+	if _, err := LeadStageRef(scope.Host, request); err == nil {
+		t.Fatal("accepted changed context")
+	}
+}

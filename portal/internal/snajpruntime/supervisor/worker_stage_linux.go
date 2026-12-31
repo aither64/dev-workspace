@@ -7,6 +7,7 @@ import (
 	"errors"
 	"os"
 	"path/filepath"
+	"sync"
 
 	"github.com/aither64/dev-workspace/portal/internal/snajpruntime/ownerlaunch"
 )
@@ -35,14 +36,51 @@ func StageMember(instanceDirectory string, host Observation, request WorkerReque
 
 // LeadStageRef derives the exact v1 reference without opening a stage file.
 func LeadStageRef(host Observation, request WorkerRequest) (WorkerRequestRef, error) {
-	_, ref, err := encodeWorkerStage(host, request, WorkerWireVersion)
-	return ref, err
+	return stageReference(host, request, WorkerWireVersion)
 }
 
 // MemberStageRef freezes a v2 reference before reserving issuance or opening
 // the stage file.
 func MemberStageRef(host Observation, request WorkerRequest) (WorkerRequestRef, error) {
-	_, ref, err := encodeWorkerStage(host, request, MemberWorkerWireVersion)
+	return stageReference(host, request, MemberWorkerWireVersion)
+}
+
+// Resume chains derive the same references for each seat on every read.
+// Only memoize the pure encoder. Staging and inspection still open the
+// current files and compare the actual bytes. Never retain fork payloads.
+type stageKey struct {
+	host              WorkerHostRef
+	workspace         string
+	protocol, version int
+	request           WorkerRequest
+}
+
+var stageReferences = struct {
+	sync.Mutex
+	entries map[stageKey]WorkerRequestRef
+}{entries: make(map[stageKey]WorkerRequestRef)}
+
+func stageReference(host Observation, request WorkerRequest, version int) (WorkerRequestRef, error) {
+	if request.HostContext == "" || !request.Fork.IsZero() {
+		_, ref, err := encodeWorkerStage(host, request, version)
+		return ref, err
+	}
+	key := stageKey{host.WorkerHost(), host.Descriptor.Workspace, host.Version, version, request}
+	stageReferences.Lock()
+	ref, ok := stageReferences.entries[key]
+	stageReferences.Unlock()
+	if ok {
+		return ref, nil
+	}
+	data, ref, err := encodeWorkerStage(host, request, version)
+	if err == nil && len(data) <= 32<<10 {
+		stageReferences.Lock()
+		if len(stageReferences.entries) >= 64 {
+			clear(stageReferences.entries)
+		}
+		stageReferences.entries[key] = ref
+		stageReferences.Unlock()
+	}
 	return ref, err
 }
 
