@@ -65,6 +65,7 @@ pkgs.stdenv.mkDerivation ({
     ./patches/snajpagent-active-projection.patch
     ./patches/snajpagent-active-reader.patch
     ./patches/snajpagent-display-prefix.patch
+    ./patches/snajpagent-display-irc.patch
     ./patches/snajpagent-display-scan.patch
   ];
   buildInputs = development.buildInputs ++ [ pkgs.nettle ];
@@ -73,6 +74,12 @@ pkgs.stdenv.mkDerivation ({
     $CC -Isrc -ffunction-sections -finstrument-functions -c src/base.c -o scan-base.o
     $CC -Isrc -Wl,--gc-sections ${./tests/snajpagent-display-scan.c} scan-base.o -o scan-test
     ./scan-test
+    make $makeFlags -f Makefile -f - irc-test <<'MAKE'
+    .RECIPEPREFIX := >
+    irc-test: $(filter-out src/history_helper.o,$(COMMON_OBJ))
+    >$(CC) $(OBJECT_CPPFLAGS) $(JANSSON_CFLAGS) $(CURL_CFLAGS) $(CFLAGS) -UNDEBUG -Isrc $(LDFLAGS) -o $@ ${./tests/snajpagent-display-irc.c} $^ $(LDLIBS) $(CURL_LIBS)
+    MAKE
+    ./irc-test
   '';
 } // pkgs.lib.optionalAttrs (revision == "8ac06ab1b4c867e4dbd4455118727f95ed6c833b") {
   # Replay uses the same bounded UTF-8 scan and SHA-256 implementation as the reader.

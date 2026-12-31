@@ -232,6 +232,8 @@ func TestPortalServingUpdateKeepsDurableComposer(t *testing.T) {
 	if chain.sharedOrdinaryWriter(1) || chain.sharedOrdinaryWriter(2) {
 		t.Fatal("accepted substituted image writer")
 	}
+	portalServingOrdinaryViewerReaderSHA256 = updateDeferredReaderSHA256
+	portalServingBoundFailedDirectReaderSHA256 = updateDeferredReaderSHA256
 	mixed.primaryWriter = "cycle"
 	mixed.updateWriter = "cycle-update"
 	mixed.retainedUpdates = append(mixed.retainedUpdates, "image-update")

@@ -19,12 +19,17 @@ const (
 	updateProviderWriterSHA256 = "78f2f3380463a03cc4da9c718a94bfa8bc36a5f03a7703bf40b5e01073eb5b61"
 	updateCompactWriterSHA256  = "c98d20d2a46b88271a91bfbad31c9323b4de7f0c5359fc7b4b4d65a737b2eb37"
 	updateActiveWriterSHA256   = "310bd96fb925b95f223bcbc09f3b70082fceb7b8eaaa785851c2a0116d4fe082"
+	updateDeferredReaderSHA256 = "b580c5f1f2bad9a19ed732cfd18bbbc7618546c0e48569663c51d65f628380db"
 	updatePrefixReaderSHA256   = "295c65c80b2ea19c2d87e7403da6fad0b346dc76523d47517fad0c074511f102"
 	updateActiveReaderSHA256   = "249a925895b7bc1ab30e607d5485e6630325fcfeaaa830918a2a8b8a0f924b6e"
 	updatePeerReaderSHA256     = "d66559a713c11539de07d193fd5ff7d6cd573d32c82b82448ab83f57266f02a7"
 	updateBaseWriterSHA256     = "62eb97d31c57a14cfeddd0bfe0873673fc801ca8a0b697bc2c7790a6338a4fdc"
 	updateGapWriterSHA256      = "3751c86e8855c12979e9a378ba15977e788ae1e086c51df6a83872077ff73fc4"
 )
+
+func incrementalDisplayReader(digest string) bool {
+	return digest == updatePrefixReaderSHA256 || digest == updateDeferredReaderSHA256
+}
 
 func qualifiedBaseWriter(digest string) bool {
 	return digest == updateBaseWriterSHA256 || digest == imageWriterSHA256 || digest == cycleWriterSHA256
@@ -93,7 +98,7 @@ func (s *portalServingSelection) qualifiedUpdateWriter(app, digest string) bool 
 	if app != s.updatePackage {
 		return digest != "" && digest == s.retainedNatives[app].digest
 	}
-	if portalServingOrdinaryViewerReaderSHA256 == updateActiveReaderSHA256 || portalServingOrdinaryViewerReaderSHA256 == updatePrefixReaderSHA256 {
+	if portalServingOrdinaryViewerReaderSHA256 == updateActiveReaderSHA256 || incrementalDisplayReader(portalServingOrdinaryViewerReaderSHA256) {
 		if portalServingOrdinaryWriterSHA256 == cycleWriterSHA256 {
 			return digest == cycleUpdateSHA256
 		}
@@ -198,7 +203,7 @@ func (s *portalServingSelection) matchesUpdateMarker(marker supervisor.GracefulU
 		if marker.Primary != s.primaryPackage() || marker.Reader == "" || s.primaryReader == "" {
 			return false
 		}
-		if marker.Reader != s.primaryReader && (portalServingOrdinaryViewerReaderSHA256 != updatePrefixReaderSHA256 ||
+		if marker.Reader != s.primaryReader && (!incrementalDisplayReader(portalServingOrdinaryViewerReaderSHA256) ||
 			snajpagentDirectWriterDigest(marker.Reader) != updateActiveReaderSHA256) {
 			return false
 		}

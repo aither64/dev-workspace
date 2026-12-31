@@ -1,0 +1,12 @@
+--- a/src/history_helper.c
++++ b/src/history_helper.c
+@@ -5442,6 +5442,9 @@
+      * exact admission is the only way the reducer removes one. */
+     const uint64_t *pending = (const uint64_t *)page->irc.irc_sources.data;
+     const size_t count = page->irc.irc_sources.len / sizeof(*pending);
++    /* Context stops just before the first deferred channel input. This
++     * watermark may land on a tool record, and admits no additional input. */
++    if (count && source == pending[0] - 1u) return true;
+     size_t first = 0u, end = count;
+     while (first < end) {
+         size_t middle = first + (end - first) / 2u;

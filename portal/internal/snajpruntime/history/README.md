@@ -101,6 +101,11 @@ transport streams. Stream and sequence still identify each message.
 An explicit gap still interrupts paging. A change of operator route
 discards the window. Only the current joined route can send.
 
+While an IRC input awaits admission, a response can record the journal
+position immediately before the first pending channel message. The display
+reader recognizes this boundary even if it falls on a tool event. The
+message remains pending until its own admission.
+
 The patched gateway display reader follows committed model and effort changes
 between turns. Each scan starts with the launch configuration, checks the
 recorded previous selection and verifies the new pair against that provider's
