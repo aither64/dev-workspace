@@ -583,7 +583,10 @@ rows. During an update the writer checks the original input sequence
 and its direct turn against the retained launch. It verifies every
 existing receipt and starts a fresh display interval after a gap.
 The portal tests this replay while the team is still running and again
-after it stops. A failed preflight leaves the current workers running.
+after it stops. For long team histories, the updater reads successive
+chunks through the last saved record. Decoded records can take more
+space than the journal file. The same replay deadline applies across
+chunks. A failed preflight leaves the current workers running.
 
 Use a viewer with `updatePackage`, `updateHost` and, for teams, a qualified
 `updateRoomVerifier`. Use the target’s `roomVerifier` package and

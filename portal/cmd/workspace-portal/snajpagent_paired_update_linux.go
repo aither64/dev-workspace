@@ -13,7 +13,7 @@ import (
 
 const (
 	cycleWriterSHA256          = "0c608b471f3a6d545521f28dac036a71a9ea7b782bcddaf1c16837b9fcdf300d"
-	cycleUpdateSHA256          = "7feff5dfc05ab6a71b8dec403c28d48e989c3ebae5fb9c7bdf74f093e10992b1"
+	cycleUpdateSHA256          = "d22213046de16c29a23b98ffaab1aff64a6edad8250c0dd4cea42817185f2a2d"
 	imageWriterSHA256          = "b84ea6692bce82516340f8cd7563187a5254e1d9119c0de8a52a70799555df73"
 	imageUpdateSHA256          = "82d5793808aafceaba167fcc50d542bf8583b479e05976b06fdf61382f97ac7f"
 	updateProviderWriterSHA256 = "78f2f3380463a03cc4da9c718a94bfa8bc36a5f03a7703bf40b5e01073eb5b61"

@@ -1,0 +1,42 @@
+--- a/src/history_helper.c
++++ b/src/history_helper.c
+@@ -4080,4 +4080,23 @@
+ }
+
++/* A step limits the work buffer, not the size of an update. Both scans
++ * advance on a partial result and honor the protected reader deadline. */
++static int
++protected_restore_scan(struct snag_history_scan *scan, const struct snag_journal_cursor *cut,
++    struct protected_restore *restore, uint64_t *checked)
++{
++    uint64_t staged = 0u;
++    int rc = 1;
++    for (unsigned pass = 0u; rc == 1 && (restore->update || pass < 4u); ++pass)
++        rc = snag_history_scan_stage(scan, cut, SNAG_HISTORY_STAGE_BYTES, &staged);
++    if (rc) return rc;
++    for (unsigned pass = 0u; restore->update || pass < 4u; ++pass) {
++        rc = snag_history_scan_records(
++            scan, SNAG_HISTORY_STAGE_BYTES, protected_restore_record, restore, checked);
++        if (rc != 1) break;
++    }
++    return rc;
++}
++
+ int
+ snag_history_restore_protected_turns(struct snag_store *store, struct snag_session *writer,
+@@ -4173,13 +4192,6 @@
+         }
+     }
+-    uint64_t staged = 0u, checked = 0u;
+-    int rc = 1;
+-    for (unsigned int pass = 0u; rc == 1 && pass < 4u; ++pass)
+-        rc = snag_history_scan_stage(pager->scan, cut, SNAG_HISTORY_STAGE_BYTES, &staged);
+-    for (unsigned int pass = 0u; rc >= 0 && pass < 4u; ++pass) {
+-        rc = snag_history_scan_records(
+-            pager->scan, SNAG_HISTORY_STAGE_BYTES, protected_restore_record, &restore, &checked);
+-        if (!rc) break;
+-    }
++    uint64_t checked = 0u;
++    int rc = protected_restore_scan(pager->scan, cut, &restore, &checked);
+     bool empty = startup && pager->startup_verified && pager->startup_passive && !pager->count;
+     if (fork_rows) empty = pager->fork_seen && !writer->turn_count;

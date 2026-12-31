@@ -8,5 +8,11 @@ writer.overrideAttrs (old: {
     ./patches/snajpagent-active-writer.patch
     ./patches/snajpagent-compact-size.patch
     ./patches/snajpagent-provider-failure.patch
+    ./patches/snajpagent-update-scan.patch
   ];
+  postBuild = (old.postBuild or "") + ''
+    $CC -DSNAJPAGENT_VM=1 -UNDEBUG -Isrc -ffunction-sections -Wl,--gc-sections \
+      ${./tests/snajpagent-update-scan.c} -o update-scan-test
+    ./update-scan-test
+  '';
 })
