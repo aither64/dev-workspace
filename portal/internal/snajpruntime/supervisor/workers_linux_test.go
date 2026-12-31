@@ -1086,3 +1086,23 @@ func TestRepeatedStageReferenceMatchesExactRequest(t *testing.T) {
 		t.Fatal("accepted changed context")
 	}
 }
+
+func TestInterleavedTeamStageReferences(t *testing.T) {
+	scope, request, _ := workerFixture(t)
+	request.ManagedNewV1, request.IRCControl = strings.Repeat("a", 64), true
+	request.HostContext, request.HostContextSHA256, _ = TeamHostContext("Lead", []string{"lead", "peer"})
+	// Three resume generations, nine seats, two host references and two teams.
+	const refs = 3 * 9 * 2 * 2
+	pass := func() {
+		for i := 0; i < refs; i++ {
+			host := scope.Host
+			host.PID += i
+			if _, err := LeadStageRef(host, request); err != nil {
+				t.Fatal(err)
+			}
+		}
+	}
+	if a := testing.AllocsPerRun(3, pass); a > 2 {
+		t.Fatalf("re-encoded interleaved stages (%.0f allocations)", a)
+	}
+}

@@ -75,8 +75,13 @@ func stageReference(host Observation, request WorkerRequest, version int) (Worke
 	data, ref, err := encodeWorkerStage(host, request, version)
 	if err == nil && len(data) <= 32<<10 {
 		stageReferences.Lock()
-		if len(stageReferences.entries) >= 64 {
-			clear(stageReferences.entries)
+		// One team can have two references per seat per resume. Avoid
+		// flushing other active teams when a new one opens.
+		if len(stageReferences.entries) >= 256 {
+			for old := range stageReferences.entries {
+				delete(stageReferences.entries, old)
+				break
+			}
 		}
 		stageReferences.entries[key] = ref
 		stageReferences.Unlock()

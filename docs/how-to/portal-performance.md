@@ -161,7 +161,7 @@ the same cursor as Load older.
 
 Repeated admission still reads the private maintenance files on every
 check. Reuse one validated phase for identical bytes up to 1 MiB.
-Team checks also reuse up to 64 exact stage references for managed
+Team checks also reuse up to 256 exact stage references for managed
 requests up to 32 KiB. Always inspect current stage files on disk.
 
 A small, versioned position in the current browser history entry can
