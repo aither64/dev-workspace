@@ -7,6 +7,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"html/template"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -1077,5 +1078,93 @@ func TestSnajpagentPublicHistoryWitnessExactOwner(t *testing.T) {
 				t.Fatalf("witness validity=%t, result error=%v", tc.valid, err)
 			}
 		})
+	}
+}
+
+func TestSnajpagentRecentMessages(t *testing.T) {
+	root := t.TempDir()
+	var stat unix.Stat_t
+	if err := unix.Lstat(root, &stat); err != nil {
+		t.Fatal(err)
+	}
+	for _, name := range []string{"config", "gateway", "codex.json"} {
+		if err := os.WriteFile(filepath.Join(root, name), []byte("fixture"), 0600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	files, err := sampleSnajpagentPublicHistoryFiles(filepath.Join(root, "config"), filepath.Join(root, "gateway"), root, sessionview.ManagedAuthDirectory{Device: uint64(stat.Dev), Inode: stat.Ino})
+	if err != nil {
+		t.Fatal(err)
+	}
+	grant := &snajpagentHistoryGrant{ctx: t.Context()}
+	reader := snajpagentPublicHistoryReader{executable: "/fixture"}
+	grant.audience.sensitive = true
+	grant.publicReader.Store(&reader)
+	var entries []backend.TranscriptEntry
+	for i := range 40 {
+		entries = append(entries, backend.TranscriptEntry{Kind: "agentMessage", Text: fmt.Sprint(i), TurnID: "omit"})
+	}
+	entries = append(entries, backend.TranscriptEntry{Kind: "tool", Text: "omit"})
+	current := history.Watermark{Sequence: 44, End: 200}
+	grant.recent.remember(current, reader, files, entries)
+	grant.recent.remember(history.Watermark{Sequence: 43, End: 180}, reader, files, entries[:1])
+	checks := 0
+	transport := &snajpagentHistoryTransport{checkPublication: func(ctx context.Context) error { checks++; return ctx.Err() }}
+	preview := grant.bindRecentMessages(transport)
+	if preview == nil || transport.checkPublication(t.Context()) != nil || checks != 1 {
+		t.Fatal("missing initial check")
+	}
+	body := preview()
+	if !transport.allowPreviewWrite() {
+		t.Fatal("rejected current preview")
+	}
+	var rows []backend.TranscriptEntry
+	if json.Unmarshal([]byte(body), &rows) != nil || len(rows) != 32 || rows[0].Text != "8" || rows[31].Text != "39" || strings.Contains(body, "omit") {
+		t.Fatalf("unexpected preview %q", body)
+	}
+	other := &snajpagentHistoryGrant{ctx: t.Context()}
+	other.publicReader.Store(&reader)
+	if other.bindRecentMessages(&snajpagentHistoryTransport{}) != nil {
+		t.Fatal("preview crossed grants")
+	}
+	pending := &snajpagentHistoryTransport{}
+	read := grant.bindRecentMessages(pending)
+	grant.publicReader.Store(snajpagentStrictHistorySelection)
+	if pending.checkPublication(t.Context()) != nil || read() != "" {
+		t.Fatal("withdrawn projection should fall back to the loading frame")
+	}
+	if transport.checkPublication(t.Context()) == nil || checks != 2 {
+		t.Fatal("allowed stale preview through flush")
+	}
+	grant.publicReader.Store(&reader)
+	grant.recent.remember(current, reader, files, []backend.TranscriptEntry{{Kind: "userMessage", Text: strings.Repeat("x", 128<<10)}})
+	if grant.bindRecentMessages(&snajpagentHistoryTransport{}) != nil {
+		t.Fatal("oversized preview")
+	}
+	grant.recent.remember(current, reader, files, entries)
+	response := &protectedHistoryResponse{ResponseRecorder: httptest.NewRecorder()}
+	pending = newSnajpagentHistoryTransport(response)
+	if err := pending.boundWrite(t.Context()); err != nil {
+		t.Fatal(err)
+	}
+	defer pending.abortUnfinished()
+	read = grant.bindRecentMessages(pending)
+	pending.WriteHeader(http.StatusOK)
+	// Rotate the login after the template gets its value and before
+	// html/template can escape and write it.
+	tmpl := template.Must(template.New("preview").Parse(`<div data-recent-messages="{{call .}}">Loading</div>`))
+	err = tmpl.Execute(pending, func() (string, error) {
+		value := read()
+		if value == "" {
+			t.Fatal("no preview before withdrawal")
+		}
+		return value, os.WriteFile(filepath.Join(root, "codex.chatgpt.json"), []byte("new"), 0600)
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	pending.finish()
+	if got := response.Body.String(); got != `<div data-recent-messages="">Loading</div>` {
+		t.Fatal("withdrew preview after writing it")
 	}
 }

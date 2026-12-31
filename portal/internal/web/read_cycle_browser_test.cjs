@@ -3186,8 +3186,8 @@ test("visible chat dispatches history and activity before optional refreshes", a
     calls.push(path);
     return path.endsWith("/page") ? pageRead.promise : Promise.resolve();
   });
-  page.dispatchEvent(new Event("visibilitychange"));
   const details = read("/example/details");
+  assert.deepEqual(calls, [], "document navigation prioritizes the first history read");
   const cancel = new AbortController();
   const stats = read("/example/team-stats?roster=a", {signal: cancel.signal});
   cancel.abort();

@@ -145,7 +145,25 @@ repeating History. A superseded response cannot grant Goal actions.
 Keep the post-reconnect read that supersedes a read started before the
 event stream opened.
 
-A recreated conversation document starts with the normal loading frame.
+On navigation to a managed team lead, the portal can paint the last
+published user and agent messages while it reads Newest. Each live
+History grant keeps at most 32 rows and 128 KiB in memory. Only the
+startup-verified public display qualifies. Check the operator, audience,
+worker, reader and current login and configuration files again. Omit
+the preview if its reader or files change before the portal writes
+the escaped attribute value. Recheck the same evidence before the final flush.
+Sensitive sessions use the same grant isolation and no-store response.
+Keep this window inert and separate from receipts,
+actions and cursors. A cold grant, including after a portal restart,
+starts with the normal loading frame and can require a full journal
+replay. Scrolling up near the top requests the previous page through
+the same cursor as Load older.
+
+Repeated admission still reads the private maintenance files on every
+check. Reuse one validated phase for identical bytes up to 1 MiB.
+Team checks also reuse up to 64 exact stage references for managed
+requests up to 32 KiB. Always inspect current stage files on disk.
+
 A small, versioned position in the current browser history entry can
 restore a matching row or the tail before the first fresh History frame.
 It carries a digest of the landing binding and an opaque row identifier

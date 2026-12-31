@@ -1064,6 +1064,7 @@ type snajpagentHistoryGrant struct {
 	resources       *snajpagentResourceGrant
 	publicReader    atomic.Pointer[snajpagentPublicHistoryReader]
 	directTimerWait atomic.Pointer[history.Watermark]
+	recent          recentWindow
 	timing          atomic.Pointer[snajpagentHistoryTiming]
 	memberTiming    snajpagentMemberHistoryTiming
 	teamTiming      snajpagentTeamTimingCache
@@ -1706,6 +1707,10 @@ func (s *Server) snajpagentHistoryLanding(w http.ResponseWriter, req *http.Reque
 			return room.check(ctx)
 		}
 	}
+	if member == "" && req.Header.Get("Sec-Fetch-Dest") == "document" && data.ProtectedTurns &&
+		data.ProtectedTeam && data.ProtectedContinuity != "" && s.checkSnajpagentTeamOperator(ctx, req) == nil {
+		data.RecentMessages = grant.bindRecentMessages(transport)
+	}
 	s.render(transport, "session", data)
 	transport.finish()
 	return true
@@ -2292,26 +2297,27 @@ type snajpagentDetailsWriteBudget struct {
 
 type snajpagentHistoryTransport struct {
 	http.ResponseWriter
-	terminal         snajpagentHistoryTerminal
-	deadline         *snajpagentHTTPDeadline
-	firstWriteCtx    context.Context
-	refusal          context.Context
-	readOnly         bool
-	readLockBusy     bool
-	checkPublication func(context.Context) error
-	rememberTiming   func()
-	stepProgress     *history.ReadProgress
-	jsonEnd          [2]byte
-	stagedBody       []byte
-	detailsBudget    *snajpagentDetailsWriteBudget
-	stageBody        bool
-	checkBodyFirst   bool
-	detailsTerminal  bool
-	single           bool
-	status           int
-	wrote            bool
-	started          bool
-	finished         bool
+	terminal          snajpagentHistoryTerminal
+	deadline          *snajpagentHTTPDeadline
+	firstWriteCtx     context.Context
+	refusal           context.Context
+	readOnly          bool
+	readLockBusy      bool
+	checkPublication  func(context.Context) error
+	allowPreviewWrite func() bool
+	rememberTiming    func()
+	stepProgress      *history.ReadProgress
+	jsonEnd           [2]byte
+	stagedBody        []byte
+	detailsBudget     *snajpagentDetailsWriteBudget
+	stageBody         bool
+	checkBodyFirst    bool
+	detailsTerminal   bool
+	single            bool
+	status            int
+	wrote             bool
+	started           bool
+	finished          bool
 }
 
 func newSnajpagentHistoryTransport(w http.ResponseWriter) *snajpagentHistoryTransport {
@@ -2467,6 +2473,14 @@ func (w *snajpagentHistoryTransport) Write(data []byte) (int, error) {
 		}
 	} else {
 		w.startPublication()
+		// html/template has now escaped the entire attribute value.
+		// A withdrawn preview leaves an empty attribute and normal loading.
+		if allow := w.allowPreviewWrite; allow != nil {
+			w.allowPreviewWrite = nil
+			if !allow() {
+				return size, nil
+			}
+		}
 	}
 	if err := w.writeIO(true, func() error {
 		if w.single {
@@ -3743,6 +3757,19 @@ func (s *Server) resolveSnajpagentProtectedHistory(ctx context.Context, slug, re
 		} else if newest && publicProjection && publicClipped {
 			transport.rememberTiming = func() {
 				grant.clearSessionTiming(custody.Owner, pinned.bound, pinned.observedAt)
+			}
+		}
+		if newest && mounted && publicProjection && !publicClipped && publicReader.witness.startup.AuthRevisionSHA256 != "" {
+			bound := pinned.bound
+			if lagged {
+				bound = step.Cut()
+			}
+			previous := transport.rememberTiming
+			transport.rememberTiming = func() {
+				if previous != nil {
+					previous()
+				}
+				grant.recent.remember(bound, publicReader, publicFiles, page.Entries)
 			}
 		}
 		if step != nil {

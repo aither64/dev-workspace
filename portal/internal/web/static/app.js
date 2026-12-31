@@ -6915,7 +6915,7 @@
   // connections. A slow or absent history read must not stall other views.
   const prioritizeConversation = (page, fetchRequest) => {
     let pending = null;
-    page.addEventListener("visibilitychange", () => {
+    const prioritize = () => {
       pending?.finish();
       if (page.hidden || !page.getElementById("codex")?.classList.contains("active")) return;
       let release;
@@ -6927,7 +6927,9 @@
       };
       const timer = setTimeout(finish, 2500);
       pending = {ready, finish};
-    }, true);
+    };
+    page.addEventListener("visibilitychange", prioritize, true);
+    prioritize();
     return async (path, options = {}) => {
       const wake = pending;
       if (!wake || (options.method || "GET") !== "GET") return fetchRequest(path, options);
@@ -8383,7 +8385,7 @@
       abortReadingRestore: () => readingPosition.abortRestore(),
     });
     const contentWithoutTimestamp = ({timestamp, timestampApproximate, ...content}) => JSON.stringify(content);
-    const renderRows = (changed, reset, roomOnly = false) => {
+    const renderRows = (changed, reset, roomOnly = false, preview = null) => {
       if (historyStale && !roomOnly) return;
       const current = new Map(), separators = new Map();
       for (const node of entries.children) {
@@ -8402,7 +8404,7 @@
           else if (source !== "room") parkedHistory.push(node);
         }
       }
-      const knownHistory = roomOnly ? [] : [...history.rows, ...workingRows()];
+      const knownHistory = preview || (roomOnly ? [] : [...history.rows, ...workingRows()]);
       const nativeRows = filter === "team" || filter === "sessions" ? [] : knownHistory.filter(({entry}) => visible(entry));
       const historyRows = [...nativeRows];
       if (!roomOnly && !earlierHistory && filter !== "team" && filter !== "sessions") {
@@ -8480,7 +8482,7 @@
           if (turns && entry.attachments?.length) message.append(assets.renderAttachments(entry.attachments));
           const footer = page.createElement("div");
           footer.className = "message-footer";
-          if (!earlierHistory || source !== "history") {
+          if (!preview && (!earlierHistory || source !== "history")) {
             footer.append(assets.createTranscriptCopyButton(tool ?
               {...tool, kind: entry.kind, text: tool.activity.status} : entry));
           }
@@ -8516,7 +8518,7 @@
       nodes.forEach((node, index) => {
         if (entries.children[index] !== node) entries.insertBefore(node, entries.children[index] || null);
       });
-      if (!roomOnly && !earlierHistory) composer?.reconcileVisible(nativeRows, workingCaption?.entry, knownHistory);
+      if (!preview && !roomOnly && !earlierHistory) composer?.reconcileVisible(nativeRows, workingCaption?.entry, knownHistory);
     };
     const paintRows = (changed = new Set(), roomOnly = false) => {
       // The response can arrive before the browser dispatches a queued scroll event.
@@ -9828,6 +9830,14 @@
     };
     browser.addEventListener("hashchange", selectSection);
     browser.addEventListener("popstate", selectSection);
+    const recent = entries.dataset.recentMessages;
+    delete entries.dataset.recentMessages;
+    if (recent && requestedMember() === "lead" && seatPaintBinding() && filter === "messages") {
+      const rows = JSON.parse(recent).map(entry => ({entry, key: assets.transcriptEntryKey(entry)}));
+      renderRows(new Set(), true, false, rows);
+      returningSeat = renderedPage = true;
+      setHistoryStale(true);
+    }
     selectSection();
     if (!tabs.length) observeLead();
     const observeVisibility = () => {

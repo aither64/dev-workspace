@@ -355,6 +355,7 @@ type pageData struct {
 	ProtectedTeam                bool
 	ConversationScope            string
 	ProtectedContinuity          string
+	RecentMessages               func() string
 	ProtectedOriginalPrevious    bool
 	ProtectedSendLookupRenewal   bool
 	ProtectedDurableDelivery     bool
