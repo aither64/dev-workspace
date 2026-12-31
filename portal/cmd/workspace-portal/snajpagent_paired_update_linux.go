@@ -12,6 +12,8 @@ import (
 )
 
 const (
+	steerWriterSHA256          = "41b76897de9e284d752d3ee7536c4bfbcabb38ed0761f861bddabd3dc07d4933"
+	steerUpdateSHA256          = "28807f93ffe2e93346752852b8222b3bce7ad97d3ac65c73dabf8e6c70ff02b0"
 	cycleWriterSHA256          = "0c608b471f3a6d545521f28dac036a71a9ea7b782bcddaf1c16837b9fcdf300d"
 	cycleUpdateSHA256          = "d22213046de16c29a23b98ffaab1aff64a6edad8250c0dd4cea42817185f2a2d"
 	imageWriterSHA256          = "b84ea6692bce82516340f8cd7563187a5254e1d9119c0de8a52a70799555df73"
@@ -33,12 +35,14 @@ func incrementalDisplayReader(digest string) bool {
 }
 
 func qualifiedBaseWriter(digest string) bool {
-	return digest == updateBaseWriterSHA256 || digest == imageWriterSHA256 || digest == cycleWriterSHA256
+	return digest == updateBaseWriterSHA256 || digest == imageWriterSHA256 || digest == cycleWriterSHA256 || digest == steerWriterSHA256
 }
 
 // Earlier builds remain eligible only through their pinned predecessor records.
 func retainedPrimary(digest string) bool {
 	switch portalServingOrdinaryWriterSHA256 {
+	case steerWriterSHA256:
+		return digest == cycleWriterSHA256 || digest == imageWriterSHA256 || digest == updateBaseWriterSHA256
 	case cycleWriterSHA256:
 		return digest == imageWriterSHA256 || digest == updateBaseWriterSHA256
 	case imageWriterSHA256:
@@ -100,6 +104,9 @@ func (s *portalServingSelection) qualifiedUpdateWriter(app, digest string) bool 
 		return digest != "" && digest == s.retainedNatives[app].digest
 	}
 	if portalServingOrdinaryViewerReaderSHA256 == updateActiveReaderSHA256 || incrementalDisplayReader(portalServingOrdinaryViewerReaderSHA256) {
+		if portalServingOrdinaryWriterSHA256 == steerWriterSHA256 {
+			return digest == steerUpdateSHA256
+		}
 		if portalServingOrdinaryWriterSHA256 == cycleWriterSHA256 {
 			return digest == cycleUpdateSHA256
 		}
@@ -158,6 +165,8 @@ func readSnajpagentUpdateTarget(app string) (string, supervisor.GracefulUpdateMa
 		if primary != writer {
 			reader := snajpagentDirectWriterDigest(marker.Reader)
 			switch {
+			case expected == steerWriterSHA256 && reader == updateActiveReaderSHA256:
+				expected = steerUpdateSHA256
 			case expected == cycleWriterSHA256 && reader == updateActiveReaderSHA256:
 				expected = cycleUpdateSHA256
 			case expected == imageWriterSHA256 && reader == updateActiveReaderSHA256:
@@ -244,7 +253,9 @@ func (s *portalServingSelection) qualifiedUpdateChain(sources []string, native, 
 			return false
 		}
 		digest := snajpagentDirectWriterDigest(writer)
-		if writer != native && !retainedPrimary(digest) && digest != updateGapWriterSHA256 && digest != updateActiveWriterSHA256 && digest != updateCompactWriterSHA256 && digest != updateProviderWriterSHA256 && !((portalServingOrdinaryWriterSHA256 == imageWriterSHA256 || retainedPrimary(imageWriterSHA256)) && digest == imageUpdateSHA256) {
+		if writer != native && !retainedPrimary(digest) && digest != updateGapWriterSHA256 && digest != updateActiveWriterSHA256 && digest != updateCompactWriterSHA256 && digest != updateProviderWriterSHA256 &&
+			!(retainedPrimary(cycleWriterSHA256) && digest == cycleUpdateSHA256) &&
+			!((portalServingOrdinaryWriterSHA256 == imageWriterSHA256 || retainedPrimary(imageWriterSHA256)) && digest == imageUpdateSHA256) {
 			return false
 		}
 		retained[source] = retainedNative{writer: writer, digest: digest}

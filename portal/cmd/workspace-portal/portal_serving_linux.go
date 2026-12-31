@@ -109,6 +109,10 @@ func checkPortalServingPair(args []string) error {
 }
 
 func servingDeclarationFile(root string) string {
+	viewer := filepath.Join(root, "share/dev-workspace/portal-serving-viewer.json")
+	if _, err := os.Lstat(viewer); !os.IsNotExist(err) {
+		return viewer
+	}
 	live := filepath.Join(root, "share/dev-workspace/portal-serving-live.json")
 	if _, err := os.Lstat(live); !os.IsNotExist(err) {
 		return live
@@ -325,7 +329,11 @@ func (s *portalServingSelection) sharedOrdinaryWriter(i int) bool {
 	if i == first {
 		return p.writer == s.primaryWriter && p.WriterSHA256 == portalServingOrdinaryWriterSHA256
 	}
-	if portalServingOrdinaryWriterSHA256 == cycleWriterSHA256 {
+	// The cycle writer was shipped with one supervisor.
+	if portalServingOrdinaryWriterSHA256 == steerWriterSHA256 && s.ordinaryPredecessors[first].WriterSHA256 == cycleWriterSHA256 {
+		first++
+	}
+	if retainedPrimary(imageWriterSHA256) {
 		image := first
 		for first < i && s.ordinaryPredecessors[first].WriterSHA256 == imageWriterSHA256 &&
 			s.ordinaryPredecessors[first].writer == s.ordinaryPredecessors[image].writer {
@@ -1077,7 +1085,7 @@ func (s *portalServingSelection) pairedWriterAllowsFreshDurableComposer(app, dig
 		chain = chain[index+1:]
 	}
 	switch digest {
-	case cycleWriterSHA256, imageWriterSHA256:
+	case steerWriterSHA256, cycleWriterSHA256, imageWriterSHA256:
 		if retainedPrimary(digest) {
 			return ordinaryBoundDirectProof()
 		}

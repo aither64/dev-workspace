@@ -206,6 +206,9 @@ let
     ] then proof // {
       sha256 = "b84ea6692bce82516340f8cd7563187a5254e1d9119c0de8a52a70799555df73";
       testStoreSHA256 = "bd4af2d74cc45d763d8fe52db3bdf0bff2f00e514c26025fd7a278c73518ee8d";
+    } else if package != null && toString package == "/nix/store/jv39kagl99x28k72yykbw4zwwal0mj0q-dev-workspace-0.2.0" then proof // {
+      sha256 = "0c608b471f3a6d545521f28dac036a71a9ea7b782bcddaf1c16837b9fcdf300d";
+      testStoreSHA256 = "9e1cccf4fa6d44b55a9b703a21e6879491aaaf19298fd91d26020503334704bd";
     } else proof;
   ordinaryWriterProof = ordinaryProof primaryPackage ordinarySelectionRevision;
   validOrdinaryPredecessor = pin:
@@ -672,8 +675,8 @@ let
       };
     };
     "8ac06ab1b4c867e4dbd4455118727f95ed6c833b" = {
-      sha256 = "0c608b471f3a6d545521f28dac036a71a9ea7b782bcddaf1c16837b9fcdf300d";
-      testStoreSHA256 = "9e1cccf4fa6d44b55a9b703a21e6879491aaaf19298fd91d26020503334704bd";
+      sha256 = "41b76897de9e284d752d3ee7536c4bfbcabb38ed0761f861bddabd3dc07d4933";
+      testStoreSHA256 = "f8d621dc8b350372306c8bcd8e56913290fca10f8c0daa1646450a8d09f6d3ae";
       peerSelection = true;
       teamProvider = true;
       teamFallback = true;
@@ -1994,11 +1997,14 @@ buildGoModule ({
               install -Dm444 ${servingDeclaration} "$out/share/dev-workspace/portal-serving-latest.json"
               ln -s ${updatePackage} "$out/share/dev-workspace/snajpagent-update-latest"
             '' else ''
-              # Keep the last immutable CLI pair. The live declaration names
-              # its target directly, so new clients need no parallel link.
+              # Detached CLIs resolve the declaration they shipped with.
+              # Keep each pair together when the viewer advances.
               ${jq}/bin/jq -c --arg prior '${updatePackage.latestCLI.primary}' '.primaryPackage = $prior' ${servingDeclaration} > "$out/share/dev-workspace/portal-serving-latest.json"
               ln -s ${updatePackage.latestCLI.target} "$out/share/dev-workspace/snajpagent-update-latest"
-              ${jq}/bin/jq -c --arg target '${updatePackage}' '.updatePackage = $target' ${servingDeclaration} > "$out/share/dev-workspace/portal-serving-live.json"
+              ${lib.optionalString ((updatePackage.liveCLI or null) != null) ''
+                ${jq}/bin/jq -c --arg prior '${updatePackage.liveCLI.primary}' --arg target '${updatePackage.liveCLI.target}' '.primaryPackage = $prior | .updatePackage = $target' ${servingDeclaration} > "$out/share/dev-workspace/portal-serving-live.json"
+              ''}
+              ${jq}/bin/jq -c --arg target '${updatePackage}' '.updatePackage = $target' ${servingDeclaration} > "$out/share/dev-workspace/portal-serving-viewer.json"
             ''}
           ''}
         ''}

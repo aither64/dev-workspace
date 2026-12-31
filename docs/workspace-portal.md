@@ -2360,6 +2360,12 @@ a full-access session with host tools v2. Both solo and team leads use
 and the current lead. Workers keep their launch-time tools until restarted
 with a capable supervisor. Older workers retain the unsupported inventory.
 
+If a steer interrupts a monitor call, the supervisor may already have
+accepted it. Check `status` with the original ID. The worker consumes any
+late reply before sending another call on that socket. It never replays
+the interrupted request. Use Update and restart to restore tools that an
+older worker dropped after an interruption.
+
 The portal checks the active list under `managed-monitors-v1` in user state.
 Each session has private operation records. A read of the Monitors panel
 loads only that session's records. It never runs a command or polls GitHub.

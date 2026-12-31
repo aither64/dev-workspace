@@ -540,11 +540,12 @@ Older worker commands locate their application through the viewer’s
 Keep those entries and `snajpagent-update-current` for older CLIs.
 Each older CLI reads the declaration and link it shipped with. Keep
 the `current` declaration with the `active` link, and the `selected`
-and `latest` declarations with their matching links. Pass the last
-pair as `latestCLI` when you replace the primary and update target.
-The viewer then reads both packages directly from
-`portal-serving-live.json`. It checks the order and source list of
-each retained target.
+and `latest` declarations with their matching links. Preserve the
+`latestCLI` pair. Pass the pair that shipped with
+`portal-serving-live.json` as `liveCLI` so those workers keep their
+original declaration. The viewer reads its current primary and update
+target from `portal-serving-viewer.json` and checks the order and source
+list of each retained target.
 
 Managed workers spend up to five seconds per request checking local
 subscription data. The allowance resets between requests even if the

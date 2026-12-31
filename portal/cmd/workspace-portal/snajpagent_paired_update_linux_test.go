@@ -246,6 +246,25 @@ func TestPortalServingUpdateKeepsDurableComposer(t *testing.T) {
 			t.Fatalf("crossed detached update identities for %s", reader)
 		}
 	}
+	portalServingOrdinaryWriterSHA256, portalServingBoundFailedDirectWriterSHA256 = steerWriterSHA256, steerWriterSHA256
+	chain.primaryWriter = "steer"
+	chain.ordinaryPredecessors[1] = current
+	chain.ordinaryPredecessors = append([]portalServingOrdinaryPredecessor{{App: "cycle", writer: "cycle", WriterSHA256: cycleWriterSHA256}}, chain.ordinaryPredecessors...)
+	for i, want := range []bool{false, false, true, true, false, true, false} {
+		if chain.sharedOrdinaryWriter(i) != want {
+			t.Fatalf("unexpected retained sharing after steer repair at %d", i)
+		}
+	}
+	mixed.primaryWriter = "steer"
+	mixed.updateWriter = "steer-update"
+	mixed.retainedUpdates = append(mixed.retainedUpdates, "cycle-update")
+	mixed.retainedNatives["cycle-update"] = retainedNative{"cycle-update", cycleUpdateSHA256}
+	if !mixed.pairedWriterAllowsFreshDurableComposer("update", steerUpdateSHA256) ||
+		mixed.pairedWriterAllowsFreshDurableComposer("update", cycleUpdateSHA256) ||
+		!mixed.pairedWriterAllowsFreshDurableComposer("cycle-update", cycleUpdateSHA256) ||
+		mixed.pairedWriterAllowsFreshDurableComposer("cycle-update", steerUpdateSHA256) {
+		t.Fatal("crossed interrupted host tool update identities")
+	}
 	portalServingOrdinaryWriterSHA256, portalServingBoundFailedDirectWriterSHA256 = digest, digest
 	portalServingBoundFailedDirectReaderSHA256 = ""
 	if s.pairedWriterAllowsFreshDurableComposer("update", digest) {

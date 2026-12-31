@@ -1,0 +1,45 @@
+--- a/src/host_tool.h
++++ b/src/host_tool.h
+@@ -14,4 +14,5 @@
+ struct snag_host_tool {
+     int fd, version;
++    char pending_reply[SNAG_ID_HEX_LEN + 1u];
+     pid_t pid;
+     uid_t uid;
+--- a/src/host_tool.c
++++ b/src/host_tool.c
+@@ -320,5 +320,12 @@
+         }
+         if (errno != EAGAIN && errno != EWOULDBLOCK && errno != EINTR) break;
+-        if (snag_app_active_input_pump(app, 0u)) break;
++        int control = snag_app_active_input_pump(app, 0u);
++        if (v2 && control > 0) {
++            /* Input interrupts this wait, not the supervisor's operation. */
++            if (id != tool->pending_reply)
++                memcpy(tool->pending_reply, id, sizeof(tool->pending_reply));
++            return "unknown";
++        }
++        if (control) break;
+         uint64_t now = snag_monotonic_ms();
+         if (now >= deadline) break;
+@@ -345,4 +352,14 @@
+         uint64_t wait = tool->version == 2 ? HOST_V2_WAIT_MS : HOST_WAIT_MS;
+         uint64_t deadline = snag_monotonic_ms() + wait;
++        /* Each socket has at most one outstanding call. Consume its checked
++         * reply before sending again, never replay the interrupted request. */
++        if (tool->pending_reply[0]) {
++            json_t *prior = NULL;
++            const char *reply = host_wait(app, tool, tool->pending_reply, deadline, &prior);
++            if (!reply) retire_host_tool(tool);
++            if (!prior) goto done;
++            json_decref(prior);
++            tool->pending_reply[0] = '\0';
++        }
+         struct snag_buf bytes = {.max = HOST_CALL_BYTES};
+         json_t *request = json_pack("{s:i,s:s,s:s,s:s,s:s,s:s,s:s,s:O}",
+@@ -370,4 +387,5 @@
+         snag_buf_free(&bytes);
+     }
++done:
+     if (!*result) *result = snag_tool_result_terminal(!strcmp(status, "committed"), status);
+     return *result ? 0 : -1;
