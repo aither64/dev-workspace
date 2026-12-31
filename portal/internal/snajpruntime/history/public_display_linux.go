@@ -336,7 +336,7 @@ func runPublicReadStep[T any](ctx context.Context, source publicDisplaySource, o
 	// Two 2.5s slices plus the six-second exchange reserve do not fit
 	// in the ordinary eight-second budget. Keep a single deadline from
 	// lane entry through the last pin check, capped by the caller.
-	batch := step != nil && !older && helper.liveOlder && cursor.page.Before != 0
+	batch := step != nil && helper.liveOlder && cursor.page.Before != 0
 	budget := helper.pool.timeout
 	if batch && budget == defaultHelperTimeout {
 		budget = 12 * time.Second

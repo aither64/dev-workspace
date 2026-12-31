@@ -126,6 +126,32 @@ func TestReadStepWaitsForPublication(t *testing.T) {
 	}
 }
 
+func TestLiveOlderDisplaySteps(t *testing.T) {
+	pool := NewHelperPool()
+	t.Cleanup(pool.Close)
+	fake := fakeAdmission(t, "public-step-older")
+	bound := pagingTestBound(44)
+	source := steppedDisplayFixture(t, pool, fake, bound)
+	source.helper.liveOlder = true
+	checks := 0
+	source.helper.checkPagingPin = func(ctx context.Context) error {
+		checks++
+		return ctx.Err()
+	}
+	for _, before := range []uint64{45, 31} {
+		checks = 0
+		page := PageRequest{Target: fake.Conversation, Watermark: bound, Before: before}
+		step := beginFixtureReadStep(t, pool, "1", [32]byte{1})
+		result, err := source.ReadHistoryPage(step.Context(t.Context()), page)
+		if err != nil || result.Watermark != bound || checks != 4 {
+			t.Fatalf("before %d, pin checks %d, err %v, traffic %q", before, checks, err, traffic(t, fake))
+		}
+	}
+	if log := traffic(t, fake); strings.Count(log, "public-read 44 31") != 3 {
+		t.Fatalf("older exchanges %q", log)
+	}
+}
+
 func TestLiveNewestDisplaySteps(t *testing.T) {
 	for _, tc := range []struct {
 		name, scenario string

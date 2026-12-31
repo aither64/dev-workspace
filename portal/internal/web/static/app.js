@@ -1596,10 +1596,11 @@
       // Changing the viewport can clamp scrollTop without any user movement.
       if (top === view.top || top === bottom && view.top > bottom ||
           scrollbar === null && Date.now() >= inputUntil) return;
+      const earlier = top < view.top && top <= 96;
       view.follows = transcriptFollowOnScroll(view.follows, transcript, true);
       if (view.follows) view.unread = false;
       remember();
-      onIntent();
+      onIntent(earlier);
     };
     transcript.addEventListener("scroll", captureScroll, {passive: true});
     newOutput?.addEventListener("click", () => {
@@ -8366,7 +8367,10 @@
       page, browser, transcript, entries, queuePanel: page.getElementById("queue-panel"), newOutput,
       getView: activeView, current: () => historyVisible && currentHistoryScope() &&
         (!historyLost || roomEpoch && showRoom() && roomViewerCurrent() && (roomRows.length || priorRoomRows.length)),
-      onIntent: updateOutput,
+      onIntent: earlier => {
+        updateOutput();
+        if (earlier && older && !older.hidden && !older.disabled && filter !== "team") void readEarlier("older");
+      },
       retainMissingAnchor: () => Boolean(roomEpoch && showRoom() && roomWindowHeld() && (roomRows.length || priorRoomRows.length)),
       readingRow: node => {
         const row = mountedRows.get(node);

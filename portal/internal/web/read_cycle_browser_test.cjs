@@ -320,7 +320,8 @@ test("protected viewport keeps the latest visible survivor through a held reply 
   const mount = vm.runInNewContext(
     appSection("  const firstVisibleTranscriptRow =", "  const refreshLegacyTranscriptView =") +
     "\nmountProtectedTranscriptViewport", {transcriptFollowOnScroll: (_, node) => node.scrollTop >= 400 - height});
-  const viewport = mount({page, browser, transcript, entries, getView: () => view, current: () => visible, onIntent() {}});
+  const intents = [];
+  const viewport = mount({page, browser, transcript, entries, getView: () => view, current: () => visible, onIntent: earlier => intents.push(earlier)});
   viewport.pauseFollowing();
   const wheel = Object.assign(new Event("wheel"), {deltaY: 40});
   transcript.dispatchEvent(wheel);
@@ -368,6 +369,14 @@ test("protected viewport keeps the latest visible survivor through a held reply 
   height = 120;
   resize();
   assert.equal(scrollTop, 280);
+  assert.ok(!intents.includes(true), "resizes and downward movement do not request history");
+  transcript.dispatchEvent(Object.assign(new Event("wheel"), {deltaY: -180}));
+  scrollTop = 90;
+  transcript.dispatchEvent(new Event("scroll"));
+  assert.equal(intents.at(-1), true, "scrolling up near the top requests older messages");
+  scrollTop = 92;
+  transcript.dispatchEvent(new Event("scroll"));
+  assert.equal(intents.at(-1), false);
 });
 
 test("protected composer schedules exact original receipts and fences their results", async t => {
