@@ -9,6 +9,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/aither64/dev-workspace/portal/internal/agentbackend"
 	"github.com/aither64/dev-workspace/portal/internal/snajpruntime/hostcontroller"
 	"github.com/aither64/dev-workspace/portal/internal/snajpruntime/supervisor"
 )
@@ -18,6 +19,7 @@ type firstUpdatePublicationPeer struct {
 	scenario string
 	cancel   context.CancelFunc
 	deadline time.Time
+	started  bool
 }
 
 func (p *firstUpdatePublicationPeer) StartUpdate(ctx context.Context, d supervisor.Descriptor, ref hostcontroller.RequestRef,
@@ -25,6 +27,7 @@ func (p *firstUpdatePublicationPeer) StartUpdate(ctx context.Context, d supervis
 ) (hostcontroller.HostObservation, error) {
 	p.deadline, _ = ctx.Deadline()
 	running, err := p.updateResumePeer.StartUpdate(ctx, d, ref, prior)
+	p.started = true
 	if p.scenario == "running" {
 		return running, err
 	}
@@ -97,9 +100,23 @@ func testFreshInstalledUpdateSupervisor(t *testing.T, c *Controller, peer *peers
 	// The production caller has already bound the installed controller
 	// at this boundary. Script its transport while using the real checkpoints.
 	c.RequireInstalledStartAdmission = scenario != "uninstalled"
-	c.Host = &firstUpdatePublicationPeer{updateResumePeer: c.Host.(updateResumePeer), scenario: scenario, cancel: cancel}
+	publication := &firstUpdatePublicationPeer{updateResumePeer: c.Host.(updateResumePeer), scenario: scenario, cancel: cancel}
+	c.Host = publication
+
+	admit := c.Admit
+	if scenario == "running" {
+		// A reply can consume the entire start budget. Neither checkpoint
+		// may inherit that deadline after a successful host operation.
+		c.Admit = func(check context.Context, ref agentbackend.SessionRef, id string) error {
+			if publication.started && check != ctx {
+				t.Fatal("checkpoint admission inherited the host start deadline")
+			}
+			return admit(check, ref, id)
+		}
+	}
 
 	running, ready, err := c.continueManagedResumeHost(ctx, record, prior, source)
+	c.Admit = admit
 	calls := []string{"host-prepare", "host-start-update"}
 	if scenario != "running" {
 		calls = append(calls, "host-inspect")

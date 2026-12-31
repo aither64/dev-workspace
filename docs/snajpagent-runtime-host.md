@@ -658,7 +658,9 @@ display. The selected runtime must have managed Snajpagent and its installed
 workspace authority. A declared reader must be distinct from the original
 native writer. The original executable and writer proof still govern runtime
 actions, lifecycle and archive recovery. Use the same qualified display
-reader across active and idle pages when that reader is installed.
+reader across active and idle pages when that reader is installed. See the
+[history reader](../portal/internal/snajpruntime/history/README.md) for IRC
+watermarks and display coverage.
 
 A serving declaration with `primaryPackage` reconnects to an existing
 own-writer package and its exact `pairedPackage`. The primary still owns New,
