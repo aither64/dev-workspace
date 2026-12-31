@@ -1109,15 +1109,31 @@ func TestSnajpagentRecentMessages(t *testing.T) {
 	grant.recent.remember(current, reader, files, entries)
 	grant.recent.remember(history.Watermark{Sequence: 43, End: 180}, reader, files, entries[:1])
 	checks := 0
-	transport := &snajpagentHistoryTransport{checkPublication: func(ctx context.Context) error { checks++; return ctx.Err() }}
+	response := &protectedHistoryResponse{ResponseRecorder: httptest.NewRecorder()}
+	transport := newSnajpagentHistoryTransport(response)
+	if err := transport.boundWrite(t.Context()); err != nil {
+		t.Fatal(err)
+	}
+	defer transport.abortUnfinished()
+	transport.checkPublication = func(ctx context.Context) error { checks++; return ctx.Err() }
 	preview := grant.bindRecentMessages(transport)
-	if preview == nil || transport.checkPublication(t.Context()) != nil || checks != 1 {
+	transport.WriteHeader(http.StatusOK)
+	if preview == nil || checks != 1 {
 		t.Fatal("missing initial check")
 	}
 	body := preview()
-	if !transport.allowPreviewWrite() {
-		t.Fatal("rejected current preview")
+	checked := false
+	response.before = func() {
+		checked = true
+		if grant.recent.publication.TryLock() {
+			grant.recent.publication.Unlock()
+			t.Fatal("strict selection can race the preview write")
+		}
 	}
+	if _, err := transport.Write([]byte(body)); err != nil || !checked || response.Body.String() != body {
+		t.Fatal("missing protected write")
+	}
+	response.before = nil
 	var rows []backend.TranscriptEntry
 	if json.Unmarshal([]byte(body), &rows) != nil || len(rows) != 32 || rows[0].Text != "8" || rows[31].Text != "39" || strings.Contains(body, "omit") {
 		t.Fatalf("unexpected preview %q", body)
@@ -1129,20 +1145,22 @@ func TestSnajpagentRecentMessages(t *testing.T) {
 	}
 	pending := &snajpagentHistoryTransport{}
 	read := grant.bindRecentMessages(pending)
-	grant.publicReader.Store(snajpagentStrictHistorySelection)
+	grant.selectStrictHistory()
 	if pending.checkPublication(t.Context()) != nil || read() != "" {
 		t.Fatal("withdrawn projection should fall back to the loading frame")
 	}
 	if transport.checkPublication(t.Context()) == nil || checks != 2 {
 		t.Fatal("allowed stale preview through flush")
 	}
+	transport.checkPublication = nil
+	transport.finish()
 	grant.publicReader.Store(&reader)
 	grant.recent.remember(current, reader, files, []backend.TranscriptEntry{{Kind: "userMessage", Text: strings.Repeat("x", 128<<10)}})
 	if grant.bindRecentMessages(&snajpagentHistoryTransport{}) != nil {
 		t.Fatal("oversized preview")
 	}
 	grant.recent.remember(current, reader, files, entries)
-	response := &protectedHistoryResponse{ResponseRecorder: httptest.NewRecorder()}
+	response = &protectedHistoryResponse{ResponseRecorder: httptest.NewRecorder()}
 	pending = newSnajpagentHistoryTransport(response)
 	if err := pending.boundWrite(t.Context()); err != nil {
 		t.Fatal(err)

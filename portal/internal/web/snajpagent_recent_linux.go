@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"net/http"
 	"slices"
+	"sync"
 	"sync/atomic"
 
 	"github.com/aither64/codex-web/conversation/backend"
@@ -22,7 +23,8 @@ type recentMessages struct {
 }
 
 type recentWindow struct {
-	latest atomic.Pointer[recentMessages]
+	publication sync.Mutex
+	latest      atomic.Pointer[recentMessages]
 }
 
 func (w *recentWindow) remember(bound history.Watermark, reader snajpagentPublicHistoryReader, files snajpagentPublicHistoryFiles, entries []backend.TranscriptEntry) {
@@ -63,6 +65,14 @@ func (w *recentWindow) remember(bound history.Watermark, reader snajpagentPublic
 	}
 }
 
+// A selected public reader can only be replaced by strict History.
+// Order that transition against the single bounded HTML attribute write.
+func (g *snajpagentHistoryGrant) selectStrictHistory() {
+	g.recent.publication.Lock()
+	defer g.recent.publication.Unlock()
+	g.publicReader.Store(snajpagentStrictHistorySelection)
+}
+
 func (g *snajpagentHistoryGrant) bindRecentMessages(transport *snajpagentHistoryTransport) func() string {
 	item := g.recent.latest.Load()
 	if item == nil || item.rows == "" || g.ctx.Err() != nil {
@@ -98,9 +108,14 @@ func (g *snajpagentHistoryGrant) bindRecentMessages(transport *snajpagentHistory
 		// The template calls this function directly inside the quoted
 		// attribute. Check the actual write after escaping, even for
 		// changes that happened during template evaluation.
-		transport.allowPreviewWrite = func() bool {
-			emitted = current()
-			return emitted
+		transport.writePreview = func(data []byte) error {
+			g.recent.publication.Lock()
+			defer g.recent.publication.Unlock()
+			if !current() {
+				return nil
+			}
+			emitted = true
+			return transport.writeBody(data)
 		}
 		return item.rows
 	}

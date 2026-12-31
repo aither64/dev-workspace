@@ -2297,27 +2297,27 @@ type snajpagentDetailsWriteBudget struct {
 
 type snajpagentHistoryTransport struct {
 	http.ResponseWriter
-	terminal          snajpagentHistoryTerminal
-	deadline          *snajpagentHTTPDeadline
-	firstWriteCtx     context.Context
-	refusal           context.Context
-	readOnly          bool
-	readLockBusy      bool
-	checkPublication  func(context.Context) error
-	allowPreviewWrite func() bool
-	rememberTiming    func()
-	stepProgress      *history.ReadProgress
-	jsonEnd           [2]byte
-	stagedBody        []byte
-	detailsBudget     *snajpagentDetailsWriteBudget
-	stageBody         bool
-	checkBodyFirst    bool
-	detailsTerminal   bool
-	single            bool
-	status            int
-	wrote             bool
-	started           bool
-	finished          bool
+	terminal         snajpagentHistoryTerminal
+	deadline         *snajpagentHTTPDeadline
+	firstWriteCtx    context.Context
+	refusal          context.Context
+	readOnly         bool
+	readLockBusy     bool
+	checkPublication func(context.Context) error
+	writePreview     func([]byte) error
+	rememberTiming   func()
+	stepProgress     *history.ReadProgress
+	jsonEnd          [2]byte
+	stagedBody       []byte
+	detailsBudget    *snajpagentDetailsWriteBudget
+	stageBody        bool
+	checkBodyFirst   bool
+	detailsTerminal  bool
+	single           bool
+	status           int
+	wrote            bool
+	started          bool
+	finished         bool
 }
 
 func newSnajpagentHistoryTransport(w http.ResponseWriter) *snajpagentHistoryTransport {
@@ -2475,11 +2475,12 @@ func (w *snajpagentHistoryTransport) Write(data []byte) (int, error) {
 		w.startPublication()
 		// html/template has now escaped the entire attribute value.
 		// A withdrawn preview leaves an empty attribute and normal loading.
-		if allow := w.allowPreviewWrite; allow != nil {
-			w.allowPreviewWrite = nil
-			if !allow() {
-				return size, nil
+		if write := w.writePreview; write != nil {
+			w.writePreview = nil
+			if err := write(data); err != nil {
+				w.abort()
 			}
+			return size, nil
 		}
 	}
 	if err := w.writeIO(true, func() error {
@@ -3659,7 +3660,7 @@ func (s *Server) resolveSnajpagentProtectedHistory(ctx context.Context, slug, re
 					}
 				}
 				if !transport.wrote && transport.status == http.StatusOK {
-					grant.publicReader.Store(snajpagentStrictHistorySelection)
+					grant.selectStrictHistory()
 				}
 				return nil
 			}
