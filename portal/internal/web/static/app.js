@@ -7250,7 +7250,9 @@
       sourceWarning();
       renderHistoryControls();
     };
-    const setHistoryStale = stale => {
+    let previewing = false;
+    const setHistoryStale = (stale, preview = false) => {
+      previewing = preview;
       historyStale = stale;
       entries.inert = stale;
       if (stale) withdrawEarlierHistory();
@@ -8540,7 +8542,14 @@
       updateOutput();
     };
     const selectFilter = button => {
-      if (historyStale || button.dataset.transcriptFilter === filter) return;
+      if (button.dataset.transcriptFilter === filter) return;
+      // The initial preview has no history or offers to restore. Switching
+      // sources can dismiss it and use the ordinary cold navigation path.
+      if (previewing && returningSeat) {
+        discardReturningSeat();
+        setHistoryStale(false);
+      }
+      if (historyStale) return;
       readingPosition?.cancel();
       viewport?.captureScroll();
       viewport?.resetInput();
@@ -9332,6 +9341,7 @@
           const unavailable = error.status === 503 && !error[protectedHistoryRetry];
           const transient = historyTransportLost(error) || unavailable;
           const keepCapableRoom = !denied && Boolean(roomEpoch && roomViewerCurrent());
+          const retryPreview = previewing && returningSeat && unavailable && !error.code;
           const verifyingEarlierBinding = Boolean(earlierHistory) && !denied;
           if ((transient || verifyingEarlierBinding) && canCheckHistoryBinding()) {
             if (verifyingEarlierBinding) {
@@ -9340,6 +9350,7 @@
               const keepRoom = provedLeadLanding && returningSeat && unavailable && !error.code && roomBound();
               holdHistoryRead(passiveDelivery, keepRoom || keepCapableRoom);
               if (provedLeadLanding) {
+                if (retryPreview) previewing = true;
                 if (keepRoom && !read.countRefresh) void updateRoom(false, true);
                 throw error;
               }
@@ -9350,6 +9361,7 @@
             if (proofFence.aborted || signal.aborted || !currentHistoryScope()) return null;
             const binding = applyRecoveryLanding(bindingResult);
             if (binding?.scope === scope) {
+              if (retryPreview && returningSeat) previewing = true;
               if (verifyingEarlierBinding) {
                 if (historyStale) {
                   setHistoryStale(false);
@@ -9839,7 +9851,7 @@
       const rows = JSON.parse(recent).map(entry => ({entry, key: assets.transcriptEntryKey(entry)}));
       renderRows(new Set(), true, false, rows);
       returningSeat = renderedPage = true;
-      setHistoryStale(true);
+      setHistoryStale(true, true);
     }
     selectSection();
     if (!tabs.length) observeLead();
