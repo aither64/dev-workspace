@@ -538,12 +538,19 @@ previous journals and those written by the new target.
 Older worker commands locate their application through the viewer’s
 `updatePackage` declaration or its `snajpagent-update-target` link.
 Keep those entries and `snajpagent-update-current` for older CLIs.
-When retaining two generations of primary packages, the previous
-workers still read `portal-serving-current.json` and
-`snajpagent-update-active`. The new viewer and CLI use
-`portal-serving-selected.json` and `snajpagent-update-selected` for
-the primary and update on offer.
-The viewer checks the order and source list of each retained target.
+Each older CLI reads the declaration and link it shipped with. Keep
+the `current` declaration with the `active` link, and the `selected`
+and `latest` declarations with their matching links. Pass the last
+pair as `latestCLI` when you replace the primary and update target.
+The viewer then reads both packages directly from
+`portal-serving-live.json`. It checks the order and source list of
+each retained target.
+
+Managed workers spend up to five seconds per request checking local
+subscription data. The allowance resets between requests even if the
+turn continues or the public history falls behind. Secret masks and
+protection failures persist across requests. Use **Update and restart**
+to apply the fix to a running team.
 
 The new writer can change model and reasoning on the current provider
 while a turn runs. The current request finishes with its original

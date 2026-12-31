@@ -1,0 +1,12 @@
+--- a/src/app_stream.c
++++ b/src/app_stream.c
+@@ -393,3 +393,9 @@
+     snag_response_graph_free(graph);
+     snag_app_clear_partial_public(app);
++#if SNAJPAGENT_VM
++    /* Local work is bounded per request. A long tool turn or an optional
++     * projection gap can span thousands of requests without a public
++     * turn receipt. Keep the retained masks and any protection failure. */
++    if (snag_app_typed_subscription(app)) app->managed_subscription_local_ms = 0u;
++#endif
+ }

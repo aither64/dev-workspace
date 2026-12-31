@@ -215,6 +215,33 @@ func TestPortalServingUpdateKeepsDurableComposer(t *testing.T) {
 		!mixed.pairedWriterAllowsFreshDurableComposer("previous", digest) {
 		t.Fatal("wrong detached composer after image upgrade")
 	}
+	portalServingOrdinaryWriterSHA256, portalServingBoundFailedDirectWriterSHA256 = cycleWriterSHA256, cycleWriterSHA256
+	chain.primaryWriter = "cycle"
+	chain.ordinaryPredecessors = []portalServingOrdinaryPredecessor{current, current, current, previous, previous, current}
+	for i, want := range []bool{false, true, true, false, true, false} {
+		if chain.sharedOrdinaryWriter(i) != want {
+			t.Fatalf("unexpected sharing at predecessor %d", i)
+		}
+	}
+	if !chain.pairedWriterAllowsFreshDurableComposer("retained", imageWriterSHA256) ||
+		chain.pairedWriterAllowsFreshDurableComposer("alias", imageWriterSHA256) ||
+		chain.pairedWriterAllowsFreshDurableComposer("retained", cycleWriterSHA256) {
+		t.Fatal("wrong retained composer after budget fix")
+	}
+	chain.ordinaryPredecessors[1].writer = "substitute"
+	if chain.sharedOrdinaryWriter(1) || chain.sharedOrdinaryWriter(2) {
+		t.Fatal("accepted substituted image writer")
+	}
+	mixed.primaryWriter = "cycle"
+	mixed.updateWriter = "cycle-update"
+	mixed.retainedUpdates = append(mixed.retainedUpdates, "image-update")
+	mixed.retainedNatives["image-update"] = retainedNative{"image-update", imageUpdateSHA256}
+	if !mixed.pairedWriterAllowsFreshDurableComposer("update", cycleUpdateSHA256) ||
+		mixed.pairedWriterAllowsFreshDurableComposer("update", imageUpdateSHA256) ||
+		!mixed.pairedWriterAllowsFreshDurableComposer("image-update", imageUpdateSHA256) ||
+		mixed.pairedWriterAllowsFreshDurableComposer("image-update", cycleUpdateSHA256) {
+		t.Fatal("crossed detached update identities")
+	}
 	portalServingOrdinaryWriterSHA256, portalServingBoundFailedDirectWriterSHA256 = digest, digest
 	portalServingBoundFailedDirectReaderSHA256 = ""
 	if s.pairedWriterAllowsFreshDurableComposer("update", digest) {

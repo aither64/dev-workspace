@@ -109,6 +109,10 @@ func checkPortalServingPair(args []string) error {
 }
 
 func servingDeclarationFile(root string) string {
+	live := filepath.Join(root, "share/dev-workspace/portal-serving-live.json")
+	if _, err := os.Lstat(live); !os.IsNotExist(err) {
+		return live
+	}
 	latest := filepath.Join(root, "share/dev-workspace/portal-serving-latest.json")
 	if _, err := os.Lstat(latest); !os.IsNotExist(err) {
 		return latest
@@ -312,18 +316,27 @@ func (s *portalServingSelection) hasSavedRReaderFlags() bool {
 // same pair when validating both the store links and their binary digests.
 func (s *portalServingSelection) sharedOrdinaryWriter(i int) bool {
 	p := s.ordinaryPredecessors[i]
-	// The current executable can span several consecutive supervisor
-	// releases. The qualified base pair follows that entire run.
-	firstBase := 0
-	for firstBase < i && s.ordinaryPredecessors[firstBase].writer == s.primaryWriter &&
-		s.ordinaryPredecessors[firstBase].WriterSHA256 == portalServingOrdinaryWriterSHA256 {
-		firstBase++
+	// A given writer can occur only in one consecutive run of supervisors.
+	first := 0
+	for first < i && s.ordinaryPredecessors[first].writer == s.primaryWriter &&
+		s.ordinaryPredecessors[first].WriterSHA256 == portalServingOrdinaryWriterSHA256 {
+		first++
 	}
-	if i == firstBase {
+	if i == first {
 		return p.writer == s.primaryWriter && p.WriterSHA256 == portalServingOrdinaryWriterSHA256
 	}
-	if i == firstBase+1 && portalServingOrdinaryWriterSHA256 == imageWriterSHA256 {
-		prev := s.ordinaryPredecessors[firstBase]
+	if portalServingOrdinaryWriterSHA256 == cycleWriterSHA256 {
+		image := first
+		for first < i && s.ordinaryPredecessors[first].WriterSHA256 == imageWriterSHA256 &&
+			s.ordinaryPredecessors[first].writer == s.ordinaryPredecessors[image].writer {
+			first++
+		}
+		if first == i && first > image {
+			return p.WriterSHA256 == imageWriterSHA256 && p.writer == s.ordinaryPredecessors[image].writer
+		}
+	}
+	if i == first+1 && retainedPrimary(updateBaseWriterSHA256) {
+		prev := s.ordinaryPredecessors[first]
 		return p.writer == prev.writer && p.WriterSHA256 == updateBaseWriterSHA256 && prev.WriterSHA256 == p.WriterSHA256
 	}
 	return false
@@ -1064,11 +1077,14 @@ func (s *portalServingSelection) pairedWriterAllowsFreshDurableComposer(app, dig
 		chain = chain[index+1:]
 	}
 	switch digest {
-	case imageWriterSHA256:
+	case cycleWriterSHA256, imageWriterSHA256:
+		if retainedPrimary(digest) {
+			return ordinaryBoundDirectProof()
+		}
 		prior := s.ordinaryPredecessor(app)
 		return prior != nil && prior.writer == s.primaryWriter && portalServingOrdinaryWriterSHA256 == digest && ordinaryBoundDirectProof()
 	case updateBaseWriterSHA256:
-		return portalServingOrdinaryWriterSHA256 == imageWriterSHA256 && ordinaryBoundDirectProof()
+		return retainedPrimary(digest) && ordinaryBoundDirectProof()
 	case composerSWriterSHA256:
 		return len(chain) == 0
 	case composerSuccessorWriterSHA256:
@@ -1104,7 +1120,7 @@ func (s *portalServingSelection) pairedWriterDirectCapabilities(app, digest stri
 	primary := s.savedPrimary != "" && app == s.primaryPackage()
 	if s.savedR != "" {
 		savedR, savedN := app == s.savedR, app == s.savedN
-		if prior := s.ordinaryPredecessor(app); prior != nil && prior.WriterSHA256 == digest && (prior.writer == s.primaryWriter && digest == portalServingOrdinaryWriterSHA256 && digest != "" || portalServingOrdinaryWriterSHA256 == imageWriterSHA256 && digest == updateBaseWriterSHA256) {
+		if prior := s.ordinaryPredecessor(app); prior != nil && prior.WriterSHA256 == digest && (prior.writer == s.primaryWriter && digest == portalServingOrdinaryWriterSHA256 && digest != "" || retainedPrimary(digest)) {
 			return prior.BoundFailedDirect && s.supportsPrimaryHistoryReader(s.primaryReader), false, nil
 		}
 		if primary != (digest != "" && digest == portalServingOrdinaryWriterSHA256) ||

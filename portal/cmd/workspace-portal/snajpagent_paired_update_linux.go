@@ -12,6 +12,8 @@ import (
 )
 
 const (
+	cycleWriterSHA256          = "0c608b471f3a6d545521f28dac036a71a9ea7b782bcddaf1c16837b9fcdf300d"
+	cycleUpdateSHA256          = "7feff5dfc05ab6a71b8dec403c28d48e989c3ebae5fb9c7bdf74f093e10992b1"
 	imageWriterSHA256          = "b84ea6692bce82516340f8cd7563187a5254e1d9119c0de8a52a70799555df73"
 	imageUpdateSHA256          = "82d5793808aafceaba167fcc50d542bf8583b479e05976b06fdf61382f97ac7f"
 	updateProviderWriterSHA256 = "78f2f3380463a03cc4da9c718a94bfa8bc36a5f03a7703bf40b5e01073eb5b61"
@@ -25,7 +27,18 @@ const (
 )
 
 func qualifiedBaseWriter(digest string) bool {
-	return digest == updateBaseWriterSHA256 || digest == imageWriterSHA256
+	return digest == updateBaseWriterSHA256 || digest == imageWriterSHA256 || digest == cycleWriterSHA256
+}
+
+// Earlier builds remain eligible only through their pinned predecessor records.
+func retainedPrimary(digest string) bool {
+	switch portalServingOrdinaryWriterSHA256 {
+	case cycleWriterSHA256:
+		return digest == imageWriterSHA256 || digest == updateBaseWriterSHA256
+	case imageWriterSHA256:
+		return digest == updateBaseWriterSHA256
+	}
+	return false
 }
 
 // Old worker CLIs require their own package in portal-serving.json. Bind
@@ -81,6 +94,9 @@ func (s *portalServingSelection) qualifiedUpdateWriter(app, digest string) bool 
 		return digest != "" && digest == s.retainedNatives[app].digest
 	}
 	if portalServingOrdinaryViewerReaderSHA256 == updateActiveReaderSHA256 || portalServingOrdinaryViewerReaderSHA256 == updatePrefixReaderSHA256 {
+		if portalServingOrdinaryWriterSHA256 == cycleWriterSHA256 {
+			return digest == cycleUpdateSHA256
+		}
 		if portalServingOrdinaryWriterSHA256 == imageWriterSHA256 {
 			return digest == imageUpdateSHA256
 		}
@@ -130,12 +146,14 @@ func readSnajpagentUpdateTarget(app string) (string, supervisor.GracefulUpdateMa
 			return "", marker, errPortalServingSelection
 		}
 		expected = snajpagentDirectWriterDigest(primary)
-		if expected != portalServingOrdinaryWriterSHA256 && !(portalServingOrdinaryWriterSHA256 == imageWriterSHA256 && expected == updateBaseWriterSHA256) {
+		if expected != portalServingOrdinaryWriterSHA256 && !retainedPrimary(expected) {
 			return "", marker, errPortalServingSelection
 		}
 		if primary != writer {
 			reader := snajpagentDirectWriterDigest(marker.Reader)
 			switch {
+			case expected == cycleWriterSHA256 && reader == updateActiveReaderSHA256:
+				expected = cycleUpdateSHA256
 			case expected == imageWriterSHA256 && reader == updateActiveReaderSHA256:
 				expected = imageUpdateSHA256
 			case expected != updateBaseWriterSHA256:
@@ -204,12 +222,12 @@ func (s *portalServingSelection) qualifiedUpdateChain(sources []string, native, 
 		writer, marker, err := readSnajpagentUpdateTarget(source)
 		// Retained detached applications can precede a supervisor-only
 		// primary change. The original primary must be a named source, with
-		// its original writer or the qualified transition to image support.
+		// its original writer or a qualified earlier writer.
 		samePrimary := marker.Primary == s.primaryPackage()
 		if !samePrimary && s.ordinaryPredecessor(marker.Primary) != nil && slices.Contains(sources[i+1:], marker.Primary) {
 			prior, readErr := snajpagentReadNative(marker.Primary)
 			samePrimary = readErr == nil && (prior == native ||
-				portalServingOrdinaryWriterSHA256 == imageWriterSHA256 && snajpagentDirectWriterDigest(prior) == updateBaseWriterSHA256)
+				retainedPrimary(snajpagentDirectWriterDigest(prior)))
 		}
 		if err != nil || marker.Primary == "" || !samePrimary ||
 			!slices.Equal(marker.Sources, sources[:i]) {
@@ -220,7 +238,7 @@ func (s *portalServingSelection) qualifiedUpdateChain(sources []string, native, 
 			return false
 		}
 		digest := snajpagentDirectWriterDigest(writer)
-		if writer != native && !(portalServingOrdinaryWriterSHA256 == imageWriterSHA256 && digest == updateBaseWriterSHA256) && digest != updateGapWriterSHA256 && digest != updateActiveWriterSHA256 && digest != updateCompactWriterSHA256 && digest != updateProviderWriterSHA256 && !(portalServingOrdinaryWriterSHA256 == imageWriterSHA256 && digest == imageUpdateSHA256) {
+		if writer != native && !retainedPrimary(digest) && digest != updateGapWriterSHA256 && digest != updateActiveWriterSHA256 && digest != updateCompactWriterSHA256 && digest != updateProviderWriterSHA256 && !((portalServingOrdinaryWriterSHA256 == imageWriterSHA256 || retainedPrimary(imageWriterSHA256)) && digest == imageUpdateSHA256) {
 			return false
 		}
 		retained[source] = retainedNative{writer: writer, digest: digest}

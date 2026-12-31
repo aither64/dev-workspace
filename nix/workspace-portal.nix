@@ -193,6 +193,13 @@ let
     ] then proof // {
       sha256 = "62eb97d31c57a14cfeddd0bfe0873673fc801ca8a0b697bc2c7790a6338a4fdc";
       testStoreSHA256 = "8c57616b59613a7d78f7a7b5e8dcb2b946a48356a0e7be766f8b7cfa59d79366";
+    } else if package != null && builtins.elem (toString package) [
+      "/nix/store/x8978284fdln5j3kqhbghqf9sk7arfdv-dev-workspace-0.2.0"
+      "/nix/store/wy7ps27rpnimcnfir8lc5jk9indsyjnq-dev-workspace-0.2.0"
+      "/nix/store/87bqk5932yicjr4bzgvr0f5ss7ldil86-dev-workspace-0.2.0"
+    ] then proof // {
+      sha256 = "b84ea6692bce82516340f8cd7563187a5254e1d9119c0de8a52a70799555df73";
+      testStoreSHA256 = "bd4af2d74cc45d763d8fe52db3bdf0bff2f00e514c26025fd7a278c73518ee8d";
     } else proof;
   ordinaryWriterProof = ordinaryProof primaryPackage ordinarySelectionRevision;
   validOrdinaryPredecessor = pin:
@@ -659,8 +666,8 @@ let
       };
     };
     "8ac06ab1b4c867e4dbd4455118727f95ed6c833b" = {
-      sha256 = "b84ea6692bce82516340f8cd7563187a5254e1d9119c0de8a52a70799555df73";
-      testStoreSHA256 = "bd4af2d74cc45d763d8fe52db3bdf0bff2f00e514c26025fd7a278c73518ee8d";
+      sha256 = "0c608b471f3a6d545521f28dac036a71a9ea7b782bcddaf1c16837b9fcdf300d";
+      testStoreSHA256 = "9e1cccf4fa6d44b55a9b703a21e6879491aaaf19298fd91d26020503334704bd";
       peerSelection = true;
       teamProvider = true;
       teamFallback = true;
@@ -1977,8 +1984,16 @@ buildGoModule ({
           '' else ''
             ${jq}/bin/jq -c --arg prior '${updatePackage.selectedCLI.primary}' '.primaryPackage = $prior' ${servingDeclaration} > "$out/share/dev-workspace/portal-serving-selected.json"
             ln -s ${updatePackage.selectedCLI.target} "$out/share/dev-workspace/snajpagent-update-selected"
-            install -Dm444 ${servingDeclaration} "$out/share/dev-workspace/portal-serving-latest.json"
-            ln -s ${updatePackage} "$out/share/dev-workspace/snajpagent-update-latest"
+            ${if (updatePackage.latestCLI or null) == null then ''
+              install -Dm444 ${servingDeclaration} "$out/share/dev-workspace/portal-serving-latest.json"
+              ln -s ${updatePackage} "$out/share/dev-workspace/snajpagent-update-latest"
+            '' else ''
+              # Keep the last immutable CLI pair. The live declaration names
+              # its target directly, so new clients need no parallel link.
+              ${jq}/bin/jq -c --arg prior '${updatePackage.latestCLI.primary}' '.primaryPackage = $prior' ${servingDeclaration} > "$out/share/dev-workspace/portal-serving-latest.json"
+              ln -s ${updatePackage.latestCLI.target} "$out/share/dev-workspace/snajpagent-update-latest"
+              ${jq}/bin/jq -c --arg target '${updatePackage}' '.updatePackage = $target' ${servingDeclaration} > "$out/share/dev-workspace/portal-serving-live.json"
+            ''}
           ''}
         ''}
       ''}

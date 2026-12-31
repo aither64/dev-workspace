@@ -84,5 +84,16 @@ pkgs.stdenv.mkDerivation ({
     ./patches/snajpagent-update-replay.patch
     ./patches/snajpagent-display-scan.patch
     ./patches/snajpagent-image-history.patch
+    ./patches/snajpagent-cycle.patch
   ];
+  postBuild = ''
+    if [ -x snajpagent ]; then
+      make $makeFlags -f Makefile -f - cycle-test <<'MAKE'
+    .RECIPEPREFIX := >
+    cycle-test: $(COMMON_OBJ)
+    >$(CC) $(OBJECT_CPPFLAGS) $(JANSSON_CFLAGS) $(CURL_CFLAGS) $(CFLAGS) -UNDEBUG -Isrc $(LDFLAGS) -o $@ ${./tests/snajpagent-cycle.c} $(COMMON_OBJ) $(LDLIBS) $(CURL_LIBS)
+    MAKE
+      ./cycle-test
+    fi
+  '';
 })
