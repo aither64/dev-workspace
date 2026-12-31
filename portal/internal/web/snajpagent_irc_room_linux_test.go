@@ -304,6 +304,64 @@ func TestIRCRoomStaleBoundaryRechecksPublication(t *testing.T) {
 	}
 }
 
+func TestIRCRoomSkipsEmptyNativePages(t *testing.T) {
+	empty := sessionview.IRCPage{More: true, NextBefore: 453}
+	older := sessionview.IRCPage{More: true, NextBefore: 353}
+	message := sessionview.IRCPage{More: true, NextBefore: 253, Rows: []sessionview.IRCRow{{Seq: 330, Kind: "message"}}}
+	for _, tc := range []struct {
+		name  string
+		room  bool
+		pages []sessionview.IRCPage
+		want  []uint64
+	}{
+		{"newest", true, []sessionview.IRCPage{empty, older, message}, []uint64{0, 453, 353}},
+		{"older", true, []sessionview.IRCPage{older, message}, []uint64{453, 353}},
+		{"end", true, []sessionview.IRCPage{empty, {}}, []uint64{0, 453}},
+		{"private", false, []sessionview.IRCPage{empty}, []uint64{0}},
+		{"reset", true, []sessionview.IRCPage{{More: true, NextBefore: 453, StreamReset: true}}, []uint64{0}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			var cursors []uint64
+			got, err := readSnajpagentIRCPage(t.Context(), tc.want[0], tc.room, func(cursor uint64) (sessionview.IRCPage, error) {
+				cursors = append(cursors, cursor)
+				return tc.pages[len(cursors)-1], nil
+			})
+			if err != nil || !slices.Equal(cursors, tc.want) || !reflect.DeepEqual(got, tc.pages[len(tc.pages)-1]) {
+				t.Fatalf("read %v, page %+v, error %v", cursors, got, err)
+			}
+		})
+	}
+	page, err := readSnajpagentIRCPage(t.Context(), 0, true, func(cursor uint64) (sessionview.IRCPage, error) {
+		if cursor == 0 {
+			return empty, nil
+		}
+		return sessionview.IRCPage{}, sessionview.ErrIRCHistoryUnavailable
+	})
+	if err != nil || !reflect.DeepEqual(page, empty) {
+		t.Fatalf("later refusal lost native cursor: %+v, %v", page, err)
+	}
+	calls := 0
+	page, err = readSnajpagentIRCPage(t.Context(), 10000, true, func(cursor uint64) (sessionview.IRCPage, error) {
+		calls++
+		if calls > 8 {
+			t.Fatal("unbounded native reads")
+		}
+		return sessionview.IRCPage{More: true, NextBefore: cursor - 100}, nil
+	})
+	if err != nil || calls != 8 || !page.More || page.NextBefore != 9200 {
+		t.Fatalf("empty span lost progress after %d calls: %+v, %v", calls, page, err)
+	}
+	_, err = readSnajpagentIRCPage(t.Context(), 0, true, func(cursor uint64) (sessionview.IRCPage, error) {
+		if cursor == 0 {
+			return empty, nil
+		}
+		return sessionview.IRCPage{}, sessionview.ErrIdentity
+	})
+	if err != sessionview.ErrIdentity {
+		t.Fatalf("lost authority error: %v", err)
+	}
+}
+
 func TestIRCRoomUpdateDisplayRequiresPublicGatewayOrigin(t *testing.T) {
 	f, _, _, _, _ := fullNewLeadRetirementFixtureWithTeam(t, 5)
 	a, err := openSnajpagentColdAdmission(t.Context(), f.audience.receipt, context.Context.Err)

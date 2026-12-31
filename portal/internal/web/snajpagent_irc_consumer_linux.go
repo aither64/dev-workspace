@@ -301,7 +301,9 @@ func (s *Server) snajpagentIRCAction(ctx context.Context, w http.ResponseWriter,
 		publicRoom := op.journalRoom && roomPin != nil && readStep != nil && isSnajpagentRoomOperatorRoute(selected, grant.Endpoint)
 		if !publicRoom {
 			step("native_read")
-			page, err = client.ReadIRC(ctx, selected, watermark, request.IRC.Before)
+			page, err = readSnajpagentIRCPage(ctx, request.IRC.Before, automatic, func(before uint64) (sessionview.IRCPage, error) {
+				return client.ReadIRC(ctx, selected, watermark, before)
+			})
 			publicRoom = useSnajpagentPublicRoom(err, roomPin != nil, selected, grant.Endpoint)
 			if err != nil && !publicRoom {
 				return err
@@ -337,6 +339,29 @@ func (s *Server) snajpagentIRCAction(ctx context.Context, w http.ResponseWriter,
 	}
 	s.publishSnajpagentTeamJSON(ctx, w, map[string]string{"state": outcome})
 	return nil
+}
+
+// A native page spans journal events, including tool calls. Follow empty
+// windows on the same connection and watermark. ReadIRC verifies each
+// response, including strict cursor descent, before returning it.
+func readSnajpagentIRCPage(ctx context.Context, before uint64, room bool, read func(uint64) (sessionview.IRCPage, error)) (sessionview.IRCPage, error) {
+	// Leave time for publication and return a usable cursor even for a
+	// long span without messages. Each native window covers up to 100 events.
+	const maxPages = 8
+	page, err := read(before)
+	for n := 1; n < maxPages && room && err == nil && page.More && !page.StreamReset && len(page.Rows) == 0; n++ {
+		if err := ctx.Err(); err != nil {
+			return sessionview.IRCPage{}, err
+		}
+		next, readErr := read(page.NextBefore)
+		if readErr == sessionview.ErrIRCHistoryUnavailable {
+			// A temporary refusal after a valid page must not switch
+			// readers. The caller still rechecks the owner and prefix.
+			break
+		}
+		page, err = next, readErr
+	}
+	return page, err
 }
 
 func (s *Server) snajpagentIRCLiveRouteToken(caller teamruntime.SnajpagentTeamCaller, generation string, route sessionview.IRCRoute) string {

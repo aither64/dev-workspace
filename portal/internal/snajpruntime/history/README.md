@@ -93,6 +93,13 @@ successor to settle its predecessor's pending input. The same checks apply
 to the Room's passive display. Strict history still requires the original
 turn receipts.
 
+A native Room page can span only tool events. For a joined team room,
+the portal reads up to eight consecutive native pages on the same
+connection and journal boundary, stopping when it finds rows. If the
+worker declines a later page, the portal keeps the last verified cursor.
+The reader checks the route and cursor at every step. Publication still
+requires a valid owner and journal prefix.
+
 On an updated gateway team, stepped Room reads use the passive reader
 even when the current connection has a native page. That page may
 contain only the new joins. A terminal reply with `journalOrder: true`
