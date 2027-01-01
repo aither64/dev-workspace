@@ -574,3 +574,41 @@ func TestIRCWatchHostActivation(t *testing.T) {
 	}
 	requireIRCRoomWatchLoss(t, w.drain(), supervisor.IRCRoomWatchComponentChanged, supervisor.IRCRoomComponentRoster, supervisor.IRCRoomEventAttribute)
 }
+
+func TestRoomWatchAtomicMemberPublication(t *testing.T) {
+	for _, component := range []supervisor.IRCRoomWatchComponent{supervisor.IRCRoomComponentRoster, supervisor.IRCRoomComponentBinding} {
+		dir := t.TempDir()
+		leaf := filepath.Join(dir, "session.json")
+		write := func() {
+			t.Helper()
+			if err := os.WriteFile(leaf+".new", []byte("new"), 0600); err != nil {
+				t.Fatal(err)
+			}
+			if err := os.Rename(leaf+".new", leaf); err != nil {
+				t.Fatal(err)
+			}
+		}
+		write()
+		watch, err := watchIRCAuthorityPaths([]IRCAuthorityPath{{Path: leaf, Component: component}})
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer watch.close()
+		checks := 0
+		watch.publication = func(name string, got supervisor.IRCRoomWatchComponent) bool {
+			checks++
+			return name == "session.json" && got == component && checks == 1
+		}
+		for range 4 {
+			if watch.drain() != nil || checks != 0 {
+				t.Fatal("idle room checked publication")
+			}
+		}
+		write()
+		if err := watch.drain(); err != nil || checks != 1 {
+			t.Fatalf("accepted append cut the room: %v", err)
+		}
+		write()
+		requireIRCRoomWatchLoss(t, watch.drain(), supervisor.IRCRoomWatchComponentChanged, component, supervisor.IRCRoomEventMove)
+	}
+}

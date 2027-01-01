@@ -29,6 +29,7 @@ type ircAuthorityWatch struct {
 	fd          int
 	names       map[int32]map[string]supervisor.IRCRoomWatchComponent
 	observeLoss func(error)
+	publication func(string, supervisor.IRCRoomWatchComponent) bool
 	mu          sync.Mutex
 	loss        error
 }
@@ -204,7 +205,8 @@ func (w *ircAuthorityWatch) changed(events []byte) error {
 		if !terminated {
 			return ircWatchLoss(supervisor.IRCRoomWatchMalformed, 0, 0)
 		}
-		if component, matches := names[string(name)]; matches {
+		if component, matches := names[string(name)]; matches &&
+			!(mask == unix.IN_MOVED_TO && w.publication != nil && w.publication(string(name), component)) {
 			return ircWatchLoss(supervisor.IRCRoomWatchComponentChanged, component, ircWatchEvent(mask))
 		}
 		events = events[length:]

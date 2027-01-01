@@ -11,6 +11,7 @@ import (
 
 	"github.com/aither64/dev-workspace/portal/internal/inputdelivery"
 	"github.com/aither64/dev-workspace/portal/internal/monitoroperation"
+	"github.com/aither64/dev-workspace/portal/internal/session"
 )
 
 func TestSnajpagentIRCRoomRecoveryCAS(t *testing.T) {
@@ -303,6 +304,30 @@ func TestSnajpagentIRCRoomAppend(t *testing.T) {
 	}
 	room.Owners[0] = before.RoomIRC.Owners[0]
 	check(added, ready)
+	lead := session.BackendBinding{Revision: 3, State: "ready", Backend: before.Backend, BackendContract: before.BackendContract,
+		Workspace: before.Workspace, Slug: before.Slug, CreationReceiptID: before.RootCreationID, SessionIncarnation: before.SessionIncarnation,
+		Conversations: []session.BackendConversation{{Address: "lead", Incarnation: before.LeadIncarnation, NativeID: grant.Owners[0].Session, State: "ready"}}}
+	for _, pair := range []struct{ seen, staged, committed SnajpagentRoster }{
+		{before, added, before}, {before, added, added}, {added, ready, added}, {added, ready, ready}, {before, ready, ready},
+	} {
+		binding, err := pair.committed.binding(lead)
+		if err != nil || !pair.staged.ContinuesRoom(pair.seen, binding) {
+			t.Fatalf("watch cut during append %d/%d: %v", pair.staged.Revision, binding.Revision, err)
+		}
+		binding.Conversations[1].NativeID = strings.Repeat("9", 32)
+		if pair.staged.ContinuesRoom(pair.seen, binding) {
+			t.Fatal("watch admitted changed binding")
+		}
+	}
+	bound, err := ready.binding(lead)
+	if err != nil {
+		t.Fatal(err)
+	}
+	room.Owners[0].WorkerSHA256 = strings.Repeat("7", 64)
+	if ready.ContinuesRoom(before, bound) {
+		t.Fatal("watch admitted changed writer")
+	}
+	room.Owners[0] = before.RoomIRC.Owners[0]
 	for _, split := range []struct{ staged, committed SnajpagentRoster }{{added, before}, {ready, added}} {
 		prior, ok := split.staged.BeforeRoomPublication(split.committed.Revision + 3)
 		if !ok || !reflect.DeepEqual(prior, &split.committed) {

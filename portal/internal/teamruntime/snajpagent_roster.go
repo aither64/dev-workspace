@@ -474,3 +474,33 @@ func snajpagentRosterChange(previous *SnajpagentRoster, next SnajpagentRoster) (
 	}
 	return zero, errSnajpagentRosterConflict
 }
+
+// ContinuesRoom accepts only Add/Ready extensions of the watched owners.
+// The binding must commit the same roster or its immediate predecessor.
+func (r SnajpagentRoster) ContinuesRoom(previous SnajpagentRoster, binding session.BackendBinding) bool {
+	if previous.RoomIRC == nil || previous.RoomIRC.State != "enabled" || len(previous.RoomIRC.Owners) == 0 || r.RoomIRC == nil ||
+		r.Revision < previous.Revision || len(binding.Conversations) == 0 || r.Validate() != nil {
+		return false
+	}
+	original := binding
+	original.Revision = 3
+	original.Conversations = binding.Conversations[:1]
+	if original.Conversations[0].NativeID != previous.RoomIRC.Owners[0].Session {
+		return false
+	}
+	committed := r
+	if prior, ok := r.BeforeRoomPublication(binding.Revision); ok {
+		committed = *prior
+	}
+	if committed.VerifyBinding(original, binding) != nil {
+		return false
+	}
+	for r.Revision > previous.Revision {
+		prior, ok := r.BeforeRoomPublication(r.Revision + 2)
+		if !ok || prior == nil {
+			return false
+		}
+		r = *prior
+	}
+	return reflect.DeepEqual(r, previous)
+}

@@ -427,19 +427,23 @@ func watchSnajpagentIRCRoom(ctx context.Context, config SnajpagentTeamConfig, ho
 	slug, workspace := host.Descriptor.Slug, config.Scope.Workspace
 	config.Scope.Slug = slug
 	locks := filepath.Join(workspace, "worktrees", ".locks")
+	loadRoster := teams.LoadSnajpagent
+	if config.checkRoomRecovery != nil {
+		loadRoster = teams.LoadSnajpagentRoomRecovery
+	}
+	var initial teamruntime.SnajpagentRoster
 	checkRoom := func(ctx context.Context) (bool, error) {
 		if !alive() {
 			return false, ircWatchLoss(supervisor.IRCRoomWatchWriterControl, 0, 0)
-		}
-		loadRoster := teams.LoadSnajpagent
-		if config.checkRoomRecovery != nil {
-			loadRoster = teams.LoadSnajpagentRoomRecovery
 		}
 		roster, err := loadRoster(slug)
 		if err != nil || !matchesSnajpagentRoomAuthority(roster, host, request) || roster.RoomIRC.State != "enabled" ||
 			config.checkRoomRecovery != nil && roster.RoomIRC.Recovery == nil &&
 				roster.RoomIRC.Generation != snajpagentLegacyRoomGeneration(roster.RootCreationID, roster.RoomIRC.SupervisorSHA256) {
 			return false, ircWatchLoss(supervisor.IRCRoomWatchRoster, supervisor.IRCRoomComponentRoster, 0)
+		}
+		if initial.RoomIRC == nil {
+			initial = roster
 		}
 		progress, err := session.PendingLifecycleProgress(workspace, slug)
 		if err != nil {
@@ -501,6 +505,13 @@ func watchSnajpagentIRCRoom(ctx context.Context, config SnajpagentTeamConfig, ho
 	if err := errors.Join(checkErr, watch.drain()); err != nil {
 		return err
 	}
+	// A Full team's Add and Ready each atomically replace both files.
+	// Revalidate those publications synchronously without taking the locks
+	// held by the writer. Only the normal Attach admission can open a stream.
+	if initial.RoomIRC != nil {
+		bindings := session.BackendBindingStore{Root: config.Scope.UserStateRoot, Workspace: workspace}
+		watch.publication = roomPublicationCheck(initial, loadRoster, bindings.LoadSnajpagentBindingSnapshot)
+	}
 	arm(watch.drain)
 	return watch.wait(ctx, func(ctx context.Context) error {
 		if err := check(ctx, true); err != nil {
@@ -508,4 +519,32 @@ func watchSnajpagentIRCRoom(ctx context.Context, config SnajpagentTeamConfig, ho
 		}
 		return errors.Join(watch.drain(), ctx.Err())
 	})
+}
+
+// Called under the watch mutex. Events can coalesce or arrive between
+// the roster write and its binding CAS. Keep the exact prefix already seen.
+func roomPublicationCheck(last teamruntime.SnajpagentRoster, load func(string) (teamruntime.SnajpagentRoster, error),
+	binding func(string) (session.SnajpagentBindingSnapshot, error)) func(string, supervisor.IRCRoomWatchComponent) bool {
+	var revision uint64 = last.Revision + 3
+	return func(name string, component supervisor.IRCRoomWatchComponent) bool {
+		if name != last.Slug+".json" || (component != supervisor.IRCRoomComponentRoster && component != supervisor.IRCRoomComponentBinding) {
+			return false
+		}
+		for range 2 {
+			snapshot, err := binding(last.Slug)
+			if err != nil {
+				continue
+			}
+			next, err := load(last.Slug)
+			if err != nil {
+				continue
+			}
+			current := snapshot.Binding()
+			if current.Revision >= revision && next.ContinuesRoom(last, current) {
+				last, revision = next, current.Revision
+				return true
+			}
+		}
+		return false
+	}
 }
