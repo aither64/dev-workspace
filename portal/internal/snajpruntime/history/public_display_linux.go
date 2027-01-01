@@ -704,10 +704,10 @@ func decodeMemberIRCDisplay(raw json.RawMessage, memberRoom string) *memberIRCDi
 // The reader masks exact live credentials. Retired subscription bearer
 // tokens can outlive a login file in retained transcripts. Do not retain
 // old credentials to recognize them.
-var subscriptionToken = regexp.MustCompile(`eyJ[A-Za-z0-9_-]+[.][A-Za-z0-9_-]+[.][A-Za-z0-9_-]+`)
+var subscriptionToken = regexp.MustCompile(`(?i:(?:bearer[ \t]+|(?:access|refresh)_token["' ]*[:=][ "']*)[a-z0-9._~+/-]+=*)|eyJ[A-Za-z0-9_-]+[.][A-Za-z0-9_-]+[.][A-Za-z0-9_-]+`)
 
 func maskRetiredSubscriptionTokens(text string) string {
-	if !strings.Contains(text, "eyJ") {
+	if !strings.Contains(text, "eyJ") && !strings.ContainsAny(text, "bB_") {
 		return text
 	}
 	return subscriptionToken.ReplaceAllString(text, "[redacted]")

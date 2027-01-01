@@ -1387,6 +1387,9 @@ func TestPublicHistoryLoginRenewal(t *testing.T) {
 			t.Fatal(err)
 		}
 		if err := unix.Setxattr(f, "user.snajpagent.auth-revision", []byte(tag), 0); err != nil {
+			if errors.Is(err, unix.ENOTSUP) || errors.Is(err, unix.EPERM) {
+				t.Skip("test filesystem disallows login revision xattrs")
+			}
 			t.Fatal(err)
 		}
 		if err := os.Rename(f, filepath.Join(dir, "codex.json")); err != nil {

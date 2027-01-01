@@ -986,6 +986,11 @@ func TestPublicDisplayReadyBindsTimerDueOptIn(t *testing.T) {
 }
 
 func TestRetiredSubscriptionTokenMask(t *testing.T) {
+	for _, input := range []string{"Bearer old-opaque.access", `"access_token":"synthetic-room-access"`, "refresh_token=opaque-new"} {
+		if strings.Contains(maskRetiredSubscriptionTokens(input), "opaque") || strings.Contains(maskRetiredSubscriptionTokens(input), "synthetic") {
+			t.Fatal("unmasked credential")
+		}
+	}
 	if maskRetiredSubscriptionTokens("a eyJx.a-b_c.d_e-f b eyJx.txt") != "a [redacted] b eyJx.txt" {
 		t.Fatal("retired subscription mask")
 	}
