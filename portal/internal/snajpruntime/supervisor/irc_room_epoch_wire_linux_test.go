@@ -337,3 +337,15 @@ func TestIRCRoomEpochRetiresPreparedOwnersLeadLast(t *testing.T) {
 		})
 	}
 }
+
+func TestIRCRoomRouteLossDuringAppend(t *testing.T) {
+	recovery := ircRoomWireRecovery{server: &workerServer{ircWriters: map[string]*ircWriter{"lead": {}}}}
+	room := &ircRoom{watch: t.Context(), joining: "peer", grant: IRCRoomGrant{Owners: []IRCRoomOwner{{Ref: WorkerRequestRef{Member: "peer"}}}}}
+	if _, err := recovery.proveRoutes(t.Context(), room); !errors.Is(err, ErrIdentity) {
+		t.Fatalf("missing new stream: %v", err)
+	}
+	room.joining = ""
+	if _, err := recovery.proveRoutes(t.Context(), room); !errors.Is(err, errIRCRoomRecoveryCut) {
+		t.Fatalf("missing established stream: %v", err)
+	}
+}

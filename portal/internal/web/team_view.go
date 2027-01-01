@@ -9,11 +9,11 @@ type teamMemberView struct {
 	Stats, CanSettings, CanRemove, CanRetry, DeferredModel, ProtectedHistory                                        bool
 }
 type teamManagementView struct {
-	WorkerModels              []teamWorkerModel
-	Rows, Removed             []teamMemberView
-	CanAdd, CanCreate         bool
-	Description, SettingsHelp string
-	RosterRevision            uint64
+	WorkerModels                    []teamWorkerModel
+	Rows, Removed                   []teamMemberView
+	CanAdd, CanCreate, RetryAddOnly bool
+	Description, SettingsHelp       string
+	RosterRevision                  uint64
 }
 
 func (d pageData) TeamManagement() teamManagementView {

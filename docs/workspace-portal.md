@@ -2898,6 +2898,18 @@ requests and receipts. Existing Solo sessions keep their original format.
 New Solo sessions that start on Codex subscription also record the provider
 and Daybreak choice.
 
+On a Full team started with a supervisor that supports adding members, open
+**Team → Add member**. Choose a role, model and reasoning effort. Select
+**Add member** to start the worker and join it to `#team`. You can open its
+conversation from the member list. The original workers stay connected.
+If setup stops or the connection drops, select **Retry adding member** in
+the same tab. You can reload the page first. Finish that addition before
+adding another member or archiving the team.
+
+The form needs an available worker slot and the original team catalog.
+Older supervisors, restored teams and whole-team forks keep their existing
+rosters. Updating the portal alone leaves their supervisors unchanged.
+
 In legacy managed Teams, adding a member first reserves its distinct
 conversation. The first formal assignment starts that member and records the
 original input proof before publishing Ready. Reports use the member's private

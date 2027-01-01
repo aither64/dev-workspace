@@ -468,7 +468,14 @@ func SnajpagentSupervisorTeam(config SnajpagentTeamConfig, helper string) *super
 					!receipt.Snajpagent.matchesProvider(stage) || !receipt.Snajpagent.matchesProvider(op.Custody.Spec.Worker) {
 					return proof, teamruntime.ErrSnajpagentTeamHeld
 				}
-				selected, addID, found := receipt.Request.Team.member(member.Selection.Address)
+				team := receipt.Request.Team
+				if op.Roster.RoomIRC != nil {
+					team, err = team.withRoster(op.Roster)
+					if err != nil {
+						return proof, err
+					}
+				}
+				selected, addID, found := team.member(member.Selection.Address)
 				packet, hash, contextErr := receipt.Request.Team.memberContext(member.Selection.Instructions)
 				if !found || selected != member.Selection || addID != member.AddID || contextErr != nil ||
 					packet != stage.HostContext || hash != stage.HostContextSHA256 {
@@ -484,6 +491,7 @@ func SnajpagentSupervisorTeam(config SnajpagentTeamConfig, helper string) *super
 					return proof, teamruntime.ErrSnajpagentTeamHeld
 				}
 				proof, err = teamruntime.VerifySnajpagentPeerStage(ctx, store, op.Custody, member, host, wire, stage)
+				proof.RoomAddition = op.Roster.RoomIRC != nil && member.Ready == nil && stage.ForkRole.IsZero()
 			} else {
 				proof, err = teamruntime.VerifySnajpagentMemberStage(ctx, store, op.Custody, member, host, wire, stage)
 			}

@@ -57,6 +57,11 @@ func (s *Server) admitSnajpagentLeadTeam(ctx context.Context, scope SnajpagentRe
 	if roomRoster != nil {
 		// The paired loader validates the Room record. Verify the rest
 		// of that exact snapshot against both saved bindings below.
+		if prior, ok := roomRoster.BeforeRoomPublication(binding.Revision); ok {
+			// Project only the last committed roster for this read. The
+			// binding check below still verifies every conversation.
+			roomRoster = prior
+		}
 		roster = *roomRoster
 		roster.RoomIRC = nil
 	} else {
@@ -98,6 +103,7 @@ type SnajpagentTeamConfig struct {
 	IRCWatchPaths              []IRCAuthorityPath
 	requireSavedFullRoster     bool
 	historyRead                bool
+	roomOperator               bool
 	liveRoomGeneration         string
 	liveRoomRecovery           *SnajpagentNewServices
 	reportDuringUpdateGrace    bool
@@ -144,6 +150,7 @@ func (c SnajpagentTeamConfig) ircWatchPathNames() []string {
 // SnajpagentTeamScope keeps the exact current Team and receipt under the
 // registered transition, runtime and Team locks through use.
 type SnajpagentTeamScope struct {
+	roomPrefixRevision uint64
 	config             SnajpagentTeamConfig
 	transition         *os.File
 	borrowedTransition bool
@@ -295,6 +302,15 @@ func openSnajpagentTeamScopeLocked(ctx context.Context, config SnajpagentTeamCon
 	}
 	roster, err := operation.teams.LoadSnajpagent(scope.Slug)
 	if err == nil {
+		// An interrupted Add can leave the roster one write ahead. Only
+		// existing IRC routes may use the last published prefix. Verify
+		// it against the complete binding in verifyTeam as usual.
+		if config.roomOperator && !exclusive && startupAddress == "" && addID == "" && assignment == nil {
+			if prior, ok := roster.BeforeRoomPublication(binding.Revision); ok && prior != nil {
+				roster = *prior
+				operation.roomPrefixRevision = binding.Revision
+			}
+		}
 		operation.Roster = &roster
 		if config.liveRoomRecovery != nil && roster.RoomIRC != nil && config.liveRoomGeneration == roster.RoomIRC.Generation {
 			operation.config = config.withReleasedRecovery(config.liveRoomRecovery)
@@ -320,8 +336,14 @@ func openSnajpagentTeamScopeLocked(ctx context.Context, config SnajpagentTeamCon
 				return nil
 			}
 		}
-		if startupAddress != "" {
-			if prior, ok := roster.BeforeLastPeerReady(startupAddress, addID); ok &&
+		address := startupAddress
+		if address == "" && exclusive && write && addID != "" && roster.RoomIRC != nil && len(roster.Members) > 0 {
+			// A browser retry knows the UUID, but has no address until
+			// the original Add is resolved under this lock.
+			address = roster.Members[len(roster.Members)-1].Selection.Address
+		}
+		if address != "" {
+			if prior, ok := roster.BeforeLastPeerReady(address, addID); ok &&
 				prior.VerifyBinding(original, current) == nil {
 				operation.partialReady = prior
 				return nil

@@ -149,6 +149,7 @@ type ircPair struct {
 	offerAccepted     [2]bool
 	activationPending bool
 	rejoinHeld        bool
+	joining           bool
 	grant, endpoint   string
 	streamMu          sync.Mutex
 	cut               bool
@@ -289,6 +290,26 @@ func (p *ircPair) exchangeActivationStep(ctx context.Context, writer *ircWriter,
 	return nil
 }
 
+// A new client that disconnected before admission has no control to
+// release. Keep all host receipts, even if the client's reply timed out
+// and the disconnect was discovered on a later retry.
+func (p *ircPair) dropDisconnectedJoiner(side int) bool {
+	if side != 1 || !p.joining {
+		return false
+	}
+	w := p.writers[side]
+	if writerChannelOpen(w.channel) {
+		return false
+	}
+	if w.pendingRelease == p {
+		w.pendingRelease = nil
+	}
+	p.pendingRejoin[side] = ircFrame{}
+	p.offerAccepted[side] = false
+	p.releaseIssued[side] = false
+	return true
+}
+
 // Only a running Room's dropped-peer replacement can hold an in-flight
 // activation step while leaving its established siblings connected.
 func (p *ircPair) exchangeRejoinStep(ctx context.Context, writer *ircWriter, admit admitIRCEffect,
@@ -296,6 +317,13 @@ func (p *ircPair) exchangeRejoinStep(ctx context.Context, writer *ircWriter, adm
 ) error {
 	ctx, cancel := context.WithTimeout(ctx, ircControlWait)
 	defer cancel()
+	if p.joining && request[2] == 1 {
+		defer func() {
+			if p.activationPending && p.dropDisconnectedJoiner(1) {
+				p.activationPending = false
+			}
+		}()
+	}
 	written := false
 	err := issueIRCEffect(ctx, admit, func() error {
 		var err error
@@ -478,6 +506,9 @@ func (p *ircPair) drainIssuedRelease(ctx context.Context) error {
 			continue
 		}
 		if writer.pendingRelease != p || !writerChannelOpen(writer.channel) {
+			if p.dropDisconnectedJoiner(side) {
+				continue
+			}
 			p.releaseInvalid = true
 			return ErrIdentity
 		}
@@ -485,6 +516,9 @@ func (p *ircPair) drainIssuedRelease(ctx context.Context) error {
 		frame[1] = ircReleased
 		op, err := readIRCControlReply(ctx, writer, frame, nil)
 		if op == 0 {
+			if p.dropDisconnectedJoiner(side) {
+				continue
+			}
 			p.releaseInvalid = errors.Is(err, ErrIdentity)
 			return err
 		}
@@ -500,15 +534,21 @@ func (p *ircPair) drainIssuedRelease(ctx context.Context) error {
 func (p *ircPair) drainPendingRejoin(ctx context.Context) error {
 	for side, writer := range p.writers {
 		expected := p.pendingRejoin[side]
-		if expected[1] == 0 {
+		if p.dropDisconnectedJoiner(side) || expected[1] == 0 {
 			continue
 		}
 		if !writerChannelOpen(writer.channel) || writer.pendingRelease != p {
+			if p.dropDisconnectedJoiner(side) {
+				continue
+			}
 			p.releaseInvalid = true
 			return ErrIdentity
 		}
 		op, err := readIRCControlReply(ctx, writer, expected, nil)
 		if op == 0 {
+			if p.dropDisconnectedJoiner(side) {
+				continue
+			}
 			if errors.Is(err, ErrIdentity) {
 				p.releaseInvalid = true
 				p.abort()

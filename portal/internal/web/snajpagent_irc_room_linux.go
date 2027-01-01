@@ -197,7 +197,22 @@ func exchangeObservedSnajpagentIRCRoom(ctx context.Context, host snajpagentRoomO
 	return exchange(supervisor.IRCRoomRun, "", "running")
 }
 
+// During startup the validated room still belongs to the ready prefix.
+// Never project a missing member from the initial preset.
+func roomOwnerRoster(r teamruntime.SnajpagentRoster) teamruntime.SnajpagentRoster {
+	if r.RoomIRC != nil && len(r.Members) > 1 {
+		last := r.Members[len(r.Members)-1]
+		if last.Ready == nil && last.HostContextSHA256 != "" {
+			if prior, ok := r.BeforeLastAdd(last.AddID); ok && prior != nil {
+				return *prior
+			}
+		}
+	}
+	return r
+}
+
 func newSnajpagentIRCRoom(roster teamruntime.SnajpagentRoster, host supervisor.Observation, grant supervisor.IRCRoomGrant) (teamruntime.SnajpagentIRCRoom, error) {
+	roster = roomOwnerRoster(roster)
 	if len(grant.Owners) != len(roster.Members)+1 || len(grant.Owners) < 2 || grant.Owners[0].Ref.Member != "lead" ||
 		grant.Endpoint != snajpagentTeamIRCEndpoint(roster) || roster.IRC != nil {
 		return teamruntime.SnajpagentIRCRoom{}, teamruntime.ErrSnajpagentTeamHeld
@@ -229,7 +244,11 @@ func (op *SnajpagentTeamScope) fullIRCTeam(ctx context.Context) (*snajpagentNewT
 func snajpagentRoomCohort(ctx context.Context, op *SnajpagentTeamScope, expected *snajpagentNewTeam) (supervisor.IRCRoomGrant, error) {
 	var zero supervisor.IRCRoomGrant
 	team, err := op.fullIRCTeam(ctx)
-	if err != nil || team == nil || expected != nil && !reflect.DeepEqual(expected, team) || op.Roster == nil ||
+	if err != nil || team == nil || expected != nil && !reflect.DeepEqual(expected, team) {
+		return zero, teamruntime.ErrSnajpagentTeamHeld
+	}
+	team, err = team.withRoster(op.Roster)
+	if err != nil ||
 		len(team.Preset.Members) != len(team.AddIDs) || len(team.Preset.Members) != len(op.Roster.Members) ||
 		len(team.Preset.Members) == 0 || !snajpagentFixedIRCWorker(op.Custody.Spec.Worker) {
 		return zero, teamruntime.ErrSnajpagentTeamHeld
@@ -240,8 +259,9 @@ func snajpagentRoomCohort(ctx context.Context, op *SnajpagentTeamScope, expected
 	}
 	grant := supervisor.IRCRoomGrant{Endpoint: snajpagentTeamIRCEndpoint(*op.Roster),
 		Owners: []supervisor.IRCRoomOwner{{Ref: op.Custody.Worker, Owner: op.Custody.Owner}}}
-	for i, selection := range team.Preset.Members {
-		member := op.Roster.Members[i]
+	owners := roomOwnerRoster(*op.Roster)
+	for i, member := range owners.Members {
+		selection := team.Preset.Members[i]
 		if !reflect.DeepEqual(member.Selection, selection) || member.AddID != team.AddIDs[i] || member.Ready == nil {
 			return zero, teamruntime.ErrSnajpagentTeamHeld
 		}
@@ -283,6 +303,7 @@ func snajpagentRoomAuthority(config SnajpagentTeamConfig, helper string) supervi
 				return err
 			}
 			write := request.Operation == supervisor.IRCRoomAttach || request.Operation == supervisor.IRCRoomRun
+			scoped.roomOperator = request.Operation == supervisor.IRCRoomOperator
 			op, err := OpenSnajpagentTeamScope(ctx, scoped, write, false, "", nil)
 			if err != nil {
 				return err
@@ -407,19 +428,23 @@ func watchSnajpagentIRCRoom(ctx context.Context, config SnajpagentTeamConfig, ho
 	slug, workspace := host.Descriptor.Slug, config.Scope.Workspace
 	config.Scope.Slug = slug
 	locks := filepath.Join(workspace, "worktrees", ".locks")
+	loadRoster := teams.LoadSnajpagent
+	if config.checkRoomRecovery != nil {
+		loadRoster = teams.LoadSnajpagentRoomRecovery
+	}
+	var initial teamruntime.SnajpagentRoster
 	checkRoom := func(ctx context.Context) (bool, error) {
 		if !alive() {
 			return false, ircWatchLoss(supervisor.IRCRoomWatchWriterControl, 0, 0)
-		}
-		loadRoster := teams.LoadSnajpagent
-		if config.checkRoomRecovery != nil {
-			loadRoster = teams.LoadSnajpagentRoomRecovery
 		}
 		roster, err := loadRoster(slug)
 		if err != nil || !matchesSnajpagentRoomAuthority(roster, host, request) || roster.RoomIRC.State != "enabled" ||
 			config.checkRoomRecovery != nil && roster.RoomIRC.Recovery == nil &&
 				roster.RoomIRC.Generation != snajpagentLegacyRoomGeneration(roster.RootCreationID, roster.RoomIRC.SupervisorSHA256) {
 			return false, ircWatchLoss(supervisor.IRCRoomWatchRoster, supervisor.IRCRoomComponentRoster, 0)
+		}
+		if initial.RoomIRC == nil {
+			initial = roster
 		}
 		progress, err := session.PendingLifecycleProgress(workspace, slug)
 		if err != nil {
@@ -481,6 +506,13 @@ func watchSnajpagentIRCRoom(ctx context.Context, config SnajpagentTeamConfig, ho
 	if err := errors.Join(checkErr, watch.drain()); err != nil {
 		return err
 	}
+	// A Full team's Add and Ready each atomically replace both files.
+	// Revalidate those publications synchronously without taking the locks
+	// held by the writer. Only the normal Attach admission can open a stream.
+	if initial.RoomIRC != nil {
+		bindings := session.BackendBindingStore{Root: config.Scope.UserStateRoot, Workspace: workspace}
+		watch.publication = roomPublicationCheck(initial, loadRoster, bindings.LoadSnajpagentBindingSnapshot)
+	}
 	arm(watch.drain)
 	return watch.wait(ctx, func(ctx context.Context) error {
 		if err := check(ctx, true); err != nil {
@@ -488,4 +520,32 @@ func watchSnajpagentIRCRoom(ctx context.Context, config SnajpagentTeamConfig, ho
 		}
 		return errors.Join(watch.drain(), ctx.Err())
 	})
+}
+
+// Called under the watch mutex. Events can coalesce or arrive between
+// the roster write and its binding CAS. Keep the exact prefix already seen.
+func roomPublicationCheck(last teamruntime.SnajpagentRoster, load func(string) (teamruntime.SnajpagentRoster, error),
+	binding func(string) (session.SnajpagentBindingSnapshot, error)) func(string, supervisor.IRCRoomWatchComponent) bool {
+	var revision uint64 = last.Revision + 3
+	return func(name string, component supervisor.IRCRoomWatchComponent) bool {
+		if name != last.Slug+".json" || (component != supervisor.IRCRoomComponentRoster && component != supervisor.IRCRoomComponentBinding) {
+			return false
+		}
+		for range 2 {
+			snapshot, err := binding(last.Slug)
+			if err != nil {
+				continue
+			}
+			next, err := load(last.Slug)
+			if err != nil {
+				continue
+			}
+			current := snapshot.Binding()
+			if current.Revision >= revision && next.ContinuesRoom(last, current) {
+				last, revision = next, current.Revision
+				return true
+			}
+		}
+		return false
+	}
 }

@@ -387,6 +387,12 @@ func testProtectedComposerBrowser(t *testing.T, scenario string) {
 				TeamView: team, ForkAvailable: wholeFork, ForkInheritsSettings: wholeFork, ForkWholeSession: wholeFork,
 				CreationDate: "2026-12-18",
 			}
+			if scenario == "member" {
+				team.CanAdd = true
+				team.WorkerModels = []teamWorkerModel{{"gpt-6.2-sol", []string{"high", "xhigh"}}, {"gpt-6.1-sol", []string{"low", "xhigh"}}}
+				data.TeamRoles = []teamRoleOption{{"implementer", "Implementer"}, {"reviewer", "Reviewer"}}
+				data.TeamRoleDefaults = []teamRoleDefault{{Role: "implementer", Model: "gpt-6.2-sol", Effort: "xhigh"}, {Role: "reviewer", Model: "gpt-6.1-sol", Effort: "low"}}
+			}
 			if scenario == "irc-lookup" {
 				data.TeamIRCLookupGeneration = data.TeamIRCGeneration
 				if r.URL.Query().Get("legacy") == "1" {

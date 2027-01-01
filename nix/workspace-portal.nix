@@ -1765,6 +1765,8 @@ buildGoModule ({
           peer_marker="$out/share/dev-workspace/snajpagent-native-peer-selection.json"
           printf '%s\n' '{"schema":1,"native_peer_selection_contract":1}' >"$peer_marker"
           chmod 0444 "$peer_marker"
+          printf '1\n' >"$out/share/dev-workspace/snajpagent-team-add-v2"
+          chmod 0444 "$out/share/dev-workspace/snajpagent-team-add-v2"
         ''}
       )
     ''}${lib.optionalString nativeWholeForkQualified ''

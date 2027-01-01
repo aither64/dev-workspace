@@ -220,7 +220,14 @@ func (s *Server) snajpagentMemberDirectOffer(ctx context.Context, host snajpagen
 		readMemberOfferFailure(ctx, "provider")
 		return "", false
 	}
-	allowExpiry, err := s.proveSnajpagentMemberDirectGateway(op.config.PackageRoot, op.Custody.Spec.Worker, retained.receipt, member, state)
+	directReceipt := retained.receipt
+	if directReceipt.Request.Team != nil && op.Roster != nil && len(op.Roster.Members) > len(directReceipt.Request.Team.AddIDs) {
+		directReceipt.Request.Team, err = directReceipt.Request.Team.withRoster(op.Roster)
+		if err != nil {
+			return "", false
+		}
+	}
+	allowExpiry, err := s.proveSnajpagentMemberDirectGateway(op.config.PackageRoot, op.Custody.Spec.Worker, directReceipt, member, state)
 	if err != nil {
 		readMemberOfferFailure(ctx, "enrollment")
 		return "", false
@@ -503,7 +510,14 @@ func (op *snajpagentMemberDirect) deliver(ctx context.Context, request backend.S
 	if err := checkAction(ctx); err != nil {
 		return notSent, err
 	}
-	allowExpiry, err := op.server.proveSnajpagentMemberDirectGateway(team.config.PackageRoot, team.Custody.Spec.Worker, retained.receipt, op.member, pin.initial)
+	directReceipt := retained.receipt
+	if directReceipt.Request.Team != nil && team.Roster != nil && len(team.Roster.Members) > len(directReceipt.Request.Team.AddIDs) {
+		directReceipt.Request.Team, err = directReceipt.Request.Team.withRoster(team.Roster)
+		if err != nil {
+			return notSent, err
+		}
+	}
+	allowExpiry, err := op.server.proveSnajpagentMemberDirectGateway(team.config.PackageRoot, team.Custody.Spec.Worker, directReceipt, op.member, pin.initial)
 	if err != nil {
 		return notSent, err
 	}

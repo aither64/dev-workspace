@@ -39,6 +39,7 @@ type snajpagentRoomLanding struct {
 
 func matchesSnajpagentRoomLanding(lead *snajpagentHistoryLead, roster teamruntime.SnajpagentRoster) bool {
 	owner := lead.custody
+	roster = roomOwnerRoster(roster)
 	room := roster.RoomIRC
 	if room == nil || !matchesSnajpagentFullLifecycleRoster(lead.receipt, roster) ||
 		room.RosterRevision != roster.Revision || room.Endpoint != snajpagentTeamIRCEndpoint(roster) ||

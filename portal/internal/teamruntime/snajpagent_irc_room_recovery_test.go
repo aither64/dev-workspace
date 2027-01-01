@@ -11,6 +11,7 @@ import (
 
 	"github.com/aither64/dev-workspace/portal/internal/inputdelivery"
 	"github.com/aither64/dev-workspace/portal/internal/monitoroperation"
+	"github.com/aither64/dev-workspace/portal/internal/session"
 )
 
 func TestSnajpagentIRCRoomRecoveryCAS(t *testing.T) {
@@ -227,5 +228,119 @@ func TestSnajpagentIRCRoomRecoveryCAS(t *testing.T) {
 			t.Fatalf("prepared generation displaced the committed one: %v", err)
 		}
 		firstRoster = write(retired, next)
+	}
+}
+
+func TestSnajpagentIRCRoomAppend(t *testing.T) {
+	ctx := t.Context()
+	roster := snajpagentStartupRosterForTest(t)
+	store, err := NewStore(t.TempDir(), roster.Workspace)
+	if err != nil {
+		t.Fatal(err)
+	}
+	unlock, err := store.LockOperation(ctx, roster.Slug)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer unlock()
+	if err := monitoroperation.WritePiRecord(store.path(roster.Slug), roster, maxRosterBytes); err != nil {
+		t.Fatal(err)
+	}
+	grant := SnajpagentIRCRoom{Generation: strings.Repeat("a", 32), State: "enabled", RosterRevision: roster.Revision,
+		Endpoint: "team/" + strings.Repeat("b", 32), SupervisorSHA256: strings.Repeat("c", 64), Owners: []SnajpagentIRCRoomOwner{
+			{"lead", strings.Repeat("d", 64), strings.Repeat("e", 32), strings.Repeat("f", 32)},
+			{"implementer0", strings.Repeat("5", 64), roster.Members[0].Ready.SessionID, roster.Members[0].Ready.InstanceID},
+		}}
+	initial, err := store.WriteInitialSnajpagentIRCRoomRecovery(ctx, roster, grant, context.Context.Err)
+	if err != nil {
+		t.Fatal(err)
+	}
+	before, err := store.LoadSnajpagent(roster.Slug)
+	if err != nil {
+		t.Fatal(err)
+	}
+	added := before
+	added.Revision++
+	m := before.Members[0]
+	m.Index = 1
+	m.Selection.Address = "implementer1"
+	m.AddID = "12345678-1234-4234-8234-123456789abd"
+	m.Incarnation = strings.Repeat("7", 64)
+	m.PriorBindingRevision, m.PriorRosterRevision = 5, 2
+	peer := *m.Ready
+	m.Ready = nil
+	added.Members = append([]SnajpagentRosterMember{before.Members[0]}, m)
+	verify := func(ctx context.Context, member SnajpagentRosterMember) error {
+		if member.AddID != m.AddID {
+			t.Fatal("verified the wrong peer")
+		}
+		return ctx.Err()
+	}
+	check := func(prev, next SnajpagentRoster) {
+		t.Helper()
+		if err := store.PublishSnajpagentRoster(ctx, &prev, next, verify); err != nil {
+			t.Fatal(err)
+		}
+		got, err := store.LoadSnajpagentRoomRecovery(next.Slug)
+		if err != nil || !reflect.DeepEqual(got.RoomIRC.Recovery, initial.RoomIRC.Recovery) ||
+			!reflect.DeepEqual(got.RoomIRC.Owners, next.RoomIRC.Owners) || got.RoomIRC.Generation != initial.RoomIRC.Generation {
+			t.Fatalf("room changed: %v", err)
+		}
+	}
+	check(before, added)
+	ready := added
+	ready.Revision++
+	peer.RosterRevision, peer.BindingRevision = 4, 7
+	peer.SessionID, peer.InstanceID = strings.Repeat("3", 32), strings.Repeat("4", 32)
+	ready.Members = append([]SnajpagentRosterMember(nil), added.Members...)
+	ready.Members[1].Ready = &peer
+	room := *added.RoomIRC
+	room.RosterRevision = 4
+	room.Owners = append(append([]SnajpagentIRCRoomOwner(nil), room.Owners...), SnajpagentIRCRoomOwner{"implementer1", strings.Repeat("6", 64), peer.SessionID, peer.InstanceID})
+	ready.RoomIRC = &room
+	room.Owners[0].WorkerSHA256 = strings.Repeat("7", 64)
+	if err := store.PublishSnajpagentRoster(ctx, &added, ready, verify); err == nil {
+		t.Fatal("replaced existing lead")
+	}
+	room.Owners[0] = before.RoomIRC.Owners[0]
+	check(added, ready)
+	lead := session.BackendBinding{Revision: 3, State: "ready", Backend: before.Backend, BackendContract: before.BackendContract,
+		Workspace: before.Workspace, Slug: before.Slug, CreationReceiptID: before.RootCreationID, SessionIncarnation: before.SessionIncarnation,
+		Conversations: []session.BackendConversation{{Address: "lead", Incarnation: before.LeadIncarnation, NativeID: grant.Owners[0].Session, State: "ready"}}}
+	for _, pair := range []struct{ seen, staged, committed SnajpagentRoster }{
+		{before, added, before}, {before, added, added}, {added, ready, added}, {added, ready, ready}, {before, ready, ready},
+	} {
+		binding, err := pair.committed.binding(lead)
+		if err != nil || !pair.staged.ContinuesRoom(pair.seen, binding) {
+			t.Fatalf("watch cut during append %d/%d: %v", pair.staged.Revision, binding.Revision, err)
+		}
+		binding.Conversations[1].NativeID = strings.Repeat("9", 32)
+		if pair.staged.ContinuesRoom(pair.seen, binding) {
+			t.Fatal("watch admitted changed binding")
+		}
+	}
+	bound, err := ready.binding(lead)
+	if err != nil {
+		t.Fatal(err)
+	}
+	room.Owners[0].WorkerSHA256 = strings.Repeat("7", 64)
+	if ready.ContinuesRoom(before, bound) {
+		t.Fatal("watch admitted changed writer")
+	}
+	room.Owners[0] = before.RoomIRC.Owners[0]
+	for _, split := range []struct{ staged, committed SnajpagentRoster }{{added, before}, {ready, added}} {
+		prior, ok := split.staged.BeforeRoomPublication(split.committed.Revision + 3)
+		if !ok || !reflect.DeepEqual(prior, &split.committed) {
+			t.Fatal("reload lost the last committed team")
+		}
+		if _, ok := split.staged.BeforeRoomPublication(split.committed.Revision + 2); ok {
+			t.Fatal("accepted multiple missing publications")
+		}
+	}
+	if prior, ok := ready.BeforeLastPeerReady(m.Selection.Address, m.AddID); !ok || !reflect.DeepEqual(prior, &added) {
+		t.Fatal("cannot recover Ready before binding publication")
+	}
+	if _, ok := ready.BeforeLastPeerReady(m.Selection.Address, before.Members[0].AddID); ok {
+		t.Fatal("another UUID recovered Ready")
 	}
 }

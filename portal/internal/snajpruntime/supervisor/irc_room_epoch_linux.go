@@ -113,10 +113,20 @@ func (s *workerServer) releaseLifecycleIRCRoomEpoch(ctx context.Context, room *i
 	if room.released {
 		return nil
 	}
+	// An appended writer may have disappeared while its latch was
+	// still closed. Keep checking its identity in the full grant, but
+	// require control replies only from the remaining participants.
+	var lost *ircWriter
+	if w := s.ircWriters[room.joining]; w != nil && room.joining != "" {
+		if latch := room.extraLatches[w]; latch != nil && !latch.enabled && !writerChannelOpen(w.channel) {
+			lost = w
+			delete(room.epochWriters, room.joining)
+		}
+	}
 	admit := func(ctx context.Context, issue func() error) error {
 		return authority.Admit(ctx, s.scope.Host, request, func(grant IRCRoomGrant) error {
 			if !room.matches(grant) || grant.RecoveryEpoch != room.grant.RecoveryEpoch ||
-				!s.roomRecoveryWritersLive(grant) {
+				!s.roomWritersLiveExcept(grant, lost) {
 				return ErrIdentity
 			}
 			return issue()
@@ -179,6 +189,15 @@ func (n ircRoomWireRecovery) rejoin(ctx context.Context, room *ircRoom, admit ad
 		}
 		if shouldYield(pairAllowance) {
 			return ErrIRCRoomRecoveryWait
+		}
+		if room.joining == address {
+			// Reuse the live peer repair protocol. A delayed acknowledgement
+			// stays with this pair and is drained before another offer.
+			if err := s.attachIRCRoomMember(ctx, room, address, admit, s.proveIRCRoomRejoinIdle); err != nil {
+				return err
+			}
+			advanced = true
+			continue
 		}
 		start := time.Now()
 		_, err := activateIRCPair(ctx, s.ircWriters["lead"], s.ircWriters[address], room.grant.Endpoint, admit,
@@ -256,6 +275,9 @@ func (n ircRoomWireRecovery) proveRoutes(ctx context.Context, room *ircRoom) (se
 		if address != "lead" {
 			pair := room.pairs[address]
 			if pair == nil || !pair.streamsLive() {
+				if room.joining == address {
+					return directory, ErrIdentity
+				}
 				return directory, errIRCRoomRecoveryCut
 			}
 		}

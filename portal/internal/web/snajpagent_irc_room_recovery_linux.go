@@ -66,6 +66,13 @@ func (op *SnajpagentTeamScope) selectRoomRecovery(ctx context.Context) error {
 		return nil
 	}
 	aware, err := op.teams.LoadSnajpagentRoomRecovery(op.config.Scope.Slug)
+	if err == nil && op.roomPrefixRevision != 0 {
+		prior, ok := aware.BeforeRoomPublication(op.roomPrefixRevision)
+		if !ok || prior == nil {
+			return teamruntime.ErrSnajpagentTeamHeld
+		}
+		aware = *prior
+	}
 	if err != nil || inputdelivery.Digest(aware) != inputdelivery.Digest(*op.Roster) {
 		return errors.Join(err, teamruntime.ErrSnajpagentTeamHeld)
 	}

@@ -277,11 +277,15 @@ func (s *workerServer) guardIRCRoomRecovery(room *ircRoom, closing bool,
 }
 
 func (s *workerServer) roomRecoveryWritersLive(grant IRCRoomGrant) bool {
+	return s.roomWritersLiveExcept(grant, nil)
+}
+
+func (s *workerServer) roomWritersLiveExcept(grant IRCRoomGrant, lost *ircWriter) bool {
 	if !s.matchesIRCRoom(grant) {
 		return false
 	}
 	for _, owner := range grant.Owners {
-		if !writerChannelOpen(s.ircWriters[owner.Ref.Member].channel) {
+		if w := s.ircWriters[owner.Ref.Member]; w != lost && !writerChannelOpen(w.channel) {
 			return false
 		}
 	}

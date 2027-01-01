@@ -9217,6 +9217,44 @@ async function checkProtectedMember(page, baseURL, slug) {
   const teamPage = page.locator("#team");
   await expect(teamPage.getByRole("columnheader", {name: "Actions"})).toHaveCount(0);
   await expect(teamPage.getByRole("button", {name: "Conversation"})).toHaveCount(0);
+  const form = teamPage.locator('[data-action="add"]');
+  const role = form.locator('[name=role]'), model = form.locator('[name=model]'), effort = form.locator('[name=effort]');
+  await expect(model).toHaveValue("gpt-6.2-sol");
+  await role.selectOption("reviewer");
+  await expect(effort).toHaveValue("low");
+  await role.selectOption("implementer");
+  await model.selectOption("gpt-6.1-sol");
+  await expect(effort).toHaveValue("xhigh");
+  let attempt;
+  await page.route("**/team", async route => {
+    const body = route.request().postDataJSON();
+    if (body.action !== "add") return route.fallback();
+    assert.equal(route.request().headers()["x-workspace-team-scope"], "b".repeat(64));
+    if (attempt) {
+      assert.deepEqual(body, attempt);
+      return route.fulfill({json: {ok: true}});
+    }
+    attempt = body;
+    assert.match(body.messageId, /^[0-9a-f-]{36}$/);
+    assert.deepEqual(body, {action:"add", role:"implementer", model:"gpt-6.1-sol", reasoningEffort:"xhigh", messageId:body.messageId});
+    return route.fulfill({status:409, json:{error:"Could not confirm."}});
+  });
+  await form.getByRole("button").click();
+  await expect(form.getByRole("status")).toContainText("Retry");
+  // The pending request reserved the final slot. Only its original
+  // browser can restore the operation after a reload.
+  await page.route(page.url().split("#")[0], async route => {
+    const response = await route.fetch();
+    const html = await response.text();
+    await route.fulfill({response, body: html.replace('data-action="add"', 'data-action="add" hidden')});
+  }, {times: 1});
+  await page.reload();
+  await expect(form).toBeVisible();
+  await expect(model).toBeDisabled();
+  await Promise.all([page.waitForEvent("domcontentloaded"), form.getByRole("button", {name:"Retry adding member"}).click()]);
+  await expect(model).toBeEnabled();
+  await expect(model).toHaveValue("gpt-6.1-sol");
+  await expect(effort).toHaveValue("xhigh");
   const peerLink = teamPage.getByRole("link", {name: "implementer1", exact: true});
   await expect(peerLink).toHaveAttribute("href", "?member=implementer1#codex");
   await peerLink.click();
