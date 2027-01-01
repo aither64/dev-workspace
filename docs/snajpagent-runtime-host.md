@@ -543,9 +543,17 @@ the `current` declaration with the `active` link, and the `selected`
 and `latest` declarations with their matching links. Preserve the
 `latestCLI` pair. Pass the pair that shipped with
 `portal-serving-live.json` as `liveCLI` so those workers keep their
-original declaration. The viewer reads its current primary and update
-target from `portal-serving-viewer.json` and checks the order and source
-list of each retained target.
+original declaration. Preserve the previous supervisor pair in
+`portal-serving-viewer.json` and pass the pair that shipped with
+`portal-serving-active.json` as `activeCLI`. The current viewer prefers
+`portal-serving-primary.json` and checks the order and source list
+of each retained target, even when both native writers are unchanged.
+
+Roll back the viewer only before starting a new supervisor or adding a
+worker. Once the new supervisor owns a session, keep its viewer, helper,
+reader and verifier available. Older viewers cannot read a room while a
+worker joins or verify the expanded roster. Recover with a compatible
+viewer and retry the original Add request.
 
 Managed workers spend up to five seconds per request checking local
 subscription data. The allowance resets between requests even if the

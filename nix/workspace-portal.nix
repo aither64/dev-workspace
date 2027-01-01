@@ -2011,6 +2011,16 @@ buildGoModule ({
                 ${jq}/bin/jq -c --arg prior '${updatePackage.liveCLI.primary}' --arg target '${updatePackage.liveCLI.target}' '.primaryPackage = $prior | .updatePackage = $target' ${servingDeclaration} > "$out/share/dev-workspace/portal-serving-live.json"
               ''}
               ${jq}/bin/jq -c --arg target '${updatePackage}' '.updatePackage = $target' ${servingDeclaration} > "$out/share/dev-workspace/portal-serving-viewer.json"
+              ${lib.optionalString ((updatePackage.viewerCLI or null) != null) ''
+                # Earlier detached CLIs use the viewer declaration to
+                # authenticate their original primary and update target.
+                mv "$out/share/dev-workspace/portal-serving-viewer.json" "$out/share/dev-workspace/portal-serving-active.json"
+                ${lib.optionalString ((updatePackage.activeCLI or null) != null) ''
+                  mv "$out/share/dev-workspace/portal-serving-active.json" "$out/share/dev-workspace/portal-serving-primary.json"
+                  ${jq}/bin/jq -c --arg prior '${updatePackage.activeCLI.primary}' --arg target '${updatePackage.activeCLI.target}' '.primaryPackage = $prior | .updatePackage = $target' ${servingDeclaration} > "$out/share/dev-workspace/portal-serving-active.json"
+                ''}
+                ${jq}/bin/jq -c --arg prior '${updatePackage.viewerCLI.primary}' --arg target '${updatePackage.viewerCLI.target}' '.primaryPackage = $prior | .updatePackage = $target' ${servingDeclaration} > "$out/share/dev-workspace/portal-serving-viewer.json"
+              ''}
             ''}
           ''}
         ''}
