@@ -123,7 +123,7 @@
       {{if .ProtectedNavigation}}
       {{template "session-handoff" .}}
       <section id="repositories" class="tab-panel" role="tabpanel" aria-labelledby="session-tab-repositories">
-        {{if .RepositoryCount.Known}}{{template "repositories" .}}{{end}}
+        {{if and .RepositoryCount.Known (not .RepositoryCount.Stale)}}{{template "repositories" .}}{{end}}
       </section>
       {{template "session-files-panel" .}}
       {{end}}
@@ -317,7 +317,7 @@
   {{if .ProtectedLead}}{{template "session-fork-dialog" .}}{{end}}
   {{if or (not .ProtectedLead) .ProtectedLifecycle}}{{template "session-lifecycle-dialogs" .}}{{end}}
   {{if .HasTasks}}<script src="/static/tasks.js?v=7" defer></script>{{end}}
-  <script src="/static/app.js?v=1784" defer></script>
+  <script src="/static/app.js?v=1785" defer></script>
   {{if not .ProtectedLead}}
   <script src="/static/session-attention-store.js?v=4" defer></script>
   <script src="/static/browser-notifications.js?v=6" defer></script>
@@ -683,7 +683,7 @@
 {{end}}
 
 {{define "session-tab-repositories"}}
-        <a id="session-tab-repositories" class="tab" href="#repositories" role="tab" aria-selected="false" aria-controls="repositories" data-session-tab="repositories"{{if .ProtectedLead}} data-repository-count-known="{{.RepositoryCount.Known}}" data-repository-count-value="{{.RepositoryCount.Value}}"{{end}} title="Repositories{{if .ProtectedLead}} ({{.RepositoryCount.Display}}){{end}}" aria-label="Repositories{{if .ProtectedLead}} ({{.RepositoryCount.Display}}){{end}}"><span class="rail-icon" aria-hidden="true">⌘</span><span class="rail-label">Repositories{{if .ProtectedLead}} ({{.RepositoryCount.Display}}){{end}}</span></a>
+        <a id="session-tab-repositories" class="tab" href="#repositories" role="tab" aria-selected="false" aria-controls="repositories" data-session-tab="repositories"{{if .ProtectedLead}} data-repository-count-stale="{{.RepositoryCount.Stale}}" data-repository-count-known="{{.RepositoryCount.Known}}" data-repository-count-value="{{.RepositoryCount.Value}}"{{end}} title="Repositories{{if and .ProtectedLead .RepositoryCount.Known}} ({{.RepositoryCount.Display}}){{end}}" aria-label="Repositories{{if and .ProtectedLead .RepositoryCount.Known}} ({{.RepositoryCount.Display}}){{end}}"><span class="rail-icon" aria-hidden="true">⌘</span><span class="rail-label">Repositories{{if and .ProtectedLead .RepositoryCount.Known}} ({{.RepositoryCount.Display}}){{end}}</span></a>
 {{end}}
 
 {{define "session-tab-files"}}

@@ -214,7 +214,12 @@ func TestSnajpagentProtectedNavigationRoutes(t *testing.T) {
 	cache.discoveryMu.Lock()
 	cache.discoveryErr = errors.New("fixture discovery unavailable")
 	cache.discoveryMu.Unlock()
-	assert("/"+slug+"/", "", 200, "Repositories (?)")
+	assert("/"+slug+"/", "", 200, "Repositories (1~)")
+	assert(api+"/details?section=repository-count", token, 200, `"repositoryCountSnapshot":{"value":1,"known":true,"stale":true`)
+	cache.discoveryMu.Lock()
+	cache.discovery = nil
+	cache.discoveryMu.Unlock()
+	assert("/"+slug+"/", "", 200, `aria-label="Repositories"`)
 	assert(api+"/provider-limits", "", 404, "conversation_scope_retired")
 	assert(api+"/provider-limits", token, 503, "Limits unavailable.")
 	assert(api+"/provider-limits?provider=openai", token, 404, "")

@@ -205,6 +205,8 @@ func TestProtectedSidebarBrowser(t *testing.T) {
 					count.Value = 4
 				case "removed":
 					count.Value = 2
+				case "partial":
+					count.Value, count.Stale = 1, true
 				case "unavailable":
 					count = countSnapshot{}
 				case "wrong-scope":

@@ -5028,7 +5028,7 @@
     const snapshot = resourceCountPresentation(count, previous);
     const tab = page.querySelector(`[data-session-tab="${section}"]`);
     if (tab) {
-      const title = `${label} (${snapshot.text})`;
+      const title = section === "repositories" && !snapshot.known ? label : `${label} (${snapshot.text})`;
       const text = tab.querySelector(".rail-label");
       if (text.textContent !== title) text.textContent = title;
       const detail = snapshot.stale ? `${title}, last known count (${snapshot.observedAt || "time unavailable"})` : title;
@@ -5060,7 +5060,7 @@
     let listRead = null, listHTML = null;
     let countRead = null, countStarted = -Infinity, inPage = true;
     const tab = page.querySelector('[data-session-tab="repositories"]');
-    const initialCount = {known: tab?.dataset.repositoryCountKnown === "true",
+    const initialCount = {known: tab?.dataset.repositoryCountKnown === "true", stale: tab?.dataset.repositoryCountStale === "true",
       value: Number(tab?.dataset.repositoryCountValue)};
     const initialList = initialCount.known && element.querySelector(".repo-grid");
     let listCount = initialList ? initialCount.value : null;
@@ -5070,6 +5070,7 @@
     let listFailedAt = -Infinity;
     let repositoryCount = resourceCountPresentation(initialCount);
     const updateCount = snapshot => {
+      if (snapshot?.stale && repositoryCount.known) snapshot = null;
       if (snapshot?.known === true && snapshot.value !== listCount) listAt = -Infinity;
       repositoryCount = updateRailCount(page, "repositories", "Repositories", snapshot, repositoryCount);
     };
@@ -5095,10 +5096,13 @@
         if (!child.hasAttribute("data-repository-load-error")) child.inert = inert;
       }
     };
-    const clear = () => {
+    const clear = (reconnecting = false) => {
       countReads.pause();
+      countStarted = -Infinity;
       suspend(); discardList(); files.clear(); tasks?.clear();
-      updateRailCount(page, "repositories", "Repositories", null);
+      // Discard protected content immediately. The same session keeps
+      // its count while renewing the conversation binding.
+      if (!reconnecting) repositoryCount = updateRailCount(page, "repositories", "Repositories", null);
       page.getElementById("handoff")?.replaceChildren();
     };
     const showError = error => {
@@ -7434,6 +7438,7 @@
       if (!recovering) notice.querySelector("button")?.remove();
     };
     const holdRetirement = message => {
+      if (recovering) clearNavigation?.();
       recovering = false;
       if (rejoiningHistory) clear();
       if (memberSelect) memberSelect.disabled = true;
@@ -7469,7 +7474,7 @@
       protectedSettings?.suspend(true);
       clearResources?.();
       clearTeam?.();
-      clearNavigation?.();
+      clearNavigation?.(recovering);
       handoffAdmitted = false;
       latestFailed = false;
       roomClosing = false;

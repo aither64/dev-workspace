@@ -268,15 +268,21 @@ func (s *Server) snajpagentRepositoryInventory(ctx context.Context, summary *ses
 
 func (s *Server) snajpagentRepositoryCount(ctx context.Context, summary *session.Summary) countSnapshot {
 	repositories, err := s.snajpagentRepositoryInventory(ctx, summary)
-	return countSnapshot{Known: err == nil, Value: len(repositories)}
+	return snajpagentInventoryCount(repositories, err)
+}
+
+// Discovery spans the whole workspace. An incomplete scan can still
+// identify registered worktrees here. Never infer zero from a failed scan.
+func snajpagentInventoryCount(repositories []session.Repository, err error) countSnapshot {
+	return countSnapshot{Known: err == nil || len(repositories) > 0, Value: len(repositories), Stale: err != nil && len(repositories) > 0}
 }
 
 func (s *Server) loadSnajpagentRepositoryPage(ctx context.Context, data *pageData) {
 	repositories, err := s.snajpagentRepositoryInventory(ctx, data.Session)
+	data.RepositoryCount = snajpagentInventoryCount(repositories, err)
 	if err != nil {
 		return
 	}
-	data.RepositoryCount = countSnapshot{Known: true, Value: len(repositories)}
 	data.Repositories = s.repository.Skeleton(data.Session.Slug, repositories, data.Session.Archived)
 	s.loadRepositoryCheckoutPresence(data)
 }

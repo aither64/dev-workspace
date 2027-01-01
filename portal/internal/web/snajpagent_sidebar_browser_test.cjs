@@ -235,8 +235,9 @@ async function foregroundHistory(browser, origin) {
     };
     await latestCount("added", "4", 2);
     await latestCount("removed", "2", 3);
-    await latestCount("wrong-scope", "2~", 4);
-    await latestCount("unavailable", "2~", 5);
+    await latestCount("partial", "2~", 4);
+    await latestCount("wrong-scope", "2~", 5);
+    await latestCount("unavailable", "2~", 6);
     const limits = page.locator(".codex-limits-toggle");
     await expect(limits).toContainText("76%");
     assert.equal(routes.filter(path => path.endsWith("/provider-limits")).length, 1);
@@ -468,7 +469,12 @@ async function foregroundHistory(browser, origin) {
       await comparison.getByRole("button", {name: "← Repositories", exact: true}).click();
 
       retireCapture = true;
-      await page.evaluate(() => { window.fixtureBeforeRepositoryRegrant = true; });
+      await page.evaluate(() => {
+        window.fixtureBeforeRepositoryRegrant = true;
+        const label = document.querySelector("#session-tab-repositories .rail-label");
+        window.counts = [label.textContent];
+        new MutationObserver(() => window.counts.push(label.textContent)).observe(label, {childList:true});
+      });
       await page.setExtraHTTPHeaders({"X-Fixture-Repository-Grant": "renewed"});
       await clickCapture("unstaged");
       await expect(page.locator("body")).toHaveAttribute("data-conversation-scope", newGrant);
@@ -476,12 +482,20 @@ async function foregroundHistory(browser, origin) {
       retireCapture = false;
       assert.equal(await page.evaluate(() => window.fixtureBeforeRepositoryRegrant), true);
       await expect(card).toBeVisible();
+      const counts = await page.evaluate(() => window.counts);
+      assert.match(counts[0], /^Repositories \(\d+\)$/);
+      assert(counts.every(value => value === counts[0]), JSON.stringify(counts));
       assert.deepEqual(posts.slice(5), [{kind: "unstaged", grant: oldGrant, repository}]);
       await clickCapture("unstaged");
       await expect(mountedTitle("unstaged")).toBeVisible();
       assert.deepEqual(posts.at(-1), {kind: "unstaged", grant: newGrant, repository});
       assert.equal(posts.length, 7);
       assert.equal(reads.length, 1, "only reopening should fetch an already-selected snapshot");
+      await comparison.getByRole("button", {name: "← Repositories", exact: true}).click();
+      await page.route(/\/sidebar-fixture\/(?:\?.*)?$/, route => route.fulfill({status:403,body:"denied"}));
+      retireCapture = true;
+      await clickCapture("staged");
+      await expect(count).toHaveText("Repositories", {timeout: 10000});
     } finally {
       historyGate.resolve(); summaryGate.resolve(); captureGate.resolve();
     }
