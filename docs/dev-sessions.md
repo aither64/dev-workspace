@@ -632,6 +632,16 @@ profiles, operational sequences and execution records belong in linked topic
 pages. A one-time checklist remains rollout material even without dates or
 commit hashes.
 
+For each surface, identify its reader, task and next decision, then choose the
+depth that serves them. Keep overviews lean and link to dedicated, curated
+reference for fuller supported behavior, concepts, constraints and examples.
+Command manuals must still provide useful syntax, options, behavior, examples
+and safety guidance on their own offline; links do not replace that help.
+Implementation mechanisms and test rationale belong with code and tests, not in
+user reference, while supported behavior must not require reading source. Short
+necessary overlap between surfaces is useful when kept consistent. These are
+reader needs, not a page quota, catch-all document or universal layout migration.
+
 Keep lasting compatibility constraints with the component and reference them
 from operational procedures. Separate mixed passages by meaning. For example:
 

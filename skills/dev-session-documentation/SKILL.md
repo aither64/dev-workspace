@@ -153,6 +153,27 @@ details, operational sequences, migration plans and execution evidence in their
 topic homes. Short descriptive links to those pages belong in the README.
 There is no arbitrary line limit.
 
+Choose depth separately for each surface: who reads it, for which task, and what
+must they know to make their next decision?
+
+- An overview explains purpose, the main workflow and where to go next. Link to
+  specialist detail rather than turning it into a catch-all reference.
+- A command manual must remain useful on its own offline. Include the syntax,
+  options, behavior, examples and safety constraints its reader needs to use the
+  command; a link to fuller documentation is not a substitute for that help.
+- Dedicated reference provides curated explanations of supported behavior,
+  concepts, constraints and examples beyond the overview or command syntax.
+  Make it discoverable from the relevant entry points.
+- Implementation mechanisms and test rationale belong near the owning code and
+  tests. Do not make users read source to learn supported behavior or put
+  developer-only details into user reference for completeness.
+
+Short overlap is useful when each surface's reader needs it, especially for
+safe offline command use. Keep overlapping facts consistent, preserve what each
+surface's reader needs when moving detail, and link to fuller explanations.
+This distinction sets no page quota and does not require migrating existing
+documentation into a universal directory layout.
+
 Reference explains what the supported system does and why. How-to explains a
 user or developer task with the product. Operations explains how maintainers
 administer a deployed service or development infrastructure, including
