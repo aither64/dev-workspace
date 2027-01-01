@@ -226,6 +226,12 @@ func (s *portalServingSelection) matchesUpdateMarker(marker supervisor.GracefulU
 		slices.Equal(marker.Sources, []string{s.savedN})
 }
 
+// A supervisor-only release can retain an identical pair of native
+// writers. The source marker and its exact primary are checked separately.
+func retainedSteerUpdate(digest string) bool {
+	return portalServingOrdinaryWriterSHA256 == steerWriterSHA256 && digest == steerUpdateSHA256
+}
+
 func (s *portalServingSelection) qualifiedUpdateChain(sources []string, native, reader string) bool {
 	if len(sources) == 0 {
 		return false
@@ -257,7 +263,7 @@ func (s *portalServingSelection) qualifiedUpdateChain(sources []string, native, 
 		}
 		digest := snajpagentDirectWriterDigest(writer)
 		if writer != native && !retainedPrimary(digest) && digest != updateGapWriterSHA256 && digest != updateActiveWriterSHA256 && digest != updateCompactWriterSHA256 && digest != updateProviderWriterSHA256 &&
-			!(retainedPrimary(cycleWriterSHA256) && digest == cycleUpdateSHA256) &&
+			!retainedSteerUpdate(digest) && !(retainedPrimary(cycleWriterSHA256) && digest == cycleUpdateSHA256) &&
 			!((portalServingOrdinaryWriterSHA256 == imageWriterSHA256 || retainedPrimary(imageWriterSHA256)) && digest == imageUpdateSHA256) {
 			return false
 		}

@@ -109,6 +109,10 @@ func checkPortalServingPair(args []string) error {
 }
 
 func servingDeclarationFile(root string) string {
+	active := filepath.Join(root, "share/dev-workspace/portal-serving-active.json")
+	if _, err := os.Lstat(active); !os.IsNotExist(err) {
+		return active
+	}
 	viewer := filepath.Join(root, "share/dev-workspace/portal-serving-viewer.json")
 	if _, err := os.Lstat(viewer); !os.IsNotExist(err) {
 		return viewer
