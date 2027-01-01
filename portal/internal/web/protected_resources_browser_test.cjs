@@ -115,10 +115,9 @@ async function main() {
       assert.equal(fileReads + repositoryReads, 0, "conversation did not load hidden panels");
       await page.getByRole("tab", {name: "Files", exact: true}).click();
       await expect.poll(() => fileReads).toBe(1);
-      const renderedRepositories = await page.locator("#repositories h2").count() > 0;
       await page.getByRole("tab", {name: /^Repositories(?: |$)/}).click({timeout: 3000});
       await expect(page.getByRole("heading", {name: "Repositories", exact: true})).toBeVisible();
-      assert.equal(repositoryReads, renderedRepositories ? 0 : 1);
+      await expect.poll(() => repositoryReads).toBe(1); // Landing cards only contain registration data.
       await page.goBack();
       await expect(page.getByRole("tab", {name: "Files", exact: true})).toHaveAttribute("aria-selected", "true");
       await page.goBack();
@@ -214,9 +213,11 @@ async function main() {
     await expect(reservationNotice).toHaveText("Couldn’t load reservations.");
     await expect(reservationView).toBeEmpty();
     await expect(reservationCount).toHaveText("?");
+    await page.route("**/monitors", route => route.fulfill({status: 503, json: {error: "fixture"}}), {times: 1});
     await page.goForward();
     await expect(monitors).toHaveAttribute("aria-selected", "true");
     await expect.poll(() => monitorReads).toBe(2);
+    await expect(page.locator("[data-monitor-status]")).toHaveText("Reopen Monitors to try again.");
     await monitors.press("Home");
     await expect(clusters).toBeFocused();
     await expect(page).toHaveURL(url + "#clusters");

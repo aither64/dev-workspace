@@ -5618,7 +5618,7 @@
       capable && ["codex", "team"].some(id => page.getElementById(id)?.classList.contains("active")));
     const reportUnavailable = () => {
       const status = root.querySelector("[data-monitor-status]");
-      status.textContent = "Monitor status unavailable.";
+      status.textContent = "Reload the page to view monitors.";
       status.hidden = false;
     };
     const clear = () => {
@@ -5634,7 +5634,7 @@
       if (loading) return;
       loading = true;
       try {
-        const {mountMonitors} = await import("/static/monitors.mjs?v=3");
+        const {mountMonitors} = await import("/static/monitors.mjs?v=4");
         if (!visible()) return;
         // The shared monitor also observes section events. Share the one
         // demand read for this entry even if both listeners refresh.
@@ -14151,7 +14151,7 @@
       headers.set("X-Workspace-Pi-Generation", monitorGeneration());
       return createRequest(piPageScope.fetch)(path, {...options, headers});
     } : request;
-    void import("/static/monitors.mjs?v=3").then(({mountMonitors}) => {
+    void import("/static/monitors.mjs?v=4").then(({mountMonitors}) => {
       monitorView = mountMonitors({slug, request: monitorRequest,
         reads: pageReads, createNotice: conversationAssets.createRefreshNotice,
         selection: () => ({observation: body.dataset.sessionObservation || "", member: selectedMember,

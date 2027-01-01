@@ -80,7 +80,7 @@ const monitor = (id, extra = {}) => ({id, label: `Check ${id}`, createdAt: new D
             await selected.evaluate((element, value) => { element.dataset.generation = value; }, wrong);
             await refresh();
             await expect.poll(() => reads.at(-1).availability).toBe("unavailable");
-            await expect(page.locator("[data-monitor-status]")).toHaveText("Monitor status unavailable.");
+            await expect(page.locator("[data-monitor-status]")).not.toContainText("unavailable");
           }
           await selected.evaluate((element, value) => { element.dataset.generation = value; }, generation);
           await refresh(); await expect.poll(() => reads.at(-1).availability).toBe("available");
@@ -151,8 +151,8 @@ const monitor = (id, extra = {}) => ({id, label: `Check ${id}`, createdAt: new D
       await expect(status).toHaveText("");
       await expect(status).toBeHidden();
       release();
-      await expect(status).toHaveText("Monitor status unavailable.");
-      await expect(status).toBeVisible();
+      await expect(status).toBeHidden();
+      await expect(warning).toBeHidden();
       held = 0; availability = "available";
       const initialUnavailable = requests;
       await page.evaluate(() => dispatchEvent(new Event("focus")));
@@ -190,7 +190,7 @@ const monitor = (id, extra = {}) => ({id, label: `Check ${id}`, createdAt: new D
       await expect(page.locator('[data-monitor-current] tbody tr')).toHaveCount(2);
       await expect(page.locator('[data-monitor-id="one"]')).toContainText("Failed");
       await expect(page.locator('[data-monitor-id="one"]')).toContainText("Notification held");
-      await expect(conversation).toContainText("Result ready");
+      await expect(conversation).toHaveText(" · Result ready");
       await expect(conversation).not.toContainText("Monitoring");
       await expect(page.locator('[data-monitor-history]')).not.toHaveAttribute("open", "");
       await expect(page.locator('[data-monitor-history-label]')).toHaveText("Completed monitors (1)");
@@ -209,7 +209,8 @@ const monitor = (id, extra = {}) => ({id, label: `Check ${id}`, createdAt: new D
       await expect(page.locator("[data-monitor-current] summary")).toHaveText("<img src=x onerror=alert(1)>");
       fail = 503; await refresh();
       await page.clock.runFor(31_000);
-      await expect(status).toContainText("out of date");
+      await expect(warning).toBeVisible();
+      await expect(conversation).toBeHidden();
       await expect(conversation).not.toContainText("Monitoring");
       await expect(page.locator("[data-monitor-current] tbody tr")).toHaveCount(1);
       assert(!(await page.locator("body").textContent()).includes("Unsafe raw path"));
@@ -224,11 +225,27 @@ const monitor = (id, extra = {}) => ({id, label: `Check ${id}`, createdAt: new D
       const pausedRequests = requests;
       await page.clock.runFor(31_000);
       assert.equal(requests, pausedRequests, "paused page must not poll");
-      await expect(conversation).not.toContainText("Monitoring");
-      items = []; release();
+      await expect(conversation).toBeHidden();
+      await expect(page.locator('[data-team-stats="lead"] [data-monitor-indicator]')).toBeHidden();
+      items = []; release(); hold = true;
       await page.evaluate(() => dispatchEvent(new Event("pageshow")));
+      await expect.poll(() => held).toBe(2);
+      await expect(conversation).toBeHidden();
+      await expect(warning).toBeHidden();
+      release();
       await expect(status).toHaveText("No registered monitors.");
       await expect(conversation).toBeHidden();
+      await page.evaluate(() => dispatchEvent(new Event("pagehide")));
+      await expect(status).toContainText("Last updated");
+      items = [monitor("done", {phase: "terminal", result: {outcome: "failed"}, notification: {state: "pending"}})];
+      await page.evaluate(() => dispatchEvent(new Event("pageshow")));
+      await expect(conversation).toHaveText(" · Result ready");
+      await page.evaluate(() => dispatchEvent(new Event("pagehide")));
+      await expect(status).toContainText("Last updated");
+      await expect(conversation).toHaveText(" · Result ready");
+      items = [];
+      await page.evaluate(() => dispatchEvent(new Event("pageshow")));
+      await expect(status).toHaveText("No registered monitors.");
       // Resource tabs keep the existing arrow-key and focus behavior.
       await page.locator("#resource-tab-services").focus(); await page.keyboard.press("ArrowRight");
       await expect(page.locator("#resource-tab-monitors")).toBeFocused();
@@ -239,7 +256,7 @@ const monitor = (id, extra = {}) => ({id, label: `Check ${id}`, createdAt: new D
       assert(await page.locator("[data-monitor-current]").evaluate(element => element.scrollWidth > element.clientWidth), "wide monitor table scrolls locally");
       // Changing the actual rendered conversation retires an older pending
       // monitor read, even when its transport eventually supplies a reply.
-      hold = true; await refresh(); await expect.poll(() => held).toBe(2);
+      hold = true; await refresh(); await expect.poll(() => held).toBe(3);
       threadId = "thread-2";
       items = [monitor("new-recipient", {recipient: {member: "lead", threadId, current: true}})];
       await page.locator("#session-tab-codex").click();

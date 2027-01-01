@@ -12,15 +12,14 @@ export function monitorSummary(items, {member, threadId, current = true}, stale 
     monitoring: stale ? 0 : relevant.filter(item => !terminal(item) && item.phase === "observing" && item.effective === true &&
       item.health?.supported === true && item.health.state === "current" && item.notification?.state !== "canceled").length,
     ready: relevant.filter(notificationReady).length,
-    warning: relevant.some(item => !terminal(item) && (stale || ["stale", "unknown"].includes(item.health?.state) || item.health?.supported !== true)),
   };
 }
 
 export function monitorState(item, stale = false) {
   if (terminal(item)) return item.result ? title(item.result.outcome) : title(item.phase);
   const phase = title(item.phase);
-  if (stale) return `${phase} · Update unavailable`;
-  const health = {pending: "Awaiting first observation", held: "Observation held", stale: "Update unavailable", unknown: "Activity unknown"}[item.health?.state];
+  if (stale) return `${phase} · Last known state`;
+  const health = {pending: "Awaiting first observation", held: "Observation held", stale: "Last known state", unknown: "Activity unknown"}[item.health?.state];
   return health ? `${phase} · ${health}` : phase;
 }
 
@@ -51,8 +50,8 @@ export function mountMonitors({slug, request, reads, selection, createNotice, vi
     (visible ? visible() : ["codex", "team"].some(id => page.getElementById(id)?.classList.contains("active")) ||
       page.getElementById("resources")?.classList.contains("active") && !root.hidden);
   const notice = createNotice({render: state => {
-    warning.hidden = !state.warning || availability === "unsupported";
-    text(warning, "Monitor update unavailable. Showing the last known status.");
+    warning.hidden = demandOnly || !state.warning || availability === "unsupported";
+    text(warning, "Couldn’t refresh monitors.");
   }});
   const node = (tag, className = "", value = "") => {
     const element = page.createElement(tag); element.className = className; text(element, value); return element;
@@ -134,7 +133,6 @@ export function mountMonitors({slug, request, reads, selection, createNotice, vi
     const links = [];
     if (summary.monitoring) links.push([`Monitoring ${summary.monitoring}`, `${target.member || "lead"}: ${summary.monitoring} active ${summary.monitoring === 1 ? "monitor" : "monitors"}. View monitors.`]);
     if (summary.ready) links.push([summary.ready === 1 ? "Result ready" : "Results ready", `${target.member || "lead"}: ${summary.ready} monitor ${summary.ready === 1 ? "result" : "results"} awaiting notification. View monitors.`]);
-    if (summary.warning) links.push(["Monitor status unavailable", "Monitor activity is unavailable. View monitors."]);
     const signature = JSON.stringify(links);
     if (element.dataset.monitorContent !== signature) {
       element.dataset.monitorContent = signature; element.replaceChildren();
@@ -156,10 +154,10 @@ export function mountMonitors({slug, request, reads, selection, createNotice, vi
     if (focusedItem && focusedRow.contains(focus) && page.activeElement !== focus) focus.focus({preventScroll: true});
     const retained = new Set(items.map(item => item.id));
     for (const [id] of rowCache) if (!retained.has(id)) rowCache.delete(id);
-    const message = demandOnly && !selection().current ? "Monitor status unavailable." :
+    const message = demandOnly && !selection().current ? "" :
       availability === "unsupported" ? "Monitor visibility is not supported by this server." :
-      !saved ? availability === "loading" || !failed ? "" : "Monitor status unavailable." :
-        stale() ? "Monitor status is out of date. Showing the last known status." : items.length ?
+      demandOnly && availability === "unavailable" ? "Reopen Monitors to try again." :
+      !saved ? "" : stale() ? `Last updated ${time(saved.observedAt)} · ${items.length} ${items.length === 1 ? "monitor" : "monitors"}` : items.length ?
           `${items.length} ${items.length === 1 ? "monitor" : "monitors"} · Updated ${time(saved.observedAt)}` : "No registered monitors.";
     text(status, message);
     status.hidden = !message;
@@ -189,17 +187,17 @@ export function mountMonitors({slug, request, reads, selection, createNotice, vi
         const result = await Promise.race([request(`/api/sessions/${encodeURIComponent(slug)}/monitors${target.member ? `?member=${encodeURIComponent(target.member)}` : ""}`,
           {headers, signal: controller.signal}), abort]);
         if (!fresh()) return;
-        if (!result || result.observation !== target.observation || !["available", "unavailable", "unsupported"].includes(result.availability)) throw new Error("Monitor status unavailable.");
+        if (!result || result.observation !== target.observation || !["available", "unavailable", "unsupported"].includes(result.availability)) throw new Error("Couldn’t refresh monitors.");
         availability = result.availability;
         if (availability === "available") {
-          if (!Array.isArray(result.items)) throw new Error("Monitor status unavailable.");
+          if (!Array.isArray(result.items)) throw new Error("Couldn’t refresh monitors.");
           saved = result; successfulAt = Date.now(); failures = 0; failed = false; notice.success();
           browser.clearTimeout(staleTimer); staleTimer = browser.setTimeout(render, 30_001);
-        } else { failed = ++failures > 1; notice.failure(new Error("Monitor status unavailable.")); }
+        } else { failed = ++failures > 1; notice.failure(new Error("Couldn’t refresh monitors.")); }
       } catch (error) {
         if (pending !== operation || generation !== ticket || binding() !== key || !read.isCurrent() || paused || !selection().current) return;
         availability = !demandOnly && [404, 405, 501].includes(error.status) ? "unsupported" : "unavailable";
-        failed = ++failures > 1; notice.failure(new Error("Monitor status unavailable."));
+        failed = ++failures > 1; notice.failure(new Error("Couldn’t refresh monitors."));
       } finally {
         read.finish();
         if (pending === operation) { pending = null; render(); schedule(); }

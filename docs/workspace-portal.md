@@ -2619,8 +2619,10 @@ The session page shares one monitor read. It refreshes when the relevant section
 is first shown, on focus and every 15 seconds while that section is visible.
 Pausing the page or changing the selection aborts old reads. After 30 seconds
 without a successful snapshot, after repeated failures or on page pause, the page
-marks retained rows as out of date and excludes them from the healthy monitoring
-count. If an older server lacks the route, the page shows monitor visibility as
+labels retained states as last known and excludes them from the active monitor
+count. Monitors shows a delayed warning if refreshes keep failing. Servers
+that read on demand offer another attempt when you reopen Monitors.
+If an older server lacks the route, the page shows monitor visibility as
 unsupported.
 
 Native and direct-CI monitors contribute to the monitoring count only when their
