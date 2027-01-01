@@ -57,7 +57,7 @@
             <span id="member-settings-summary" class="settings-summary"></span>
             <button type="button" class="quiet icon-button" id="member-settings-open" aria-label="Edit member settings" title="Edit member settings" aria-haspopup="dialog" aria-controls="team-settings-dialog">{{template "settings-edit-icon"}}</button>
           </div>{{end}}
-          {{if .ProtectedActivity}}<span id="codex-status" class="badge">Connecting</span>{{end}}
+          {{if .ProtectedActivity}}<span id="codex-status" class="badge" hidden></span>{{end}}
           {{if not .ProtectedSend}}<div class="chat-heading-actions" data-protected-lead-only>
             {{template "session-goal-strip" .}}{{template "session-goal-set" .}}
             {{if or .ProtectedProviderSettings .ProtectedSettingsModel}}{{template "session-live-settings-trigger" .}}{{end}}
@@ -317,7 +317,7 @@
   {{if .ProtectedLead}}{{template "session-fork-dialog" .}}{{end}}
   {{if or (not .ProtectedLead) .ProtectedLifecycle}}{{template "session-lifecycle-dialogs" .}}{{end}}
   {{if .HasTasks}}<script src="/static/tasks.js?v=7" defer></script>{{end}}
-  <script src="/static/app.js?v=1780" defer></script>
+  <script src="/static/app.js?v=1781" defer></script>
   {{if not .ProtectedLead}}
   <script src="/static/session-attention-store.js?v=4" defer></script>
   <script src="/static/browser-notifications.js?v=6" defer></script>
@@ -783,7 +783,7 @@
 {{end}}
 
 {{define "session-conversation-duration"}}
-        <div id="codex-duration" class="activity-summary" role="status">Loading timing…</div>
+        <div id="codex-duration" class="activity-summary" role="status"{{if .ProtectedLead}} hidden{{end}}>{{if not .ProtectedLead}}Loading timing…{{end}}</div>
 {{end}}
 
 {{define "session-work-indicator"}}

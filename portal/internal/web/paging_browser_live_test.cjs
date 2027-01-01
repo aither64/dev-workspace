@@ -4702,7 +4702,7 @@ async function checkProtectedQueueWait(page, baseURL, slug) {
   await expect.poll(() => [activityReads, queueReads]).toEqual([1, 1]);
   await expect(panel).toBeHidden();
   await expect(notice).toBeHidden();
-  await expect(activityBadge).toHaveText(/Connecting|Loading activity/);
+  await expect(activityBadge).toBeHidden();
   queue.resolve();
   await expect(panel.locator("li")).toHaveText(/Verified native queue row/);
   await expect(wait).toHaveText(/^In this queue for at least \ds$/);
@@ -9120,7 +9120,8 @@ async function checkProtectedMember(page, baseURL, slug) {
   await expect(send).toBeEnabled();
   await members.selectOption("implementer0");
   await Promise.all([held.promise, heldTiming.promise]);
-  await expect(duration).toHaveText("Loading timing…");
+  await expect(duration).toBeHidden();
+  await expect(page.locator("#codex-work")).toBeHidden();
   await expect(transcript).not.toContainText("Lead answer");
   await expect(editor).toBeHidden();
   await expect(stop).toBeHidden();

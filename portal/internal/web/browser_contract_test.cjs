@@ -442,19 +442,19 @@ const conversationAssets = await import(pathToFileURL(conversationModulePath).hr
     const privatePage = (rows, cursor = null) => ({threadId: pageResult.threadId, status: "idle", entries: rows, hasOlder: cursor !== null, olderCursor: cursor});
     const protectedResponse = (value, frontier, status = 200) =>
       new Response(JSON.stringify(value), {status, headers: frontier ? {"X-Workspace-Send-Frontier": frontier} : {}});
-    const mountedPaging = (fetchRequest, turns = false, viewport = null, earlier = false, interval = false, memberScope = "") => {
+    const mountedPaging = (fetchRequest, turns = false, viewport = null, earlier = false, interval = false, memberScope = "", filters = []) => {
       const tab = Object.assign(new EventTarget(), {hidden: false});
       const window = Object.assign(new EventTarget(), {
         MutationObserver, CustomEvent, location: {hash: "", search: memberScope ? "?member=implementer0" : "",
           replace: path => navigations.push(path)},
       });
       const elements = Object.fromEntries(["transcript-entries", "conversation-connection", "load-older",
-        "repair-history", "history-controls", "protected-transcript-source", "protected-history-interval-warning"].map(id => [id, new Element()]));
+        "repair-history", "history-controls", "older-controls", "protected-transcript-source", "protected-history-interval-warning"].map(id => [id, new Element()]));
       if (memberScope) elements["codex-member"] = Object.assign(new Element(), {closest: () => ({}),
         options: [{value: "implementer0", dataset: {memberScope}}]});
       tab.createElement = () => new Element();
       tab.getElementById = id => id === "transcript" ? viewport : elements[id];
-      tab.querySelectorAll = () => [];
+      tab.querySelectorAll = selector => selector === "#transcript-filters [data-transcript-filter]" ? filters : [];
       tab.querySelector = selector => interval && selector === 'meta[name="protected-conversation-binding"]' ?
         {content: "a".repeat(64), hasAttribute: () => false,
           dataset: {scope: target.dataset.conversationScope, protectedHistoryProjection: "interval-v1"}} : null;
@@ -832,6 +832,41 @@ const conversationAssets = await import(pathToFileURL(conversationModulePath).hr
       }
     }
     const later = pair(22, "d", "Later");
+    for (const selected of ["messages", "team", "sessions"]) {
+      const filters = ["messages", "team", "sessions"].map(name => {
+        const button = new Element();
+        button.dataset.transcriptFilter = name;
+        return button;
+      });
+      const select = name => filters.find(button => button.dataset.transcriptFilter === name).dispatchEvent(new Event("click"));
+      const calls = [];
+      const fixture = mountedPaging(cursor => {
+        calls.push(cursor);
+        return cursor || calls.length === 1 ? protectedResponse(privatePage(latest), tokenA) :
+          protectedResponse(privatePage(later, "between"), tokenB);
+      }, false, null, false, false, "", filters);
+      const {tab, elements, sync} = fixture;
+      assert.equal(await sync.refresh(), true);
+      select(selected);
+      tab.hidden = true;
+      tab.dispatchEvent(new Event("visibilitychange"));
+      tab.hidden = false;
+      tab.dispatchEvent(new Event("visibilitychange"));
+      assert.equal(elements["repair-history"].hidden, true);
+      assert.equal(await sync.refresh(), true);
+      select("messages");
+      assert.equal(elements["repair-history"].hidden, true, "a new window on return is not a failed read");
+      assert.equal(elements["history-controls"].hidden, true);
+      assert.deepEqual(calls, [null, null], "return reads just the newest page");
+      assert.equal(elements["transcript-entries"].children.length, 2);
+      assert.match(elements["transcript-entries"].textContent, /Later/);
+      assert.equal(elements["load-older"].hidden, false);
+      elements["load-older"].dispatchEvent(new Event("click"));
+      await settle();
+      assert.deepEqual(calls, [null, null, "between"]);
+      assert.equal(elements["transcript-entries"].children.length, 4);
+      sync.destroy();
+    }
     const regressions = [];
     for (const kind of ["older", "repair"]) {
       for (const failure of [404, 503, "overlap"]) {

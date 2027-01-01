@@ -6505,6 +6505,7 @@
     let warnAt = null;
     let timing = null, timingElapsed = 0, timingFrozen = false, timingFailed = false;
     const renderBadge = (label, active, detail, warning = false) => {
+      if (badge.hidden !== !label) badge.hidden = !label;
       if (badge.textContent !== label) badge.textContent = label;
       if (badge.classList.contains("active") !== active) badge.classList.toggle("active", active);
       if (badge.classList.contains("warning") !== warning) badge.classList.toggle("warning", warning);
@@ -6517,6 +6518,7 @@
     const render = () => {
       cancelClock();
       if (!currentScope()) return;
+      if (!snapshot && !failed) return false;
       const now = Date.now();
       const state = snapshot?.currentState || "";
       const active = state === "working";
@@ -6534,7 +6536,7 @@
       } else warnAt = null;
       const wake = fresh ? scheduledWakePresentation(snapshot, now, wakeFreshUntil) : null;
       const status = snapshot ? activityStatusPresentation(snapshot, active, {}, "Snajpagent", wake) :
-          failed ? {label: failure, detail: failure} : {label: "Loading activity…", detail: "Loading activity…"};
+        {label: failure, detail: failure};
       // Per-turn presentation remains available to older Activity responses.
       const view = snapshot ? activityPresentation(snapshot, age, Infinity) : null;
       const time = wake?.label || (active && view?.turnElapsed ? `${view.turnElapsed} this turn` :
@@ -6546,12 +6548,11 @@
       const projectTiming = timingFresh && !timingFrozen && timing && !timing.timingApproximate &&
         Number.isSafeInteger(timing.stateSinceMs) && timing.stateSinceMs > 0 && timing.stateSinceMs <= timing.observedAtMs;
       if (projectTiming) timingElapsed = timingAge;
-      const total = timing ? formatActivityDuration(timing, activityPresentation(timing, timingElapsed, timingBudget), !timingFresh) :
-        !snapshot && !failed ? "Loading timing…" : "";
+      const total = timing ? formatActivityDuration(timing, activityPresentation(timing, timingElapsed, timingBudget), !timingFresh) : "";
       const badgeDetail = failed ? failure : snapshot && !fresh ? `Last observed: ${status.detail}` :
         attached === "1" ? "Another client had input control at the last check." :
           attached === "0" ? "No other client had input control at the last check." : status.detail;
-      renderBadge(failed ? failure : snapshot && !fresh ? "Activity unavailable" : snapshot ? status.label : "Connecting", active && fresh,
+      renderBadge(failed ? failure : !fresh ? "Activity unavailable" : status.label, active && fresh,
         (wake || status.warning) && badgeDetail !== status.detail ? `${status.detail} · ${badgeDetail}` : badgeDetail,
         failed || Boolean(status.warning || snapshot && !fresh));
       const count = active && fresh && hasProtectedTurnCounts(snapshot) ? view.counts : "";
@@ -6614,9 +6615,8 @@
         cancelClock();
         snapshot = timing = null; attached = ""; failed = false; warnAt = null; wakeFreshUntil = timingElapsed = 0;
         timingFrozen = timingFailed = false;
-        renderBadge("Connecting", false, "");
-        renderWork({status: {label: "Loading activity…", detail: "Loading activity…"},
-          count: "", time: "", total: "Loading timing…", hidden: true});
+        renderBadge("", false, "");
+        renderWork({status: {label: "", detail: ""}, count: "", time: "", total: "", hidden: true});
       },
     };
   };
@@ -7212,8 +7212,8 @@
       if (!controls) return;
       const historyFilter = conversation && (!earlierHistory || filter === "messages" || filter === "all");
       older.hidden = filter === "team" ? !roomPage?.before : !historyFilter || !history.hasOlder || history.gap || Boolean(retryKind);
-      repair.hidden = !conversation || !history.repairCursor && !retryKind;
       const historyPagingHeld = Boolean(earlierHistory && !earlierHistory.bound || historyRead || pendingEarlier);
+      repair.hidden = !conversation || historyStale || historyPagingHeld || !history.repairCursor && !retryKind;
       older.disabled = historyStale || (filter === "team" ? Boolean(roomRead || capableRoom && !roomBound()) : historyPagingHeld);
       repair.disabled = historyStale || historyPagingHeld;
       const pagingControls = page.getElementById("older-controls");
@@ -8899,6 +8899,15 @@
           return rowContent(marker);
         };
         const previous = new Map(history.entries.map(entry => [entry.itemId, entry]));
+        // A busy tab can move past the entire retained window. Followers can
+        // page back from Newest without joining two disjoint sets of rows.
+        // Keep any reading position and explicit cursor recovery intact.
+        if (kind === "newest" && historyStale && previous.size && result.hasOlder && !history.gap &&
+            allView.follows && ["all", "messages", "activity"].every(name => views.get(name)?.follows !== false) &&
+            result.entries.some(entry => visible(entry, "messages")) &&
+            !result.entries.some(entry => previous.has(entry.itemId))) {
+          replaceHistory(result.threadId);
+        }
         const generation = kind === "newest" ? ++newestGeneration : 0;
         const reconciled = result.entries.map(entry => {
           const existing = previous.get(entry.itemId);

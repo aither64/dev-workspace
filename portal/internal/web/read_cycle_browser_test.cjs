@@ -2337,11 +2337,14 @@ test("mounted protected Work shows authenticated timing and retries failed Activ
   });
 
   display.clear();
-  assert.equal(summary.textContent, "Loading timing…");
-  assert.equal(summary.hidden, false);
+  display.render();
+  assert.equal(elements.get("codex-work").hidden, true, "no placeholder before the first observation");
+  assert.equal(elements.get("codex-status").hidden, true);
+  assert.equal(summary.hidden, true);
   const uncovered = {countsComplete: false, coverageComplete: false, workingMs: 0, waitingMs: 0, idleMs: 0};
   display.show({...uncovered, currentState: "working", observedAtMs: now, startedAtMs: now - 12_000}, "0");
   assert.equal(showText("codex-work-label"), "Working");
+  assert.equal(elements.get("codex-status").hidden, false);
   assert.equal(showText("codex-work-elapsed"), "12s this turn");
   assert.equal(showText("codex-work-counts"), "");
   assert.equal(summary.textContent, "");
@@ -2496,8 +2499,8 @@ test("mounted protected Work shows authenticated timing and retries failed Activ
   let response = null;
   stop.clear();
   await stop.read();
-  assert.equal(showText("codex-status"), "Connecting");
-  assert.equal(summary.textContent, "Loading timing…");
+  assert.equal(elements.get("codex-work").hidden, true);
+  assert.equal(summary.hidden, true);
   assert.equal(delay, 5_000, "a missing member snapshot must not choose the Idle interval");
   now += delay;
   response = {currentState: "idle", observedAtMs: now};
@@ -2505,6 +2508,7 @@ test("mounted protected Work shows authenticated timing and retries failed Activ
   assert.equal(showText("codex-work-label"), "Idle");
   assert.equal(showText("codex-work-counts"), "");
   assert.equal(showText("codex-work-elapsed"), "");
+  assert.equal(elements.get("codex-work").hidden, false);
   assert.equal(delay, 30_000, "fresh Idle without a timing anchor keeps the Idle interval");
   now += delay;
   await stop.read();
