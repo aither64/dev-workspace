@@ -874,6 +874,11 @@ reader must cover the selected Member's journal. A generic display
 failure supplies no recovery proof, and a selected display cursor keeps
 its original projection.
 
+A worker can set a timer while it works. The paired history reader checks
+the wake against the recorded schedule before it displays the worker’s
+next turn. It masks the timer text and ID on recent and older pages.
+Updating this reader leaves workers running.
+
 On a fixed-gateway Full Team, protected History can remain readable after a
 verified provider failure. Deploy matching versions of the native writer,
 History reader, portal and browser assets together. The reader needs

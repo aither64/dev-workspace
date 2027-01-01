@@ -22,6 +22,7 @@ const (
 	updateCompactWriterSHA256    = "c98d20d2a46b88271a91bfbad31c9323b4de7f0c5359fc7b4b4d65a737b2eb37"
 	updateActiveWriterSHA256     = "310bd96fb925b95f223bcbc09f3b70082fceb7b8eaaa785851c2a0116d4fe082"
 	updatePipelineReaderSHA256   = "1b97157ab2c32941d4ec5fccaa8c3c998c0df08b59a68225bbcbf1bed152cebe"
+	updatePeerTimerReaderSHA256  = "981654b264fe3fe179e61047568895e768c4861f9f043f43965a51d24a0eb7a9"
 	updateAccountingReaderSHA256 = "48500f3718eaf7c08064648dc9adc67359d190d4d3100972414442befbf6dd4e"
 	updatePagingReaderSHA256     = "f00e8e1ee329d3b4dd78f188030d3038cfc401b384020b8195de13a28bfce734"
 	updateDeferredReaderSHA256   = "b580c5f1f2bad9a19ed732cfd18bbbc7618546c0e48569663c51d65f628380db"
@@ -34,7 +35,7 @@ const (
 
 func incrementalDisplayReader(digest string) bool {
 	return digest == updatePrefixReaderSHA256 || digest == updateDeferredReaderSHA256 || digest == updatePagingReaderSHA256 ||
-		digest == updateAccountingReaderSHA256 || digest == updatePipelineReaderSHA256
+		digest == updateAccountingReaderSHA256 || digest == updatePipelineReaderSHA256 || digest == updatePeerTimerReaderSHA256
 }
 
 func qualifiedBaseWriter(digest string) bool {

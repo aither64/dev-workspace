@@ -71,6 +71,7 @@ pkgs.stdenv.mkDerivation ({
     ./patches/snajpagent-display-paging.patch
     ./patches/snajpagent-display-accounting.patch
     ./patches/snajpagent-display-pipeline.patch
+    ./patches/snajpagent-peer-timer.patch
   ];
   buildInputs = development.buildInputs ++ [ pkgs.nettle pkgs.mimalloc ];
   NIX_LDFLAGS = "-lnettle";

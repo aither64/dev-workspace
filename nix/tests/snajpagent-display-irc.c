@@ -16,6 +16,15 @@ reject_lookup(const void *scan, ...)
 int
 main(void)
 {
+    /* A peer can wake on its own timer, including on an older page.
+     * Direct input and steering still require their separate delivery proof. */
+    assert(display_peer_event("input_received", true));
+    assert(!display_peer_event("input_received", false));
+    assert(!display_peer_event("steering_added", true));
+    assert(!display_peer_event("steering_added", false));
+    assert(!display_peer_event("goal_started", false));
+    assert(display_peer_event("irc_admitted", false));
+
     static struct display_page page;
     uint64_t pending[] = {30, 40};
     page.irc.irc_sources.data = (void *)pending;

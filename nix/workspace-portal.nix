@@ -121,7 +121,10 @@ let
   pagingReader = "/nix/store/mf8kdan7da9kfcv5m2hgn9l26fl1d3in-snajpagent-0.99.9-ad9f7708";
   accountingReader = "/nix/store/m4wm32w4pn7yzwi1nry6dciycnhr58q7-snajpagent-0.99.9-ad9f7708";
   pipelineReader = "/nix/store/j4rihcpjfy30a1x4xni4i66d254383jg-snajpagent-0.99.9-ad9f7708";
+  peerTimerReader = "/nix/store/1l42qyiq9b7yavmgn4gl4hp75lqb8jr4-snajpagent-0.99.9-ad9f7708";
   providerReaders = {
+    "${peerTimerReader}" =
+      "981654b264fe3fe179e61047568895e768c4861f9f043f43965a51d24a0eb7a9";
     "${pipelineReader}" =
       "1b97157ab2c32941d4ec5fccaa8c3c998c0df08b59a68225bbcbf1bed152cebe";
     "${accountingReader}" =
@@ -346,7 +349,7 @@ let
         && (!ordinaryPrimaryOwnWriter || toString previousPrimary == toString (builtins.head ordinaryPredecessors).package)
         && (!ordinaryPrimaryOwnWriter || toString reader.package == ordinaryWriterProof.ordinaryReaders.own)
         && (!ordinaryPrimaryViewer || (
-          (if ordinaryWriterProof.peerSelection or false then builtins.elem (toString primaryServingReader.package) [ peerReader activeReader prefixReader deferredReader pagingReader accountingReader pipelineReader ]
+          (if ordinaryWriterProof.peerSelection or false then builtins.elem (toString primaryServingReader.package) [ peerReader activeReader prefixReader deferredReader pagingReader accountingReader pipelineReader peerTimerReader ]
            else if ordinaryWriterProof.teamProvider or false then readsProviders
            else readsProviders || readsSelections || toString primaryServingReader.package == ordinaryWriterProof.ordinaryReaders.viewer)
           && (primaryServingReader.readSteps or false) && (primaryServingReader.sessionTiming or false)

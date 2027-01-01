@@ -1,0 +1,73 @@
+--- a/src/history_helper.c
++++ b/src/history_helper.c
+@@ -5620,6 +5620,7 @@
+ static bool
+-display_peer_event(const char *type)
++display_peer_event(const char *type, bool timer_input)
+ {
++    if (timer_input) return !strcmp(type, "input_received");
+     return strncmp(type, "goal_", 5u) &&
+         !snag_string_in(type, "input_received timer_input_received steering_added "
+             "steering_updated future_turn_queued future_turn_edited future_turn_cancelled "
+@@ -5634,7 +5635,8 @@
+     /* This writer consumes or rearms a timer in the typed wake, atomically. */
+     if (record->kind == SNAG_BINARY_TIMER_FIRED) return snag_errno(ENOTSUP);
+     if (record->kind == SNAG_BINARY_INPUT_TIMER_RECEIVED &&
+-        (!page->input_seen || page->input || page->turn[0] || page->compact[0] ||
++        (!(page->source->startup ? page->witness_verified : page->input_seen) ||
++            page->input || page->turn[0] || page->compact[0] ||
+             page->irc.input || json_object_get(data, "content") ||
+             !string_is(data, "origin", "timer") ||
+             !string_is(data, "timer_id", timers->timer_id)))
+@@ -5785,17 +5787,18 @@
+         return snag_errno(ENOTSUP);
+     if (peer_transfer && snag_string_in(type, "context_rebased steering_deferred"))
+         return snag_errno(ENOTSUP);
+-    if (page->source->startup && !display_peer_event(type)) return snag_errno(ENOTSUP);
+-    if (page->goals && display_goal_record(page, record, seq, type, data) < 0) return -1;
+     bool timer_input = page->timers && record->kind == SNAG_BINARY_INPUT_TIMER_RECEIVED;
++    if (page->source->startup &&
++        !display_peer_event(type, timer_input && !peer_transfer))
++        return snag_errno(ENOTSUP);
++    if (page->goals && display_goal_record(page, record, seq, type, data) < 0) return -1;
+     if (page->timers && (timer_input ||
+             snag_string_in(type, "timer_scheduled timer_cancelled timer_fired"))) {
+         bool typed = timer_input || record->kind == SNAG_BINARY_TIMER_SCHEDULED ||
+             record->kind == SNAG_BINARY_TIMER_RECURRING ||
+             record->kind == SNAG_BINARY_TIMER_CANCELLED;
+         if (!typed) page->timer_due_valid = false;
+-        if (page->source->startup) {
+-            /* A member sample uses only schedules and cancellations. Its input gate is above. */
++        if (page->source->startup && page->snapshot) {
+             if (page->timer_due_valid &&
+                 snag_store_reduce_event(page->timers, type, data, seq, NULL, 0u) < 0)
+                 page->timer_due_valid = false;
+@@ -5831,7 +5834,7 @@
+                 page->input ? string_is(data, "input_kind", "direct") :
+                             (page->input_seen && string_is(data, "input_kind", "goal"))) ||
+             (page->source->startup && (record->kind != SNAG_BINARY_TURN_STARTED ||
+-                !page->irc.input || json_object_get(data, "content") ||
++                (!wake && !page->irc.input) || json_object_get(data, "content") ||
+                 json_object_get(data, "voice") || json_object_get(data, "origin") ||
+                 json_is_true(json_object_get(data, "read_only")))) ||
+             ((peer_transfer || !page->source->startup) &&
+@@ -6689,14 +6692,17 @@
+         snag_sha256_init(&page->managed_window.digest);
+     }
+     page->timer_due_valid = source->timer_due && page->timed && (timer_wakes || source->startup);
+-    if (timer_wakes || future_timer || page->timer_due_valid) {
++    /* Peer timers can wake between pages, even without timing metadata.
++     * Keep snapshot transfer restricted to the original input protocol. */
++    bool peer_timers = source->startup && !transfer && !source->room;
++    if (timer_wakes || future_timer || page->timer_due_valid || peer_timers) {
+         page->timers = malloc(sizeof(*page->timers));
+         if (!page->timers) goto done;
+         snag_session_init(page->timers);
+         page->timers->strings = json_object();
+         if (!page->timers->strings) goto done;
+     }
+-    if (private || timer_wakes || future_timer) {
++    if (private || timer_wakes || future_timer || peer_timers) {
+         if (snag_secret_set_limit(&page->masks, SNAG_WIRE_BODY_MAX) < 0 ||
+             snag_secret_set_merge_until(&page->masks, &baseline, page->response.deadline,
+                 NULL, 0u) < 0)

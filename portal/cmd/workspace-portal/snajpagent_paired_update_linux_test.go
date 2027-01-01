@@ -236,7 +236,7 @@ func TestPortalServingUpdateKeepsDurableComposer(t *testing.T) {
 	mixed.updateWriter = "cycle-update"
 	mixed.retainedUpdates = append(mixed.retainedUpdates, "image-update")
 	mixed.retainedNatives["image-update"] = retainedNative{"image-update", imageUpdateSHA256}
-	for _, reader := range []string{updateDeferredReaderSHA256, updatePagingReaderSHA256, updateAccountingReaderSHA256, updatePipelineReaderSHA256} {
+	for _, reader := range []string{updateDeferredReaderSHA256, updatePagingReaderSHA256, updateAccountingReaderSHA256, updatePipelineReaderSHA256, updatePeerTimerReaderSHA256} {
 		portalServingOrdinaryViewerReaderSHA256 = reader
 		portalServingBoundFailedDirectReaderSHA256 = reader
 		if !mixed.pairedWriterAllowsFreshDurableComposer("update", cycleUpdateSHA256) ||
