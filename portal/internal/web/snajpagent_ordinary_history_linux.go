@@ -75,7 +75,7 @@ func (s *Server) proveSnajpagentPublicIdleCut(ctx context.Context, grant *snajpa
 	if err != nil || selected != nil && *selected != candidate {
 		return sessionlaunch.ErrHeld
 	}
-	proof, err := s.prepareSnajpagentPublicDisplay(ctx, grant, lead, pinned, executable, candidate)
+	proof, err := s.prepareSnajpagentPublicDisplay(ctx, grant, lead, pinned, executable, candidate, false)
 	if err != nil {
 		return err
 	}

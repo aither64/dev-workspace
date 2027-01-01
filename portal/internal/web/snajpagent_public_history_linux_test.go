@@ -1186,3 +1186,93 @@ func TestSnajpagentRecentMessages(t *testing.T) {
 		t.Fatal("withdrew preview after writing it")
 	}
 }
+
+func TestSnajpagentColdStartupScope(t *testing.T) {
+	var grant, other snajpagentHistoryGrant
+	reader := snajpagentPublicHistoryReader{executable: "reader"}
+	snapshot := ownerlaunch.JournalSnapshot{Sequence: 300}
+	calls := 0
+	verify := func() error { calls++; return nil }
+	check := func(g *snajpagentHistoryGrant, want int) {
+		t.Helper()
+		if err := g.verifyColdStartup(t.Context(), reader, snapshot, verify); err != nil || calls != want {
+			t.Fatalf("verification count %d, want %d, err %v", calls, want, err)
+		}
+	}
+	for range 8 {
+		check(&grant, 1)
+	}
+	if grant.publicReader.Load() != nil {
+		t.Fatal("startup alone published a reader")
+	}
+	check(&other, 2)
+	snapshot.Journal.Inode++
+	check(&grant, 3)
+	snapshot.Sequence++
+	check(&grant, 4)
+	reader.witness.startup.Startup.SHA256 = "changed"
+	check(&grant, 5)
+	reader.executable = "other"
+	check(&grant, 6)
+	grant.publicReader.Store(snajpagentStrictHistorySelection)
+	check(&grant, 7)
+}
+
+// The waiter signals once it has observed the first in-flight proof.
+type coldStartupWaiter struct {
+	context.Context
+	waiting chan struct{}
+}
+
+func (w coldStartupWaiter) Done() <-chan struct{} {
+	select {
+	case w.waiting <- struct{}{}:
+	default:
+	}
+	return w.Context.Done()
+}
+
+func TestSnajpagentColdStartupRetry(t *testing.T) {
+	var grant snajpagentHistoryGrant
+	reader := snajpagentPublicHistoryReader{executable: "reader"}
+	snapshot := ownerlaunch.JournalSnapshot{Sequence: 300}
+	run := func(ctx context.Context, verify func() error) error {
+		return grant.verifyColdStartup(ctx, reader, snapshot, verify)
+	}
+	started, release := make(chan struct{}), make(chan struct{})
+	done := make(chan error, 1)
+	go func() {
+		done <- run(t.Context(), func() error {
+			close(started)
+			<-release
+			return sessionlaunch.ErrHeld
+		})
+	}()
+	<-started
+	ctx, cancel := context.WithCancel(t.Context())
+	waiter := coldStartupWaiter{ctx, make(chan struct{}, 1)}
+	cancelled := make(chan error, 1)
+	go func() { cancelled <- run(waiter, func() error { return nil }) }()
+	select {
+	case <-waiter.waiting:
+		cancel()
+	case <-cancelled:
+		cancel()
+		close(release)
+		t.Fatal("duplicate verification while the first was running")
+	}
+	err := <-cancelled
+	close(release)
+	if first := <-done; first != sessionlaunch.ErrHeld || err != context.Canceled {
+		t.Fatalf("first %v, cancelled waiter %v", first, err)
+	}
+	calls := 0
+	for range 2 {
+		if err := run(t.Context(), func() error { calls++; return nil }); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if calls != 1 {
+		t.Fatalf("failed verification must retry once, got %d calls", calls)
+	}
+}

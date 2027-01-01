@@ -305,7 +305,7 @@ type snajpagentPublicDisplayProof struct {
 func (s *Server) openSnajpagentPublicDisplay(ctx context.Context, grant *snajpagentHistoryGrant, lead *snajpagentHistoryLead,
 	pinned snajpagentPinnedHistory, executable string, selected snajpagentPublicHistoryReader,
 ) (snajpagentPublicDisplayProof, error) {
-	proof, err := s.prepareSnajpagentPublicDisplay(ctx, grant, lead, pinned, executable, selected)
+	proof, err := s.prepareSnajpagentPublicDisplay(ctx, grant, lead, pinned, executable, selected, false)
 	if err != nil {
 		return snajpagentPublicDisplayProof{}, err
 	}
@@ -326,15 +326,19 @@ func (s *Server) openSnajpagentDisplayStore(ctx context.Context, grant *snajpage
 }
 
 func (s *Server) prepareSnajpagentPublicDisplay(ctx context.Context, grant *snajpagentHistoryGrant, lead *snajpagentHistoryLead,
-	pinned snajpagentPinnedHistory, executable string, selected snajpagentPublicHistoryReader,
+	pinned snajpagentPinnedHistory, executable string, selected snajpagentPublicHistoryReader, shareStartup bool,
 ) (snajpagentPublicDisplayProof, error) {
 	authDirectory := s.snajpagentHistory.services.protected.authDirectory
 	launch, err := readSnajpagentPublicLaunch(lead, executable, authDirectory)
 	if err != nil {
 		return snajpagentPublicDisplayProof{}, sessionlaunch.ErrHeld
 	}
+	verify := s.verifySnajpagentPublicStartup
+	if shareStartup {
+		verify = s.verifySnajpagentDisplayStartup
+	}
 	if selected.witness.startup.AuthRevisionSHA256 != "" &&
-		s.verifySnajpagentPublicStartup(ctx, grant, lead, pinned, selected) != nil {
+		verify(ctx, grant, lead, pinned, selected) != nil {
 		return snajpagentPublicDisplayProof{}, errSnajpagentPublicHistoryOutsideScope
 	}
 	files, err := sampleSnajpagentPublicLaunchFiles(launch, authDirectory, pinned.authDirectory)
@@ -448,7 +452,7 @@ func (s *Server) openSnajpagentPublicHistory(ctx context.Context, grant *snajpag
 			return snajpagentOpenedPublicHistory{}, err
 		}
 	}
-	proof, err := s.prepareSnajpagentPublicDisplay(ctx, grant, lead, pinned, executable, selected)
+	proof, err := s.prepareSnajpagentPublicDisplay(ctx, grant, lead, pinned, executable, selected, true)
 	if err != nil {
 		if clipped {
 			return snajpagentOpenedPublicHistory{}, sessionlaunch.ErrHeld
@@ -626,6 +630,64 @@ func (s *Server) proveSnajpagentPublicDirectOffer(ctx context.Context, lead *sna
 		}
 	}
 	return ctx.Err()
+}
+
+// Chat and Room can both request the same startup prefix several times
+// before the first page publishes a reader. Keep one proof per grant, only
+// for that exact pinned snapshot. It never selects a reader or proves input.
+type snajpagentColdStartup struct {
+	reader   snajpagentPublicHistoryReader
+	snapshot ownerlaunch.JournalSnapshot
+	done     chan struct{}
+	verified bool // read only after done closes
+}
+
+func (s *Server) verifySnajpagentDisplayStartup(ctx context.Context, grant *snajpagentHistoryGrant,
+	lead *snajpagentHistoryLead, pinned snajpagentPinnedHistory, selected snajpagentPublicHistoryReader,
+) error {
+	return grant.verifyColdStartup(ctx, selected, pinned.snapshot, func() error {
+		return s.verifySnajpagentPublicStartup(ctx, grant, lead, pinned, selected)
+	})
+}
+
+func (g *snajpagentHistoryGrant) verifyColdStartup(ctx context.Context, reader snajpagentPublicHistoryReader,
+	snapshot ownerlaunch.JournalSnapshot, verify func() error,
+) error {
+	for g.publicReader.Load() == nil {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+		prior := g.coldStartup.Load()
+		if prior != nil && prior.reader == reader && prior.snapshot == snapshot {
+			select {
+			case <-ctx.Done():
+				return ctx.Err()
+			case <-prior.done:
+				// A failed verifier removes its entry before waking waiters.
+				if prior.verified && g.publicReader.Load() == nil {
+					return ctx.Err()
+				}
+				continue
+			}
+		}
+		next := &snajpagentColdStartup{reader: reader, snapshot: snapshot, done: make(chan struct{})}
+		if !g.coldStartup.CompareAndSwap(prior, next) {
+			continue
+		}
+		defer func() {
+			if !next.verified {
+				g.coldStartup.CompareAndSwap(next, nil)
+			}
+			close(next.done)
+		}()
+		err := verify()
+		if err == nil {
+			err = ctx.Err()
+		}
+		next.verified = err == nil
+		return err
+	}
+	return verify()
 }
 
 func (s *Server) verifySnajpagentPublicStartup(ctx context.Context, grant *snajpagentHistoryGrant,

@@ -217,6 +217,13 @@ portal validates progress against the previous frame and rechecks the
 pin before each extra exchange. It yields the usual continuation when
 fewer than six seconds remain in the helper or caller budget.
 
+Before the first chat page selects a reader, chat and room reads on the
+same grant can share one successful startup verification. The reader,
+startup witness and pinned journal snapshot must match exactly. A new
+snapshot replaces the entry. Cancelled or failed attempts can be retried.
+Each read still checks access, the named witness, inputs and its journal
+cut. The startup proof alone cannot publish a page or authorize a send.
+
 On a cold stepped display read, the passive reader prepares independent
 records as the scan copies them. The reducer waits for each record in
 order while later records decode. The reader joins all work before buffer

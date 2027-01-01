@@ -1063,6 +1063,7 @@ type snajpagentHistoryGrant struct {
 	helpers         *history.HelperPool
 	resources       *snajpagentResourceGrant
 	publicReader    atomic.Pointer[snajpagentPublicHistoryReader]
+	coldStartup     atomic.Pointer[snajpagentColdStartup]
 	directTimerWait atomic.Pointer[history.Watermark]
 	recent          recentWindow
 	timing          atomic.Pointer[snajpagentHistoryTiming]

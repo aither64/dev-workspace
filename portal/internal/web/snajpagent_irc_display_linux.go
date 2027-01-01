@@ -185,7 +185,7 @@ func (s *Server) publishSnajpagentPublicRoom(ctx context.Context, w http.Respons
 		return teamruntime.ErrSnajpagentTeamHeld
 	}
 	selected := snajpagentPublicHistoryReader{executable: reader, witness: witness}
-	if err := s.verifySnajpagentPublicStartup(ctx, grant, lead, pinned, selected); err != nil {
+	if err := s.verifySnajpagentDisplayStartup(ctx, grant, lead, pinned, selected); err != nil {
 		return err
 	}
 	step("paired_masks")
