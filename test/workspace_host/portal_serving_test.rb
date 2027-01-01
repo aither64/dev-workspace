@@ -742,6 +742,12 @@ class WorkspaceHostTest < Minitest::Test
       File.write(primary_viewer_marker, JSON.generate(update_viewer))
       File.write(active, JSON.generate(update_viewer.merge('primaryPackage' => newest)))
       assert_equal(web, host.send(:update_owner_dispatch, entry))
+      room_marker = File.join(File.dirname(web_marker), 'portal-serving-room.json')
+      File.write(room_marker, JSON.generate(update_viewer))
+      File.write(primary_viewer_marker, JSON.generate(update_viewer.merge('primaryPackage' => newest)))
+      assert_equal(web, host.send(:update_owner_dispatch, entry))
+      File.unlink(room_marker)
+      assert_raises(DevWorkspaceHost::Error) { host.send(:update_owner_dispatch, entry) }
       File.unlink(primary_viewer_marker)
       assert_raises(DevWorkspaceHost::Error) { host.send(:update_owner_dispatch, entry) }
       File.unlink(active)

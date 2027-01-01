@@ -2906,9 +2906,11 @@ If setup stops or the connection drops, select **Retry adding member** in
 the same tab. You can reload the page first. Finish that addition before
 adding another member or archiving the team.
 
-The form needs an available worker slot and the original team catalog.
-Older supervisors, restored teams and whole-team forks keep their existing
-rosters. Updating the portal alone leaves their supervisors unchanged.
+If the supervisor predates this feature, select **Update and restart** first.
+After the team resumes, you can add workers to the existing room. Full teams
+support up to 12 workers in addition to the lead. The form requires the
+original team catalog and an open room. Whole-team forks and teams under
+special recovery keep their existing rosters.
 
 In legacy managed Teams, adding a member first reserves its distinct
 conversation. The first formal assignment starts that member and records the

@@ -109,6 +109,10 @@ func checkPortalServingPair(args []string) error {
 }
 
 func servingDeclarationFile(root string) string {
+	room := filepath.Join(root, "share/dev-workspace/portal-serving-room.json")
+	if _, err := os.Lstat(room); !os.IsNotExist(err) {
+		return room
+	}
 	primary := filepath.Join(root, "share/dev-workspace/portal-serving-primary.json")
 	if _, err := os.Lstat(primary); !os.IsNotExist(err) {
 		return primary

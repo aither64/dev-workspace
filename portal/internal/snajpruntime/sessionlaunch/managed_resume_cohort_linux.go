@@ -99,7 +99,7 @@ func (r ManagedResumeRecord) validateMembers() error {
 		return nil
 	}
 	if !hex64.MatchString(cohort.RosterSHA256) || !hex64.MatchString(cohort.BindingSHA256) || len(cohort.Members) == 0 ||
-		r.Request.Update != nil && (len(cohort.Members) < 5 || len(cohort.Members) > 9 || !r.Request.Spec.Worker.FixedPrimarySelection) ||
+		r.Request.Update != nil && (len(cohort.Members) < 5 || len(cohort.Members) > MaxRoomPeers || !r.Request.Spec.Worker.FixedPrimarySelection) ||
 		len(r.Members) > len(cohort.Members) || (r.Phase != LeadProved && r.Phase != Ready && len(r.Members) != 0) {
 		return ErrConflict
 	}

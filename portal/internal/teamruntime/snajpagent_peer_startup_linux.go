@@ -131,7 +131,7 @@ func VerifySnajpagentPeerStage(ctx context.Context, store *inputdelivery.Managed
 	if !stage.IRCStartupPeer || stage.Name != custody.Binding.Slug+"/"+member.Selection.Address ||
 		!validOrigin || custody.Spec.Worker.HostContextSHA256 == "" ||
 		custody.Supervisor != host || wire.Host != host.WorkerHost() || stage.ConfigDigest != member.ConfigDigest ||
-		member.PackageRoot != host.Descriptor.AppStorePath || member.ExecutionAccess != "full_access" ||
+		member.PackageRoot != custody.OriginalApp() || custody.Spec.Descriptor.AppStorePath != host.Descriptor.AppStorePath || member.ExecutionAccess != "full_access" ||
 		stage.WorkingDirectory != custody.Spec.Worker.WorkingDirectory {
 		return zero, ErrSnajpagentTeamHeld
 	}

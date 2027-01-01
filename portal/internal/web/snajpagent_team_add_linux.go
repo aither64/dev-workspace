@@ -10,6 +10,7 @@ import (
 
 	"github.com/aither64/dev-workspace/portal/internal/inputdelivery"
 	"github.com/aither64/dev-workspace/portal/internal/snajpruntime/hostcontroller"
+	"github.com/aither64/dev-workspace/portal/internal/snajpruntime/sessionlaunch"
 	"github.com/aither64/dev-workspace/portal/internal/snajpruntime/supervisor"
 	"github.com/aither64/dev-workspace/portal/internal/teamruntime"
 )
@@ -18,8 +19,15 @@ import (
 // new writer to a running room. Never reserve a slot they cannot start.
 func canGrowRoom(lead supervisor.WorkerRequest, app string, receipt snajpagentCreationReceipt, roster *teamruntime.SnajpagentRoster) bool {
 	if receipt.Request.Kind != "new" || receipt.Request.Team == nil || receipt.Request.WholeFork != nil ||
-		lead.Action != supervisor.WorkerStart || !lead.ManagedResume.IsZero() || roster == nil || roster.RoomIRC == nil || roster.RoomIRC.State != "enabled" ||
+		roster == nil || roster.RoomIRC == nil || roster.RoomIRC.State != "enabled" ||
 		!lead.FixedPrimarySelection || !(lead.NativeTeamFallback || lead.NativeDirect) {
+		return false
+	}
+	if lead.Action == supervisor.WorkerResume && !lead.ManagedResume.IsZero() && lead.ManagedResume.RecoveryOperation == "" {
+		ok, err := supervisor.ReadResumedTeamAdditionMarker(app)
+		return ok && err == nil
+	}
+	if lead.Action != supervisor.WorkerStart || !lead.ManagedResume.IsZero() {
 		return false
 	}
 	ok, err := supervisor.ReadTeamAdditionMarker(app)
@@ -100,7 +108,7 @@ func (s *Server) fullTeamAddition(op *SnajpagentTeamScope, receipt snajpagentCre
 	// The preset describes the initial seats. The catalog reserves the
 	// capacity of the largest supported Full team for later additions.
 	spec.Address = spec.Role + strconv.FormatUint(index, 10)
-	if len(op.Roster.Members) >= op.config.Catalog.Capacity.RequiredNativeChildThreads || !snajpagentFullIRCAddress.MatchString(spec.Address) {
+	if len(op.Roster.Members) >= sessionlaunch.MaxRoomPeers || !snajpagentFullIRCAddress.MatchString(spec.Address) {
 		return zero, teamruntime.ErrSnajpagentTeamPolicy
 	}
 	return spec, nil

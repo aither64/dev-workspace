@@ -103,7 +103,7 @@ func openSnajpagentTransferAdmissionWithRecovery(ctx context.Context, scope Snaj
 	}
 	roster, err := a.teams.LoadSnajpagent(scope.Slug)
 	if receipt.Request.Team != nil {
-		if err != nil || roster.RoomIRC == nil || len(roster.Members) < 5 || len(roster.Members) > 9 ||
+		if err != nil || roster.RoomIRC == nil || len(roster.Members) < 5 || len(roster.Members) > sessionlaunch.MaxRoomPeers ||
 			!receipt.Snajpagent.FixedPrimarySelection || !matchesSnajpagentFullLifecycleRoster(receipt, roster) {
 			return nil, sessionlaunch.ErrHeld
 		}

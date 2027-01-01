@@ -102,7 +102,7 @@ func CurrentSnajpagentReadyMember(ctx context.Context, store *inputdelivery.Mana
 	if err != nil || lead.Spec.Worker.Action != supervisor.WorkerResume {
 		return original, err
 	}
-	return currentSnajpagentReadyMember(ctx, member, lead, original, nil)
+	return currentSnajpagentReadyMember(ctx, store, ref, member, lead, original, nil)
 }
 
 // CurrentRecoveredSnajpagentStartup preserves the original roster and Ready
@@ -118,12 +118,12 @@ func CurrentRecoveredSnajpagentStartup(ctx context.Context, store *inputdelivery
 		currentApp != lead.Spec.Descriptor.AppStorePath || currentApp != lead.Supervisor.Descriptor.AppStorePath {
 		return SnajpagentReadyMember{}, errors.Join(err, ErrSnajpagentTeamHeld)
 	}
-	return currentSnajpagentReadyMember(ctx, member, lead, original, func(ctx context.Context, current SnajpagentReadyMember) error {
+	return currentSnajpagentReadyMember(ctx, store, ref, member, lead, original, func(ctx context.Context, current SnajpagentReadyMember) error {
 		return check(ctx, original, current)
 	})
 }
 
-func currentSnajpagentReadyMember(ctx context.Context, member SnajpagentRosterMember, lead sessionlaunch.LeadCustody,
+func currentSnajpagentReadyMember(ctx context.Context, store *inputdelivery.ManagedStore, ref agentbackend.SessionRef, member SnajpagentRosterMember, lead sessionlaunch.LeadCustody,
 	original SnajpagentReadyMember, checkRecoveredStartup func(context.Context, SnajpagentReadyMember) error,
 ) (SnajpagentReadyMember, error) {
 	var zero SnajpagentReadyMember
@@ -137,7 +137,7 @@ func currentSnajpagentReadyMember(ctx context.Context, member SnajpagentRosterMe
 		if worker.Member != member.Selection.Address {
 			continue
 		}
-		ref, refErr := supervisor.MemberStageRef(lead.Supervisor, worker)
+		stageRef, refErr := supervisor.MemberStageRef(lead.Supervisor, worker)
 		prior := worker.ManagedResume
 		policyOK := false
 		if original.Startup != nil {
@@ -148,12 +148,23 @@ func currentSnajpagentReadyMember(ctx context.Context, member SnajpagentRosterMe
 			policyOK = toolErr == nil && member.ToolPolicyDigest == tool && worker.HostToolSHA256 == tool
 		}
 		originalTransfer := prior.Predecessor.Worker == original.WorkerRef
-		if refErr != nil || !policyOK || ref != current.Worker || member.AddID != worker.AddID ||
+		originMatches := prior.Predecessor.Host.Descriptor.AppStorePath == member.PackageRoot
+		if originalTransfer && !originMatches && original.Startup != nil && checkRecoveredStartup == nil {
+			// A peer can first join after the team has moved packages. Match
+			// that exact launch host against the original issued Add.
+			row, err := store.Load(ctx, SnajpagentPeerStartupKey(ref, member.Selection.Address))
+			if err != nil {
+				return zero, err
+			}
+			intent, proof, err := ReadSnajpagentPeerStartup(row, member)
+			originMatches = err == nil && intent.Host == prior.Predecessor.Host.WorkerHost() && proof.Worker == original.Worker
+		}
+		if refErr != nil || !policyOK || stageRef != current.Worker || member.AddID != worker.AddID ||
 			member.Incarnation != worker.MemberIncarnation || member.ConfigDigest != worker.ConfigDigest ||
 			checkRecoveredStartup == nil && member.PackageRoot != memberApp ||
 			member.ExecutionAccess != "full_access" ||
 			originalTransfer && (prior.ReadySHA256 != readySHA256 || prior.Owner != original.Worker.Owner ||
-				prior.Predecessor.Host.Descriptor.AppStorePath != member.PackageRoot) ||
+				!originMatches) ||
 			prior.Predecessor.Worker.AddID != member.AddID || prior.Predecessor.Worker.MemberIncarnation != member.Incarnation ||
 			prior.Owner.SessionID != original.Worker.Owner.SessionID || current.Spec.FirstInput != original.FirstInput ||
 			current.Ready.State != supervisor.WorkerReady || current.Ready.RequestID != worker.ID ||

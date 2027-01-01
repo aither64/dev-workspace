@@ -161,7 +161,7 @@ func TestManagedColdFullCapacityMatchesCanonicalLimit(t *testing.T) {
 	link := ManagedColdResumeLink{OperationID: operation, SourceSHA256: strings.Repeat("b", 64)}
 	request := ManagedResumeSpec{OperationID: operation, Spec: spec, Cold: &link}
 	request.Spec.Worker.HostContext = "x"
-	for peers := 5; peers <= 9; peers++ {
+	for peers := 5; peers <= MaxRoomPeers; peers++ {
 		request.Cohort = &ManagedResumeCohort{Members: make([]ManagedResumeMemberSpec, peers)}
 		shape := record
 		shape.Schema = 5
@@ -230,6 +230,22 @@ func TestManagedUpdateCapacityUsesLargeLimitOnlyForLinkedFixedFull(t *testing.T)
 	request.Spec.Worker.HostContext = "x"
 	request.Spec.Worker.ManagedResume.Predecessor.Host.Descriptor = spec.Descriptor
 	request.Spec.Worker.ManagedResume.UpdateOperationID = operation
+	// The largest installed preset has nine peers. Exercise growth with
+	// long observer contexts and include the reservation for ready proofs.
+	for peers := 9; peers <= MaxRoomPeers; peers++ {
+		grown := request
+		grown.Cohort = &ManagedResumeCohort{Members: make([]ManagedResumeMemberSpec, peers)}
+		for i := range grown.Cohort.Members {
+			width := 2300
+			if i >= 8 {
+				width = 4900
+			}
+			grown.Cohort.Members[i].Request.HostContext = strings.Repeat("x", width)
+		}
+		if err := reserveResumeCapacity(&record, grown); err != nil {
+			t.Fatalf("update after growth to %d: %v", peers, err)
+		}
+	}
 	shape := record
 	shape.Schema = 6
 	next := peer.supervisor

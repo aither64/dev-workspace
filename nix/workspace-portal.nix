@@ -1770,6 +1770,8 @@ buildGoModule ({
           chmod 0444 "$peer_marker"
           printf '1\n' >"$out/share/dev-workspace/snajpagent-team-add-v2"
           chmod 0444 "$out/share/dev-workspace/snajpagent-team-add-v2"
+          printf '1\n' >"$out/share/dev-workspace/snajpagent-team-add-resume"
+          chmod 0444 "$out/share/dev-workspace/snajpagent-team-add-resume"
         ''}
       )
     ''}${lib.optionalString nativeWholeForkQualified ''
@@ -2023,6 +2025,10 @@ buildGoModule ({
                 ${lib.optionalString ((updatePackage.activeCLI or null) != null) ''
                   mv "$out/share/dev-workspace/portal-serving-active.json" "$out/share/dev-workspace/portal-serving-primary.json"
                   ${jq}/bin/jq -c --arg prior '${updatePackage.activeCLI.primary}' --arg target '${updatePackage.activeCLI.target}' '.primaryPackage = $prior | .updatePackage = $target' ${servingDeclaration} > "$out/share/dev-workspace/portal-serving-active.json"
+                  ${lib.optionalString ((updatePackage.primaryCLI or null) != null) ''
+                    mv "$out/share/dev-workspace/portal-serving-primary.json" "$out/share/dev-workspace/portal-serving-room.json"
+                    ${jq}/bin/jq -c --arg prior '${updatePackage.primaryCLI.primary}' --arg target '${updatePackage.primaryCLI.target}' '.primaryPackage = $prior | .updatePackage = $target' ${servingDeclaration} > "$out/share/dev-workspace/portal-serving-primary.json"
+                  ''}
                 ''}
                 ${jq}/bin/jq -c --arg prior '${updatePackage.viewerCLI.primary}' --arg target '${updatePackage.viewerCLI.target}' '.primaryPackage = $prior | .updatePackage = $target' ${servingDeclaration} > "$out/share/dev-workspace/portal-serving-viewer.json"
               ''}

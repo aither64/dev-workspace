@@ -73,7 +73,7 @@ func snajpagentPeerStartupFrontier(ctx context.Context, op *SnajpagentTeamScope,
 	}
 	for i, member := range members {
 		if member.Selection != team.Preset.Members[i] || member.AddID != team.AddIDs[i] || member.HostContextSHA256 == "" ||
-			member.CatalogDigest != op.config.Catalog.CatalogDigest || member.PackageRoot != op.config.PackageRoot {
+			member.CatalogDigest != op.config.Catalog.CatalogDigest || member.PackageRoot != op.Custody.OriginalApp() {
 			return 0, teamruntime.ErrSnajpagentTeamHeld
 		}
 		if member.Ready == nil || i == len(members)-1 && op.partialReady != nil {
@@ -82,7 +82,7 @@ func snajpagentPeerStartupFrontier(ctx context.Context, op *SnajpagentTeamScope,
 			}
 			return i, op.Check(ctx)
 		}
-		if _, err := teamruntime.ReadSnajpagentReadyMember(ctx, store, op.leadCaller().Session, member); err != nil {
+		if _, err := teamruntime.CurrentSnajpagentReadyMember(ctx, store, op.leadCaller().Session, member, op.Custody); err != nil {
 			return 0, err
 		}
 	}
@@ -381,12 +381,14 @@ func publishSnajpagentPeerAdd(ctx context.Context, op *SnajpagentTeamScope, sele
 		if !ok || err != nil {
 			return member, teamruntime.ErrSnajpagentTeamPolicy
 		}
+		// The grant belongs to the original team catalog. The startup
+		// intent binds the executing supervisor, including after an update.
 		grant := inputdelivery.Digest([]any{"snajpagent-irc-peer-v2", next.Scope(), next.RootCreationID, addID,
-			selection, next.Revision, op.Custody.Binding.Revision, op.config.Catalog.CatalogDigest, op.config.PackageRoot, contextDigest})
+			selection, next.Revision, op.Custody.Binding.Revision, op.config.Catalog.CatalogDigest, op.Custody.OriginalApp(), contextDigest})
 		member = teamruntime.SnajpagentRosterMember{Selection: selection, Index: index, AddID: addID, AddedAt: time.Now().UTC(),
 			Incarnation: inputdelivery.Digest([]string{"snajpagent-member-v1", grant}), PriorRosterRevision: next.Revision,
 			PriorBindingRevision: op.Custody.Binding.Revision, GrantDigest: grant, CatalogDigest: op.config.Catalog.CatalogDigest,
-			PackageRoot: op.config.PackageRoot, ExecutionAccess: "full_access", HostContextSHA256: contextDigest,
+			PackageRoot: op.Custody.OriginalApp(), ExecutionAccess: "full_access", HostContextSHA256: contextDigest,
 			ConfigDigest: planDigest(string(ini))}
 		next.Revision++
 		next.Members = append(slices.Clone(next.Members), member)

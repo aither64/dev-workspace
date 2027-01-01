@@ -84,6 +84,13 @@ class DevSessionTest < Minitest::Test
       backend['cohort']['room_irc'] = {'generation' => 'e' * 32}
       File.write(path, JSON.generate(record) + "\n")
       assert_raises(DevSession::Error) { runner.send(:load_archive_journal, slug) }
+      backend['completed_resume']['members'][0] = {'worker' => {'member' => 'implementer1'}}
+      backend['cohort']['members'][0]['worker'] = {'worker' => {'member' => 'implementer1'}}
+      File.write(path, JSON.generate(record) + "\n")
+      assert_equal(record, runner.send(:load_archive_journal, slug))
+      backend['cohort']['members'].reverse!
+      File.write(path, JSON.generate(record) + "\n")
+      assert_raises(DevSession::Error) { runner.send(:load_archive_journal, slug) }
     end
   end
 

@@ -172,7 +172,16 @@ func TestManagedCohortOuterLifecycleSizeLimits(t *testing.T) {
 		{"classic Team added a member after Resume", 64<<10 + 1, func(_, record map[string]any) {
 			addMember(record)
 		}, true},
-		{"fixed Full changed its member count", 64<<10 + 1, func(_, record map[string]any) {
+		{"Full room grew after Resume", 64<<10 + 1, func(_, record map[string]any) {
+			cohort := record["cohort"].(map[string]any)
+			cohort["room_irc"] = map[string]string{"generation": strings.Repeat("b", 32)}
+			members := cohort["members"].([]map[string]any)
+			for i, m := range members {
+				m["worker"] = map[string]any{"worker": map[string]string{"member": fmt.Sprint("implementer", i+1)}}
+			}
+			cohort["members"] = append(members, map[string]any{"prepare": members[0]["prepare"], "receipt": members[0]["receipt"], "sampled": members[0]["sampled"], "worker": map[string]any{"worker": map[string]string{"member": "reviewer0"}}})
+		}, true},
+		{"Full room changed its restored prefix", 64<<10 + 1, func(_, record map[string]any) {
 			addMember(record)
 			record["cohort"].(map[string]any)["room_irc"] = map[string]string{"generation": strings.Repeat("b", 32)}
 		}, false},

@@ -1219,7 +1219,7 @@ func (s *Server) setSnajpagentTeamPage(ctx context.Context, r *http.Request, dat
 		view.CanAdd = writable && !lead.recovered && s.installedTeams != nil && s.installedTeams.Catalog != nil &&
 			s.installedTeams.Catalog.CatalogDigest == lead.receipt.Request.Team.Preset.CatalogDigest &&
 			canGrowRoom(lead.custody.Spec.Worker, lead.custody.Spec.Descriptor.AppStorePath, lead.receipt, &roster)
-		view.RetryAddOnly = view.CanAdd && (len(roster.Members) >= s.installedTeams.Catalog.Capacity.RequiredNativeChildThreads ||
+		view.RetryAddOnly = view.CanAdd && (len(roster.Members) >= sessionlaunch.MaxRoomPeers ||
 			roster.Members[len(roster.Members)-1].Ready == nil)
 		if view.CanAdd && view.WorkerModels == nil {
 			view.WorkerModels = teamWorkerModels(s.config.SnajpagentNew.teamMenu(lead.custody.Spec.Descriptor.AppStorePath, lead.receipt), teamWorkerProvider(lead.custody.Spec.Worker))

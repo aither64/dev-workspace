@@ -250,10 +250,22 @@ func readLargeManagedLifecycleObject(data []byte, operation string) (map[string]
 			len(completed.Request.Cohort.Members) != len(completed.Members) {
 			return nil, invalid
 		}
-		// Classic Teams can add members after Resume. Fixed Full rooms
-		// retain the same roster through the current seal.
+		// A live Full room can append workers after Resume. The current
+		// archive seal must retain the resumed workers in order.
 		if record.Cohort.RoomIRC != nil && len(completed.Members) != len(record.Cohort.Members) {
-			return nil, invalid
+			if len(completed.Members) > len(record.Cohort.Members) {
+				return nil, invalid
+			}
+			for i, raw := range completed.Members {
+				var ready struct{ Worker struct{ Member string } }
+				var seal struct {
+					Worker struct{ Worker struct{ Member string } }
+				}
+				if json.Unmarshal(raw, &ready) != nil || json.Unmarshal(record.Cohort.Members[i], &seal) != nil ||
+					ready.Worker.Member == "" || ready.Worker.Member != seal.Worker.Worker.Member {
+					return nil, invalid
+				}
+			}
 		}
 	default:
 		return nil, invalid

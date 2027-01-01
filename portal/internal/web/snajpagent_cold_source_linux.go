@@ -99,7 +99,7 @@ func (r snajpagentColdSource) matches(scope SnajpagentReceiptScope, operation st
 	} else if r.RoomRecovery != nil || r.Room.State != "enabled" {
 		return false
 	}
-	return len(cut.Members) >= 5 && len(cut.Members) <= 9 &&
+	return len(cut.Members) >= 5 && len(cut.Members) <= sessionlaunch.MaxRoomPeers &&
 		len(r.Room.Owners) == len(cut.Members)+1 && cut.BindingRevision == r.Room.RosterRevision+3 &&
 		messageDigestPattern.MatchString(r.RosterSHA256) && messageDigestPattern.MatchString(r.TeamAttemptsSHA256) &&
 		r.Room.SupervisorSHA256 == inputdelivery.Digest(lead.WorkerHost())

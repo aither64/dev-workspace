@@ -11124,8 +11124,18 @@ module DevSession
         requested = completed.dig('request', 'cohort', 'members') if completed.is_a?(Hash)
         if !requested.is_a?(Array) || requested.empty? || completed['phase'] != 'ready' ||
            !completed['members'].is_a?(Array) || completed['members'].length != requested.length ||
-           (cohort['room_irc'] && requested.length != members.length)
+           (cohort['room_irc'] && requested.length > members.length)
           return AUTHORITY_MAX_SIZE
+        end
+        if cohort['room_irc'] && requested.length < members.length
+          completed['members'].each_with_index do |peer, i|
+            return AUTHORITY_MAX_SIZE unless peer.is_a?(Hash)
+
+            address = peer.dig('worker', 'member')
+            unless address.is_a?(String) && !address.empty? && address == members[i].dig('worker', 'worker', 'member')
+              return AUTHORITY_MAX_SIZE
+            end
+          end
         end
       elsif record.key?('completed_resume')
         return AUTHORITY_MAX_SIZE

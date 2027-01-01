@@ -26,6 +26,11 @@ const continuationLimit = 64 << 10
 // the smaller limit to every record outside the fixed-primary Full case.
 const ContinuationReadLimit = 128 << 10
 
+// Full room workers are independent processes. The Codex child thread
+// reservation only sizes the initial preset. Bound the persisted resume
+// cohort separately to fit the continuation record.
+const MaxRoomPeers = 12
+
 type continuation struct {
 	Schema     int                             `json:"schema"`
 	Spec       Spec                            `json:"spec"`
@@ -54,7 +59,7 @@ func (r continuation) sizeLimit() int {
 			r.Schema == 7 && request.Archive == nil && request.Cold == nil && request.Update == nil && request.Recovery != nil &&
 				request.Recovery.Valid() && request.Recovery.OperationID == request.OperationID && request.memberCount() == 8
 		peers := request.memberCount()
-		if linked && peers >= 5 && peers <= 9 &&
+		if linked && peers >= 5 && peers <= MaxRoomPeers &&
 			r.Spec.Worker.FixedPrimarySelection && request.Spec.Worker.FixedPrimarySelection &&
 			(request.Update != nil || request.Recovery != nil || r.Spec.Descriptor.AppStorePath == request.Spec.Descriptor.AppStorePath ||
 				(r.Schema == 4 || r.Schema == 5) && !r.Spec.isFork() &&

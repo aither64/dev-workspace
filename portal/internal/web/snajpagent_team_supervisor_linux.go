@@ -351,7 +351,7 @@ func SnajpagentSupervisorTeam(config SnajpagentTeamConfig, helper string) *super
 		},
 		Member: func(ctx context.Context, host supervisor.Observation, wire supervisor.WorkerWireRequest, stage supervisor.WorkerRequest) (proof supervisor.MemberLaunchAdmission, resultErr error) {
 			if config.OrdinaryUpdateSource != "" &&
-				(stage.Action != supervisor.WorkerResume || stage.ManagedResume.RecoveryOperation != "") {
+				(stage.Action != supervisor.WorkerResume && !(stage.Action == supervisor.WorkerStart && stage.IRCStartupPeer) || stage.ManagedResume.RecoveryOperation != "") {
 				return proof, teamruntime.ErrSnajpagentTeamHeld
 			}
 			if stage.ManagedResume.RecoveryOperation != "" {
