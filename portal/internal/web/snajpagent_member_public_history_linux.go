@@ -88,7 +88,11 @@ func (s *Server) bindSnajpagentMemberStartupSource(ctx context.Context, op *Snaj
 		receipt.Request.InitialInput.PrivateInputSHA256 != "" || !matchesSnajpagentLeadCommitment(op.Custody, receipt) {
 		return zero, sessionlaunch.ErrHeld
 	}
-	role, addID, found := receipt.Request.Team.member(request.ref.Member)
+	team, err := receipt.Request.Team.withRoster(op.Roster)
+	if err != nil {
+		return zero, err
+	}
+	role, addID, found := team.member(request.ref.Member)
 	if !found || role != member.Selection || addID != member.AddID || request.startup.ContextSHA256 != member.HostContextSHA256 {
 		return zero, sessionlaunch.ErrHeld
 	}
@@ -158,7 +162,7 @@ func (s *Server) bindSnajpagentMemberStartupSource(ctx context.Context, op *Snaj
 			PolicyRevision: request.policyRevision, Startup: request.startup},
 		ActivePin: pinned.activePin, Reader: request.reader, Config: launch.Native.ConfigPath, ConfigSHA256: launch.Native.ConfigDigest,
 		AuthDir: authDirectory, AuthDirectory: ownerlaunch.JournalFileID{Device: pinned.authDirectory.Device, Inode: pinned.authDirectory.Inode},
-		AuthRevisionSHA256: startup.AuthRevisionSHA256, InputSHA256: planDigest(""), StartupWitness: displayStart,
+		AuthRevisionSHA256: startup.AuthRevisionSHA256, MaskRevisionSHA256: files.displayMaskRevision(startup.AuthRevisionSHA256), InputSHA256: planDigest(""), StartupWitness: displayStart,
 		MemberRoom: snajpagentTeamIRCEndpoint(*op.Roster),
 		TimerDue:   installed.SupportsHistoryTimerDue != nil && installed.SupportsHistoryTimerDue(request.reader),
 	}, startup: startup, files: files, checkFiles: checkFiles}, nil

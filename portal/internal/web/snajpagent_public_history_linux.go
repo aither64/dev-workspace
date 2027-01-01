@@ -357,7 +357,7 @@ func (s *Server) prepareSnajpagentPublicDisplay(ctx context.Context, grant *snaj
 		ActivePin: pinned.activePin, Reader: selected.executable,
 		Config: launch.Native.ConfigPath, ConfigSHA256: launch.Native.ConfigDigest, AuthDir: authDirectory,
 		AuthDirectory:      ownerlaunch.JournalFileID{Device: pinned.authDirectory.Device, Inode: pinned.authDirectory.Inode},
-		AuthRevisionSHA256: selected.witness.AuthRevisionSHA256,
+		AuthRevisionSHA256: selected.witness.AuthRevisionSHA256, MaskRevisionSHA256: files.displayMaskRevision(selected.witness.AuthRevisionSHA256),
 	}
 	return snajpagentPublicDisplayProof{admission: admission, files: files}, nil
 }
@@ -1293,4 +1293,22 @@ func snajpagentPublicInputDigest(initialSeq uint64, initialSHA256 string, inputs
 		}
 	}
 	return hex.EncodeToString(digest.Sum(nil))
+}
+
+// The startup record identifies the worker for its lifetime. The native
+// display reader separately samples the current login to mask secrets.
+// A refresh atomically replaces that file, even for an unchanged account.
+// Pass only the revision of the already pinned private file to the reader.
+// Never use this value for launch, resume, delivery or provider authority.
+func (files snajpagentPublicHistoryFiles) displayMaskRevision(startup string) string {
+	if !messageDigestPattern.MatchString(startup) {
+		return ""
+	}
+	var tag [32]byte
+	n, err := unix.Lgetxattr(filepath.Join(files.authPath, files.loginName), "user.snajpagent.auth-revision", tag[:])
+	if err != nil || n != len(tag) || !files.unchanged() {
+		return startup
+	}
+	login := files.login
+	return planDigest(fmt.Sprintf("%s.%d.%d.%d.%d", tag[:], login.device, login.inode, login.ctime.Sec, login.ctime.Nsec))
 }

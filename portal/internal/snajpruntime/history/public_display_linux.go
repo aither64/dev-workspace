@@ -7,6 +7,7 @@ import (
 	"crypto/sha256"
 	"encoding/json"
 	"math"
+	"regexp"
 	"slices"
 	"strconv"
 	"strings"
@@ -30,6 +31,8 @@ type PublicDisplayAdmission struct {
 	// AuthRevisionSHA256 binds the exact original native login revision from
 	// trusted launch evidence. A current login sample cannot supply this value.
 	AuthRevisionSHA256 string
+	// Current native redaction source, independent of the original launch.
+	MaskRevisionSHA256 string
 	InputSHA256        string
 	StartupWitness     sessionview.DirectWatermark
 	// MemberRoom is the retained Team endpoint for the selected Startup peer.
@@ -187,6 +190,12 @@ func preparePublicDisplayScope(helper *helperSource, admission PublicDisplayAdmi
 		AuthDir: admission.AuthDir, AuthDirectory: protectedIdentity(admission.AuthDirectory),
 		AuthRevisionSHA256: admission.AuthRevisionSHA256, InitialSeq: admission.InitialSequence, Startup: startup, Witness: witness, Room: room,
 		PrivateInputs: admission.PrivateInputs, ManagedPlain: managedPlain,
+	}
+	if admission.MaskRevisionSHA256 != "" {
+		if !lowerHex(admission.MaskRevisionSHA256, 64) {
+			return publicDisplaySource{}, ErrSourceLost
+		}
+		fields.AuthRevisionSHA256 = admission.MaskRevisionSHA256
 	}
 	if admission.TimerDue {
 		fields.TimerDue = 1
@@ -476,7 +485,8 @@ func (source publicDisplaySource) readSteppedRoom(ctx context.Context, owner ses
 		if len(page.Rows) > MaxEntries {
 			return sessionview.IRCPage{}, ErrInvalidPage
 		}
-		for _, row := range page.Rows {
+		for i, row := range page.Rows {
+			page.Rows[i].Text = maskRetiredSubscriptionTokens(row.Text)
 			if row.Direction != "incoming" ||
 				(row.Kind != "history_ready" && (row.Kind != "message" && row.Kind != "notice" || row.Stream == "")) {
 				return sessionview.IRCPage{}, ErrInvalidPage
@@ -615,6 +625,7 @@ func decodePublicDisplayPage(fields helperFields, ref agentbackend.ConversationR
 			}
 			row.Input.Sequence = seq
 		}
+		row.Text = maskRetiredSubscriptionTokens(row.Text)
 		if finalID != nil && row.Role == "assistant" && row.ID == *finalID {
 			page.DisplayFinalID = row.ID
 		}
@@ -688,4 +699,16 @@ func decodeMemberIRCDisplay(raw json.RawMessage, memberRoom string) *memberIRCDi
 		return nil
 	}
 	return &memberIRCDisplay{itemID: "team-irc:" + stream + ":" + strconv.FormatUint(sequence, 10), nick: nick}
+}
+
+// The reader masks exact live credentials. Retired subscription bearer
+// tokens can outlive a login file in retained transcripts. Do not retain
+// old credentials to recognize them.
+var subscriptionToken = regexp.MustCompile(`(?i:(?:bearer[ \t]+|(?:access|refresh)_token["' ]*[:=][ "']*)[a-z0-9._~+/-]+=*)|eyJ[A-Za-z0-9_-]+[.][A-Za-z0-9_-]+[.][A-Za-z0-9_-]+`)
+
+func maskRetiredSubscriptionTokens(text string) string {
+	if !strings.Contains(text, "eyJ") && !strings.ContainsAny(text, "bB_") {
+		return text
+	}
+	return subscriptionToken.ReplaceAllString(text, "[redacted]")
 }

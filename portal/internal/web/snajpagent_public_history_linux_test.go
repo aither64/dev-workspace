@@ -1369,3 +1369,49 @@ func TestSnajpagentRecentColdLanding(t *testing.T) {
 		t.Fatal("accepted corrupt preview")
 	}
 }
+
+func TestPublicHistoryLoginRenewal(t *testing.T) {
+	dir := t.TempDir()
+	var st unix.Stat_t
+	if err := unix.Stat(dir, &st); err != nil {
+		t.Fatal(err)
+	}
+	scope := sessionview.ManagedAuthDirectory{Device: uint64(st.Dev), Inode: st.Ino}
+	config := filepath.Join(dir, "config")
+	if err := os.WriteFile(config, nil, 0600); err != nil {
+		t.Fatal(err)
+	}
+	replace := func(tag string) snajpagentPublicHistoryFiles {
+		f := filepath.Join(dir, "next")
+		if err := os.WriteFile(f, nil, 0600); err != nil {
+			t.Fatal(err)
+		}
+		if err := unix.Setxattr(f, "user.snajpagent.auth-revision", []byte(tag), 0); err != nil {
+			if errors.Is(err, unix.ENOTSUP) || errors.Is(err, unix.EPERM) {
+				t.Skip("test filesystem disallows login revision xattrs")
+			}
+			t.Fatal(err)
+		}
+		if err := os.Rename(f, filepath.Join(dir, "codex.json")); err != nil {
+			t.Fatal(err)
+		}
+		files, err := sampleSnajpagentPublicHistoryFiles(config, config, dir, scope)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return files
+	}
+	old := replace(strings.Repeat("a", 32))
+	launch := old.displayMaskRevision(planDigest("launch"))
+	tag := strings.Repeat("b", 32)
+	fresh := replace(tag)
+	login := fresh.login
+	want := planDigest(fmt.Sprintf("%s.%d.%d.%d.%d", tag, login.device, login.inode, login.ctime.Sec, login.ctime.Nsec))
+	if want == launch || fresh.displayMaskRevision(launch) != want || old.unchanged() || old.displayMaskRevision(launch) != launch || fresh.displayMaskRevision("") != "" {
+		t.Fatal("login renewal changed launch evidence or used stale mask")
+	}
+	scope.Inode++
+	if _, err := sampleSnajpagentPublicHistoryFiles(config, config, dir, scope); err == nil {
+		t.Fatal("accepted a different login directory")
+	}
+}
