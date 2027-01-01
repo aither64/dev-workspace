@@ -206,8 +206,8 @@ func snajpagentLifecycleRoomOwners(ctx context.Context, scope SnajpagentReceiptS
 }
 
 func matchesSnajpagentFullLifecycleRoster(receipt snajpagentCreationReceipt, roster teamruntime.SnajpagentRoster) bool {
-	team := receipt.Request.Team
-	if team == nil || receipt.Snajpagent.IRCControlVersion != 2 || len(team.Preset.Members) != len(roster.Members) || len(team.AddIDs) != len(roster.Members) ||
+	team, err := receipt.Request.Team.withRoster(&roster)
+	if err != nil || team == nil || receipt.Snajpagent.IRCControlVersion != 2 || len(team.Preset.Members) != len(roster.Members) || len(team.AddIDs) != len(roster.Members) ||
 		receipt.ReceiptID != roster.RootCreationID || roster.IRC != nil {
 		return false
 	}

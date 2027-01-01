@@ -180,6 +180,15 @@ func (n ircRoomWireRecovery) rejoin(ctx context.Context, room *ircRoom, admit ad
 		if shouldYield(pairAllowance) {
 			return ErrIRCRoomRecoveryWait
 		}
+		if room.joining == address {
+			// Reuse the live peer repair protocol. A delayed acknowledgement
+			// stays with this pair and is drained before another offer.
+			if err := s.attachIRCRoomMember(ctx, room, address, admit, s.proveIRCRoomRejoinIdle); err != nil {
+				return err
+			}
+			advanced = true
+			continue
+		}
 		start := time.Now()
 		_, err := activateIRCPair(ctx, s.ircWriters["lead"], s.ircWriters[address], room.grant.Endpoint, admit,
 			func(pair *ircPair) {

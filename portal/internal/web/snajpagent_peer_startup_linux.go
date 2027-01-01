@@ -92,13 +92,17 @@ func snajpagentPeerStartupFrontier(ctx context.Context, op *SnajpagentTeamScope,
 func (s *Server) startSnajpagentIRCMember(ctx context.Context, config SnajpagentTeamConfig,
 	member teamruntime.MemberSpec, addID string,
 ) error {
+	return s.startRoomPeer(ctx, config, member, addID, nil)
+}
+
+func (s *Server) startRoomPeer(ctx context.Context, config SnajpagentTeamConfig, member teamruntime.MemberSpec, addID string, addition *roomAddition) error {
 	receipt, _, err := readSnajpagentLifecycleReceipt(config.Scope)
 	if err != nil || receipt.Request.Team == nil {
 		return errors.Join(err, teamruntime.ErrSnajpagentTeamHeld)
 	}
 	team := receipt.Request.Team
 	saved, savedAdd, found := team.member(member.Address)
-	if !found || saved != member || savedAdd != addID {
+	if addition == nil && (!found || saved != member || savedAdd != addID) || addition != nil && found {
 		return teamruntime.ErrSnajpagentTeamPolicy
 	}
 	packet, contextDigest, err := team.memberContext(member.Instructions)
@@ -141,6 +145,20 @@ func (s *Server) startSnajpagentIRCMember(ctx context.Context, config Snajpagent
 	if err != nil {
 		return err
 	}
+	if addition != nil {
+		// Re-resolve the exact selection under the same exclusive scope as Add.
+		// A concurrent request may have consumed this address in the meantime.
+		selected, err := s.fullTeamAddition(op, receipt, addition.request)
+		expanded, expandErr := team.withRoster(op.Roster)
+		if err != nil || expandErr != nil || selected != member || addition.request.MessageID != addID || !addition.admits(op.Roster) {
+			return errors.Join(teamruntime.ErrSnajpagentTeamConflict, op.Close(ctx))
+		}
+		if !slices.Contains(expanded.AddIDs, addID) {
+			expanded.Preset.Members = append(slices.Clone(expanded.Preset.Members), member)
+			expanded.AddIDs = append(slices.Clone(expanded.AddIDs), addID)
+		}
+		receipt.Request.Team = expanded
+	}
 	launch, err := reserveSnajpagentPeerStart(ctx, op, host, receipt, member, addID, packet, contextDigest, ini, pin)
 	if err := errors.Join(err, op.Close(ctx)); err != nil {
 		return err
@@ -154,6 +172,12 @@ func (s *Server) startSnajpagentIRCMember(ctx context.Context, config Snajpagent
 	// The supervisor opens this scope again to verify the issued startup.
 	// External Start/Inspect therefore runs after all local guards close.
 	reply, err := host.ExchangeMember(ctx, launch.fresh, launch.host, launch.uid, launch.operation, launch.ref)
+	// An issued frame may have been lost before admission. Only a fresh
+	// inspection proving absence or an ownerless refusal permits another
+	// Start. The supervisor repeats the lookup under its mutation slot.
+	if err == nil && addition != nil && launch.retryStart(reply) {
+		reply, err = host.ExchangeMember(ctx, launch.fresh, launch.host, launch.uid, supervisor.WorkerWireStart, launch.ref)
+	}
 	if err != nil || reply.Outcome != supervisor.WorkerFound || reply.Receipt == nil ||
 		reply.Receipt.State != supervisor.WorkerReady ||
 		(launch.saved.Worker != (supervisor.WorkerReceipt{}) && launch.saved.Worker != *reply.Receipt) {
@@ -181,6 +205,15 @@ type snajpagentPeerLaunch struct {
 	row       inputdelivery.ManagedAttempt
 	saved     teamruntime.SnajpagentPeerStartupProof
 	fork      *snajpagentWholeForkRole
+}
+
+func (l snajpagentPeerLaunch) retryStart(reply supervisor.WorkerWireReply) bool {
+	if l.operation != supervisor.WorkerWireInspect || l.saved.Worker != (supervisor.WorkerReceipt{}) || reply.Request.Worker != l.ref {
+		return false
+	}
+	return reply.Outcome == supervisor.WorkerMissing && reply.Receipt == nil ||
+		reply.Outcome == supervisor.WorkerFound && reply.Receipt != nil &&
+			*reply.Receipt == (supervisor.WorkerReceipt{RequestID: l.ref.RequestID, State: supervisor.WorkerRefused})
 }
 
 func reserveSnajpagentPeerStart(ctx context.Context, op *SnajpagentTeamScope, host *hostcontroller.Controller,
@@ -457,6 +490,12 @@ func completeSnajpagentPeerStart(ctx context.Context, op *SnajpagentTeamScope, l
 		})
 		next.Members[index].Ready = &teamruntime.SnajpagentRosterReady{RosterRevision: next.Revision,
 			BindingRevision: next.Revision + 3, SessionID: worker.Owner.SessionID, InstanceID: worker.Owner.InstanceID, Startup: &state.Startup}
+		if current.RoomIRC != nil {
+			room := *current.RoomIRC
+			room.RosterRevision = next.Revision
+			room.Owners = append(slices.Clone(room.Owners), teamruntime.SnajpagentIRCRoomOwner{Address: member.Selection.Address, WorkerSHA256: inputdelivery.Digest(launch.ref), Session: worker.Owner.SessionID, Instance: worker.Owner.InstanceID})
+			next.RoomIRC = &room
+		}
 	} else {
 		if member.Ready.Startup == nil || *member.Ready.Startup != state.Startup ||
 			member.Ready.SessionID != worker.Owner.SessionID || member.Ready.InstanceID != worker.Owner.InstanceID {

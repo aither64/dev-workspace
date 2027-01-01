@@ -88,7 +88,11 @@ func (s *Server) bindSnajpagentMemberStartupSource(ctx context.Context, op *Snaj
 		receipt.Request.InitialInput.PrivateInputSHA256 != "" || !matchesSnajpagentLeadCommitment(op.Custody, receipt) {
 		return zero, sessionlaunch.ErrHeld
 	}
-	role, addID, found := receipt.Request.Team.member(request.ref.Member)
+	team, err := receipt.Request.Team.withRoster(op.Roster)
+	if err != nil {
+		return zero, err
+	}
+	role, addID, found := team.member(request.ref.Member)
 	if !found || role != member.Selection || addID != member.AddID || request.startup.ContextSHA256 != member.HostContextSHA256 {
 		return zero, sessionlaunch.ErrHeld
 	}

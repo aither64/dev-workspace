@@ -55,6 +55,7 @@ type WorkerScope struct {
 	Executable            string
 	AuthDirectory         string
 	Environment           []string
+	retryRefused          bool
 	managedNew            bool
 	managedSessionV1      bool
 	nativeTeam            bool
@@ -261,6 +262,21 @@ func launchWorker(ctx context.Context, scope WorkerScope, request WorkerRequest,
 		return WorkerReceipt{}, err
 	}
 	dotdir := filepath.Join(directory, "dotdir")
+	if scope.retryRefused {
+		// Repeat the witness check under the member lock. A refused Start
+		// has no native owner. Its private config snapshots (including
+		// partial writes) can be recreated from the original staged input.
+		if err != nil || existing.Request != request || !request.IRCStartupPeer || request.Action != WorkerStart ||
+			existing.receipt() != (WorkerReceipt{RequestID: request.ID, State: WorkerRefused}) {
+			return WorkerReceipt{}, ErrWorkerHeld
+		}
+		for _, path := range []string{configSnapshot(directory, request.ID), TeamConfigPath(directory, request.ID)} {
+			if removeErr := os.Remove(path); removeErr != nil && !errors.Is(removeErr, os.ErrNotExist) {
+				return existing.receipt(), ErrWorkerHeld
+			}
+		}
+		err = os.ErrNotExist
+	}
 	if err == nil && existing.Request.ID == request.ID {
 		if existing.Request != request {
 			return existing.receipt(), ErrWorkerConflict

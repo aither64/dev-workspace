@@ -31,10 +31,21 @@ type SnajpagentIRCRoomOwner struct {
 }
 
 func (g SnajpagentIRCRoom) valid(r SnajpagentRoster) bool {
+	// While the final Add is starting, only the previously ready prefix
+	// owns the room. Ready publishes the new owner with the binding change.
+	count, revision := len(r.Members), r.Revision
+	if count > 0 && r.Members[count-1].Ready == nil {
+		last := r.Members[count-1]
+		if g.State != "enabled" || last.HostContextSHA256 == "" || last.PriorRosterRevision+1 != revision {
+			return false
+		}
+		count--
+		revision--
+	}
 	if !messageIDPattern.MatchString(g.Generation) || !strings.HasPrefix(g.Endpoint, "team/") ||
 		!snajpagentNativeID.MatchString(strings.TrimPrefix(g.Endpoint, "team/")) || !digestPattern.MatchString(g.SupervisorSHA256) ||
 		(g.State != "enabled" && g.State != "closing" && g.State != "revoked") ||
-		g.RosterRevision != r.Revision || len(g.Owners) != len(r.Members)+1 || len(g.Owners) < 2 || g.Owners[0].Address != "lead" {
+		g.RosterRevision != revision || len(g.Owners) != count+1 || len(g.Owners) < 2 || g.Owners[0].Address != "lead" {
 		return false
 	}
 	sessions := make(map[string]bool, len(g.Owners))

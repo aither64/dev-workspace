@@ -63,6 +63,20 @@ func (r SnajpagentRoster) BeforeLastAdd(addID string) (*SnajpagentRoster, bool) 
 	return &r, r.Validate() == nil
 }
 
+// BeforeRoomPublication lets the protected Team page show the committed
+// prefix when an append stopped between roster and binding publication.
+// The caller must verify this projection against the full saved binding.
+func (r SnajpagentRoster) BeforeRoomPublication(bindingRevision uint64) (*SnajpagentRoster, bool) {
+	if r.RoomIRC == nil || r.RoomIRC.State != "enabled" || len(r.Members) < 2 || r.Revision+2 != bindingRevision {
+		return nil, false
+	}
+	last := r.Members[len(r.Members)-1]
+	if last.Ready == nil {
+		return r.BeforeLastAdd(last.AddID)
+	}
+	return r.BeforeLastPeerReady(last.Selection.Address, last.AddID)
+}
+
 // BeforeLastReady recovers the exact member/assignment that owns a partial
 // publication. Its caller still verifies the committed delivery record.
 func (r SnajpagentRoster) BeforeLastReady(address, messageID string) (*SnajpagentRoster, bool) {
@@ -84,6 +98,15 @@ func (r SnajpagentRoster) beforeLastReady(address, id string, peer bool) (*Snajp
 				peer && member.Ready.Startup != nil && member.AddID == id) && member.Ready.RosterRevision == r.Revision {
 			r.Members = append([]SnajpagentRosterMember(nil), r.Members...)
 			r.Members[i].Ready = nil
+			if r.RoomIRC != nil {
+				if !peer || i != len(r.Members)-1 || r.RoomIRC.State != "enabled" {
+					return nil, false
+				}
+				room := *r.RoomIRC
+				room.Owners = room.Owners[:len(room.Owners)-1]
+				room.RosterRevision = member.PriorRosterRevision
+				r.RoomIRC = &room
+			}
 			r.Revision--
 			return &r, r.Validate() == nil
 		}
@@ -301,6 +324,23 @@ func (s *Store) PublishSnajpagentRoster(ctx context.Context, previous *Snajpagen
 	if err := ctx.Err(); err != nil {
 		return err
 	}
+	if previous != nil && previous.RoomIRC != nil {
+		aware, err := s.projectSnajpagentRoomRecovery(*previous)
+		if err != nil {
+			return err
+		}
+		if recovery := aware.RoomIRC.Recovery; recovery != nil {
+			candidate := next
+			room := *next.RoomIRC
+			room.Recovery = recovery
+			candidate.RoomIRC = &room
+			if err := s.stageSnajpagentRoomRecovery(aware, candidate); err != nil {
+				return err
+			}
+		} else if err := s.checkSnajpagentRoomLegacyWrite(*previous, next); err != nil {
+			return err
+		}
+	}
 	return monitoroperation.WritePiRecord(s.path(next.Slug), next, maxRosterBytes)
 }
 
@@ -373,6 +413,32 @@ func snajpagentRosterChange(previous *SnajpagentRoster, next SnajpagentRoster) (
 			return zero, errSnajpagentRosterConflict
 		}
 		return next.Members[0], nil
+	}
+	if previous.RoomIRC != nil {
+		// A live room can grow by exactly one IRC peer. Neither phase
+		// may replace an existing owner, generation or member.
+		if previous.Validate() != nil || next.Validate() != nil || previous.RoomIRC.State != "enabled" || next.Revision != previous.Revision+1 {
+			return zero, errSnajpagentRosterConflict
+		}
+		added := next.Members[len(next.Members)-1]
+		if added.HostContextSHA256 == "" {
+			return zero, errSnajpagentRosterConflict
+		}
+		var prior *SnajpagentRoster
+		var ok bool
+		if added.Ready == nil {
+			prior, ok = next.BeforeLastAdd(added.AddID)
+		} else {
+			prior, ok = next.BeforeLastPeerReady(added.Selection.Address, added.AddID)
+			owner := next.RoomIRC
+			if owner == nil || owner.Owners[len(owner.Owners)-1].Instance != added.Ready.InstanceID {
+				return zero, errSnajpagentRosterConflict
+			}
+		}
+		if !ok || !reflect.DeepEqual(prior, previous) {
+			return zero, errSnajpagentRosterConflict
+		}
+		return added, nil
 	}
 	root := next
 	root.Members, root.Revision = previous.Members, previous.Revision

@@ -63,7 +63,9 @@ func (r snajpagentRoomBindings) valid() bool {
 		return false
 	}
 	if prior.Generation == prepared.Generation && prior.Generation != "" {
-		if reflect.DeepEqual(prior, prepared) {
+		// An append changes the roster hash while keeping the same
+		// room and epoch. The roster CAS verifies the exact prior prefix.
+		if reflect.DeepEqual(prior.Epoch, prepared.Epoch) {
 			return true
 		}
 		return prior.RosterSHA256 == prepared.RosterSHA256 && prior.Epoch != nil && prepared.Epoch != nil &&

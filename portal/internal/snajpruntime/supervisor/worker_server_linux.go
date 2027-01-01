@@ -95,8 +95,17 @@ func (s *workerServer) handle(ctx context.Context, wire WorkerWireRequest) Worke
 		defer memberProof.Release()
 	}
 	if member || request.ManagedNewV1 != "" {
-		// Existing v2 member and managed New attempts are Inspect-only.
-		_, outcome := s.lookup(request)
+		// Only a live Add with a witnessed, ownerless refusal can reissue
+		// the same Start. Unknown and Pending remain Inspect-only.
+		prior, outcome := s.lookup(request)
+		if member && memberProof.RoomAddition && outcome == WorkerFound && prior != nil &&
+			request.IRCStartupPeer && request.Action == WorkerStart && *prior == (WorkerReceipt{RequestID: request.ID, State: WorkerRefused}) {
+			value, _ := s.memberOutcomes.Load(request.Member)
+			if witness, ok := value.(workerOutcomeWitness); ok && witness.ref == wire.Worker && witness.receipt == *prior {
+				memberProof.retryRefused = true
+				goto launch
+			}
+		}
 		if !request.ManagedResume.IsZero() && outcome == WorkerHeld {
 			// The retained predecessor has the old invocation binding. Only
 			// launchWorker may reopen and replace that exact record under the

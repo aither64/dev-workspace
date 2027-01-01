@@ -1106,3 +1106,41 @@ func TestInterleavedTeamStageReferences(t *testing.T) {
 		t.Fatalf("re-encoded interleaved stages (%.0f allocations)", a)
 	}
 }
+
+func TestRoomAdditionReissuesOnlyOwnerlessRefusal(t *testing.T) {
+	for _, first := range []error{ErrIdentity, ownerlaunch.ErrUncertain} {
+		scope, req, dir := workerFixture(t)
+		scope.Executable = filepath.Join(scope.Host.Descriptor.AppStorePath, "bin", "snajpagent")
+		scope.managedNew, scope.managedSessionV1, scope.nativeTeam, scope.nativeTeamFallback = true, true, true, true
+		req.Member, req.AddID, req.MemberIncarnation = "implementer2", req.ID, strings.Repeat("a", 64)
+		req.IRCControl, req.IRCStartupPeer, req.NativeTeamFallback = true, true, true
+		req.HostContext, req.HostContextSHA256, _ = TeamHostContext("Member role", []string{"lead", req.Member})
+		if err := os.Rename(dir, filepath.Join(filepath.Dir(dir), req.Member)); err != nil {
+			t.Fatal(err)
+		}
+		calls := 0
+		start := func(context.Context, ownerlaunch.Request) (ownerlaunch.Owner, error) {
+			calls++
+			if calls == 1 {
+				return ownerlaunch.Owner{}, first
+			}
+			return workerIdentity(scope), nil
+		}
+		r, err := launchWorker(t.Context(), scope, req, start, prohibitVerify(t))
+		if !errors.Is(err, ErrWorkerHeld) || calls != 1 {
+			t.Fatalf("first start: %v, %v", r.State, err)
+		}
+		scope.retryRefused = true
+		r, err = launchWorker(t.Context(), scope, req, start, prohibitVerify(t))
+		if first == ownerlaunch.ErrUncertain {
+			if !errors.Is(err, ErrWorkerHeld) || calls != 1 {
+				t.Fatal("retried unknown worker")
+			}
+		} else if err != nil || r.State != WorkerReady || calls != 2 {
+			t.Fatalf("refusal did not become ready: %v, %v", r.State, err)
+		}
+		if _, err := launchWorker(t.Context(), scope, req, start, prohibitVerify(t)); !errors.Is(err, ErrWorkerHeld) || calls > 2 {
+			t.Fatal("repeated terminal start")
+		}
+	}
+}

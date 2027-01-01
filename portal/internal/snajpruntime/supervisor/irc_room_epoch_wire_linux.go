@@ -36,14 +36,18 @@ func (c *ircRoomEpochCommand) exchange(ctx context.Context, room *ircRoom, write
 	if c.proved {
 		return nil
 	}
-	if room.latch == nil || writer.version != 2 || !writerChannelOpen(writer.channel) ||
+	latch := room.latch
+	if extra := room.extraLatches[writer]; extra != nil {
+		latch = extra
+	}
+	if latch == nil || writer.version != 2 || !writerChannelOpen(writer.channel) ||
 		writer.pendingRelease != nil || writer.pendingContactRelease != nil ||
 		(writer.pendingRun != nil && writer.pendingRun != &c.ircRoomCommand) {
 		return ErrIdentity
 	}
 	if !c.issued {
 		frame := writer.frame(side, command, room.grant.RecoveryEpoch, room.grant.Endpoint)
-		room.latch.stamp(&frame)
+		latch.stamp(&frame)
 		c.expected, c.busy = frame, frame
 		c.expected[1], c.busy[1] = response, busy
 		err := issueIRCEffect(ctx, admit, func() error {
@@ -58,10 +62,10 @@ func (c *ircRoomEpochCommand) exchange(ctx context.Context, room *ircRoom, write
 			}
 			var rights []byte
 			if command == ircRoomPrepare {
-				if room.latch.peer < 0 {
+				if latch.peer < 0 {
 					return errIRCRoomRecoveryCut
 				}
-				rights = unix.UnixRights(room.latch.peer)
+				rights = unix.UnixRights(latch.peer)
 			}
 			c.issued, writer.pendingRun = true, &c.ircRoomCommand
 			err := writeRoomEpochPacket(writer.channel, frame, rights)

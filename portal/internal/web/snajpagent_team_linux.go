@@ -245,6 +245,14 @@ func (s *Server) snajpagentTeamAPI(w http.ResponseWriter, r *http.Request, summa
 		return true
 	}
 	defer operation.Close(ctx)
+	if exclusive && operation.Custody.Spec.Worker.HostContextSHA256 != "" {
+		if err := s.addRoomPeer(ctx, operation, request); err != nil {
+			s.writeJSON(w, http.StatusConflict, map[string]string{"error": "Could not confirm the new member’s connection to the team room."})
+		} else {
+			s.writeJSON(w, http.StatusOK, map[string]bool{"ok": true})
+		}
+		return true
+	}
 	if r.Method == http.MethodPost {
 		switch request.Action {
 		case "add":

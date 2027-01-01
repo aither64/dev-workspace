@@ -6080,6 +6080,55 @@
     return [pair.model, pair.reasoningEffort, settings.pending ? "Pending" : settings.unconfirmed ? "Change unconfirmed" : ""].filter(Boolean).join(" · ");
   };
 
+  const setTeamEfforts = (model, effort, preferred) => {
+    const choices = (model.selectedOptions[0]?.dataset.efforts || "").trim().split(/\s+/).filter(Boolean);
+    effort.replaceChildren(...choices.map(value => new Option(value, value)));
+    effort.value = choices.includes(preferred) ? preferred : "";
+  };
+
+  const bindRoomAddition = (panel, browser) => {
+    const form = panel.querySelector('[data-direct-team-form][data-action="add"]');
+    if (!form?.elements.model) return {};
+    const {role, model, effort} = form.elements;
+    const key = "workspace.team.add." + panel.dataset.protectedTeam;
+    const apply = selection => {
+      role.value = selection.role;
+      model.value = selection.model;
+      setTeamEfforts(model, effort, selection.reasoningEffort);
+    };
+    const defaults = () => {
+      const row = Array.from(panel.querySelectorAll("#team-role-defaults [data-role]"))
+        .find(item => item.dataset.role === role.value);
+      apply({role: role.value, model: row?.dataset.model || "", reasoningEffort: row?.dataset.effort || ""});
+    };
+    defaults();
+    role.addEventListener("change", defaults);
+    model.addEventListener("change", () => setTeamEfforts(model, effort, effort.value));
+    // Keep an uncertain Add tied to its original UUID across reloads.
+    try {
+      const saved = JSON.parse(browser.sessionStorage.getItem(key));
+      if (saved?.role && saved.model && saved.reasoningEffort) {
+        apply(saved);
+        if (saved.messageId) {
+          form.hidden = false;
+          form.dataset.piAddition = JSON.stringify({action:"add", role:saved.role, model:saved.model,
+            reasoningEffort:saved.reasoningEffort, messageId:saved.messageId});
+          role.disabled = model.disabled = effort.disabled = true;
+          form.querySelector('button[type="submit"]').textContent = "Retry adding member";
+        } else browser.sessionStorage.removeItem(key);
+      }
+    } catch {}
+    return {
+      restoreAdd(form) {
+        try { browser.sessionStorage.setItem(key, form.dataset.piAddition); } catch {}
+      },
+      onAdd(form, {role, model, reasoningEffort}) {
+        try { browser.sessionStorage.setItem(key, JSON.stringify({role, model, reasoningEffort})); } catch {}
+        browser.location.reload();
+      },
+    };
+  };
+
   const bindTeamWorkerSettings = ({page, panel, active, send, read, confirm}) => {
     const dialog = page.getElementById("team-settings-dialog");
     if (!dialog) return null;
@@ -6099,9 +6148,7 @@
         (target.settings.model === model.value && target.settings.reasoningEffort === effort.value);
     };
     const showEfforts = preferred => {
-      const choices = (model.selectedOptions[0]?.dataset.efforts || "").trim().split(/\s+/).filter(Boolean);
-      effort.replaceChildren(...choices.map(value => new Option(value, value)));
-      effort.value = choices.includes(preferred) ? preferred : "";
+      setTeamEfforts(model, effort, preferred);
       update();
     };
     model.addEventListener("change", () => showEfforts(effort.value));
@@ -6168,7 +6215,7 @@
     const slug = body.dataset.session;
     const active = () => currentScope() && !page.hidden && panel.classList.contains("active");
     const send = (body, signal) => sendProtectedTeamAction(request, slug, panel.dataset.protectedTeam, body, signal);
-    bindTeamForms({root: panel, browser, send, permitted: active, managed: true, protectedTeam: true,
+    bindTeamForms({root: panel, browser, send, permitted: active, managed: true, protectedTeam: true, ...bindRoomAddition(panel, browser),
       reload: () => browser.location.reload(),
     });
 

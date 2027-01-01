@@ -1216,7 +1216,15 @@ func (s *Server) setSnajpagentTeamPage(ctx context.Context, r *http.Request, dat
 	}
 	data.TeamIRCAutomatic = lead.receipt.Request.Team != nil
 	if data.TeamIRCAutomatic {
-		view.CanAdd = false
+		view.CanAdd = writable && !lead.recovered && s.installedTeams != nil && s.installedTeams.Catalog != nil &&
+			s.installedTeams.Catalog.CatalogDigest == lead.receipt.Request.Team.Preset.CatalogDigest &&
+			canGrowRoom(lead.custody.Spec.Worker, lead.custody.Spec.Descriptor.AppStorePath, lead.receipt, &roster)
+		view.RetryAddOnly = view.CanAdd && (len(roster.Members) >= s.installedTeams.Catalog.Capacity.RequiredNativeChildThreads ||
+			roster.Members[len(roster.Members)-1].Ready == nil)
+		if view.CanAdd && view.WorkerModels == nil {
+			view.WorkerModels = teamWorkerModels(s.config.SnajpagentNew.teamMenu(lead.custody.Spec.Descriptor.AppStorePath, lead.receipt), teamWorkerProvider(lead.custody.Spec.Worker))
+			view.CanAdd = len(view.WorkerModels) > 0
+		}
 		if room != nil {
 			room.setPage(data)
 		} else {
@@ -1236,6 +1244,9 @@ func (s *Server) setSnajpagentTeamPage(ctx context.Context, r *http.Request, dat
 	data.TeamCount = countSnapshot{Known: true, Value: len(view.Rows), ObservedAt: time.Now().UTC().Format(time.RFC3339)}
 	data.TeamView, data.ProtectedTeam, data.TeamExecutionAccess = view, true, "full_access"
 	data.TeamRoles = teamRoles(s.directTeamPresets())
+	if data.TeamIRCAutomatic && view.CanAdd {
+		data.TeamRoleDefaults = s.roleDefaults(&teamruntime.Roster{PresetID: lead.receipt.Request.Team.Preset.ID}, data.TeamRoles)
+	}
 	data.TeamOperatorScope = SnajpagentTeamScopeKey(lead.binding)
 	data.protectedTeamContinuity = inputdelivery.Digest(roster)
 	return room, nil

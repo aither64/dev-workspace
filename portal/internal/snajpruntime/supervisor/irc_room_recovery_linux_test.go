@@ -6,6 +6,8 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"net"
+	"os"
 	"reflect"
 	"testing"
 	"time"
@@ -291,5 +293,77 @@ func TestIRCRoomLifecycleWithdrawalUsesScopedRetirement(t *testing.T) {
 	}
 	if !reflect.DeepEqual(steps, []string{"hold", "scoped release"}) {
 		t.Fatalf("lifecycle did not settle once in scope: %v", steps)
+	}
+}
+
+func TestIRCRoomAppendKeepsExistingLatch(t *testing.T) {
+	ctx := t.Context()
+	lead, leadPeer := rejoinTestWriter(t, int32(os.Getpid()), "a")
+	peer, _ := rejoinTestWriter(t, 12, "b")
+	added, _ := rejoinTestWriter(t, 13, "c")
+	server := &workerServer{teamContext: ctx, ircWriters: map[string]*ircWriter{"lead": lead, "implementer0": peer, "implementer1": added}}
+	grant := IRCRoomGrant{Endpoint: "team/aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa", RecoveryEpoch: 1,
+		Owners: []IRCRoomOwner{{Ref: WorkerRequestRef{Member: "lead"}, Owner: lead.owner},
+			{Ref: WorkerRequestRef{Member: "implementer0"}, Owner: peer.owner}}}
+	req := IRCWireRequest{Operation: IRCRoomAttach, Member: "implementer1", Generation: "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"}
+	room := server.newIRCRoom(req, grant)
+	defer room.stop()
+	defer room.cutStreams()
+	room.running = true
+	room.controls = map[string]*net.UnixConn{"lead": lead.channel, "implementer0": peer.channel}
+	if err := room.latch.enable(); err != nil {
+		t.Fatal(err)
+	}
+	grant.Owners = append(grant.Owners, IRCRoomOwner{Ref: WorkerRequestRef{Member: req.Member}, Owner: added.owner})
+	old := grant.Owners[1]
+	grant.Owners[1].Ref.Member = "other"
+	if server.appendRoomOwner(room, req, grant) {
+		t.Fatal("replaced existing owner")
+	}
+	if room.admits(IRCRoomOperator, grant) {
+		t.Fatal("operator accepted a changed prefix")
+	}
+	grant.Owners[1] = old
+	if !room.admits(IRCRoomOperator, grant) || room.admits(IRCRoomStatus, grant) {
+		t.Fatal("operator lost the original route before attach or status accepted a pending seat")
+	}
+	if !server.appendRoomOwner(room, req, grant) || server.appendRoomOwner(room, req, grant) {
+		t.Fatal("expected exactly one append")
+	}
+	latch := room.extraLatches[added]
+	if latch == nil || latch.enabled || !room.latch.enabled || !room.matches(grant) || room.controls[req.Member] != nil {
+		t.Fatal("missing independent admission or control")
+	}
+	room.drain = func() error { return nil }
+	calls := 0
+	denyClient := func(_ context.Context, issue func() error) error {
+		calls++
+		if calls == 3 {
+			return ErrIdentity
+		}
+		if err := issue(); err != nil {
+			return err
+		}
+		if calls == 2 {
+			_, accepted := rejoinTestReceiveOffer(t, ctx, leadPeer)
+			return writeWriterPacket(ctx, leadPeer, accepted[:])
+		}
+		return nil
+	}
+	if err := server.attachIRCRoomMember(ctx, room, req.Member, denyClient, nil); err == nil ||
+		room.heldPeer != req.Member || !room.live() || !writerChannelOpen(lead.channel) || !writerChannelOpen(peer.channel) {
+		t.Fatal("failed transfer interrupted existing room")
+	}
+	if err := added.channel.Close(); err != nil {
+		t.Fatal(err)
+	}
+	for _, ch := range room.controls {
+		if !writerChannelOpen(ch) {
+			t.Fatal("joining control loss reached the original watch")
+		}
+	}
+	room.cutStreams()
+	if latch.control >= 0 || room.latch.control >= 0 {
+		t.Fatal("room cut missed a writer")
 	}
 }

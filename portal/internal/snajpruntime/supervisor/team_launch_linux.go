@@ -37,6 +37,8 @@ type TeamAuthority struct {
 }
 
 type MemberLaunchAdmission struct {
+	RoomAddition  bool // live Add only, never initial startup or resume
+	retryRefused  bool // set only after matching the synced refusal witness
 	LeadRef       WorkerRequestRef
 	Lead          WorkerReceipt
 	Instructions  string
@@ -176,7 +178,9 @@ func (s *workerServer) launchRequest(ctx context.Context, request WorkerRequest,
 			return WorkerReceipt{}, channels, err
 		}
 	}
-	receipt, err := launchWorker(ctx, s.scopeForRequest(request), request, func(ctx context.Context, native ownerlaunch.Request) (ownerlaunch.Owner, error) {
+	scope := s.scopeForRequest(request)
+	scope.retryRefused = proof.retryRefused
+	receipt, err := launchWorker(ctx, scope, request, func(ctx context.Context, native ownerlaunch.Request) (ownerlaunch.Owner, error) {
 		if checkAdmission && request.Action == WorkerResume {
 			if err := s.team.IRC(ctx, s.scope.Host, request); err != nil {
 				return ownerlaunch.Owner{}, err

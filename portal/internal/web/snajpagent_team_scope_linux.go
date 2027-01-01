@@ -57,6 +57,11 @@ func (s *Server) admitSnajpagentLeadTeam(ctx context.Context, scope SnajpagentRe
 	if roomRoster != nil {
 		// The paired loader validates the Room record. Verify the rest
 		// of that exact snapshot against both saved bindings below.
+		if prior, ok := roomRoster.BeforeRoomPublication(binding.Revision); ok {
+			// Project only the last committed roster for this read. The
+			// binding check below still verifies every conversation.
+			roomRoster = prior
+		}
 		roster = *roomRoster
 		roster.RoomIRC = nil
 	} else {
@@ -320,8 +325,14 @@ func openSnajpagentTeamScopeLocked(ctx context.Context, config SnajpagentTeamCon
 				return nil
 			}
 		}
-		if startupAddress != "" {
-			if prior, ok := roster.BeforeLastPeerReady(startupAddress, addID); ok &&
+		address := startupAddress
+		if address == "" && exclusive && write && addID != "" && roster.RoomIRC != nil && len(roster.Members) > 0 {
+			// A browser retry knows the UUID, but has no address until
+			// the original Add is resolved under this lock.
+			address = roster.Members[len(roster.Members)-1].Selection.Address
+		}
+		if address != "" {
+			if prior, ok := roster.BeforeLastPeerReady(address, addID); ok &&
 				prior.VerifyBinding(original, current) == nil {
 				operation.partialReady = prior
 				return nil

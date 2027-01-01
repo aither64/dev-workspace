@@ -317,7 +317,7 @@
   {{if .ProtectedLead}}{{template "session-fork-dialog" .}}{{end}}
   {{if or (not .ProtectedLead) .ProtectedLifecycle}}{{template "session-lifecycle-dialogs" .}}{{end}}
   {{if .HasTasks}}<script src="/static/tasks.js?v=7" defer></script>{{end}}
-  <script src="/static/app.js?v=1782" defer></script>
+  <script src="/static/app.js?v=1783" defer></script>
   {{if not .ProtectedLead}}
   <script src="/static/session-attention-store.js?v=4" defer></script>
   <script src="/static/browser-notifications.js?v=6" defer></script>
@@ -401,8 +401,8 @@
   {{end}}
   {{if .TeamManagement.CanAdd}}
   <div id="team-role-defaults" hidden>{{range .TeamRoleDefaults}}<span data-role="{{.Role}}" data-model="{{.Model}}" data-effort="{{.Effort}}" data-source="{{.Source}}"></span>{{end}}</div>
-  <form class="stack managed-team-form" data-direct-team-form data-action="add">
-    <h3>Add member</h3><div class="field-grid team-add-fields"><label>Role<select name="role" required>{{range .TeamRoles}}<option value="{{.ID}}"{{if eq .ID "implementer"}} selected{{end}}>{{.Label}}</option>{{end}}</select></label>{{if not .ProtectedTeam}}<label>Model<select name="model" data-model-select required><option value="">Loading models…</option></select></label><label>Reasoning<select name="effort" data-effort-select required><option value="">Loading efforts…</option></select></label>{{end}}</div>
+  <form class="stack managed-team-form" data-direct-team-form data-action="add"{{if .TeamManagement.RetryAddOnly}} hidden{{end}}>
+    <h3>Add member</h3><div class="field-grid team-add-fields"><label>Role<select name="role" required>{{range .TeamRoles}}<option value="{{.ID}}"{{if eq .ID "implementer"}} selected{{end}}>{{.Label}}</option>{{end}}</select></label>{{if or (not .ProtectedTeam) .TeamIRCAutomatic}}<label>Model<select name="model" data-model-select required>{{range .TeamManagement.WorkerModels}}<option value="{{.Model}}" data-efforts="{{range .Efforts}}{{.}} {{end}}">{{.Model}}</option>{{else}}<option value="">Loading models…</option>{{end}}</select></label><label>Reasoning<select name="effort" data-effort-select required><option value="">Loading efforts…</option></select></label>{{end}}</div>
     <button type="submit">Add member</button><p class="operation-progress" role="status" aria-live="polite" hidden></p>
   </form>
   {{end}}
