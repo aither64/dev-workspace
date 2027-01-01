@@ -1770,7 +1770,7 @@ buildGoModule ({
           chmod 0444 "$peer_marker"
           printf '1\n' >"$out/share/dev-workspace/snajpagent-team-add-v2"
           chmod 0444 "$out/share/dev-workspace/snajpagent-team-add-v2"
-          printf '1\n' >"$out/share/dev-workspace/snajpagent-team-add-resume"
+          printf '2\n' >"$out/share/dev-workspace/snajpagent-team-add-resume"
           chmod 0444 "$out/share/dev-workspace/snajpagent-team-add-resume"
         ''}
       )
@@ -2028,6 +2028,10 @@ buildGoModule ({
                   ${lib.optionalString ((updatePackage.primaryCLI or null) != null) ''
                     mv "$out/share/dev-workspace/portal-serving-primary.json" "$out/share/dev-workspace/portal-serving-room.json"
                     ${jq}/bin/jq -c --arg prior '${updatePackage.primaryCLI.primary}' --arg target '${updatePackage.primaryCLI.target}' '.primaryPackage = $prior | .updatePackage = $target' ${servingDeclaration} > "$out/share/dev-workspace/portal-serving-primary.json"
+                    ${lib.optionalString ((updatePackage.roomCLI or null) != null) ''
+                      mv "$out/share/dev-workspace/portal-serving-room.json" "$out/share/dev-workspace/portal-serving-join.json"
+                      ${jq}/bin/jq -c --arg prior '${updatePackage.roomCLI.primary}' --arg target '${updatePackage.roomCLI.target}' '.primaryPackage = $prior | .updatePackage = $target' ${servingDeclaration} > "$out/share/dev-workspace/portal-serving-room.json"
+                    ''}
                   ''}
                 ''}
                 ${jq}/bin/jq -c --arg prior '${updatePackage.viewerCLI.primary}' --arg target '${updatePackage.viewerCLI.target}' '.primaryPackage = $prior | .updatePackage = $target' ${servingDeclaration} > "$out/share/dev-workspace/portal-serving-viewer.json"

@@ -300,6 +300,7 @@ func (s *workerServer) retainWriterChannels(ctx context.Context, witness workerO
 			writer.resumeRoomCut = resumeRoomCut
 			writer.recoveryOperation = request.ManagedResume.RecoveryOperation
 			writer.updateResume = updateResume
+			writer.startedPeer = request.Action == WorkerStart && request.IRCStartupPeer
 			writer.nativeTeamFallback = request.NativeTeamFallback
 			writer.nativeDirect = request.NativeDirect
 			writer.primaryDaybreak = request.PrimaryDaybreak

@@ -411,6 +411,16 @@ func (r *ircRoom) matches(grant IRCRoomGrant) bool {
 	return r.grant.Endpoint == grant.Endpoint && slices.Equal(r.grant.Owners, grant.Owners)
 }
 
+// Only workers resumed together carry the same native update ID. A peer
+// started in this supervisor after release has no update to replay. Its
+// launch and Ready witness are still bound to the exact roster grant.
+func (w *ircWriter) matchesRoomUpdate(lead *ircWriter) bool {
+	if w.startedPeer {
+		return w.updateResume.OperationID == "" && w.recoveryOperation == ""
+	}
+	return w.updateResume.OperationID == lead.updateResume.OperationID
+}
+
 func (s *workerServer) matchesIRCRoom(grant IRCRoomGrant) bool {
 	if len(grant.Owners) < 2 || grant.Owners[0].Ref.Member != "lead" {
 		return false
@@ -431,7 +441,7 @@ func (s *workerServer) matchesIRCRoom(grant IRCRoomGrant) bool {
 		if writer == nil || writer.version != 2 || writer.owner != owner.Owner ||
 			writer.nativeTeamFallback != leadWriter.nativeTeamFallback ||
 			writer.nativeDirect != leadWriter.nativeDirect || writer.primaryDaybreak != leadWriter.primaryDaybreak ||
-			writer.updateResume.OperationID != leadWriter.updateResume.OperationID {
+			!writer.matchesRoomUpdate(leadWriter) {
 			return false
 		}
 		if address == "lead" {

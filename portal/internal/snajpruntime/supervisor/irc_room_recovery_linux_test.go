@@ -306,6 +306,8 @@ func checkRoomAppendFailure(t *testing.T, failure string) {
 	lead, leadPeer := rejoinTestWriter(t, int32(os.Getpid()), "a")
 	peer, _ := rejoinTestWriter(t, 12, "b")
 	added, joiningPeer := rejoinTestWriter(t, 13, "c")
+	lead.updateResume.OperationID = "prior"
+	peer.updateResume.OperationID = lead.updateResume.OperationID
 	server := &workerServer{teamContext: ctx, ircWriters: map[string]*ircWriter{"lead": lead, "implementer0": peer, "implementer1": added}}
 	grant := IRCRoomGrant{Endpoint: "team/aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa", RecoveryEpoch: 1,
 		Owners: []IRCRoomOwner{{Ref: WorkerRequestRef{Member: "lead"}, Owner: lead.owner},
@@ -320,6 +322,26 @@ func checkRoomAppendFailure(t *testing.T, failure string) {
 		t.Fatal(err)
 	}
 	grant.Owners = append(grant.Owners, IRCRoomOwner{Ref: WorkerRequestRef{Member: req.Member}, Owner: added.owner})
+	for i, owner := range grant.Owners {
+		witness := workerOutcomeWitness{ref: owner.Ref, receipt: WorkerReceipt{State: WorkerReady, Owner: owner.Owner}}
+		if i == 0 {
+			server.managedReady.Store(&witness)
+		} else {
+			server.memberOutcomes.Store(owner.Ref.Member, witness)
+		}
+	}
+	if server.matchesIRCRoom(grant) {
+		t.Fatal("resumed member without matching update admitted")
+	}
+	added.startedPeer = true
+	if !server.matchesIRCRoom(grant) {
+		t.Fatal("new peer rejected after release")
+	}
+	peer.updateResume.OperationID = "other"
+	if server.matchesIRCRoom(grant) {
+		t.Fatal("crossed update admitted on append")
+	}
+	peer.updateResume.OperationID = lead.updateResume.OperationID
 	old := grant.Owners[1]
 	grant.Owners[1].Ref.Member = "other"
 	if server.appendRoomOwner(room, req, grant) {

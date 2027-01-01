@@ -51,6 +51,7 @@ type ircWriter struct {
 	resumeRoomCut      uint64
 	recoveryOperation  string
 	updateResume       sessionview.UpdateResumeTarget
+	startedPeer        bool
 	nativeTeamFallback bool
 	nativeDirect       bool
 	primaryDaybreak    bool

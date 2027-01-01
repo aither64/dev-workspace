@@ -282,7 +282,10 @@ func (n ircRoomWireRecovery) proveRoutes(ctx context.Context, room *ircRoom) (se
 			}
 		}
 		cut := room.epochWriters[address].cut
-		current, err := n.server.proveIRCWriterJoinsAfter(ctx, room.grant.Endpoint, owner, n.server.ircWriters[address], cut, true)
+		// During an append only the joiner is latched. The other writers
+		// have already released their update and must prove live routes.
+		wait := !room.running || room.joining == address
+		current, err := n.server.proveIRCWriterJoinsAfter(ctx, room.grant.Endpoint, owner, n.server.ircWriters[address], cut, wait)
 		if err != nil {
 			return directory, roomRecoveryReplyError(err)
 		}
