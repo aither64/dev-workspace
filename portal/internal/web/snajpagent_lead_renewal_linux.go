@@ -234,7 +234,7 @@ func bindSnajpagentLeadRenewalPublication(transport *snajpagentHistoryTransport,
 		if check(ctx) != nil || ctx.Err() != nil || transport.status != http.StatusOK {
 			return sessionlaunch.ErrHeld
 		}
-		if transport.wrote && !grant.publicReader.CompareAndSwap(nil, snajpagentStrictHistorySelection) {
+		if transport.wrote && !grant.claimStrictHistory() {
 			return sessionlaunch.ErrHeld
 		}
 		return nil

@@ -15,6 +15,7 @@ import (
 	"reflect"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/aither64/codex-web/conversation"
 	"github.com/aither64/codex-web/conversation/backend"
@@ -1274,5 +1275,97 @@ func TestSnajpagentColdStartupRetry(t *testing.T) {
 	}
 	if calls != 1 {
 		t.Fatalf("failed verification must retry once, got %d calls", calls)
+	}
+}
+
+func TestSnajpagentRecentColdLanding(t *testing.T) {
+	root := t.TempDir()
+	var stat unix.Stat_t
+	if err := unix.Lstat(root, &stat); err != nil {
+		t.Fatal(err)
+	}
+	for _, name := range []string{"config", "gateway", "codex.json"} {
+		if err := os.WriteFile(filepath.Join(root, name), []byte("private"), 0600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	files, err := sampleSnajpagentPublicHistoryFiles(filepath.Join(root, "config"), filepath.Join(root, "gateway"), root, sessionview.ManagedAuthDirectory{Device: uint64(stat.Dev), Inode: stat.Ino})
+	if err != nil {
+		t.Fatal(err)
+	}
+	newGrant := func() *snajpagentHistoryGrant {
+		g := &snajpagentHistoryGrant{ctx: t.Context()}
+		g.audience.handle.Generation = "worker"
+		g.audience.sensitive = true
+		g.recent.slot = filepath.Join(root, "slot")
+		return g
+	}
+	reader := snajpagentPublicHistoryReader{executable: "/reader"}
+	warm := newGrant()
+	warm.publicReader.Store(&reader)
+	warm.recent.remember(history.Watermark{Sequence: 5, End: 55}, reader, files, []backend.TranscriptEntry{{Kind: "agentMessage", Text: "shown"}, {Kind: "tool", Text: "hidden"}})
+	warm.saveRecent()
+	raw, err := os.ReadFile(warm.recent.slot)
+	if err != nil || strings.Contains(string(raw), root) || strings.Contains(string(raw), "hidden") {
+		t.Fatal("preview was not limited to published fields", err)
+	}
+	resolve := func() (string, snajpagentPublicHistoryFiles, error) { return reader.executable, files, nil }
+	for _, change := range []func(*snajpagentHistoryGrant){
+		func(g *snajpagentHistoryGrant) { g.audience.handle.Generation = "other" },
+		func(g *snajpagentHistoryGrant) { g.audience.receipt.Slug = "other" },
+		func(g *snajpagentHistoryGrant) { g.audience.sensitive = false },
+		func(g *snajpagentHistoryGrant) { g.audience.policyRevision = "other" },
+		func(g *snajpagentHistoryGrant) { g.audience.deletionEpoch = "other" },
+	} {
+		g := newGrant()
+		change(g)
+		g.restoreRecent(resolve)
+		if g.recent.latest.Load() != nil {
+			t.Fatal("accepted another audience")
+		}
+	}
+	info, err := os.Stat(warm.recent.slot)
+	if err != nil || info.Mode().Perm() != 0600 {
+		t.Fatal("cache file is not private")
+	}
+	expired := time.Now().Add(-13 * time.Hour)
+	if err = os.Chtimes(warm.recent.slot, expired, expired); err != nil {
+		t.Fatal(err)
+	}
+	cold := newGrant()
+	cold.restoreRecent(func() (string, snajpagentPublicHistoryFiles, error) {
+		t.Fatal("resolved expired preview")
+		return "", files, nil
+	})
+	if err = os.Chtimes(warm.recent.slot, info.ModTime(), info.ModTime()); err != nil {
+		t.Fatal(err)
+	}
+	cold.restoreRecent(func() (string, snajpagentPublicHistoryFiles, error) { return "/other", files, nil })
+	changed := files
+	changed.login.inode++
+	cold.restoreRecent(func() (string, snajpagentPublicHistoryFiles, error) { return reader.executable, changed, nil })
+	if cold.recent.latest.Load() != nil {
+		t.Fatal("accepted changed launch")
+	}
+	cold.restoreRecent(resolve)
+	tx := &snajpagentHistoryTransport{}
+	preview := cold.bindRecentMessages(tx)
+	if preview == nil || preview() != warm.recent.latest.Load().rows || cold.publicReader.Load() != nil || cold.recent.latest.Load().bound != (history.Watermark{}) {
+		t.Fatal("cold landing must restore only inert rows")
+	}
+	if !cold.claimStrictHistory() || tx.checkPublication(t.Context()) != nil || preview() != "" {
+		t.Fatal("strict selection retained preview")
+	}
+	if _, err := os.Stat(warm.recent.slot); !os.IsNotExist(err) {
+		t.Fatal("strict selection left a reusable preview")
+	}
+	raw[0] ^= 1
+	if err := os.WriteFile(warm.recent.slot, raw, 0600); err != nil {
+		t.Fatal(err)
+	}
+	bad := newGrant()
+	bad.restoreRecent(resolve)
+	if bad.recent.latest.Load() != nil {
+		t.Fatal("accepted corrupt preview")
 	}
 }

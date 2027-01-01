@@ -91,7 +91,7 @@ func snajpagentHistoryServices(config Config) *SnajpagentHistoryServices {
 		return nil
 	}
 	protected := &snajpagentProtectedHistoryServices{
-		hostHelper: installed.HostHelper, authDirectory: installed.AuthDirectory,
+		hostHelper: installed.HostHelper, authDirectory: installed.AuthDirectory, previewAuthority: config.AuthorityDir,
 		checkPair: installed.CheckHistoryPair, requireCommittedLead: true,
 		openReader: installed.OpenHistoryReader, activityReader: installed.SupportsHistoryActivity,
 		readStepReader:      installed.SupportsHistoryReadSteps,
@@ -860,11 +860,11 @@ type snajpagentHistoryHost interface {
 }
 
 type snajpagentProtectedHistoryServices struct {
-	hostHelper, authDirectory string
-	host                      snajpagentHistoryHost
-	selectionMenu             *providerconfig.LaunchMenu
-	gatewayTurns              GatewayTurnsMode
-	storeVersion              int
+	hostHelper, authDirectory, previewAuthority string
+	host                                        snajpagentHistoryHost
+	selectionMenu                               *providerconfig.LaunchMenu
+	gatewayTurns                                GatewayTurnsMode
+	storeVersion                                int
 	// An installed issuer needs an independent recheck of the qualified
 	// app and native executable. Private test callers can supply a grant
 	// directly without enabling a browser issuer.
@@ -1124,6 +1124,7 @@ func (r *snajpagentHistoryRuntime) replaceHistoryGrant(audience *snajpagentHisto
 		audience: *audience, scope: planDigest(rand.Text()), policyRevision: planDigest(rand.Text()),
 		order: r.nextGrant, ctx: ctx, cancel: cancel, helpers: history.NewHelperPool(),
 	}
+	grant.recent.slot = recentSlot(r.services.protected.previewAuthority, *audience)
 	if r.services.protected.resources != nil {
 		grant.resources = &snajpagentResourceGrant{}
 	}
@@ -1662,7 +1663,7 @@ func (s *Server) snajpagentHistoryLanding(w http.ResponseWriter, req *http.Reque
 		return true
 	}
 	runtime.publication.RLock()
-	current, err := lead.reopen(ctx, scope)
+	current, err := lead.reopenHistoryPage(ctx, scope)
 	if runtime.grants[scope] != grant || err != nil || !reflect.DeepEqual(current, lead.custody) {
 		through := runtime.nextGrant
 		runtime.publication.RUnlock()
@@ -1710,6 +1711,7 @@ func (s *Server) snajpagentHistoryLanding(w http.ResponseWriter, req *http.Reque
 	}
 	if member == "" && req.Header.Get("Sec-Fetch-Dest") == "document" && data.ProtectedTurns &&
 		data.ProtectedTeam && data.ProtectedContinuity != "" && s.checkSnajpagentTeamOperator(ctx, req) == nil {
+		grant.restoreRecent(func() (string, snajpagentPublicHistoryFiles, error) { return s.recentLaunch(ctx, lead) })
 		data.RecentMessages = grant.bindRecentMessages(transport)
 	}
 	s.render(transport, "session", data)
@@ -3772,6 +3774,7 @@ func (s *Server) resolveSnajpagentProtectedHistory(ctx context.Context, slug, re
 					previous()
 				}
 				grant.recent.remember(bound, publicReader, publicFiles, page.Entries)
+				grant.saveRecent()
 			}
 		}
 		if step != nil {

@@ -152,11 +152,19 @@ startup-verified public display qualifies. Check the operator, audience,
 worker, reader and current login and configuration files again. Omit
 the preview if its reader or files change before the portal writes
 the escaped attribute value. Recheck the same evidence before the final flush.
-Sensitive sessions use the same grant isolation and no-store response.
-Keep this window inert and separate from receipts,
-actions and cursors. A cold grant, including after a portal restart,
-starts with the normal loading frame and can require a full journal
-replay. Scrolling up near the top requests the previous page through
+Keep this window inert and separate from receipts, actions and cursors.
+
+A cold grant can reuse that same window after eviction or a portal
+restart. The portal uses up to 256 private slots in the workspace
+runtime directory on tmpfs. It stores only the filtered rows and a
+digest binding them to the audience, worker generation, display reader
+and launch files. Sensitive sessions use the same isolation and no-store
+response. A slot older than 12 hours, a collision or any mismatch gives
+a normal cold load. A strict reader selection discards the slot.
+Loading one slot and checking the launch files costs a bounded read,
+independent of journal length. The first visit still needs a verified
+page. Newest always runs separately and can replay the journal.
+Scrolling up near the top requests the previous page through
 the same cursor as Load older.
 
 Repeated admission still reads the private maintenance files on every

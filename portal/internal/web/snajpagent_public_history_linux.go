@@ -254,7 +254,9 @@ func (s *Server) bindSnajpagentPublicHistoryPublication(transport *snajpagentHis
 		currentProof := witnessErr == nil && witness == reader.witness && files.unchanged() && ctx.Err() == nil
 		if currentProof && !transport.wrote && transport.status == http.StatusOK {
 			// An older in-flight page cannot reselect public History after strict Newest.
+			grant.recent.publication.Lock()
 			grant.publicReader.CompareAndSwap(nil, &reader)
+			grant.recent.publication.Unlock()
 		}
 		selected := grant.publicReader.Load()
 		if !currentProof || selected != nil && *selected != reader {

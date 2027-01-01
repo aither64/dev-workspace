@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"net/http"
+	"os"
 	"slices"
 	"sync"
 	"sync/atomic"
@@ -12,25 +13,28 @@ import (
 	"github.com/aither64/dev-workspace/portal/internal/snajpruntime/history"
 )
 
+const recentBudget = 128 << 10
+
 // A grant belongs to one authenticated audience and worker generation.
 // Keep one inert window of already published text through a browser reload.
 // Its rows never enter History, paging, action offers or receipt discovery.
 type recentMessages struct {
-	bound  history.Watermark
-	reader snajpagentPublicHistoryReader
-	files  snajpagentPublicHistoryFiles
-	rows   string
+	bound    history.Watermark
+	reader   snajpagentPublicHistoryReader
+	files    snajpagentPublicHistoryFiles
+	rows     string
+	restored bool
 }
 
 type recentWindow struct {
 	publication sync.Mutex
+	slot, saved string
 	latest      atomic.Pointer[recentMessages]
 }
 
 func (w *recentWindow) remember(bound history.Watermark, reader snajpagentPublicHistoryReader, files snajpagentPublicHistoryFiles, entries []backend.TranscriptEntry) {
-	const budget = 128 << 10
 	var rows []json.RawMessage
-	remaining := budget - 2
+	remaining := recentBudget - 2
 	for i := len(entries) - 1; i >= 0 && len(rows) < 32; i-- {
 		e := entries[i]
 		if e.Kind != "userMessage" && e.Kind != "agentMessage" || e.Text == "" || e.Communication != nil || e.Activity != nil {
@@ -56,7 +60,7 @@ func (w *recentWindow) remember(bound history.Watermark, reader snajpagentPublic
 	}
 	for {
 		old := w.latest.Load()
-		if old != nil && old.bound != bound && !timingBoundAdvances(bound, old.bound) {
+		if old != nil && !old.restored && old.bound != bound && !timingBoundAdvances(bound, old.bound) {
 			return
 		}
 		if w.latest.CompareAndSwap(old, next) {
@@ -71,6 +75,24 @@ func (g *snajpagentHistoryGrant) selectStrictHistory() {
 	g.recent.publication.Lock()
 	defer g.recent.publication.Unlock()
 	g.publicReader.Store(snajpagentStrictHistorySelection)
+	g.forgetRecent()
+}
+
+func (g *snajpagentHistoryGrant) forgetRecent() {
+	if g.recent.slot != "" {
+		_ = os.Remove(g.recent.slot)
+		g.recent.saved = ""
+	}
+}
+
+func (g *snajpagentHistoryGrant) claimStrictHistory() bool {
+	g.recent.publication.Lock()
+	defer g.recent.publication.Unlock()
+	if !g.publicReader.CompareAndSwap(nil, snajpagentStrictHistorySelection) {
+		return false
+	}
+	g.forgetRecent()
+	return true
 }
 
 func (g *snajpagentHistoryGrant) bindRecentMessages(transport *snajpagentHistoryTransport) func() string {
@@ -80,6 +102,9 @@ func (g *snajpagentHistoryGrant) bindRecentMessages(transport *snajpagentHistory
 	}
 	current := func() bool {
 		selected := g.publicReader.Load()
+		if item.restored {
+			return selected == nil && g.ctx.Err() == nil && item.files.unchanged()
+		}
 		return selected != nil && *selected == item.reader && g.ctx.Err() == nil && item.files.unchanged()
 	}
 	// The HTML streams after WriteHeader. Omit a withdrawn preview up to
