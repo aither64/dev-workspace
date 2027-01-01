@@ -149,6 +149,7 @@ type ircPair struct {
 	offerAccepted     [2]bool
 	activationPending bool
 	rejoinHeld        bool
+	joining           bool
 	grant, endpoint   string
 	streamMu          sync.Mutex
 	cut               bool
@@ -296,6 +297,17 @@ func (p *ircPair) exchangeRejoinStep(ctx context.Context, writer *ircWriter, adm
 ) error {
 	ctx, cancel := context.WithTimeout(ctx, ircControlWait)
 	defer cancel()
+	if p.joining && request[2] == 1 {
+		// The host has acknowledged its transfer. A disconnected new
+		// peer has no control to release and its latch is still closed.
+		// Keep the host receipt for RELEASE on retry or retirement.
+		defer func() {
+			if p.activationPending && !writerChannelOpen(writer.channel) {
+				p.activationPending = false
+				p.offerAccepted[1] = false
+			}
+		}()
+	}
 	written := false
 	err := issueIRCEffect(ctx, admit, func() error {
 		var err error

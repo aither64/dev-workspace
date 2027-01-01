@@ -297,10 +297,15 @@ func TestIRCRoomLifecycleWithdrawalUsesScopedRetirement(t *testing.T) {
 }
 
 func TestIRCRoomAppendKeepsExistingLatch(t *testing.T) {
+	for _, failure := range []string{"refused", "disconnect"} {
+		t.Run(failure, func(t *testing.T) { checkRoomAppendFailure(t, failure) })
+	}
+}
+func checkRoomAppendFailure(t *testing.T, failure string) {
 	ctx := t.Context()
 	lead, leadPeer := rejoinTestWriter(t, int32(os.Getpid()), "a")
 	peer, _ := rejoinTestWriter(t, 12, "b")
-	added, _ := rejoinTestWriter(t, 13, "c")
+	added, joiningPeer := rejoinTestWriter(t, 13, "c")
 	server := &workerServer{teamContext: ctx, ircWriters: map[string]*ircWriter{"lead": lead, "implementer0": peer, "implementer1": added}}
 	grant := IRCRoomGrant{Endpoint: "team/aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa", RecoveryEpoch: 1,
 		Owners: []IRCRoomOwner{{Ref: WorkerRequestRef{Member: "lead"}, Owner: lead.owner},
@@ -338,11 +343,15 @@ func TestIRCRoomAppendKeepsExistingLatch(t *testing.T) {
 	calls := 0
 	denyClient := func(_ context.Context, issue func() error) error {
 		calls++
-		if calls == 3 {
+		if calls == 3 && failure == "refused" {
 			return ErrIdentity
 		}
 		if err := issue(); err != nil {
 			return err
+		}
+		if calls == 3 {
+			_, _ = rejoinTestReceiveOffer(t, ctx, joiningPeer)
+			return joiningPeer.Close()
 		}
 		if calls == 2 {
 			_, accepted := rejoinTestReceiveOffer(t, ctx, leadPeer)
@@ -353,6 +362,10 @@ func TestIRCRoomAppendKeepsExistingLatch(t *testing.T) {
 	if err := server.attachIRCRoomMember(ctx, room, req.Member, denyClient, nil); err == nil ||
 		room.heldPeer != req.Member || !room.live() || !writerChannelOpen(lead.channel) || !writerChannelOpen(peer.channel) {
 		t.Fatal("failed transfer interrupted existing room")
+	}
+	pair := room.pairs[req.Member]
+	if !pair.rejoinHeld || !pair.offerAccepted[0] || pair.offerAccepted[1] || !room.admits(IRCRoomOperator, grant) {
+		t.Fatal("lost acknowledged host or existing operator route")
 	}
 	if err := added.channel.Close(); err != nil {
 		t.Fatal(err)

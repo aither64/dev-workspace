@@ -627,7 +627,8 @@ func (s *workerServer) attachIRCRoomMember(ctx context.Context, room *ircRoom, a
 	admittedInitialAttach := previous == nil && s.scope.Host.Descriptor.ReplacesRequestID != ""
 	_, err := activateIRCPair(ctx, s.ircWriters["lead"], s.ircWriters[address], room.grant.Endpoint, admit, func(pair *ircPair) {
 		attempted = pair
-		if room.grant.RecoveryEpoch != 0 && room.joining == address {
+		pair.joining = room.joining == address
+		if room.grant.RecoveryEpoch != 0 && pair.joining {
 			pair.epochRoom = room
 		}
 		room.retain(address, pair)
