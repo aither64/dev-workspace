@@ -46,7 +46,11 @@ func (d pageData) TeamManagement() teamManagementView {
 	if d.DirectTeam != nil {
 		for _, m := range d.DirectTeam.Members {
 			if m.State != "removed" {
-				v.Rows = append(v.Rows, codexTeamMemberView(m))
+				row := codexTeamMemberView(m)
+				if m.State == "ready" && m.Thread != "" {
+					row.URL = "?member=" + m.Address + "#codex"
+				}
+				v.Rows = append(v.Rows, row)
 			}
 		}
 	}

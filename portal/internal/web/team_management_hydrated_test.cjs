@@ -101,6 +101,7 @@ const input = JSON.parse(process.argv[2]);
       await expect(leadRow.locator('[data-team-metric="idle"]')).toHaveText("2m 00s");
       await expect(leadRow.locator(".team-coverage")).toBeVisible();
       if (input.hasMember) await expect(page.locator('[data-team-stats="reviewer0"] [data-team-metric="sent"]')).toHaveText("0");
+      if (input.kind === "codex" && input.hasMember) await expect(page.locator('[data-team-stats="reviewer0"] a')).toHaveAttribute("href", "?member=reviewer0#codex");
       await page.locator('[data-session-tab="codex"]').click();
       await expect(page.locator("#codex-work-elapsed")).toContainText("2m");
       await page.locator('[data-session-tab="team"]').click();
