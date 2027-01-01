@@ -8930,6 +8930,12 @@ async function checkProtectedActivityHistory(page, baseURL, slug) {
   const tickActivity = async (suffix, delay = 5000) => {
     const response = page.waitForResponse(r => new URL(r.url()).pathname.endsWith(suffix), {timeout: 5000});
     void response.catch(() => {});
+    // Advance ordinary polling without simulating a sleeping tab. Jumps
+    // over ten seconds also trigger the independent wake-up history read.
+    while (delay > 5000) {
+      await page.clock.fastForward(5000);
+      delay -= 5000;
+    }
     await page.clock.fastForward(delay);
     await response;
   };
@@ -9208,7 +9214,12 @@ async function checkProtectedMember(page, baseURL, slug) {
   await expect(page.locator("#codex-settings-open")).toBeEnabled();
 
   await page.locator("#session-tab-team").click();
-  await page.locator('[data-team-member-history="implementer1"]').click();
+  const teamPage = page.locator("#team");
+  await expect(teamPage.getByRole("columnheader", {name: "Actions"})).toHaveCount(0);
+  await expect(teamPage.getByRole("button", {name: "Conversation"})).toHaveCount(0);
+  const peerLink = teamPage.getByRole("link", {name: "implementer1", exact: true});
+  await expect(peerLink).toHaveAttribute("href", "?member=implementer1#codex");
+  await peerLink.click();
   await expect(members).toHaveValue("implementer1");
   await expect(transcript).toContainText("implementer1 reply");
   await page.reload();
@@ -9237,7 +9248,7 @@ async function checkProtectedMember(page, baseURL, slug) {
   leadGoalsActive = true;
   await page.clock.pauseAt(await page.evaluate(() => Date.now() + 1_000));
   await page.goto(url);
-  await expect(status).toHaveText("Goals active");
+  await expect.poll(async () => { await page.clock.runFor(50); return status.textContent(); }).toBe("Goals active");
   await expect(duration).toHaveText("Working 5s · Waiting 0s · Idle 11s · 3s unclassified");
   await expect(duration).toHaveAttribute("title", "Some turn time was not observed.");
   await page.clock.runFor(1_000);

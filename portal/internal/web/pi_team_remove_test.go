@@ -219,10 +219,13 @@ func TestTeamManagementSharedTableHasNoAssignmentComposer(t *testing.T) {
 			t.Fatal(e)
 		}
 		html := out.String()
-		for _, wanted := range []string{"team-table", "data-action=\"add\"", "data-team-settings=\"lead\"", "Actions", "Saved"} {
+		for _, wanted := range []string{"team-table", "data-action=\"add\"", "data-team-settings=\"lead\"", "Saved"} {
 			if !strings.Contains(html, wanted) {
 				t.Fatal("missing shared control", wanted)
 			}
+		}
+		if strings.Contains(html, ">Actions</th>") {
+			t.Fatal("unexpected actions column")
 		}
 		if strings.Contains(html, "data-action=\"assign\"") {
 			t.Fatal("assignment composer retained")

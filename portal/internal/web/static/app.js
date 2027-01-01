@@ -6174,7 +6174,10 @@
 
     panel.addEventListener("click", event => {
       const control = event.target.closest("[data-team-member-history]");
-      if (control && active()) openMember(control.dataset.teamMemberHistory, control.dataset.teamMemberScope);
+      if (!control || !active() || event.defaultPrevented || event.button !== 0 ||
+          event.ctrlKey || event.metaKey || event.shiftKey || event.altKey) return;
+      event.preventDefault();
+      openMember(control.dataset.teamMemberHistory, control.dataset.teamMemberScope);
     });
     const reads = createReadScope();
     let statsRead = null, timer = null, expiryTimer = null, displayed = null;

@@ -2849,6 +2849,10 @@ virtual-team sessions keep their lead
 conversation; the old virtual ledger is not read to construct a direct roster.
 Operators can add direct members after those sessions restart.
 
+In **Team**, select a member’s name to open their conversation. You can also
+open the link in a new tab. When you can remove a member or retry removal,
+the control appears beside their name.
+
 The catalog defines a verification watcher separately from the team. The
 site selects its model and effort for each fresh, operation-scoped subagent;
 it is not a persistent team member.

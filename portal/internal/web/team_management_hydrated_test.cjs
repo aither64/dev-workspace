@@ -30,6 +30,8 @@ const input = JSON.parse(process.argv[2]);
         const json = value => route.fulfill({json: value});
         if (path.startsWith("/static/") || path.startsWith("/codex/assets/") || path === "/fixture/team-page") return route.continue();
         const operation = path.split("/").at(-1);
+        if (operation === "worker-provider") return route.fulfill({status: 404, json: {error: "No provider selector"}});
+        if (operation === "settings" && request.method() === "GET") return json({model: "model", reasoningEffort: "high", daybreak: "off"});
         if (operation === "team" && request.method() !== "GET") {
           writes.push(request.postDataJSON());
           if (input.scopes.lead) {
@@ -57,7 +59,7 @@ const input = JSON.parse(process.argv[2]);
           conversationInteractive: true, conversationHeld: false, readyMembers: input.hasMember ? ["reviewer0"] : []});
         if (operation === "pending" || operation === "queue") return json([]);
         if (operation === "reconcile") return json({ok: true});
-        if (operation === "activity") return json({currentState: "idle", idleMs: Date.now() - idleSince, observedAtMs: Date.now(), stateSinceMs: idleSince, coverageComplete: false});
+        if (operation === "activity") return json({threadId: input.nativeId || "root", currentState: "idle", idleMs: Date.now() - idleSince, observedAtMs: Date.now(), stateSinceMs: idleSince, coverageComplete: false});
         if (operation === "collaboration-modes") return json([{mode: "default", name: "Default"}]);
         if (operation === "pi-questions") return json({revision: 0, questions: []});
         if (operation === "pi-plan") return json({revision: 0, proposals: [], acceptances: []});
@@ -110,7 +112,7 @@ const input = JSON.parse(process.argv[2]);
       assert(teamReads > 0); assert.deepEqual(writes, []); assert.deepEqual(settings, []);
 
       assert.equal(await page.locator('[data-direct-team-form][data-action="assign"]').count(), 0);
-      assert.equal(await page.locator("#team th").filter({hasText: "Actions"}).count() > 0, true);
+      await expect(page.locator("#team th").filter({hasText: "Actions"})).toHaveCount(0);
       const form = page.locator('[data-direct-team-form][data-action="add"]');
       await expect(form).toBeVisible();
       await expect(form.locator('[name="model"]')).toBeEnabled();
@@ -124,6 +126,7 @@ const input = JSON.parse(process.argv[2]);
         editing = "reviewer0";
         await page.locator('[data-team-settings="reviewer0"]').click();
         await expect(page.locator("#team-model")).toBeEnabled();
+        await page.locator("#team-model").selectOption("model");
         await page.locator("#team-effort").selectOption("low");
         await page.locator("#team-settings-save").click();
         await expect.poll(() => settings.length).toBe(1);

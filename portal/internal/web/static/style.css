@@ -627,9 +627,7 @@ button.icon-button:focus-visible { outline: 2px solid var(--accent); outline-off
 /* Keep metrics in columns while member metadata and settings may wrap. */
 .team-table th:first-child { width: 18%; }
 .team-table th:nth-child(2) { width: 12%; }
-.team-table th:nth-child(9) { width: 16%; }
-.team-table th:last-child { width: 8%; }
-#team[data-protected-team] .team-table th:last-child { width: max(8%, 7.5rem); }
+.team-table th:last-child { width: 20%; }
 .team-table .team-number { text-align: right; font-variant-numeric: tabular-nums; }
 .team-member-detail, .team-coverage { display: block; margin-top: .25rem; }
 .team-thread, .team-settings { display: flex; align-items: center; gap: .2rem; min-width: 0; }
