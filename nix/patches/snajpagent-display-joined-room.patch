@@ -1,0 +1,29 @@
+--- a/src/history_helper.c
++++ b/src/history_helper.c
+@@ -4732,6 +4732,16 @@
+     return 0;
+ }
+
++/* An updated team reads the whole journal even before its first
++ * compaction. Stepped reads already bind the operator route and cut.
++ * Preserve the older one-shot reader's coverage contract. */
++static bool
++display_room_covered(const struct display_page *page, bool stepped, bool timer_wakes)
++{
++    return page->room.endpoint_seen &&
++        (stepped || page->summary[0] || (timer_wakes && page->room.timer_schedule_seen));
++}
++
+ static bool
+ display_room_matches(const struct display_page *page, const struct snag_irc_event *event)
+ {
+@@ -6811,8 +6821,7 @@
+     snag_sha256_final_hex(&inputs, actual_inputs);
+     if (rc || !page->gateway_proved ||
+         !(source->startup ? page->witness_verified : page->input_seen) ||
+-        (source->room && (!page->room.endpoint_seen ||
+-            (!page->summary[0] && !(timer_wakes && page->room.timer_schedule_seen)))) ||
++        (source->room && !display_room_covered(page, stepped, timer_wakes)) ||
+         !display_window_complete(&page->private_window, &source->private_window,
+             source->private_inputs, page->next_private_input) ||
+         !display_window_complete(&page->managed_window, &source->managed_window,

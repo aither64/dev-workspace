@@ -26,6 +26,17 @@ main(void)
     assert(display_peer_event("irc_admitted", false));
 
     static struct display_page page;
+    assert(!display_room_covered(&page, true, true));
+    page.room.endpoint_seen = true;
+    assert(display_room_covered(&page, true, false));
+    assert(!display_room_covered(&page, false, false));
+    page.room.timer_schedule_seen = true;
+    assert(display_room_covered(&page, false, true));
+    page.room.timer_schedule_seen = false;
+    page.summary[0] = 'a';
+    assert(display_room_covered(&page, false, false));
+    page.summary[0] = 0;
+    page.room.endpoint_seen = false;
     uint64_t pending[] = {30, 40};
     page.irc.irc_sources.data = (void *)pending;
     page.irc.irc_sources.len = sizeof(pending);
