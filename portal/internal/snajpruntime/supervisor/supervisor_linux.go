@@ -489,5 +489,5 @@ func ReadPeerSelectionMarker(app string) (bool, error) {
 }
 
 func ReadTeamAdditionMarker(app string) (bool, error) {
-	return readManagedMarker(app, "snajpagent-team-add-v1", "1\n", true)
+	return readManagedMarker(app, "snajpagent-team-add-v2", "1\n", true)
 }

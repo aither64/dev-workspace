@@ -303,6 +303,7 @@ func snajpagentRoomAuthority(config SnajpagentTeamConfig, helper string) supervi
 				return err
 			}
 			write := request.Operation == supervisor.IRCRoomAttach || request.Operation == supervisor.IRCRoomRun
+			scoped.roomOperator = request.Operation == supervisor.IRCRoomOperator
 			op, err := OpenSnajpagentTeamScope(ctx, scoped, write, false, "", nil)
 			if err != nil {
 				return err

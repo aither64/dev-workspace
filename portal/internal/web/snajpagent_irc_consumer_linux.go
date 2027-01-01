@@ -61,6 +61,7 @@ func (s *Server) snajpagentIRCAction(ctx context.Context, w http.ResponseWriter,
 			s.logSnajpagentRoomRead(caller, stage, time.Since(start), resultErr)
 		}(ctx)
 	}
+	config.roomOperator = true
 	op, err := OpenSnajpagentTeamScope(ctx, config, send, false, "", nil)
 	if err != nil {
 		return err

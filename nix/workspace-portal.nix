@@ -1765,8 +1765,8 @@ buildGoModule ({
           peer_marker="$out/share/dev-workspace/snajpagent-native-peer-selection.json"
           printf '%s\n' '{"schema":1,"native_peer_selection_contract":1}' >"$peer_marker"
           chmod 0444 "$peer_marker"
-          printf '1\n' >"$out/share/dev-workspace/snajpagent-team-add-v1"
-          chmod 0444 "$out/share/dev-workspace/snajpagent-team-add-v1"
+          printf '1\n' >"$out/share/dev-workspace/snajpagent-team-add-v2"
+          chmod 0444 "$out/share/dev-workspace/snajpagent-team-add-v2"
         ''}
       )
     ''}${lib.optionalString nativeWholeForkQualified ''
@@ -2017,6 +2017,10 @@ buildGoModule ({
                 # Earlier detached CLIs use the viewer declaration to
                 # authenticate their original primary and update target.
                 mv "$out/share/dev-workspace/portal-serving-viewer.json" "$out/share/dev-workspace/portal-serving-active.json"
+                ${lib.optionalString ((updatePackage.activeCLI or null) != null) ''
+                  mv "$out/share/dev-workspace/portal-serving-active.json" "$out/share/dev-workspace/portal-serving-primary.json"
+                  ${jq}/bin/jq -c --arg prior '${updatePackage.activeCLI.primary}' --arg target '${updatePackage.activeCLI.target}' '.primaryPackage = $prior | .updatePackage = $target' ${servingDeclaration} > "$out/share/dev-workspace/portal-serving-active.json"
+                ''}
                 ${jq}/bin/jq -c --arg prior '${updatePackage.viewerCLI.primary}' --arg target '${updatePackage.viewerCLI.target}' '.primaryPackage = $prior | .updatePackage = $target' ${servingDeclaration} > "$out/share/dev-workspace/portal-serving-viewer.json"
               ''}
             ''}

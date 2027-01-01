@@ -544,8 +544,9 @@ and `latest` declarations with their matching links. Preserve the
 `latestCLI` pair. Pass the pair that shipped with
 `portal-serving-live.json` as `liveCLI` so those workers keep their
 original declaration. Preserve the previous supervisor pair in
-`portal-serving-viewer.json`. The current viewer prefers
-`portal-serving-active.json` and checks the order and source list
+`portal-serving-viewer.json` and pass the pair that shipped with
+`portal-serving-active.json` as `activeCLI`. The current viewer prefers
+`portal-serving-primary.json` and checks the order and source list
 of each retained target, even when both native writers are unchanged.
 
 Roll back the viewer only before starting a new supervisor or adding a

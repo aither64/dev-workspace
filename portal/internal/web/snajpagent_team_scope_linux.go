@@ -103,6 +103,7 @@ type SnajpagentTeamConfig struct {
 	IRCWatchPaths              []IRCAuthorityPath
 	requireSavedFullRoster     bool
 	historyRead                bool
+	roomOperator               bool
 	liveRoomGeneration         string
 	liveRoomRecovery           *SnajpagentNewServices
 	reportDuringUpdateGrace    bool
@@ -149,6 +150,7 @@ func (c SnajpagentTeamConfig) ircWatchPathNames() []string {
 // SnajpagentTeamScope keeps the exact current Team and receipt under the
 // registered transition, runtime and Team locks through use.
 type SnajpagentTeamScope struct {
+	roomPrefixRevision uint64
 	config             SnajpagentTeamConfig
 	transition         *os.File
 	borrowedTransition bool
@@ -300,6 +302,15 @@ func openSnajpagentTeamScopeLocked(ctx context.Context, config SnajpagentTeamCon
 	}
 	roster, err := operation.teams.LoadSnajpagent(scope.Slug)
 	if err == nil {
+		// An interrupted Add can leave the roster one write ahead. Only
+		// existing IRC routes may use the last published prefix. Verify
+		// it against the complete binding in verifyTeam as usual.
+		if config.roomOperator && !exclusive && startupAddress == "" && addID == "" && assignment == nil {
+			if prior, ok := roster.BeforeRoomPublication(binding.Revision); ok && prior != nil {
+				roster = *prior
+				operation.roomPrefixRevision = binding.Revision
+			}
+		}
 		operation.Roster = &roster
 		if config.liveRoomRecovery != nil && roster.RoomIRC != nil && config.liveRoomGeneration == roster.RoomIRC.Generation {
 			operation.config = config.withReleasedRecovery(config.liveRoomRecovery)

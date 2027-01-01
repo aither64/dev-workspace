@@ -172,3 +172,31 @@ func snajpagentStartupRosterForTest(t *testing.T) SnajpagentRoster {
 		SessionIncarnation: strings.Repeat("b", 64), LeadIncarnation: strings.Repeat("9", 64),
 		Revision: 2, Members: []SnajpagentRosterMember{member}}
 }
+
+func TestRoomRecoveryResamplesOnlyOnConflict(t *testing.T) {
+	for _, tc := range []struct {
+		issue   error
+		recover bool
+		reads   int
+	}{
+		{nil, false, 1}, {errSnajpagentRosterConflict, true, 2}, {errSnajpagentRosterConflict, false, 2}, {errors.New("read error"), false, 1},
+	} {
+		reads := 0
+		got, err := loadRoomRecovery("test", func(string) (SnajpagentRoster, error) {
+			reads++
+			return SnajpagentRoster{Revision: uint64(reads)}, nil
+		}, func(r SnajpagentRoster) (SnajpagentRoster, error) {
+			if r.Revision == 2 && tc.recover {
+				return r, nil
+			}
+			return r, tc.issue
+		})
+		want := tc.issue
+		if tc.recover {
+			want = nil
+		}
+		if err != want || reads != tc.reads || got.Revision != uint64(reads) {
+			t.Fatalf("read count %d, revision %d, error %v", reads, got.Revision, err)
+		}
+	}
+}

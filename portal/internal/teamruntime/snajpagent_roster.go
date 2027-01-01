@@ -284,11 +284,23 @@ func (s *Store) LoadSnajpagent(slug string) (SnajpagentRoster, error) {
 // canonical roster. Callers hold the appropriate Team operation lock for use.
 // Ordinary readers do not read this private state and retain canonical bytes.
 func (s *Store) LoadSnajpagentRoomRecovery(slug string) (SnajpagentRoster, error) {
-	roster, err := s.LoadSnajpagent(slug)
-	if err != nil {
-		return SnajpagentRoster{}, err
+	return loadRoomRecovery(slug, s.LoadSnajpagent, s.projectSnajpagentRoomRecovery)
+}
+
+func loadRoomRecovery(slug string, load func(string) (SnajpagentRoster, error),
+	project func(SnajpagentRoster) (SnajpagentRoster, error)) (SnajpagentRoster, error) {
+	// Add and Ready can both publish between the two reads. In that case
+	// neither sidecar slot describes the sampled roster. Resample once.
+	for attempt := 0; ; attempt++ {
+		roster, err := load(slug)
+		if err != nil {
+			return SnajpagentRoster{}, err
+		}
+		aware, err := project(roster)
+		if attempt != 0 || !errors.Is(err, errSnajpagentRosterConflict) {
+			return aware, err
+		}
 	}
-	return s.projectSnajpagentRoomRecovery(roster)
 }
 
 // PublishSnajpagentRoster accepts one admitted Add or Ready under the caller's

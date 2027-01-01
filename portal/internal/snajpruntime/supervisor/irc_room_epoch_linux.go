@@ -265,6 +265,9 @@ func (n ircRoomWireRecovery) proveRoutes(ctx context.Context, room *ircRoom) (se
 		if address != "lead" {
 			pair := room.pairs[address]
 			if pair == nil || !pair.streamsLive() {
+				if room.joining == address {
+					return directory, ErrIdentity
+				}
 				return directory, errIRCRoomRecoveryCut
 			}
 		}
