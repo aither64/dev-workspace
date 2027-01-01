@@ -2,7 +2,7 @@
 #include "store.c"
 #include <assert.h>
 
-static unsigned loads;
+static _Atomic unsigned loads;
 json_t *__real_json_loadb(const char *, size_t, size_t, json_error_t *);
 json_t *
 __wrap_json_loadb(const char *text, size_t size, size_t flags, json_error_t *error)
@@ -53,10 +53,57 @@ visit(void *opaque, const struct snag_binary_record *record, uint64_t seq,
     return seq == 17u ? SNAG_JOURNAL_STOP_AFTER : 0;
 }
 
+static bool
+cancel(void *opaque)
+{
+    (void)opaque;
+    return true;
+}
+
+static void
+test_pipeline(void)
+{
+    struct snag_binary_event event = {.kind = SNAG_BINARY_RESPONSE_OUTPUT,
+        .data.response_output = {.cycle = 1u, .item = {.kind = SNAG_BINARY_ITEM_ASSISTANT,
+            .phase = SNAG_BINARY_PHASE_COMMENTARY,
+            .provider_id = {(const unsigned char *)"id", 2u},
+            .text = {(const unsigned char *)"text", 4u}}}};
+    struct snag_buf payload = {.max = 4096u};
+    assert(snag_binary_event_encode(&payload, &event) == 0);
+    struct snag_binary_record record = {.payload = payload.data, .size = payload.len,
+        .kind = event.kind, .version = snag_binary_event_version(event.kind)};
+    struct history_chunk chunk = {0};
+    struct native_history_cut cut = {.chunk = &chunk, .accepted.next_seq = 1u,
+        .history.through.next_seq = 65u, .history.cancelled = cancel, .budget = 65536u};
+    #pragma omp parallel num_threads(4)
+    {
+        #pragma omp masked
+        {
+            for (unsigned pass = 0; pass < 2; ++pass) {
+                for (unsigned i = 1; i <= 64; ++i) {
+                    struct snag_binary_cursor after = {.next_seq = i + 1u};
+                    assert(history_queue(&cut, &record, i, &after) == 0);
+                }
+                /* Decoding starts before flush. Cancellation must also drain
+                 * outstanding tasks on the second pass before slot reuse. */
+                if (!pass) {
+                    #pragma omp taskwait
+                    for (size_t i = 0; i < 64; ++i)
+                        assert(chunk.items[i].data && chunk.items[i].bytes);
+                }
+                assert(history_flush(&cut) < 0 && errno == ECANCELED);
+                assert(!chunk.count && !chunk.used && !cut.ready && cut.accepted.next_seq == 1u);
+            }
+        }
+    }
+    snag_buf_free(&payload);
+}
+
 int
 main(void)
 {
     test_parse();
+    test_pipeline();
     unsigned count = 0u;
     struct history_chunk chunk = {0};
     struct native_history_cut cut = {.chunk = &chunk, .visit = visit, .opaque = &count,

@@ -70,13 +70,15 @@ pkgs.stdenv.mkDerivation ({
     ./patches/snajpagent-display-decode.patch
     ./patches/snajpagent-display-paging.patch
     ./patches/snajpagent-display-accounting.patch
+    ./patches/snajpagent-display-pipeline.patch
   ];
-  buildInputs = development.buildInputs ++ [ pkgs.nettle ];
+  buildInputs = development.buildInputs ++ [ pkgs.nettle pkgs.mimalloc ];
   NIX_LDFLAGS = "-lnettle";
   postConfigure = ''
     # Prefer throughput over the upstream size profile in the passive reader.
     echo 'override CFLAGS += -O3 -fopenmp' >> config.mk
-    echo 'override LDFLAGS += -fopenmp' >> config.mk
+    # Prepared JSON is allocated on workers and freed by the reducer.
+    echo 'override LDFLAGS += -fopenmp -Wl,--no-as-needed -lmimalloc -Wl,--as-needed' >> config.mk
   '';
   postBuild = ''
     $CC -Isrc -ffunction-sections -finstrument-functions -c src/base.c -o scan-base.o

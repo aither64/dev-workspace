@@ -1,0 +1,66 @@
+--- a/src/store.c
++++ b/src/store.c
+@@ -6748,17 +6748,19 @@
+     struct history_chunk *chunk = cut->chunk;
+     if (!chunk->count) return 0;
+-    #pragma omp parallel for num_threads(4) schedule(dynamic) if(chunk->count >= 16u)
+-    for (size_t i = 0u; i < chunk->count; ++i)
+-        history_prepare(&chunk->items[i], &cut->history, cut->budget);
+-    int rc = 0;
++    int rc = 0, failure = 0;
+     for (size_t i = 0u; i < chunk->count; ++i) {
+         struct history_item *item = &chunk->items[i];
++        /* Only the next record gates the ordered reducer. Even on stop,
++         * join each remaining task before clearing or reusing its slot. */
++        #pragma omp taskwait depend(in: item[0])
+         cut->ready = item;
+         if (!rc && native_history_cut_cancelled(cut)) rc = snag_errno(ECANCELED);
+         if (!rc) rc = native_history_cut_visit(cut, &item->record, item->seq, &item->after);
++        if (rc < 0 && !failure) failure = errno;
+         json_decref(item->data);
+     }
+     cut->ready = NULL;
+     chunk->count = chunk->used = 0u;
++    if (failure) errno = failure;
+     return rc;
+ }
+@@ -6781,4 +6783,8 @@
+     if (record->size) memcpy(chunk->payload + chunk->used, record->payload, record->size);
+     chunk->used += record->size;
++    #pragma omp task firstprivate(item, cut) depend(out: item[0])
++    {
++        history_prepare(item, &cut->history, cut->budget);
++    }
+     return 0;
+ }
+@@ -6803,7 +6809,27 @@
+                 end - cursor->next_seq >= 64u)
+                 cut.chunk = calloc(1u, sizeof(*cut.chunk));
+-            rc = snag_binary_cursor_read(cut.history.fd, &cut.history.through, end, &work,
+-                cut.chunk ? history_queue : native_history_cut_visit, native_history_cut_cancelled, &cut);
+-            if (!rc && cut.chunk) rc = history_flush(&cut);
++            if (cut.chunk) {
++                /* One producer owns the cursor and callbacks. Its tasks only
++                 * read pinned source fields and prepare their own copies. */
++                int failure = 0;
++                #pragma omp parallel num_threads(4)
++                {
++                    #pragma omp masked
++                    {
++                        rc = snag_binary_cursor_read(cut.history.fd, &cut.history.through, end, &work,
++                            history_queue, native_history_cut_cancelled, &cut);
++                        if (!rc) rc = history_flush(&cut);
++                        if (rc < 0) failure = errno;
++                    }
++                }
++                /* A failed cursor read can leave an unflushed tail. The
++                 * parallel region has joined its tasks, so discard it. */
++                for (size_t i = 0u; i < cut.chunk->count; ++i)
++                    json_decref(cut.chunk->items[i].data);
++                if (failure) errno = failure;
++            } else {
++                rc = snag_binary_cursor_read(cut.history.fd, &cut.history.through, end, &work,
++                    native_history_cut_visit, native_history_cut_cancelled, &cut);
++            }
+             free(cut.chunk);
+         } else {

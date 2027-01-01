@@ -218,8 +218,12 @@ pin before each extra exchange. It yields the usual continuation when
 fewer than six seconds remain in the helper or caller budget.
 
 On a cold stepped display read, the passive reader prepares independent
-records in batches of at most 64 records and 256 KiB of input on up to
-four threads. It can reuse up to eight canonical JSON values of at most
+records as the scan copies them. The reducer waits for each record in
+order while later records decode. The reader joins all work before buffer
+reuse, including on early stop or cancellation. Each batch still uses at
+most 64 records, 256 KiB of input and four threads. The pipelined reader
+uses mimalloc for allocations shared across these threads.
+It can reuse up to eight canonical JSON values of at most
 64 KiB each during a single response projection per thread. Referenced
 output, source resolution and failed speculative decodes take the ordinary
 ordered path. The reader still checks the entire journal and index. It
