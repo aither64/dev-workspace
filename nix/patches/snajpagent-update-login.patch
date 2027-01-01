@@ -1,0 +1,48 @@
+--- a/src/app.c
++++ b/src/app.c
+@@ -14463,3 +14463,3 @@
+ snag_app_check_team_update(struct snag_store *store, struct snag_session *session,
+-    const char *dotdir, const char *revision, const json_t *launch)
++    const char *dotdir, char *revision, const json_t *launch)
+ {
+@@ -14472,3 +14472,3 @@
+     if (!path || !digest || !snag_hex_is_lower(digest, SNAG_SHA256_HEX_LEN) ||
+-        !auth || !revision || session->fork || session->pending_queue_count ||
++        !auth || session->fork || session->pending_queue_count ||
+         !session->snapshot_read_only || snag_cwd_probe(session->cwd) != 0 ||
+@@ -14507,3 +14507,3 @@
+         managed_subscription_protection_open(&app, NULL, 0u) < 0 ||
+-        strcmp(app.managed_subscription_auth_revision, revision) ||
++        !app.managed_subscription_auth_revision[0] ||
+         session->fallback_model[0] ||
+@@ -14512,3 +14512,6 @@
+         goto done;
+-    ok = member_resume_restore(&app, &resume, false);
++    /* Both ends of the private replay check the current login and masks.
++     * The next worker must start under that exact revision. */
++    ok = member_resume_restore(&app, &resume, false) &&
++        snag_strcpy(revision, SNAG_AUTH_REVISION_MAX + 1u, app.managed_subscription_auth_revision);
+ done:
+--- a/src/app.h
++++ b/src/app.h
+@@ -18,3 +18,3 @@
+ bool snag_app_check_team_update(struct snag_store *, struct snag_session *, const char *,
+-    const char *, const struct json_t *);
++    char *, const struct json_t *);
+ #endif
+--- a/src/stop_evidence.c
++++ b/src/stop_evidence.c
+@@ -1052,6 +1052,7 @@
+     json_t *launch = json_object_get(request, "launch");
+-    if (team && !relay && (!json_is_array(json_object_get(launch, "prior")) ||
++    char replay_revision[SNAG_AUTH_REVISION_MAX + 1u];
++    if (team && !relay && (!revision || !json_is_array(json_object_get(launch, "prior")) ||
+             !json_is_object(json_object_get(launch, "direct")) ||
+             json_object_set(launch, "instance", json_object_get(request, "instance_id")) < 0 ||
+-            !snag_app_check_team_update(&store, &session, dotdir, revision, launch))) {
++            !snag_app_check_team_update(&store, &session, dotdir, replay_revision, launch))) {
+         failure = "unsupported";
+@@ -1059,2 +1060,3 @@
+     }
++    if (team && !relay) revision = replay_revision;
+     snag_file_info dir;

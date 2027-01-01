@@ -291,3 +291,27 @@ func roomCutFixtureFileID(t *testing.T, path string) ownerlaunch.JournalFileID {
 	}
 	return ownerlaunch.JournalFileID{Device: uint64(stat.Dev), Inode: stat.Ino}
 }
+
+func TestFullTeamUpdateReplayVerifier(t *testing.T) {
+	services := &SnajpagentNewServices{}
+	server := &Server{}
+	server.config.SnajpagentNew = services
+	ctx := context.Background()
+	if path, err := server.teamUpdateVerifier(ctx, "/prior", "/target"); err != nil || path != "/target/bin/snajpagent" {
+		t.Fatalf("legacy target verifier %q %v", path, err)
+	}
+	calls := 0
+	services.OpenUpdateRoomVerifier = func(ctx context.Context, from, to string) (string, error) {
+		calls++
+		if from != "/prior" || to != "/target" {
+			return "", sessionlaunch.ErrHeld
+		}
+		return "/qualified/bin/snajpagent", ctx.Err()
+	}
+	if path, err := server.teamUpdateVerifier(ctx, "/prior", "/target"); err != nil || path != "/qualified/bin/snajpagent" || calls != 1 {
+		t.Fatalf("qualified verifier %q %v, %d calls", path, err, calls)
+	}
+	if path, err := server.teamUpdateVerifier(ctx, "/wrong", "/target"); err == nil || path != "" || calls != 2 {
+		t.Fatal("refusal must not fall through to the legacy verifier")
+	}
+}

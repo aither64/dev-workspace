@@ -128,6 +128,7 @@ class TeamUpdate(native.ManagedTeamFallback):
             launch["startup"] = dict(launch["startup"], sha256="0" * 64)
             self.assertEqual(probe()["type"], "error")
         self.assertEqual(journal.read_bytes(), before)
+        return request
 
     def assert_snapshot_coverage_and_room(self, lead, peers):
         peer = peers[0]
@@ -200,16 +201,40 @@ class TeamUpdate(native.ManagedTeamFallback):
         self.server.gateway_handler = None
         next_input = view.result(view.submit("Next synthetic request"))
         self.completed(view, next_input["seq"])
-        self.check_live_replay(lead, initial=initial)
-
+        request = self.check_live_replay(lead, initial=initial)
         witness = self.cold_owner_witness(lead)
+        revision = witness["auth_revision"]
+
+        def replay():
+            result = subprocess.run([os.environ["ROOM_VERIFIER"], "--internal-stop-evidence-v1",
+                                     journal.parents[2], journal.parent.name],
+                                    input=json.dumps(request).encode(), capture_output=True,
+                                    env=self.environment, timeout=16)
+            return json.loads(result.stdout)
+
+        if "ROOM_VERIFIER" in os.environ:
+            self.assertEqual(replay()["auth_revision"], revision)
+            os.removexattr(self.auth / "codex.chatgpt.json", "user.snajpagent.auth-revision")
+            self.assertEqual(replay()["type"], "error")
+            self.write_credential(3600, revision=native.uuid.uuid4().hex)
+            renewed = replay()
+            self.assertEqual(renewed["type"], "live_update")
+            self.assertNotEqual(renewed["auth_revision"], revision)
+            self.assertEqual(self.cold_owner_witness(lead), witness)
+            revision = renewed["auth_revision"]
         files = [witness[name][key] for name in ("directory", "lock", "journal")
                  for key in ("dev", "ino")]
         cut = (":".join(files) + ":{seq}:{end}:{sha256}".format(**native.read_boundary(journal))
-               + f":{initial}:{lead[5]}:" + witness["auth_revision"])
+               + f":{initial}:{lead[5]}:" + revision)
         before = journal.read_bytes()
         signal.pidfd_send_signal(view.fixture_pidfd, signal.SIGKILL)
         self.assertTrue(select.select([view.fixture_pidfd], [], [], 5)[0])
+        if "ROOM_VERIFIER" in os.environ:
+            request["operation"] = "team_update"
+            stopped = replay()
+            self.assertEqual(stopped["type"], "team_update")
+            self.assertEqual(stopped["auth_revision"], revision)
+            self.assertEqual(stopped["through"], native.read_boundary(journal))
         resumed = self.launch("lead", root=journal.parents[3], auth_dir=self.auth,
                               environment=self.environment, goal_policy=True, fixed_primary=True,
                               resume=(journal.parent.name, cut), update_operation=native.uuid.uuid4().hex)

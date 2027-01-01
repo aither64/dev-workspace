@@ -605,6 +605,12 @@ the measured SHA-256 of its `bin/snajpagent` in the viewer. The verifier
 uses the target’s replay code. An older verifier may fail to confirm a
 team’s history, leaving the team running.
 
+After a login renewal, Full team Update checks each journal with the
+current login in the managed directory. It repeats that check once the
+workers stop. Every team member must agree on the login revision, and
+each successor checks it again at startup. Keep the original startup
+records intact. A missing login or failed replay still blocks the update.
+
 The viewer routes History by the application path
 in the receipt. Update, status and Retry use its portal socket. Attach
 uses the viewer command and New keeps using the primary command.

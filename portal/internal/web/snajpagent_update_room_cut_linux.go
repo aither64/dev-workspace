@@ -72,6 +72,15 @@ func readSnajpagentUpdateAdmission(ctx context.Context, scope SnajpagentReceiptS
 	return record, ctx.Err()
 }
 
+// Full Update uses the same qualified replay program before Stop and under
+// stopped custody. Older installations have only the target's native reader.
+func (s *Server) teamUpdateVerifier(ctx context.Context, source, target string) (string, error) {
+	if s.config.SnajpagentNew.OpenUpdateRoomVerifier == nil {
+		return filepath.Join(target, "bin", "snajpagent"), nil
+	}
+	return s.openSnajpagentUpdateRoomVerifier(ctx, source, target)
+}
+
 func (s *Server) openSnajpagentUpdateRoomVerifier(ctx context.Context, source, target string) (string, error) {
 	open := s.config.SnajpagentNew.OpenUpdateRoomVerifier
 	if open == nil {

@@ -42,20 +42,20 @@ func discoverSnajpagentColdWriter(ctx context.Context, launch supervisor.WorkerL
 	released *snajpagentColdReleasedEvidence,
 	memberInputs ...func(context.Context, uint64) (*history.MemberDirectInputs, error),
 ) (snajpagentColdWriter, string, error) {
-	return discoverSnajpagentTransferWriter(ctx, launch, ref, writers, readySHA, sequence, operation, startup, fork, check, "", false, released,
+	return discoverSnajpagentTransferWriter(ctx, launch, ref, writers, readySHA, sequence, operation, startup, fork, check, "", "", released,
 		ref.Member == "lead" && released == nil, memberInputs...)
 }
 
 func discoverSnajpagentTransferWriter(ctx context.Context, launch supervisor.WorkerLaunchProjection,
 	ref agentbackend.ConversationRef, writers sessionlaunch.WriterContinuity, readySHA string,
 	sequence uint64, operation string, startup sessionview.StartupAnchor, fork *history.ForkPageOrigin, check func(context.Context) error,
-	updateVerifier string, teamReplay bool, released *snajpagentColdReleasedEvidence, retryPassiveDeadline bool,
+	updateVerifier, teamVerifier string, released *snajpagentColdReleasedEvidence, retryPassiveDeadline bool,
 	memberInputs ...func(context.Context, uint64) (*history.MemberDirectInputs, error),
 ) (snajpagentColdWriter, string, error) {
 	var zero snajpagentColdWriter
 	var revision string
 	var eofDeadline bool
-	teamUpdate := teamReplay && launch.Native.HostContextSHA256 != "" && released == nil && fork == nil
+	teamUpdate := teamVerifier != "" && launch.Native.HostContextSHA256 != "" && released == nil && fork == nil
 	discover := ownerlaunch.DiscoverStoppedJournal
 	if released != nil {
 		discover = ownerlaunch.DiscoverReleasedStoppedJournal
@@ -96,17 +96,22 @@ func discoverSnajpagentTransferWriter(ctx context.Context, launch supervisor.Wor
 		// Preserve the original settled/update EOF check above. Use the resulting
 		// sequence to join peer receipts, then prove replay under the same pin.
 		admission, admitErr := snajpagentTeamReplayAdmission(writers, journal, inputs)
-		verifier := updateVerifier
-		if verifier == "" {
-			verifier = launch.Native.Executable
-		}
 		if admitErr != nil {
 			pin.Close()
 			return zero, "", admitErr
 		}
-		through, auth, readErr := stop.ReadTeamUpdateEOF(ctx, journal, verifier, launch.Native, sequence, operation, startup, false, admission)
-		if readErr != nil || auth != revision || through != archiveShutdownWatermark(journal) {
+		through, auth, readErr := stop.ReadTeamUpdateEOF(ctx, journal, teamVerifier, launch.Native, sequence, operation, startup, false, admission)
+		if readErr != nil || auth == "" || through != archiveShutdownWatermark(journal) {
 			err = sessionlaunch.ErrHeld
+		} else if auth != revision {
+			// A renewed login can supersede the startup revision only for
+			// an explicit Update whose verifier replayed this exact journal.
+			if updateVerifier == "" || teamVerifier == updateVerifier {
+				err = sessionlaunch.ErrHeld
+			} else {
+				revision = auth
+				cut, err = encodeSnajpagentResumeCut(journal, sequence, operation, startup, revision)
+			}
 		}
 	} else {
 		err = proveSnajpagentStoppedProtectedPage(ctx, ref, journal, sealed, sequence, operation, fork, check, inputs)
@@ -157,13 +162,13 @@ func (r snajpagentColdSource) updateVerifier() string {
 }
 
 type snajpagentColdPlan struct {
-	source     snajpagentColdSource
-	teamReplay bool
-	lead       snajpagentColdWriter
-	members    []snajpagentColdWriter
-	cohort     *sessionlaunch.ManagedResumeCohort
-	files      snajpagentArchiveFiles
-	released   *snajpagentColdReleasedEvidence
+	source       snajpagentColdSource
+	teamVerifier string
+	lead         snajpagentColdWriter
+	members      []snajpagentColdWriter
+	cohort       *sessionlaunch.ManagedResumeCohort
+	files        snajpagentArchiveFiles
+	released     *snajpagentColdReleasedEvidence
 }
 
 type snajpagentColdReleasedEvidence struct {
@@ -229,11 +234,19 @@ func (s *Server) proveSnajpagentStoppedPlan(ctx context.Context, a *snajpagentCo
 	update, adopted := prior.AdoptedUpdate()
 	// A later Cold launch has no Update ID. Require authenticated adoption
 	// of this exact installed successor before reusing team replay.
-	p.teamReplay = roster != nil && len(installed.UpdateSources) != 0 && (source.Update != nil ||
-		adopted && installed.adoptedTeamReplay(update))
 	released := app != a.original.Spec.Descriptor.AppStorePath && !adopted
 	retryPassiveDeadline := source.Update == nil && !released
 	executable := filepath.Join(app, "bin", "snajpagent")
+	if roster != nil && len(installed.UpdateSources) != 0 {
+		if source.Update != nil {
+			p.teamVerifier, err = s.teamUpdateVerifier(ctx, source.Update.SourceApp, source.Update.TargetApp)
+			if err != nil {
+				return nil, err
+			}
+		} else if adopted && installed.adoptedTeamReplay(update) {
+			p.teamVerifier = executable
+		}
+	}
 	conversation := (&SnajpagentTeamScope{Custody: prior}).leadCaller().Session
 	ref := agentbackend.ConversationRef{Session: conversation, Backend: snajpagentNewBackend,
 		Member: "lead", Incarnation: prior.Spec.LeadIncarnation, NativeID: prior.Owner.SessionID}
@@ -281,7 +294,7 @@ func (s *Server) proveSnajpagentStoppedPlan(ctx context.Context, a *snajpagentCo
 	trace.stage = "lead_cut"
 	var leadRevision string
 	p.lead, leadRevision, err = discoverSnajpagentTransferWriter(ctx, launch, ref, writers, inputdelivery.Digest(prior), seq, op,
-		sessionview.StartupAnchor{}, fork, check, source.updateVerifier(), p.teamReplay, p.released, retryPassiveDeadline)
+		sessionview.StartupAnchor{}, fork, check, source.updateVerifier(), p.teamVerifier, p.released, retryPassiveDeadline)
 	if err != nil {
 		return nil, err
 	}
@@ -378,7 +391,7 @@ func (s *Server) proveSnajpagentColdMembers(ctx context.Context, a *snajpagentCo
 			Incarnation: member.Incarnation, NativeID: ready.Worker.Owner.SessionID}
 		trace.stage = "peer_cut"
 		writer, revision, err := discoverSnajpagentTransferWriter(ctx, launch, ref, writers, inputdelivery.Digest(ready), 0, "", *ready.Startup, fork, check,
-			p.source.updateVerifier(), p.teamReplay, p.released, retryPassiveDeadline,
+			p.source.updateVerifier(), p.teamVerifier, p.released, retryPassiveDeadline,
 			func(ctx context.Context, through uint64) (*history.MemberDirectInputs, error) {
 				return readSnajpagentMemberDirectInputs(ctx, store, ref, writers, through, a.proof)
 			})

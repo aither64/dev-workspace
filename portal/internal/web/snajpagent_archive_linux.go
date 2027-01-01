@@ -90,6 +90,7 @@ type snajpagentArchiveServices struct {
 	storeVersion        int
 	turns, restart      bool
 	restartVerifier     string
+	restartPackage      string
 	restartRelay        snajpagentRestartRelay
 	restartLaunch       ownerlaunch.Request
 	restartPolicy       func(context.Context, sessionview.State) error

@@ -361,7 +361,11 @@ func preflightSnajpagentArchiveCommand(ctx context.Context, options SnajpagentAr
 			return zero, sessionlaunch.ErrHeld
 		}
 		services.restartRelay = options.restartRelay
-		services.restartVerifier = filepath.Join(installed.UpdateWriter.PackageRoot, "bin", "snajpagent")
+		services.restartPackage = installed.UpdateWriter.PackageRoot
+		services.restartVerifier, err = server.teamUpdateVerifier(ctx, lead.Spec.Descriptor.AppStorePath, services.restartPackage)
+		if err != nil {
+			return zero, err
+		}
 	}
 	if team != nil {
 		teamCheck = func(ctx context.Context) error {

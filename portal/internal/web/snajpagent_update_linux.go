@@ -625,7 +625,7 @@ func (services snajpagentArchiveServices) checkUpdateModels(launch supervisor.Wo
 	if services.restartVerifier == "" {
 		return nil
 	}
-	rows, err := supervisor.ReadTeamModels(filepath.Dir(filepath.Dir(services.restartVerifier)))
+	rows, err := supervisor.ReadTeamModels(services.restartPackage)
 	if err != nil {
 		return err
 	}
