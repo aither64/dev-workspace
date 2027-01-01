@@ -1197,7 +1197,8 @@ func serve(args []string) error {
 				selection.supportsHistorySessionTiming(selection.savedRReader) ||
 				selection.supportsHistorySessionTiming(selection.savedNReader) {
 				snajpagentNew.SupportsHistorySessionTiming = selection.supportsHistorySessionTiming
-				if portalServingOrdinaryViewerReaderSHA256 == updateAccountingReaderSHA256 {
+				switch portalServingOrdinaryViewerReaderSHA256 {
+				case updateAccountingReaderSHA256, updatePipelineReaderSHA256:
 					snajpagentNew.TeamTotalsReader = selection.primaryReader
 				}
 			}
