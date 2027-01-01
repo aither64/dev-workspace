@@ -4972,6 +4972,7 @@ async function checkProtectedBrowserReturn(baseURL, slug, executablePath, workin
       await page.clock.fastForward(60_000);
       assert.ok(await page.evaluate(() => Date.now()) - hiddenAt >= 60_000);
       assert.deepEqual(reads, before, "the hidden document did not refresh");
+      if (!sectionReturn) assert.equal(await queue.evaluate(el => el.hidden), false, "pausing the file picker leaves queue space intact");
       const next = Object.fromEntries(Object.entries(before).map(([name, count]) => [name, count + 1]));
       const queueRowsAfter = followBottom ? [originalQueue] : [originalQueue, extraQueue];
       pending = {history: Promise.withResolvers(), activity: Promise.withResolvers(), queue: Promise.withResolvers(),

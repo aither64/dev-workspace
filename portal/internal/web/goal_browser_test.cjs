@@ -1734,9 +1734,13 @@ test("protected Settings and goal placement matches the session workflow", {skip
       console.log(JSON.stringify({check: "Protected Edit recovery and Activity", width, retry: width === 1100 ? "settled" : "cancelled"}));
 
       const beforeHide = providerReads;
+      const goalHeight = await strip.evaluate(node => node.offsetHeight);
+      assert.ok(goalHeight > 0);
       await hide();
       await expect(pencil).toBeDisabled();
+      assert.equal(await strip.evaluate(node => node.offsetHeight), goalHeight);
       await show();
+      assert.equal(await strip.evaluate(node => node.offsetHeight), goalHeight);
       await expect(pencil).toBeEnabled();
       await expect(summary).toHaveText("Gateway · other-model · xhigh");
       await expect.poll(() => providerReads).toBe(beforeHide + 1);

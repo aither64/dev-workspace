@@ -5624,7 +5624,7 @@
     const clear = () => {
       entryRead = null;
       reads.pause();
-      monitor?.suspend();
+      monitor?.suspend(inPage && page.hidden && current());
       if (!current()) monitor?.selectionChanged();
     };
     const sync = async () => {
@@ -5634,7 +5634,7 @@
       if (loading) return;
       loading = true;
       try {
-        const {mountMonitors} = await import("/static/monitors.mjs?v=4");
+        const {mountMonitors} = await import("/static/monitors.mjs?v=5");
         if (!visible()) return;
         // The shared monitor also observes section events. Share the one
         // demand read for this entry even if both listeners refresh.
@@ -6552,7 +6552,7 @@
     if (!renderWork || !badge) return null;
     const failure = "Couldn’t load activity";
     let snapshot = null, attached = "", timer = null, failed = false, wakeFreshUntil = 0;
-    let warnAt = null;
+    let warnAt = null, awaitingActivity = false;
     let timing = null, timingElapsed = 0, timingFrozen = false, timingFailed = false;
     const renderBadge = (label, active, detail, warning = false) => {
       if (badge.hidden !== !label) badge.hidden = !label;
@@ -6567,7 +6567,9 @@
     const freeze = () => { timingFrozen = true; };
     const render = () => {
       cancelClock();
-      if (!currentScope()) return;
+      // Only a new Activity sample can replace the last paint on return.
+      // History and peer refreshes can finish first.
+      if (!currentScope() || awaitingActivity) return false;
       if (!snapshot && !failed) return false;
       const now = Date.now();
       const state = snapshot?.currentState || "";
@@ -6598,7 +6600,7 @@
       const projectTiming = timingFresh && !timingFrozen && timing && !timing.timingApproximate &&
         Number.isSafeInteger(timing.stateSinceMs) && timing.stateSinceMs > 0 && timing.stateSinceMs <= timing.observedAtMs;
       if (projectTiming) timingElapsed = timingAge;
-      const total = timing ? formatActivityDuration(timing, activityPresentation(timing, timingElapsed, timingBudget), !timingFresh) : "";
+      const total = timing ? formatActivityDuration(timing, activityPresentation(timing, timingElapsed, timingBudget), !fresh && !timingFresh) : "";
       const badgeDetail = failed ? failure : snapshot && !fresh ? `Last observed: ${status.detail}` :
         attached === "1" ? "Another client had input control at the last check." :
           attached === "0" ? "No other client had input control at the last check." : status.detail;
@@ -6628,24 +6630,35 @@
     };
     return {
       render, freeze,
-      pause() { freeze(); cancelClock(); warnAt = null; },
+      pause() {
+        awaitingActivity = Boolean(snapshot); freeze(); cancelClock(); warnAt = null;
+        if (snapshot) badge.removeAttribute("title");
+      },
       newerIdle(read) {
-        if (timing?.[protectedActivityRead] <= read && ["working", "waiting"].includes(timing.currentState)) {
-          timing = null;
-          render();
+        if (snapshot?.[protectedActivityRead] <= read && ["working", "waiting"].includes(snapshot.currentState)) {
+          // History ends both clocks but has no replacement Activity values.
+          awaitingActivity = true;
+          freeze();
+          cancelClock();
         }
       },
       show(value, controller) {
         const proved = value && !value.stale && ["idle", "working", "waiting", "goals_active"].includes(value.currentState) &&
           Number.isSafeInteger(value.observedAtMs) && value.observedAtMs > 0;
+        if (awaitingActivity && (!proved || Date.now() - value.observedAtMs >
+            (value.currentState === "idle" ? refreshPolicy.activityIdleFreshMs : refreshPolicy.activityActiveFreshMs))) return false;
         wakeFreshUntil = proved ? Math.min(Date.now(), value.observedAtMs) + refreshPolicy.activityIdleFreshMs : 0;
         if (proved) {
           snapshot = value;
           attached = controller;
           failed = false;
-          timing = protectedTimingSnapshot(value, Date.now());
-          timingElapsed = 0;
-          timingFrozen = timingFailed = false;
+          awaitingActivity = false;
+          const totals = protectedTimingSnapshot(value, Date.now());
+          if (totals) {
+            timing = totals;
+            timingElapsed = 0;
+            timingFrozen = timingFailed = false;
+          } else freeze();
         } else {
           freeze();
           timingFailed = true;
@@ -6656,14 +6669,14 @@
       fail(denied) {
         freeze();
         timingFailed = true;
-        if (denied) { snapshot = timing = null; warnAt = 0; }
+        if (denied) { awaitingActivity = false; snapshot = timing = null; warnAt = 0; }
         failed = true;
         attached = "";
         render();
       },
       clear() {
         cancelClock();
-        snapshot = timing = null; attached = ""; failed = false; warnAt = null; wakeFreshUntil = timingElapsed = 0;
+        awaitingActivity = false; snapshot = timing = null; attached = ""; failed = false; warnAt = null; wakeFreshUntil = timingElapsed = 0;
         timingFrozen = timingFailed = false;
         renderBadge("", false, "");
         renderWork({status: {label: "", detail: ""}, count: "", time: "", total: "", hidden: true});
@@ -9258,6 +9271,8 @@
       if (retired) return;
       ircLookup?.refresh();
       const visible = currentHistoryScope();
+      // Pausing upload metadata can synchronously repaint the queue.
+      if (!visible && historyVisible) queueView?.pause();
       composer?.setUploadMetadataActive(leadConversation());
       if (visible !== historyVisible) {
         historyVisible = visible;
@@ -9278,7 +9293,6 @@
         } else {
           latestFailed = false;
           viewport?.resetInput();
-          queueView?.pause();
           setHistoryStale(renderedPage);
           pauseHistoryReads();
           composer?.pause(false, inPage && !member);
@@ -10823,7 +10837,7 @@
   }
 
   const body = document.body;
-  const conversationModule = import("/codex/assets/conversation.js?v=56");
+  const conversationModule = import("/codex/assets/conversation.js?v=57");
   // Coordination can publish the first reservation count while assets load.
   const applyCount = body.dataset.session && !body.hasAttribute("data-protected-lead")
     ? mountResourceCounts(document) : null;
@@ -14201,7 +14215,7 @@
       headers.set("X-Workspace-Pi-Generation", monitorGeneration());
       return createRequest(piPageScope.fetch)(path, {...options, headers});
     } : request;
-    void import("/static/monitors.mjs?v=4").then(({mountMonitors}) => {
+    void import("/static/monitors.mjs?v=5").then(({mountMonitors}) => {
       monitorView = mountMonitors({slug, request: monitorRequest,
         reads: pageReads, createNotice: conversationAssets.createRefreshNotice,
         selection: () => ({observation: body.dataset.sessionObservation || "", member: selectedMember,

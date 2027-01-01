@@ -2405,13 +2405,24 @@ test("mounted protected Work shows authenticated timing and retries failed Activ
   now += 1_000;
   timer();
   assert.equal(summary.textContent, text(10), "pending Activity leaves the last totals frozen");
+  const elapsed = showText("codex-work-elapsed");
+  assert.match(elapsed, /this turn/);
+  display.newerIdle(1);
+  assert.equal(timer, null);
+  now += 1_000;
+  display.render();
+  assert.equal(showText("codex-work-elapsed"), elapsed, "idle History stops the per-turn timer");
   display.pause();
   assert.equal(timer, null);
   now += 1_000;
   display.render();
   assert.equal(summary.textContent, text(10), "return from hidden leaves the totals frozen");
   display.newerIdle(1);
-  assert.equal(summary.hidden, true, "newer idle History removes overtaken working timing");
+  assert.equal(summary.hidden, false);
+  assert.equal(summary.textContent, text(10), "idle History cannot replace the last totals");
+  display.show({...uncovered, currentState: "idle", observedAtMs: now}, "0");
+  assert.equal(summary.textContent, text(10), "a state-only refresh keeps the last totals");
+  assert.equal(showText("codex-work-label"), "Idle");
 
   display.show({...covered, scope: "sinceFork", observedAtMs: now, timingApproximate: true,
     unclassifiedMs: 0}, "0");
@@ -2449,12 +2460,17 @@ test("mounted protected Work shows authenticated timing and retries failed Activ
   now += 5_000;
   display.fail();
   assert.equal(showText("codex-status"), "Idle");
-  assert.equal(delay, 25_000, "a second failure does not restart the grace period");
-  now += delay;
-  timer();
-  assert.equal(summary.textContent, idleText(12) + " · Update unavailable");
-  assert.equal(showText("codex-status"), "Couldn’t load activity");
+  now += 60_000;
+  display.render();
+  assert.equal(timer, null);
+  assert.equal(display.show({...covered, observedAtMs: now - 60_000}, ""), false);
+  assert.equal(showText("codex-status"), "Idle");
+  assert.equal(summary.textContent, idleText(12), "same-seat retries keep the visible bar frozen");
+  assert.equal(summary.hidden, false);
+  display.show({...openIdle("waiting"), idleMs: 7_000}, "0");
+  assert.match(summary.textContent, /Waiting 4s/, "new activity replaces the retained totals");
   display.show(openIdle("idle"), "0");
+  display.pause();
   display.fail(true);
   assert.equal(showText("codex-status"), "Couldn’t load activity", "denial is immediate");
   assert.equal(summary.hidden, true, "denial clears retained timing");
@@ -2478,6 +2494,7 @@ test("mounted protected Work shows authenticated timing and retries failed Activ
   timer();
   assert.equal(showText("codex-work-label"), "Activity unavailable", "expired goal state cannot establish current work");
   assert.equal(summary.textContent, idleText(12) + " · Update unavailable", "expired idle timing stays frozen");
+  display.clear();
   display.show({...covered, observedAtMs: now, coverageComplete: true, coverageStartMs: undefined}, "0");
   assert.equal(summary.hidden, true, "the older response's serialized zeros never establish coverage");
   for (const invalid of [{scope: "unknown"}, {coverageStartMs: now + 1}, {observedAtMs: now + 1},

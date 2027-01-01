@@ -44,7 +44,7 @@ export function mountMonitors({slug, request, reads, selection, createNotice, vi
   let failures = 0, saved = null, availability = "loading", failed = false, successfulAt = -Infinity;
   let pending = null, generation = 0, timer = null, staleTimer = null, paused = false;
   const binding = () => JSON.stringify(selection());
-  let selected = binding();
+  let selected = binding(), holdIndicators = false;
   const stale = () => paused || failed || !selection().current || binding() !== selected || Date.now() - successfulAt > 30_000;
   const relevantDisplay = () => !page.hidden && !reads.paused && !paused &&
     (visible ? visible() : ["codex", "team"].some(id => page.getElementById(id)?.classList.contains("active")) ||
@@ -129,9 +129,13 @@ export function mountMonitors({slug, request, reads, selection, createNotice, vi
     container.hidden = items.length === 0;
   };
   const renderIndicator = (element, target) => {
-    const summary = monitorSummary(saved?.items || [], target, stale());
+    const retained = holdIndicators && target.current !== false && selection().current && binding() === selected;
+    const lastKnown = retained && (failed || Date.now() - successfulAt > 30_000);
+    const summary = monitorSummary(saved?.items || [], target, !retained && stale());
     const links = [];
-    if (summary.monitoring) links.push([`Monitoring ${summary.monitoring}`, `${target.member || "lead"}: ${summary.monitoring} active ${summary.monitoring === 1 ? "monitor" : "monitors"}. View monitors.`]);
+    if (summary.monitoring && lastKnown) {
+      links.push([`Last count ${summary.monitoring}`, `Last known monitor count: ${summary.monitoring}. View monitors.`]);
+    } else if (summary.monitoring) links.push([`Monitoring ${summary.monitoring}`, `${target.member || "lead"}: ${summary.monitoring} active ${summary.monitoring === 1 ? "monitor" : "monitors"}. View monitors.`]);
     if (summary.ready) links.push([summary.ready === 1 ? "Result ready" : "Results ready", `${target.member || "lead"}: ${summary.ready} monitor ${summary.ready === 1 ? "result" : "results"} awaiting notification. View monitors.`]);
     const signature = JSON.stringify(links);
     if (element.dataset.monitorContent !== signature) {
@@ -162,8 +166,17 @@ export function mountMonitors({slug, request, reads, selection, createNotice, vi
     text(status, message);
     status.hidden = !message;
     root.classList.toggle("monitor-stale", Boolean(saved) && stale());
+    renderIndicators();
+  };
+  const renderIndicators = () => {
     page.querySelectorAll("[data-monitor-indicator]").forEach(element => {
       const row = element.closest("[data-team-stats]");
+      // A protected team’s monitor request belongs to the lead. Its reply
+      // must never populate the selected peer’s Activity bar.
+      if (!row && element.closest("[data-protected-member]")) {
+        renderIndicator(element, {current: false});
+        return;
+      }
       renderIndicator(element, row ? {member: row.dataset.teamStats, threadId: row.dataset.monitorThread || (row.dataset.teamStats === "lead" ? selection().threadId : undefined)} : selection());
     });
   };
@@ -189,13 +202,16 @@ export function mountMonitors({slug, request, reads, selection, createNotice, vi
         if (!fresh()) return;
         if (!result || result.observation !== target.observation || !["available", "unavailable", "unsupported"].includes(result.availability)) throw new Error("Couldn’t refresh monitors.");
         availability = result.availability;
+        if (availability === "unsupported") saved = null;
         if (availability === "available") {
           if (!Array.isArray(result.items)) throw new Error("Couldn’t refresh monitors.");
+          holdIndicators = false;
           saved = result; successfulAt = Date.now(); failures = 0; failed = false; notice.success();
           browser.clearTimeout(staleTimer); staleTimer = browser.setTimeout(render, 30_001);
         } else { failed = ++failures > 1; notice.failure(new Error("Couldn’t refresh monitors.")); }
       } catch (error) {
         if (pending !== operation || generation !== ticket || binding() !== key || !read.isCurrent() || paused || !selection().current) return;
+        if ([401, 403, 404, 405, 501].includes(error.status)) saved = null;
         availability = !demandOnly && [404, 405, 501].includes(error.status) ? "unsupported" : "unavailable";
         failed = ++failures > 1; notice.failure(new Error("Couldn’t refresh monitors."));
       } finally {
@@ -207,13 +223,17 @@ export function mountMonitors({slug, request, reads, selection, createNotice, vi
   };
   const selectionChanged = () => {
     if (selected === binding()) return;
+    holdIndicators = false;
     selected = binding(); ++generation; pending?.controller.abort(); pending = null;
     saved = null; availability = "loading"; failures = 0; failed = false; successfulAt = -Infinity;
     render(); void refresh();
   };
-  const suspend = () => {
+  const suspend = (keepIndicators = false) => {
+    holdIndicators = keepIndicators && Boolean(saved);
     paused = true; ++generation; pending?.controller.abort(); pending = null;
-    browser.clearTimeout(timer); browser.clearTimeout(staleTimer); notice.cancel(); render();
+    browser.clearTimeout(timer);
+    if (!holdIndicators) browser.clearTimeout(staleTimer);
+    notice.cancel(); render();
   };
   const resume = () => {
     if (page.hidden || reads.paused) return;
@@ -226,6 +246,7 @@ export function mountMonitors({slug, request, reads, selection, createNotice, vi
     if (records.some(record => [...record.addedNodes].some(node => node.nodeType === 1 &&
       (node.matches("[data-team-stats]") || node.querySelector("[data-team-stats]"))))) render();
   }).observe(team, {childList: true, subtree: true});
+  page.addEventListener("session-transcript-filter-change", renderIndicators);
   page.addEventListener("session-section-change", () => { render(); void refresh(); schedule(); });
   render(); if (page.hidden || reads.paused) suspend(); else void refresh();
   return {render, refresh, suspend, resume, selectionChanged};

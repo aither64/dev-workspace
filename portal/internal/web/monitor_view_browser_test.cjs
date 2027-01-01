@@ -273,6 +273,47 @@ const monitor = (id, extra = {}) => ({id, label: `Check ${id}`, createdAt: new D
       await expect(conversation).toHaveText(" · Monitoring 1");
       await expect(page.locator('[data-team-stats="lead"] [data-monitor-indicator]')).toBeHidden();
       assert.deepEqual(writes, []); assert.deepEqual(errors, []);
+      // Mount a protected lead read independently of the Codex fixture.
+      // Keep its response pending across a tab return and a seat change.
+      const labels = await page.evaluate(async item => {
+        const {mountMonitors} = await import("/static/monitors.mjs");
+        const fixture = document.implementation.createHTMLDocument();
+        Object.defineProperty(fixture, "hidden", {value: false});
+        const panel = document.querySelector("#codex").cloneNode(true);
+        fixture.body.append(panel, document.querySelector("#monitors").cloneNode(true));
+        const count = panel.querySelector("#codex-work [data-monitor-indicator]");
+        const held = Promise.withResolvers();
+        let reply = async () => ({availability: "available", observation: "scope", items: [item]});
+        const view = mountMonitors({document: fixture, slug: "example", visible: () => true,
+          request: () => reply(), selection: () => ({current: true, observation: "scope", threadId: "thread-1"}),
+          reads: {begin: () => ({signal: new AbortController().signal, isCurrent: () => true, finish() {}})},
+          createNotice: () => ({begin() {}, success() {}, failure() {}, cancel() {}})});
+        await view.refresh();
+        const paints = [count.textContent];
+        view.suspend(true);
+        reply = () => held.promise;
+        view.resume();
+        paints.push(count.textContent);
+        panel.toggleAttribute("data-protected-member", true);
+        fixture.dispatchEvent(new Event("session-transcript-filter-change"));
+        paints.push(count.textContent);
+        held.resolve({availability: "available", observation: "scope", items: [item]});
+        await view.refresh();
+        paints.push(count.textContent);
+        panel.toggleAttribute("data-protected-member", false);
+        view.suspend(true);
+        reply = async () => { throw {status: 503}; };
+        view.resume();
+        await view.refresh();
+        await view.refresh();
+        paints.push(count.textContent);
+        reply = async () => { throw {status: 404}; };
+        await view.refresh();
+        paints.push(count.textContent);
+        view.suspend();
+        return paints;
+      }, monitor("lead"));
+      assert.deepEqual(labels, [" · Monitoring 1", " · Monitoring 1", "", "", " · Last count 1", ""]);
       console.log(`${engine.name()}: monitor composition, refresh, keyboard and mobile passed`);
     } finally { await browser.close(); }
   }
