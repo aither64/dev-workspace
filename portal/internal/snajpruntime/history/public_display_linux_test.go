@@ -984,3 +984,9 @@ func TestPublicDisplayReadyBindsTimerDueOptIn(t *testing.T) {
 		})
 	}
 }
+
+func TestRetiredSubscriptionTokenMask(t *testing.T) {
+	if maskRetiredSubscriptionTokens("a eyJx.a-b_c.d_e-f b eyJx.txt") != "a [redacted] b eyJx.txt" {
+		t.Fatal("retired subscription mask")
+	}
+}

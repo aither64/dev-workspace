@@ -854,7 +854,10 @@ display those turns, the paired reader needs independent evidence of the origina
 login revision and running owner. Keep the owner and revision digests in the
 private workspace authority directory in `snajpagent-display.witness` (mode
 `0600`). A current login or a file timestamp alone cannot establish the original
-revision. The reader checks the owner and login on each read. This recovery
+revision. The portal verifies the original worker even after login renewal.
+For chat and IRC display, the reader uses the current private login in the
+same directory to mask credentials. A renewal during a read invalidates
+that sample. The next read uses the renewed login. This recovery
 applies only to display. Send, Archive and Revive retain their own checks.
 
 For a retained fixed-gateway Full Team with the qualified earlier History

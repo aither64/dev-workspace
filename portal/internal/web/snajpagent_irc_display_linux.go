@@ -219,7 +219,7 @@ func (s *Server) publishSnajpagentPublicRoom(ctx context.Context, w http.Respons
 			InitialSequence: custody.Input.Sequence, InitialID: custody.Input.RequestID},
 		ActivePin: pin.Active, Reader: reader, Config: launch.Native.ConfigPath, ConfigSHA256: launch.Native.ConfigDigest,
 		AuthDir: services.authDirectory, AuthDirectory: ownerlaunch.JournalFileID(pinned.authDirectory),
-		AuthRevisionSHA256: witness.AuthRevisionSHA256, InputSHA256: inputSHA,
+		AuthRevisionSHA256: witness.AuthRevisionSHA256, MaskRevisionSHA256: files.displayMaskRevision(witness.AuthRevisionSHA256), InputSHA256: inputSHA,
 		TimerWakes:   s.snajpagentTimerDisplayScope(lead, reader),
 		ReadSteps:    readStep != nil,
 		ManagedPlain: s.snajpagentPublicManagedPlain(lead, reader, inputs),
