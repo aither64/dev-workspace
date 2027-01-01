@@ -858,7 +858,10 @@ private workspace authority directory in `snajpagent-display.witness` (mode
 revision. The portal verifies the original worker even after login renewal.
 For chat and IRC display, the reader uses the current private login in the
 same directory to mask credentials. A renewal during a read invalidates
-that sample. The next read uses the renewed login. This recovery
+that sample. The next read uses the renewed login. The reader also masks
+recognizable retired tokens and bearer headers. Keep credentials out of
+messages. An unlabeled opaque value from an old login cannot be identified
+after replacement. This recovery
 applies only to display. Send, Archive and Revive retain their own checks.
 
 For a retained fixed-gateway Full Team with the qualified earlier History
