@@ -290,10 +290,12 @@ const monitor = (id, extra = {}) => ({id, label: `Check ${id}`, createdAt: new D
           createNotice: () => ({begin() {}, success() {}, failure() {}, cancel() {}})});
         await view.refresh();
         const paints = [count.textContent];
+        const originalLink = count.querySelector("a");
         view.suspend(true);
         reply = () => held.promise;
         view.resume();
         paints.push(count.textContent);
+        if (count.querySelector("a") !== originalLink) throw new Error("monitor link replaced during refresh");
         panel.toggleAttribute("data-protected-member", true);
         fixture.dispatchEvent(new Event("session-transcript-filter-change"));
         paints.push(count.textContent);
@@ -313,7 +315,7 @@ const monitor = (id, extra = {}) => ({id, label: `Check ${id}`, createdAt: new D
         view.suspend();
         return paints;
       }, monitor("lead"));
-      assert.deepEqual(labels, [" · Monitoring 1", " · Monitoring 1", "", "", " · Last count 1", ""]);
+      assert.deepEqual(labels, [" · Monitoring 1", " · Monitoring 1", "", "", " · Monitoring 1", ""]);
       console.log(`${engine.name()}: monitor composition, refresh, keyboard and mobile passed`);
     } finally { await browser.close(); }
   }

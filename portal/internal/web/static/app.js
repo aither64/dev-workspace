@@ -5638,7 +5638,7 @@
       if (loading) return;
       loading = true;
       try {
-        const {mountMonitors} = await import("/static/monitors.mjs?v=5");
+        const {mountMonitors} = await import("/static/monitors.mjs?v=6");
         if (!visible()) return;
         // The shared monitor also observes section events. Share the one
         // demand read for this entry even if both listeners refresh.
@@ -14220,7 +14220,7 @@
       headers.set("X-Workspace-Pi-Generation", monitorGeneration());
       return createRequest(piPageScope.fetch)(path, {...options, headers});
     } : request;
-    void import("/static/monitors.mjs?v=5").then(({mountMonitors}) => {
+    void import("/static/monitors.mjs?v=6").then(({mountMonitors}) => {
       monitorView = mountMonitors({slug, request: monitorRequest,
         reads: pageReads, createNotice: conversationAssets.createRefreshNotice,
         selection: () => ({observation: body.dataset.sessionObservation || "", member: selectedMember,

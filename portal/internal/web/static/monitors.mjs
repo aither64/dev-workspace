@@ -130,12 +130,9 @@ export function mountMonitors({slug, request, reads, selection, createNotice, vi
   };
   const renderIndicator = (element, target) => {
     const retained = holdIndicators && target.current !== false && selection().current && binding() === selected;
-    const lastKnown = retained && (failed || Date.now() - successfulAt > 30_000);
     const summary = monitorSummary(saved?.items || [], target, !retained && stale());
     const links = [];
-    if (summary.monitoring && lastKnown) {
-      links.push([`Last count ${summary.monitoring}`, `Last known monitor count: ${summary.monitoring}. View monitors.`]);
-    } else if (summary.monitoring) links.push([`Monitoring ${summary.monitoring}`, `${target.member || "lead"}: ${summary.monitoring} active ${summary.monitoring === 1 ? "monitor" : "monitors"}. View monitors.`]);
+    if (summary.monitoring) links.push([`Monitoring ${summary.monitoring}`, `${target.member || "lead"}: ${summary.monitoring} active ${summary.monitoring === 1 ? "monitor" : "monitors"}. View monitors.`]);
     if (summary.ready) links.push([summary.ready === 1 ? "Result ready" : "Results ready", `${target.member || "lead"}: ${summary.ready} monitor ${summary.ready === 1 ? "result" : "results"} awaiting notification. View monitors.`]);
     const signature = JSON.stringify(links);
     if (element.dataset.monitorContent !== signature) {

@@ -103,7 +103,10 @@ func (s *Server) withSnajpagentNavigation(w http.ResponseWriter, req *http.Reque
 	ctx, cancel := context.WithTimeout(req.Context(), 15*time.Second)
 	defer cancel()
 	path := req.URL.EscapedPath()
+	// These status reads are cancelled together when the tab is hidden.
+	// A stalled panel must not force a new landing and reader for chat.
 	passiveRead := req.Method == http.MethodGet && (path == "/api/sessions/"+slug+"/tasks" ||
+		path == "/api/sessions/"+slug+"/monitors" || path == "/api/sessions/"+slug+"/provider-limits" ||
 		path == "/api/sessions/"+slug+"/details" &&
 			(req.URL.RawQuery == snajpagentRepositoryCountQuery || req.URL.RawQuery == snajpagentRepositoriesQuery))
 	passiveReadUnavailable := func(err error) bool {

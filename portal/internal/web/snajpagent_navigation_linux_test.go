@@ -21,7 +21,7 @@ import (
 
 func TestSnajpagentPassiveReadInterruptionKeepsHistoryGrant(t *testing.T) {
 	for _, route := range []string{"details?" + snajpagentRepositoryCountQuery, "details?" + snajpagentRepositoriesQuery,
-		"tasks", "tasks?count=1", "tasks?id=1"} {
+		"tasks", "tasks?count=1", "tasks?id=1", "monitors", "provider-limits"} {
 		t.Run(route, func(t *testing.T) {
 			for _, mode := range []string{"browser cancellation", "navigation deadline", "tracking refresh", "authority loss"} {
 				t.Run(mode, func(t *testing.T) {
@@ -38,7 +38,11 @@ func TestSnajpagentPassiveReadInterruptionKeepsHistoryGrant(t *testing.T) {
 					path := f.config.BaseURL + "/api/sessions/" + slug + "/" + route
 					read := func(ctx context.Context) (int, string, bool) {
 						req := httptest.NewRequestWithContext(ctx, http.MethodGet, path, nil)
-						req.Header.Set(snajpagentConversationScopeHeader, token)
+						if route == "monitors" {
+							req.Header.Set("X-Session-Observation", token)
+						} else {
+							req.Header.Set(snajpagentConversationScopeHeader, token)
+						}
 						w := &protectedHistoryResponse{ResponseRecorder: httptest.NewRecorder()}
 						aborted := recordProtectedHistoryAbort(f.server.Handler(), w, req)
 						return w.Code, w.Body.String(), aborted
