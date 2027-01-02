@@ -1822,6 +1822,27 @@ func assertProtectedHistoryPage(t *testing.T, w *protectedHistoryResponse, f *pr
 	return page
 }
 
+// Exercise the mounted endpoints, including custody and publication. Count
+// work instead of wall time so this also runs on contended CI machines.
+func TestSnajpagentChatColdAndReturnWork(t *testing.T) {
+	f := newProtectedHistoryFixture(t, true, false)
+	allow := func(ctx context.Context) error { return ctx.Err() }
+	f.openMounted(t, allow, allow)
+	token := f.mountedLanding(t)
+	if f.opens.Load() != 0 || f.reads.Load() != 0 || f.host.inspections.Load() != 0 {
+		t.Fatal("landing eagerly opened conversation history")
+	}
+	for i := int32(1); i <= 4; i++ {
+		response := f.mountedRequest(t, f.path, token, nil)
+		assertProtectedHistoryPage(t, response, f)
+		if f.opens.Load() != i || f.reads.Load() != i || f.rechecks.Load() != i ||
+			f.host.inspections.Load() != 2*i || f.livePins.Load() != 0 || response.flushes != 1 {
+			t.Fatalf("page %d: opens=%d reads=%d rechecks=%d inspections=%d live pins=%d flushes=%d",
+				i, f.opens.Load(), f.reads.Load(), f.rechecks.Load(), f.host.inspections.Load(), f.livePins.Load(), response.flushes)
+		}
+	}
+}
+
 func TestSnajpagentProtectedHistoryAdmissionAndColdRead(t *testing.T) {
 	f := newProtectedHistoryFixture(t, true, false)
 	ctx := t.Context()

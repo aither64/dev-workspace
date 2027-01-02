@@ -198,7 +198,21 @@ func testSnajpagentTeamDirectAcrossRoomState(t *testing.T, closingRoom bool) {
 		return teams.CompleteSnajpagentRoster(ctx, bindings, original, &added, ready, admit, prove)
 	})
 	checkLead(5, true)
+	// A managed page checks the pair at transition and receipt
+	// admission, twice around the initial read and twice per
+	// publication read, plus the two publication checks.
+	services := s.snajpagentHistory.services.protected
+	originalCheck := services.checkPair
+	qualifications := 0
+	services.checkPair = func(ctx context.Context) error {
+		qualifications++
+		return originalCheck(ctx)
+	}
 	afterReady := f.newestFrontier(t, grant)
+	services.checkPair = originalCheck
+	if qualifications != 10 {
+		t.Fatalf("managed page made %d pair checks, want 10", qualifications)
+	}
 	if afterReady == afterAdd {
 		t.Fatal("Ready did not change the fresh selection")
 	}
@@ -248,6 +262,25 @@ func testSnajpagentTeamDirectAcrossRoomState(t *testing.T, closingRoom bool) {
 	if closingRoom {
 		return
 	}
+
+	// Withdraw at the end of the initial custody bracket. No native
+	// inspection, history bytes or action may escape that failure.
+	qualifications = 0
+	inspections := f.host.inspections.Load()
+	services.checkPair = func(ctx context.Context) error {
+		qualifications++
+		if qualifications == 4 {
+			return sessionlaunch.ErrHeld
+		}
+		return originalCheck(ctx)
+	}
+	denied := f.mountedRequest(t, f.path, grant, nil)
+	services.checkPair = originalCheck
+	if qualifications != 4 || f.host.inspections.Load() != inspections || denied.Code == http.StatusOK ||
+		denied.Header().Get(snajpagentSendFrontierHeader) != "" || denied.flushes != 0 {
+		t.Fatalf("withdrawn managed admission: checks=%d status=%d flushes=%d", qualifications, denied.Code, denied.flushes)
+	}
+	grant = f.directLanding(t)
 
 	partial := ready
 	partial.Revision = 3

@@ -2680,6 +2680,10 @@ func (lead *snajpagentHistoryLead) reopenHistoryPage(ctx context.Context, scope 
 	if lead.transition == nil || !lead.teamHeld || lead.team == nil {
 		return lead.reopen(ctx, scope)
 	}
+	return lead.reopenLockedPage(ctx, scope)
+}
+
+func (lead *snajpagentHistoryLead) reopenLockedPage(ctx context.Context, scope SnajpagentReceiptScope) (sessionlaunch.LeadCustody, error) {
 	first, err := checkSnajpagentReceiptAdmission(ctx, scope, lead.admit)
 	if err != nil {
 		return sessionlaunch.LeadCustody{}, err
@@ -2965,7 +2969,15 @@ func (s *Server) openProtectedHistoryLeadFD(ctx context.Context, scope Snajpagen
 	}
 	admission.ExpectedReceiptSHA256 = retained.facts.ReceiptSHA256
 	admission.DeletionHistorySHA256 = retained.facts.DeletionHistorySHA256
-	custody, err := lead.reopen(ctx, scope)
+	// A mounted GET already holds transition, runtime and team locks here.
+	// Use the same admission bracket as final publication. Keep the two
+	// samples independent and leave command and mutation paths unchanged.
+	open := lead.reopen
+	transport, _ := ctx.Value(snajpagentHistoryWriteKey{}).(*snajpagentHistoryTransport)
+	if transport != nil && transport.readOnly && check != nil && lead.teamHeld && lead.team != nil {
+		open = lead.reopenLockedPage
+	}
+	custody, err := open(ctx, scope)
 	if err != nil {
 		if lead.authorityLost {
 			return nil, errSnajpagentHistoryAuthority
