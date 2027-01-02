@@ -167,6 +167,23 @@ page. Newest always runs separately and can replay the journal.
 Scrolling up near the top requests the previous page through
 the same cursor as Load older.
 
+For a cold visit and three returns, run
+`TestSnajpagentChatColdAndReturnWork`. The mounted shell must open no
+native readers. Each page needs one read, two owner inspections and one
+publication. `TestSnajpagentPassiveReadInterruptionKeepsHistoryGrant`
+checks that interrupted panel reads can reuse the same conversation.
+Keep the Monitoring link and its text steady until the count changes.
+
+The stepped Snajpagent reader can keep one verified index tree per lead
+helper. This costs a few KiB and no extra descriptors. A cold read still
+builds the tree and reduces the journal. A return hashes both file
+prefixes in 64 KiB chunks and builds only the appended part of the tree.
+The byte check scales with retained size. A mismatch falls back to the
+ordinary scan. Current source, scope, masking and publication checks
+still apply. The packaged `frontier-test` checks reuse and invalidation
+across a chunk boundary. For live checks, compare cold and warm Newest
+results and record time to fresh rows separately from first paint.
+
 Repeated admission still reads the private maintenance files on every
 check. Reuse one validated phase for identical bytes up to 1 MiB.
 Team checks also reuse up to 256 exact stage references for managed

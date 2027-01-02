@@ -1,0 +1,214 @@
+--- a/src/store_binary.c
++++ b/src/store_binary.c
+@@ -855,5 +855,6 @@
+ batch_read(int fd, uint64_t boundary,
+     const struct snag_binary_anchor *anchor, struct snag_buf *scratch,
+-    struct snag_binary_batch *batch, struct snag_binary_anchor *next, size_t *remaining)
++    struct snag_binary_batch *batch, struct snag_binary_anchor *next, size_t *remaining,
++    struct snag_sha256 *wire_digest)
+ {
+     if (fd < 0 || !anchor || !scratch || !batch || !next) return invalid();
+@@ -889,4 +890,7 @@
+     }
+     snag_buf_reset(scratch);
++    /* Compare the exact frame, including wire encoding and compression.
++     * Failed scans discard this digest along with the incomplete tree. */
++    if (wire_digest) snag_sha256_update(wire_digest, wire.data, needed);
+     if (snag_binary_wire_decode(scratch, wire.data, needed) < 0) goto done;
+     if (remaining && (scratch->len < sizeof(header) ||
+@@ -930,5 +934,5 @@
+     struct snag_binary_batch *batch, struct snag_binary_anchor *next)
+ {
+-    return batch_read(fd, boundary, anchor, scratch, batch, next, NULL);
++    return batch_read(fd, boundary, anchor, scratch, batch, next, NULL, NULL);
+ }
+
+@@ -936,8 +940,9 @@
+ snag_binary_batch_read_budgeted(int fd, uint64_t boundary,
+     const struct snag_binary_anchor *anchor, struct snag_buf *scratch,
+-    struct snag_binary_batch *batch, struct snag_binary_anchor *next, size_t *remaining)
++    struct snag_binary_batch *batch, struct snag_binary_anchor *next, size_t *remaining,
++    struct snag_sha256 *wire_digest)
+ {
+     if (!remaining) return invalid();
+-    return batch_read(fd, boundary, anchor, scratch, batch, next, remaining);
++    return batch_read(fd, boundary, anchor, scratch, batch, next, remaining, wire_digest);
+ }
+
+--- a/src/store_binary.h
++++ b/src/store_binary.h
+@@ -247,5 +247,6 @@
+ int snag_binary_batch_read_budgeted(int fd, uint64_t boundary,
+     const struct snag_binary_anchor *anchor, struct snag_buf *scratch,
+-    struct snag_binary_batch *batch, struct snag_binary_anchor *next, size_t *remaining);
++    struct snag_binary_batch *batch, struct snag_binary_anchor *next, size_t *remaining,
++    struct snag_sha256 *wire_digest);
+
+ /* Discover the physical committed end from this descriptor's captured EOF, never
+--- a/src/store_binary_index.c
++++ b/src/store_binary_index.c
+@@ -301,10 +301,11 @@
+ snag_binary_index_tree_read_batch(struct snag_buf *out, struct snag_binary_index_tree *tree,
+     const struct snag_binary_identity *identity, int fd, uint64_t end,
+-    struct snag_binary_anchor *boundary, struct snag_buf *scratch, size_t *remaining)
++    struct snag_binary_anchor *boundary, struct snag_buf *scratch, size_t *remaining,
++    struct snag_sha256 *wire_digest)
+ {
+     struct snag_binary_batch batch;
+     struct snag_binary_anchor after;
+     int rc = remaining ? snag_binary_batch_read_budgeted(fd, end, boundary, scratch,
+-        &batch, &after, remaining) : snag_binary_batch_read(fd, end, boundary, scratch,
++        &batch, &after, remaining, wire_digest) : snag_binary_batch_read(fd, end, boundary, scratch,
+         &batch, &after);
+     if (rc) return rc;
+--- a/src/store_binary_index.h
++++ b/src/store_binary_index.h
+@@ -185,5 +185,6 @@
+ int snag_binary_index_tree_read_batch(struct snag_buf *, struct snag_binary_index_tree *,
+     const struct snag_binary_identity *, int fd, uint64_t end,
+-    struct snag_binary_anchor *, struct snag_buf *scratch, size_t *remaining);
++    struct snag_binary_anchor *, struct snag_buf *scratch, size_t *remaining,
++    struct snag_sha256 *wire_digest);
+ /* Load only the logarithmic forest frontier; compare against an independently
+  * established root for this journal prefix before replacing the caller's tree. */
+--- a/src/store.h
++++ b/src/store.h
+@@ -625,4 +625,7 @@
+ /* Opt in before staging. An incomplete index proof keeps the verified cursor. */
+ void snag_history_scan_compare_index(struct snag_history_scan *);
++struct snag_history_frontier;
++struct snag_history_frontier *snag_history_scan_save(const struct snag_history_scan *);
++void snag_history_scan_reuse(struct snag_history_scan *, const struct snag_history_frontier *);
+ void snag_history_scan_expect_prefix(struct snag_history_scan *, const struct snag_binary_anchor *);
+ bool snag_history_scan_resume_prefix(struct snag_history_scan *);
+--- a/src/store.c
++++ b/src/store.c
+@@ -5888,4 +5888,6 @@
+ struct history_index_comparison {
+     int fd;
++    struct snag_sha256 journal, index;
++    bool collect;
+     bool matched, prefix_matched;
+     struct snag_binary_anchor prefix;
+@@ -5924,5 +5926,5 @@
+         rc = snag_binary_index_tree_read_batch(compare ? &index : NULL,
+             &next->tree, &next->identity, session->log_fd, end, &next->boundary,
+-            &scratch, remaining);
++            &scratch, remaining, compare && comparison->collect ? &comparison->journal : NULL);
+         if (rc) {
+             if (rc == 1) {
+@@ -5933,4 +5935,6 @@
+         }
+         if (compare) {
++            /* Digest the same bytes used to construct and check the tree. */
++            if (comparison->collect) snag_sha256_update(&comparison->index, index.data, index.len);
+             const struct snag_binary_anchor *prefix = &comparison->prefix;
+             if (next->boundary.next_seq == prefix->next_seq && next->boundary.end == prefix->end &&
+@@ -6117,4 +6121,80 @@
+ /* Only a freshly staged, index-verified walk can admit a previous
+  * reducer. Its last record must have ended on this exact batch. */
++/* One verified lead frontier. No descriptors or mutable request state. */
++struct snag_history_frontier {
++    struct snag_binary_anchor header, boundary;
++    struct snag_binary_index_tree tree;
++    unsigned char journal[32], index[32];
++};
++
++static bool
++history_prefix_matches(struct snag_history_scan *scan, int fd, int64_t start, int64_t end,
++    const unsigned char expected[32], struct snag_sha256 *out)
++{
++    struct snag_session *view = scan->view;
++    struct snag_sha256 hash;
++    snag_sha256_init(&hash);
++    unsigned char bytes[65536], digest[32];
++    while (start < end) {
++        if (scan->yield.ready && scan->yield.ready(scan->yield.opaque)) return false;
++        if (view->history_cancel && view->history_cancel(view->history_cancel_opaque)) return false;
++        size_t n = (uint64_t)(end - start) < sizeof(bytes) ? (size_t)(end - start) : sizeof(bytes);
++        ssize_t got = snag_pread(fd, bytes, n, start);
++        if (got < 0 && errno == EINTR) continue;
++        if (got <= 0) return false;
++        snag_sha256_update(&hash, bytes, (size_t)got);
++        start += got;
++    }
++    struct snag_sha256 copy = hash;
++    snag_sha256_final(&copy, digest);
++    if (memcmp(expected, digest, sizeof(digest))) return false;
++    *out = hash;
++    return true;
++}
++
++struct snag_history_frontier *
++snag_history_scan_save(const struct snag_history_scan *scan)
++{
++    if (!scan->comparison.collect || !scan->sequential || scan->pending || !scan->view->binary) return NULL;
++    struct snag_history_frontier *saved = malloc(sizeof(*saved));
++    if (!saved) return NULL;
++    saved->header = scan->first.before;
++    saved->boundary = scan->view->binary->boundary;
++    saved->tree = scan->view->binary->tree;
++    struct snag_sha256 journal = scan->comparison.journal, index = scan->comparison.index;
++    snag_sha256_final(&journal, saved->journal);
++    snag_sha256_final(&index, saved->index);
++    return saved;
++}
++
++void
++snag_history_scan_reuse(struct snag_history_scan *scan, const struct snag_history_frontier *saved)
++{
++    int64_t end;
++    struct snag_sha256 journal, index;
++    if (!scan->comparison.matched || !scan->pending || scan->target.next_seq) return;
++    scan->comparison.collect = true;
++    snag_sha256_init(&scan->comparison.journal);
++    snag_sha256_init(&scan->comparison.index);
++    if (!saved || !scan->stamped ||
++        scan->pending->boundary.next_seq != 1u ||
++        memcmp(scan->first.before.digest, saved->header.digest, sizeof(saved->header.digest)) ||
++        saved->boundary.end > (uint64_t)scan->frozen.offset ||
++        snag_binary_index_end(saved->tree.count, &end) < 0 ||
++        !history_prefix_matches(scan, scan->view->log_fd, SNAG_BINARY_HEADER_SIZE,
++            (int64_t)saved->boundary.end, saved->journal, &journal) ||
++        !history_prefix_matches(scan, scan->index_fd, SNAG_BINARY_INDEX_HEADER_SIZE,
++            end, saved->index, &index))
++        return;
++    scan->pending->tree = saved->tree;
++    scan->pending->boundary = saved->boundary;
++    scan->comparison.journal = journal;
++    scan->comparison.index = index;
++    const struct snag_binary_anchor *prefix = &scan->comparison.prefix;
++    scan->comparison.prefix_matched = prefix->next_seq == saved->boundary.next_seq &&
++        prefix->end == saved->boundary.end &&
++        !memcmp(prefix->digest, saved->boundary.digest, sizeof(prefix->digest));
++}
++
+ void
+ snag_history_scan_expect_prefix(struct snag_history_scan *scan, const struct snag_binary_anchor *prefix)
+--- a/src/history_helper.c
++++ b/src/history_helper.c
+@@ -6139,4 +6139,5 @@
+
+ struct display_newest {
++    struct snag_history_frontier *frontier;
+     struct display_page *prefix;
+     json_t *request, *projection;
+@@ -6149,4 +6150,5 @@
+     json_decref(newest->request);
+     json_decref(newest->projection);
++    free(newest->frontier);
+     display_page_free(newest->prefix);
+     *newest = (struct display_newest){0};
+@@ -6752,4 +6754,6 @@
+         if (snag_history_scan_recheck(read->scan, &read->watermark) < 0) goto done;
+         snag_history_scan_set_yield(read->scan, display_slice_due, read);
++        if (lead && !page->before && !transfer && !failure && !future_timer)
++            snag_history_scan_reuse(read->scan, newest->frontier);
+     }
+
+@@ -6904,4 +6908,5 @@
+             (void)json_object_del(result, "request");
+             (void)json_object_del(result, "timer_due_ms");
++            if (stepped) newest->frontier = snag_history_scan_save(read->scan);
+             newest->request = json_incref(request);
+             if (!read->older) newest->projection = json_incref(result);

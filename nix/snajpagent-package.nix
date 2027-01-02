@@ -73,6 +73,7 @@ pkgs.stdenv.mkDerivation ({
     ./patches/snajpagent-display-pipeline.patch
     ./patches/snajpagent-peer-timer.patch
     ./patches/snajpagent-display-joined-room.patch
+    ./patches/snajpagent-display-frontier.patch
   ];
   buildInputs = development.buildInputs ++ [ pkgs.nettle pkgs.mimalloc ];
   NIX_LDFLAGS = "-lnettle";
@@ -86,18 +87,21 @@ pkgs.stdenv.mkDerivation ({
     $CC -Isrc -ffunction-sections -finstrument-functions -c src/base.c -o scan-base.o
     $CC -Isrc -Wl,--gc-sections ${./tests/snajpagent-display-scan.c} scan-base.o -o scan-test
     ./scan-test
-    make $makeFlags -f Makefile -f - irc-test decode-test paging-test <<'MAKE'
+    make $makeFlags -f Makefile -f - irc-test decode-test frontier-test paging-test <<'MAKE'
     .RECIPEPREFIX := >
     irc-test: $(filter-out src/history_helper.o,$(COMMON_OBJ))
     >$(CC) $(OBJECT_CPPFLAGS) $(JANSSON_CFLAGS) $(CURL_CFLAGS) $(CFLAGS) -UNDEBUG -Isrc $(LDFLAGS) -o $@ ${./tests/snajpagent-display-irc.c} $^ $(LDLIBS) $(CURL_LIBS)
     decode-test: $(filter-out src/store.o,$(COMMON_OBJ))
     >$(CC) $(OBJECT_CPPFLAGS) $(JANSSON_CFLAGS) $(CURL_CFLAGS) $(CFLAGS) -UNDEBUG -Isrc $(LDFLAGS) -Wl,--wrap=json_loadb -o $@ ${./tests/snajpagent-display-decode.c} $^ $(LDLIBS) $(CURL_LIBS)
+    frontier-test: $(filter-out src/store.o,$(COMMON_OBJ))
+    >$(CC) $(OBJECT_CPPFLAGS) $(JANSSON_CFLAGS) $(CURL_CFLAGS) $(CFLAGS) -UNDEBUG -Isrc $(LDFLAGS) -o $@ ${./tests/snajpagent-display-frontier.c} $^ $(LDLIBS) $(CURL_LIBS)
     paging-test: $(filter-out src/history_helper.o,$(COMMON_OBJ))
     >$(CC) $(OBJECT_CPPFLAGS) $(JANSSON_CFLAGS) $(CURL_CFLAGS) $(CFLAGS) -UNDEBUG -Isrc $(LDFLAGS) -o $@ ${./tests/snajpagent-display-paging.c} $^ $(LDLIBS) $(CURL_LIBS)
     MAKE
     ./irc-test
     ./paging-test
     ./decode-test
+    ./frontier-test
   '';
 } // pkgs.lib.optionalAttrs (revision == "8ac06ab1b4c867e4dbd4455118727f95ed6c833b") {
   # Replay uses the same bounded UTF-8 scan and SHA-256 implementation as the reader.
