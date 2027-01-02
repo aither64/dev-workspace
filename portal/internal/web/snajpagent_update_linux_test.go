@@ -1333,6 +1333,67 @@ func TestSnajpagentRestartGoalLostReplyOnlyLooksUpOriginalID(t *testing.T) {
 	}
 }
 
+func TestRestartRelayUsesPerOwnerIntervals(t *testing.T) {
+	relay := make(snajpagentRestartRelay)
+	var cuts []ownerlaunch.StoppedJournalSnapshot
+	for i, address := range []string{"", "peer", "added"} {
+		owner := ownerlaunch.Owner{PID: int32(i + 1)}
+		cut := ownerlaunch.StoppedJournalSnapshot{JournalSnapshot: ownerlaunch.JournalSnapshot{
+			Owner: owner, Sequence: 100, End: 150, SHA256: strings.Repeat("a", 64),
+		}}
+		cuts = append(cuts, cut)
+		idle := sessionview.DirectWatermark{Sequence: cut.Sequence, End: cut.End, SHA256: cut.SHA256}
+		relay[owner] = &snajpagentRelayPeer{address: address, idle: idle}
+		relay[owner].required.Store(i != 0)
+		var admission stop.TeamAdmission
+		if i < 2 {
+			admission.Prior = []stop.TeamIssuer{
+				{Through: sessionview.DirectWatermark{Sequence: 4}},
+				{Through: sessionview.DirectWatermark{Sequence: []uint64{71, 16}[i]}},
+			}
+		}
+		if relay.admitReplay(cut, admission, sessionview.DirectWatermark{}, "revision") ||
+			relay.admitReplay(cut, admission, idle, "") || !relay.admitReplay(cut, admission, idle, "revision") {
+			t.Fatal("wrong replay admission")
+		}
+	}
+	path := filepath.Join(t.TempDir(), "verifier")
+	for _, marked := range []bool{false, true} {
+		if marked {
+			if err := os.WriteFile(path+".relay-after", nil, 0600); err != nil {
+				t.Fatal(err)
+			}
+		}
+		missing := false
+		read := func(_ context.Context, cut ownerlaunch.StoppedJournalSnapshot, _, _ string, names []string, outgoing bool, after uint64) ([]string, error) {
+			want := uint64(0)
+			if marked {
+				want = []uint64{71, 16, 0}[cut.Owner.PID-1]
+			}
+			if after != want {
+				t.Fatalf("owner %d got after %d, want %d", cut.Owner.PID, after, want)
+			}
+			if !outgoing {
+				return []string{"current", "new"}, nil
+			}
+			if names[0] == "added" {
+				return []string{"new"}, nil
+			}
+			if missing {
+				return []string{"unreceived"}, nil
+			}
+			return []string{"current"}, nil
+		}
+		if proved, err := relay.prove(t.Context(), cuts, path, "room", read); err != nil || len(proved) != 2 {
+			t.Fatal("failed to admit current writes")
+		}
+		missing = true
+		if _, err := relay.prove(t.Context(), cuts, path, "room", read); !errors.Is(err, errSnajpagentRoomRelay) {
+			t.Fatal("accepted a missing current receive")
+		}
+	}
+}
+
 func TestRestartPeerRequiresExactIdleAndReceivedRoomWrites(t *testing.T) {
 	busy := sessionview.ErrSnapshotBusy
 	state := sessionview.State{Sequence: 5, End: 15, SHA256: strings.Repeat("a", 64)}
@@ -1356,7 +1417,7 @@ func TestRestartPeerRequiresExactIdleAndReceivedRoomWrites(t *testing.T) {
 	relay := snajpagentRestartRelay{owner: p}
 	reads := 0
 	sent := "original"
-	read := func(_ context.Context, cut ownerlaunch.StoppedJournalSnapshot, program, endpoint string, names []string, outgoing bool) ([]string, error) {
+	read := func(_ context.Context, cut ownerlaunch.StoppedJournalSnapshot, program, endpoint string, names []string, outgoing bool, after uint64) ([]string, error) {
 		reads++
 		if program != "proof" || endpoint != "room" || !slices.Equal(names, []string{"worker"}) {
 			t.Fatal("crossed Room")

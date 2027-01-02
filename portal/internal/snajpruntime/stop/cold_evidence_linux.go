@@ -44,6 +44,7 @@ type teamReplay struct {
 }
 
 type roomRelay struct {
+	After    uint64   `json:"after,omitempty"`
 	Endpoint string   `json:"endpoint"`
 	Peers    []string `json:"peers"`
 	Outgoing bool     `json:"outgoing"`
@@ -141,11 +142,11 @@ func ReadTeamUpdateEOF(ctx context.Context, source ownerlaunch.StoppedJournalSna
 // ReadRoomRelay returns one ordered digest per requested sender. Only a
 // complete native scan at the already admitted live cut is usable. No
 // message or digest becomes a delivery receipt or a persistent record.
-func ReadRoomRelay(ctx context.Context, source ownerlaunch.StoppedJournalSnapshot, verifier, endpoint string, peers []string, outgoing bool) ([]string, error) {
-	if len(peers) == 0 || len(peers) > 8 || outgoing && len(peers) != 1 {
+func ReadRoomRelay(ctx context.Context, source ownerlaunch.StoppedJournalSnapshot, verifier, endpoint string, peers []string, outgoing bool, after uint64) ([]string, error) {
+	if after > source.Sequence || len(peers) == 0 || len(peers) > 8 || outgoing && len(peers) != 1 {
 		return nil, ErrConflict
 	}
-	relay := &roomRelay{Endpoint: endpoint, Peers: peers, Outgoing: outgoing}
+	relay := &roomRelay{After: after, Endpoint: endpoint, Peers: peers, Outgoing: outgoing}
 	bound, revision, err := runNativeEOF(ctx, source, verifier, "room_relay", nil, relay)
 	if err != nil {
 		return nil, err

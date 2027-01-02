@@ -108,6 +108,29 @@ main(void)
     assert(!relay_event(&scan, NULL, 2, "irc_event_v2", NULL, NULL, 0));
     assert(scan.peers[0].seen && !json_object_size(scan.pending));
 
+    /* An old write is checked but does not enter the current digest. */
+    struct snag_sha256 empty;
+    snag_sha256_init(&empty);
+    scan.after = 4;
+    snag_sha256_init(&scan.peers[0].hash);
+    next.route.delivery = SNAG_IRC_PENDING;
+    assert(!relay_event(&scan, NULL, 3, "irc_event_v2", NULL, NULL, 0));
+    assert(json_object_size(scan.pending) == 1u);
+    next.route.delivery = SNAG_IRC_WRITTEN;
+    assert(!relay_event(&scan, NULL, 4, "irc_event_v2", NULL, NULL, 0));
+    assert(!json_object_size(scan.pending));
+    char expected[SNAG_SHA256_HEX_LEN + 1u], digest[SNAG_SHA256_HEX_LEN + 1u];
+    snag_sha256_final_hex(&empty, expected);
+    snag_sha256_final_hex(&scan.peers[0].hash, digest);
+    assert(!strcmp(expected, digest));
+    snag_sha256_init(&scan.peers[0].hash);
+    next.route.delivery = SNAG_IRC_PENDING;
+    assert(!relay_event(&scan, NULL, 5, "irc_event_v2", NULL, NULL, 0));
+    next.route.delivery = SNAG_IRC_WRITTEN;
+    assert(!relay_event(&scan, NULL, 6, "irc_event_v2", NULL, NULL, 0));
+    snag_sha256_final_hex(&scan.peers[0].hash, digest);
+    assert(strcmp(expected, digest));
+
     /* A matched prior write is insufficient when a child could be live. */
     assert(relay_event(&scan, NULL, 3, "pinned_commands_updated", NULL, NULL, 0) < 0);
     assert(relay_event(&scan, NULL, 3, "irc_compact_configured", NULL, NULL, 0) < 0);

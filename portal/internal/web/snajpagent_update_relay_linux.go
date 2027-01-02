@@ -20,6 +20,7 @@ import (
 type snajpagentRestartRelay map[ownerlaunch.Owner]*snajpagentRelayPeer
 
 type snajpagentRelayPeer struct {
+	after         uint64
 	failedTurn    bool
 	address       string
 	idle          sessionview.DirectWatermark
@@ -53,7 +54,7 @@ func (p *snajpagentRelayPeer) sample(ctx context.Context, err error, state sessi
 	return p.observe(err, state)
 }
 
-type snajpagentRelayRead func(context.Context, ownerlaunch.StoppedJournalSnapshot, string, string, []string, bool) ([]string, error)
+type snajpagentRelayRead func(context.Context, ownerlaunch.StoppedJournalSnapshot, string, string, []string, bool, uint64) ([]string, error)
 
 // Only legacy failures need this check. SnapshotReady cannot distinguish
 // their failure from a detached terminal attachment. Both /attach and
@@ -68,8 +69,35 @@ func noSnajpagentDraftMedia(cut ownerlaunch.StoppedJournalSnapshot) bool {
 	return err == io.EOF
 }
 
-// Each peer must have a nonempty ordered stream of completed writes,
-// all present as received messages on the exact same Room's lead. The
+// Only a native replay at the exact preflight cut can supply a prior
+// shutdown boundary. A first launch has no preceding writer.
+func (relay snajpagentRestartRelay) admitReplay(cut ownerlaunch.StoppedJournalSnapshot, admission stop.TeamAdmission, through sessionview.DirectWatermark, revision string) bool {
+	if revision == "" || through != (sessionview.DirectWatermark{Sequence: cut.Sequence, End: cut.End, SHA256: cut.SHA256}) {
+		return false
+	}
+	if peer := relay[cut.Owner]; peer != nil {
+		peer.after = 0
+		if n := len(admission.Prior); n != 0 {
+			peer.after = admission.Prior[n-1].Through.Sequence
+		}
+	}
+	return true
+}
+
+// Compare each writer since its last verified shutdown. A new member
+// without a predecessor starts at zero. Legacy verifier packages only
+// support lifetime comparison, so use that for both sides together.
+func (relay snajpagentRestartRelay) boundaries(verifier string, lead ownerlaunch.Owner) func(ownerlaunch.Owner) uint64 {
+	_, err := os.Stat(verifier + ".relay-after")
+	return func(owner ownerlaunch.Owner) uint64 {
+		if err == nil && relay[lead] != nil && relay[owner] != nil {
+			return relay[owner].after
+		}
+		return 0
+	}
+}
+
+// All current writes must appear in order on the exact same Room's lead. The
 // final check may use only proved peers, never a new busy observation.
 func (relay snajpagentRestartRelay) prove(ctx context.Context, cuts []ownerlaunch.StoppedJournalSnapshot, verifier, endpoint string, read snajpagentRelayRead) (snajpagentRestartRelay, error) {
 	var peers []ownerlaunch.StoppedJournalSnapshot
@@ -104,14 +132,18 @@ func (relay snajpagentRestartRelay) prove(ctx context.Context, cuts []ownerlaunc
 			return nil, errSnajpagentRoomRelay
 		}
 	}
+	if len(peers) == 0 {
+		return proved, ctx.Err()
+	}
+	after := relay.boundaries(verifier, cuts[0].Owner)
 	for len(peers) > 0 {
 		n := min(8, len(peers))
-		received, err := read(ctx, cuts[0], verifier, endpoint, names[:n], false)
+		received, err := read(ctx, cuts[0], verifier, endpoint, names[:n], false, after(cuts[0].Owner))
 		if err != nil || len(received) != n {
 			return nil, errors.Join(errSnajpagentRoomRelay, err)
 		}
 		for i, peer := range peers[:n] {
-			written, err := read(ctx, peer, verifier, endpoint, names[i:i+1], true)
+			written, err := read(ctx, peer, verifier, endpoint, names[i:i+1], true, after(peer.Owner))
 			if err != nil || len(written) != 1 || written[0] == "" || written[0] != received[i] {
 				return nil, errors.Join(errSnajpagentRoomRelay, err)
 			}

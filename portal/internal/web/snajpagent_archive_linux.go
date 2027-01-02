@@ -980,7 +980,7 @@ func verifySnajpagentArchiveWriterIdle(ctx context.Context, services snajpagentA
 			return zero, err
 		}
 		through, revision, err := stop.ReadTeamUpdateEOF(ctx, stopped, services.restartVerifier, services.restartLaunch, writer.initial.Sequence, writer.initial.RequestID, writer.startup, true, admission)
-		if err != nil || revision == "" || through != (sessionview.DirectWatermark{Sequence: stopped.Sequence, End: stopped.End, SHA256: stopped.SHA256}) {
+		if err != nil || !services.restartRelay.admitReplay(stopped, admission, through, revision) {
 			return zero, errSnajpagentUpdateReplay
 		}
 		if check(ctx) != nil || !local(ctx) || pin.recheck(ctx) != nil {

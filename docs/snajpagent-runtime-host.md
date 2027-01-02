@@ -607,6 +607,13 @@ the measured SHA-256 of its `bin/snajpagent` in the viewer. The verifier
 uses the target’s replay code. An older verifier may fail to confirm a
 team’s history, leaving the team running.
 
+During Full team Update, the portal compares each worker’s Room writes
+with the lead’s receives since the last verified shutdown of each writer.
+It checks pending messages and inputs across the whole journal. A newly
+added member starts at its first record. Rolling back to a verifier without
+the `snajpagent.relay-after` marker restores the lifetime comparison.
+An older missing receive can then block Update before the team stops.
+
 After a login renewal, Full team Update checks each journal with the
 current login in the managed directory. It repeats that check once the
 workers stop. Every team member must agree on the login revision, and

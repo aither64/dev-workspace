@@ -4,6 +4,9 @@
 writer.overrideAttrs (old: {
   pname = "snajpagent-room-verifier";
   patches = old.patches ++ [ ./patches/snajpagent-room-relay.patch ./patches/snajpagent-update-login.patch ];
+  postInstall = (old.postInstall or "") + ''
+    touch "$out/bin/snajpagent.relay-after"
+  '';
   postBuild = (old.postBuild or "") + ''
     $CC -UNDEBUG -Isrc -ffunction-sections -Wl,--gc-sections \
       ${./tests/snajpagent-room-relay.c} src/base.c src/json.c src/store_binary.c \
