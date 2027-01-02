@@ -803,6 +803,12 @@ func (pin *ActiveJournalPin) Recheck(ctx context.Context) error {
 	return err
 }
 
+// RecheckFiles verifies the original frozen prefix between passive scan
+// slices. Only RecheckState can supply the fresh writer observation.
+func (pin *ActiveJournalPin) RecheckFiles(ctx context.Context) error {
+	return pin.pin.RecheckFiles(ctx)
+}
+
 // RecheckState permits the original writer to append, finish the turn or
 // start another. The reader must still prove the frozen watermark in the journal.
 func (pin *ActiveJournalPin) RecheckState(ctx context.Context) (sessionview.State, error) {

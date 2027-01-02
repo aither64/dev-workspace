@@ -101,6 +101,13 @@ func (p *HelperPool) PublicDisplaySource(admission PublicDisplayAdmission) (Sour
 		}
 		source.timerWakes = 1
 	}
+	if admission.ReadSteps && admission.Conversation.Member == "lead" && admission.DisplayCeiling == (Watermark{}) {
+		if admission.ActivePin != nil {
+			source.checkFiles = admission.ActivePin.RecheckFiles
+		} else if admission.Pin != nil {
+			source.checkFiles = admission.Pin.RecheckFiles
+		}
+	}
 	ceiling := admission.DisplayCeiling
 	if ceiling != (Watermark{}) {
 		if admission.Conversation.Member != "lead" || admission.Startup.Valid() || !ceiling.valid() ||
@@ -243,6 +250,7 @@ func preparePublicDisplayScope(helper *helperSource, admission PublicDisplayAdmi
 }
 
 type publicDisplaySource struct {
+	checkFiles     func(context.Context) error
 	helper         *helperSource
 	inputSHA256    string
 	startupWitness Watermark
@@ -389,7 +397,15 @@ func runPublicReadStep[T any](ctx context.Context, source publicDisplaySource, o
 			if err != nil || !batch || exchanges >= 16 || time.Until(deadline) < 6*time.Second {
 				return zero, err
 			}
-			if err := helper.recheckPagingPin(ctx); err != nil {
+			// A progress frame stays inside this one pinned Newest read.
+			// Check the frozen files between slices. runCheckedHelperWithin
+			// samples the live writer before and after the batch, including
+			// when returning an unfinished continuation.
+			if !older && source.checkFiles != nil && helper.checkPagingPin != nil {
+				if source.checkFiles(ctx) != nil {
+					return zero, ErrSourceLost
+				}
+			} else if err := helper.recheckPagingPin(ctx); err != nil {
 				return zero, err
 			}
 			if ctx.Err() != nil || slot.ctx.Err() != nil || time.Until(deadline) < 6*time.Second {

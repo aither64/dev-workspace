@@ -152,6 +152,63 @@ func TestLiveOlderDisplaySteps(t *testing.T) {
 	}
 }
 
+func TestNewestBatchBoundsLiveObservations(t *testing.T) {
+	for _, tc := range []struct {
+		name, scenario       string
+		frames               int
+		loseFile, loseWriter bool
+	}{
+		{"small", "public-step", 3, false, false},
+		{"large", "public-step-long", 9, false, false},
+		{"file replaced", "public-step-long", 1, true, false},
+		{"writer changed", "public-step-long", 9, false, true},
+		{"writer changed before continuation", "public-step-bounded", 16, false, true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			pool := NewHelperPool()
+			t.Cleanup(pool.Close)
+			fake := fakeAdmission(t, tc.scenario)
+			bound := pagingTestBound(44)
+			source := steppedDisplayFixture(t, pool, fake, bound)
+			source.helper.liveOlder = true
+			live, files := 0, 0
+			source.helper.checkPagingPin = func(ctx context.Context) error {
+				live++
+				if live == 2 && tc.loseWriter {
+					return ErrSourceLost
+				}
+				return ctx.Err()
+			}
+			source.checkFiles = func(ctx context.Context) error {
+				files++
+				if tc.loseFile {
+					return ErrSourceLost
+				}
+				return ctx.Err()
+			}
+			step := beginFixtureReadStep(t, pool, "1", [32]byte{1})
+			result, err := source.ReadHistoryPage(step.Context(t.Context()), PageRequest{Target: fake.Conversation, Watermark: bound, Before: 45})
+			if log := traffic(t, fake); strings.Count(log, "public-read 44 0") != tc.frames {
+				t.Fatalf("unexpected reads %q", log)
+			}
+			if tc.loseWriter || tc.loseFile {
+				if !errors.Is(err, ErrSourceLost) || len(pool.running) != 0 {
+					t.Fatalf("unproved batch retained: %v", err)
+				}
+			} else if err != nil || result.Watermark != bound {
+				t.Fatalf("missing page: %v", err)
+			}
+			if tc.loseFile {
+				if live != 1 || files != 1 {
+					t.Fatalf("lost file: %d live, %d file checks", live, files)
+				}
+			} else if live != 2 || files != tc.frames-1 {
+				t.Fatalf("%d frames, %d live, %d file checks", tc.frames, live, files)
+			}
+		})
+	}
+}
+
 func TestLiveNewestDisplaySteps(t *testing.T) {
 	for _, tc := range []struct {
 		name, scenario string

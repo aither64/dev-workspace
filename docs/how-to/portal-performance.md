@@ -174,6 +174,26 @@ publication. `TestSnajpagentPassiveReadInterruptionKeepsHistoryGrant`
 checks that interrupted panel reads can reuse the same conversation.
 Keep the Monitoring link and its text steady until the count changes.
 
+Opening a Snajpagent conversation uses the fresh repository snapshot
+when one exists. On a miss, the portal checks the session directory
+against the registered names. Additional directories leave the count
+partial until the regular count or panel read completes discovery.
+Run `TestSnajpagentChatLandingSkipsRepositoryDiscovery` to check that
+the landing starts no workspace scan with either one or 64 Git sources.
+
+A live lead's stepped Newest read checks the pinned journal files between
+internal progress frames. The portal observes the writer on entry and
+again before returning a page or continuation. Older pages, Room and
+peers retain their own checks. `TestNewestBatchBoundsLiveObservations`
+covers short and long reads, replaced files and a changed writer.
+
+Repeated custody checks keep up to 64 decoded update sources in memory.
+Only records up to 128 KiB qualify. Each lookup reads the private file
+and verifies the digest, operation and session scope. Callers receive
+independent copies and still verify the chain and the current owner.
+Run `TestSnajpagentUpdateSourceRequiresExactSchemaAndCustody` and
+`TestUpdateSourceCopiesMutableFields` to check reuse and isolation.
+
 The stepped Snajpagent reader can keep one verified index tree per lead
 helper. This costs a few KiB and no extra descriptors. A cold read still
 builds the tree and reduces the journal. A return hashes both file
