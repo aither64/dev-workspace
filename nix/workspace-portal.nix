@@ -2034,6 +2034,10 @@ buildGoModule ({
                     ${lib.optionalString ((updatePackage.roomCLI or null) != null) ''
                       mv "$out/share/dev-workspace/portal-serving-room.json" "$out/share/dev-workspace/portal-serving-join.json"
                       ${jq}/bin/jq -c --arg prior '${updatePackage.roomCLI.primary}' --arg target '${updatePackage.roomCLI.target}' '.primaryPackage = $prior | .updatePackage = $target' ${servingDeclaration} > "$out/share/dev-workspace/portal-serving-room.json"
+                      ${lib.optionalString ((updatePackage.joinCLI or null) != null) ''
+                        mv "$out/share/dev-workspace/portal-serving-join.json" "$out/share/dev-workspace/portal-serving-replay.json"
+                        ${jq}/bin/jq -c --arg prior '${updatePackage.joinCLI.primary}' --arg target '${updatePackage.joinCLI.target}' '.primaryPackage = $prior | .updatePackage = $target' ${servingDeclaration} > "$out/share/dev-workspace/portal-serving-join.json"
+                      ''}
                     ''}
                   ''}
                 ''}

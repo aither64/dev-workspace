@@ -255,14 +255,15 @@ func TestPortalServingUpdateKeepsDurableComposer(t *testing.T) {
 			t.Fatalf("unexpected retained sharing after steer repair at %d", i)
 		}
 	}
-	if !retainedSteerUpdate(steerUpdateSHA256) || retainedSteerUpdate(cycleUpdateSHA256) {
+	if !retainedSteerUpdate(replayUpdateSHA256) || !retainedSteerUpdate(steerUpdateSHA256) || retainedSteerUpdate(cycleUpdateSHA256) {
 		t.Fatal("wrong detached writer for a supervisor-only release")
 	}
 	mixed.primaryWriter = "steer"
 	mixed.updateWriter = "steer-update"
 	mixed.retainedUpdates = append(mixed.retainedUpdates, "cycle-update")
 	mixed.retainedNatives["cycle-update"] = retainedNative{"cycle-update", cycleUpdateSHA256}
-	if !mixed.pairedWriterAllowsFreshDurableComposer("update", steerUpdateSHA256) ||
+	if !mixed.pairedWriterAllowsFreshDurableComposer("update", replayUpdateSHA256) ||
+		!mixed.pairedWriterAllowsFreshDurableComposer("update", steerUpdateSHA256) ||
 		mixed.pairedWriterAllowsFreshDurableComposer("update", cycleUpdateSHA256) ||
 		!mixed.pairedWriterAllowsFreshDurableComposer("cycle-update", cycleUpdateSHA256) ||
 		mixed.pairedWriterAllowsFreshDurableComposer("cycle-update", steerUpdateSHA256) {

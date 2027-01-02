@@ -13,6 +13,7 @@ import (
 
 const (
 	steerWriterSHA256            = "41b76897de9e284d752d3ee7536c4bfbcabb38ed0761f861bddabd3dc07d4933"
+	replayUpdateSHA256           = "92b889b4bd541ec45fd17aec4f29987cda51fa5c70050a51ff42d34d55941662"
 	steerUpdateSHA256            = "28807f93ffe2e93346752852b8222b3bce7ad97d3ac65c73dabf8e6c70ff02b0"
 	cycleWriterSHA256            = "0c608b471f3a6d545521f28dac036a71a9ea7b782bcddaf1c16837b9fcdf300d"
 	cycleUpdateSHA256            = "d22213046de16c29a23b98ffaab1aff64a6edad8250c0dd4cea42817185f2a2d"
@@ -111,7 +112,7 @@ func (s *portalServingSelection) qualifiedUpdateWriter(app, digest string) bool 
 	}
 	if portalServingOrdinaryViewerReaderSHA256 == updateActiveReaderSHA256 || incrementalDisplayReader(portalServingOrdinaryViewerReaderSHA256) {
 		if portalServingOrdinaryWriterSHA256 == steerWriterSHA256 {
-			return digest == steerUpdateSHA256
+			return retainedSteerUpdate(digest)
 		}
 		if portalServingOrdinaryWriterSHA256 == cycleWriterSHA256 {
 			return digest == cycleUpdateSHA256
@@ -173,6 +174,9 @@ func readSnajpagentUpdateTarget(app string) (string, supervisor.GracefulUpdateMa
 			switch {
 			case expected == steerWriterSHA256 && reader == updateActiveReaderSHA256:
 				expected = steerUpdateSHA256
+				if digest == replayUpdateSHA256 {
+					expected = replayUpdateSHA256
+				}
 			case expected == cycleWriterSHA256 && reader == updateActiveReaderSHA256:
 				expected = cycleUpdateSHA256
 			case expected == imageWriterSHA256 && reader == updateActiveReaderSHA256:
@@ -232,7 +236,7 @@ func (s *portalServingSelection) matchesUpdateMarker(marker supervisor.GracefulU
 // A supervisor-only release can retain an identical pair of native
 // writers. The source marker and its exact primary are checked separately.
 func retainedSteerUpdate(digest string) bool {
-	return portalServingOrdinaryWriterSHA256 == steerWriterSHA256 && digest == steerUpdateSHA256
+	return portalServingOrdinaryWriterSHA256 == steerWriterSHA256 && (digest == steerUpdateSHA256 || digest == replayUpdateSHA256)
 }
 
 func (s *portalServingSelection) qualifiedUpdateChain(sources []string, native, reader string) bool {

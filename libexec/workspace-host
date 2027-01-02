@@ -2171,7 +2171,8 @@ module DevWorkspaceHost
 
     def portal_serving_declaration(root = File.realpath(package_root), allow_paired_package: false, allow_own_writer: false,
                                    allow_primary_package: false)
-      path = File.join(root, 'share/dev-workspace/portal-serving-join.json')
+      path = File.join(root, 'share/dev-workspace/portal-serving-replay.json')
+      path = File.join(root, 'share/dev-workspace/portal-serving-join.json') unless File.file?(path)
       path = File.join(root, 'share/dev-workspace/portal-serving-room.json') unless File.file?(path)
       path = File.join(root, 'share/dev-workspace/portal-serving-primary.json') unless File.file?(path)
       path = File.join(root, 'share/dev-workspace/portal-serving-active.json') unless File.file?(path)

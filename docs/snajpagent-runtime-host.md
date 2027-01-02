@@ -547,8 +547,9 @@ original declaration. Preserve the previous supervisor pair in
 `portal-serving-viewer.json` and pass the pair that shipped with
 `portal-serving-active.json` as `activeCLI`. Pass the pair from
 `portal-serving-primary.json` as `primaryCLI` and the pair from
-`portal-serving-room.json` as `roomCLI`. The current viewer prefers
-`portal-serving-join.json` and checks the order and source list
+`portal-serving-room.json` as `roomCLI`. Keep the prior detached application from
+`portal-serving-join.json` as `joinCLI`. The current viewer prefers
+`portal-serving-replay.json` and checks the order and source list
 of each retained target, even when both native writers are unchanged.
 
 Roll back the viewer only before starting a new supervisor or adding a
@@ -596,7 +597,8 @@ existing receipt and starts a fresh display interval after a gap.
 The portal tests this replay while the team is still running and again
 after it stops. For long team histories, the updater reads successive
 chunks through the last saved record. Decoded records can take more
-space than the journal file. The same replay deadline applies across
+space than the journal file. The verifier and the new worker prepare
+records in parallel and apply them in order. The same deadline applies across
 chunks. A failed preflight leaves the current workers running.
 
 Use a viewer with `updatePackage`, `updateHost` and, for teams, a qualified
@@ -608,8 +610,8 @@ team’s history, leaving the team running.
 After a login renewal, Full team Update checks each journal with the
 current login in the managed directory. It repeats that check once the
 workers stop. Every team member must agree on the login revision, and
-each successor checks it again at startup. Keep the original startup
-records intact. A missing login or failed replay still blocks the update.
+each successor checks it again at startup. Passive replay leaves the original
+startup record intact. Each successor writes its own record. A missing login or failed replay still blocks the update.
 
 The viewer routes History by the application path
 in the receipt. Update, status and Retry use its portal socket. Attach

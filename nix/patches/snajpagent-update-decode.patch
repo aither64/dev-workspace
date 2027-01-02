@@ -1,0 +1,9 @@
+--- a/src/store.c
++++ b/src/store.c
+@@ -6792,3 +6792,5 @@
+         if (scan->sequential) {
+-            if (scan->yield.ready && !raw && end > cursor->next_seq &&
++            /* A verified forward replay has no display yield callback.
++             * Prepare independent records in parallel, still visit in order. */
++            if (!raw && end > cursor->next_seq &&
+                 end - cursor->next_seq >= 64u)
