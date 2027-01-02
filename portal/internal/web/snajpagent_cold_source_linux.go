@@ -129,33 +129,35 @@ func readSnajpagentColdSource(ctx context.Context, scope SnajpagentReceiptScope,
 }
 
 func readSnajpagentTransferSource(ctx context.Context, scope SnajpagentReceiptScope, operation, digest string, update bool) (snajpagentColdSource, error) {
-	var zero snajpagentColdSource
+	raw, err := readSnajpagentTransferBytes(ctx, scope, operation, digest)
+	if err != nil {
+		return snajpagentColdSource{}, err
+	}
+	record, err := decodeSnajpagentTransferSource(raw, scope, operation, update)
+	return record, errors.Join(err, ctx.Err())
+}
+
+func readSnajpagentTransferBytes(ctx context.Context, scope SnajpagentReceiptScope, operation, digest string) ([]byte, error) {
 	if ctx.Err() != nil || !scope.valid() || !messageDigestPattern.MatchString(operation) ||
 		!messageDigestPattern.MatchString(digest) {
-		return zero, sessionlaunch.ErrHeld
+		return nil, sessionlaunch.ErrHeld
 	}
 	key := filepath.Base(userstate.WorkspaceDirectory(scope.UserStateRoot, "snajpagent", scope.Workspace))
 	directory, err := openRetainedSnajpagentDirectory(scope.UserStateRoot, "snajpagent", key, "recovery")
 	if err != nil {
-		return zero, err
+		return nil, err
 	}
 	defer directory.Close()
-	return readSnajpagentTransferSourceAt(ctx, scope, directory, operation, digest, update)
-}
-
-func readSnajpagentTransferSourceAt(ctx context.Context, scope SnajpagentReceiptScope, directory *os.File, operation, digest string, update bool) (snajpagentColdSource, error) {
-	var record snajpagentColdSource
 	file, err := openRetainedSnajpagentFile(directory, operation+".json")
 	if err != nil {
-		return record, err
+		return nil, err
 	}
 	defer file.Close()
 	raw, err := readSnajpagentPrivateRecord(file, session.MaxManagedCohortLifecycleBytes)
 	if err != nil || planDigest(string(raw)) != digest {
-		return record, sessionlaunch.ErrHeld
+		return nil, sessionlaunch.ErrHeld
 	}
-	record, err = decodeSnajpagentTransferSource(raw, scope, operation, update)
-	return record, errors.Join(err, ctx.Err())
+	return raw, ctx.Err()
 }
 
 func decodeSnajpagentTransferSource(raw []byte, scope SnajpagentReceiptScope, operation string, update bool) (snajpagentColdSource, error) {
@@ -242,9 +244,10 @@ func readSnajpagentUpdateSource(ctx context.Context, scope SnajpagentReceiptScop
 	if !link.Valid() {
 		return sessionlaunch.ManagedUpdateResumeSource{}, sessionlaunch.ErrHeld
 	}
-	record, err := readSnajpagentTransferSource(ctx, scope, link.OperationID, link.SourceSHA256, true)
+	raw, err := readSnajpagentTransferBytes(ctx, scope, link.OperationID, link.SourceSHA256)
 	if err != nil {
 		return sessionlaunch.ManagedUpdateResumeSource{}, err
 	}
-	return *record.Update, nil
+	source, err := decodedUpdates.decode(raw, scope, link)
+	return source, errors.Join(err, ctx.Err())
 }

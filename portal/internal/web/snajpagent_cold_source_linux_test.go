@@ -156,6 +156,48 @@ func TestSnajpagentUpdateSourceRequiresExactSchemaAndCustody(t *testing.T) {
 	if got, err := readSnajpagentUpdateSource(ctx, scope, link); err != nil || !reflect.DeepEqual(got, source) {
 		t.Fatalf("exact update source refused: %v", err)
 	}
+	// Repeated reads must check the actual file but need not parse and
+	// canonicalize the same update source on every pass through custody.
+	raw, err := record.encode()
+	if err != nil {
+		t.Fatal(err)
+	}
+	var cache updateDecodeCache
+	if _, err := cache.decode(raw, scope, link); err != nil {
+		t.Fatal(err)
+	}
+	warm := testing.AllocsPerRun(25, func() {
+		got, err := cache.decode(raw, scope, link)
+		if err != nil || got.SourceApp != source.SourceApp {
+			t.Fatal("warm source not loaded")
+		}
+	})
+	cold := testing.AllocsPerRun(25, func() {
+		if _, err := decodeSnajpagentTransferSource(raw, scope, link.OperationID, true); err != nil {
+			t.Fatal(err)
+		}
+	})
+	t.Logf("source allocations warm %.0f, cold %.0f", warm, cold)
+	if warm*4 >= cold {
+		t.Fatal("warm lookup repeated canonical decoding")
+	}
+	other := scope
+	other.Slug = "different-scope"
+	if _, err := cache.decode(raw, other, link); !errors.Is(err, sessionlaunch.ErrHeld) {
+		t.Fatal("update shared across sessions")
+	}
+	path := filepath.Join(userstate.WorkspaceDirectory(scope.UserStateRoot, "snajpagent", scope.Workspace), "recovery", link.OperationID+".json")
+	changed := bytes.Clone(raw)
+	changed[len(changed)-1] = ' '
+	if err := os.WriteFile(path, changed, 0600); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := readSnajpagentUpdateSource(ctx, scope, link); !errors.Is(err, sessionlaunch.ErrHeld) {
+		t.Fatal("cached source hid changed bytes")
+	}
+	if err := os.WriteFile(path, raw, 0600); err != nil {
+		t.Fatal(err)
+	}
 	if _, err := readSnajpagentColdSource(ctx, scope, saved); !errors.Is(err, sessionlaunch.ErrHeld) {
 		t.Fatalf("Cold reader accepted schema 2: %v", err)
 	}
@@ -352,4 +394,50 @@ func TestSnajpagentColdAdmissionFencesSelectedRestartBeforeSource(t *testing.T) 
 	if err := ordinary.check(ctx); err != nil {
 		t.Fatalf("pre-effect refusal blocked ordinary recovery: %v", err)
 	}
+}
+
+// Exercise every reference in the wire structure, including future additions.
+func TestUpdateSourceCopiesMutableFields(t *testing.T) {
+	var source sessionlaunch.ManagedUpdateResumeSource
+	var populate func(reflect.Value)
+	populate = func(v reflect.Value) {
+		switch v.Kind() {
+		case reflect.Struct:
+			for i := 0; i < v.NumField(); i++ {
+				populate(v.Field(i))
+			}
+		case reflect.Pointer:
+			v.Set(reflect.New(v.Type().Elem()))
+			populate(v.Elem())
+		case reflect.Slice:
+			v.Set(reflect.MakeSlice(v.Type(), 1, 1))
+			populate(v.Index(0))
+		case reflect.Map, reflect.Interface:
+			t.Fatalf("new mutable field %v needs copy coverage", v.Type())
+		}
+	}
+	populate(reflect.ValueOf(&source).Elem())
+	got := copyUpdateSource(source)
+	if !reflect.DeepEqual(got, source) {
+		t.Fatal("copy lost data")
+	}
+	var check func(reflect.Value, reflect.Value)
+	check = func(a, b reflect.Value) {
+		switch a.Kind() {
+		case reflect.Struct:
+			for i := 0; i < a.NumField(); i++ {
+				check(a.Field(i), b.Field(i))
+			}
+		case reflect.Pointer, reflect.Slice:
+			if a.Pointer() == b.Pointer() {
+				t.Fatalf("shared %v", a.Type())
+			}
+			if a.Kind() == reflect.Pointer {
+				check(a.Elem(), b.Elem())
+			} else {
+				check(a.Index(0), b.Index(0))
+			}
+		}
+	}
+	check(reflect.ValueOf(source), reflect.ValueOf(got))
 }
