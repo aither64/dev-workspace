@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -165,6 +166,29 @@ func TestSnajpagentProtectedMemberLandingBrowser(t *testing.T) {
 	cmd := exec.CommandContext(t.Context(), "node", "paging_browser_live_test.cjs", web.URL, f.audience.receipt.Slug, "member-landing")
 	if output, err := cmd.CombinedOutput(); err != nil {
 		t.Fatalf("protected member landing: %v\n%s", err, output)
+	}
+}
+
+func TestSnajpagentChatLandingSkipsRepositoryDiscovery(t *testing.T) {
+	f := newProtectedHistoryFixture(t, true, false)
+	allow := func(ctx context.Context) error { return ctx.Err() }
+	f.openMounted(t, allow, allow)
+	service := f.server.reviews()
+	for _, n := range []int{1, 64} {
+		for i := 0; i < n; i++ {
+			if err := os.MkdirAll(filepath.Join(f.config.Workspace, "repos", fmt.Sprintf("source-%d.git", i)), 0755); err != nil {
+				t.Fatal(err)
+			}
+		}
+		service.discoveryAt = time.Time{}
+		token := f.mountedLanding(t)
+		if !service.discoveryAt.IsZero() {
+			t.Fatalf("chat waited for discovery across %d repositories", n)
+		}
+		response := f.mountedRequest(t, "/api/sessions/"+f.audience.receipt.Slug+"/details?section=repository-count", token, nil)
+		if response.Code != http.StatusOK || service.discoveryAt.IsZero() {
+			t.Fatal("separate count read did not refresh discovery")
+		}
 	}
 }
 

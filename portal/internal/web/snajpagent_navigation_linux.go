@@ -280,8 +280,38 @@ func snajpagentInventoryCount(repositories []session.Repository, err error) coun
 	return countSnapshot{Known: err == nil || len(repositories) > 0, Value: len(repositories), Stale: err != nil && len(repositories) > 0}
 }
 
-func (s *Server) loadSnajpagentRepositoryPage(ctx context.Context, data *pageData) {
-	repositories, err := s.snajpagentRepositoryInventory(ctx, data.Session)
+// Chat must not start or wait for Git discovery across the workspace.
+// The existing count and Repositories reads still refresh the full inventory.
+func (s *Server) loadSnajpagentRepositoryPage(data *pageData) {
+	repositories := data.Session.Repositories
+	var err error
+	if !data.Session.Archived {
+		service := s.reviews()
+		service.discoveryMu.Lock()
+		fresh := time.Since(service.discoveryAt) < repositoryDiscoveryTTL
+		discovered, discoveryErr := service.discovery[data.Session.Slug], service.discoveryErr
+		service.discoveryMu.Unlock()
+		if !fresh {
+			// Only a registered name can contribute without Git proof. If
+			// another directory could add a checkout, keep the count partial.
+			entries, readErr := repositoryCheckoutEntries(s.config.Workspace, data.Session.Slug)
+			for _, repo := range repositories {
+				delete(entries, repo.Name)
+			}
+			partial := readErr != nil
+			for _, dir := range entries {
+				partial = partial || dir
+			}
+			if partial {
+				n := len(repositories)
+				data.RepositoryCount = countSnapshot{Known: n > 0, Value: n, Stale: n > 0}
+				return
+			}
+		} else {
+			repositories, err = session.MergeActiveRepositories(repositories, discovered)
+			err = errors.Join(discoveryErr, err)
+		}
+	}
 	data.RepositoryCount = snajpagentInventoryCount(repositories, err)
 	if err != nil {
 		return

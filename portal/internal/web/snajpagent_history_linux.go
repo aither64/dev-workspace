@@ -1688,7 +1688,7 @@ func (s *Server) snajpagentHistoryLanding(w http.ResponseWriter, req *http.Reque
 		data.CommunicationScope = PiConversationScope(lead.audience.handle.Conversation)
 	}
 	if trackingErr == nil {
-		s.loadSnajpagentRepositoryPage(ctx, &data)
+		s.loadSnajpagentRepositoryPage(&data)
 		s.setSnajpagentLifecyclePage(ctx, &data, summary)
 		data.RestartUpdateAvailable = !summary.Terminal && data.ProtectedLifecycle && restartUpdateAvailable
 	}
@@ -1809,7 +1809,7 @@ func (s *Server) snajpagentArchivedHistoryLanding(w http.ResponseWriter, req *ht
 	}
 	defer transport.abortUnfinished()
 	data.ConversationScope = grant.scope
-	s.loadSnajpagentRepositoryPage(ctx, &data)
+	s.loadSnajpagentRepositoryPage(&data)
 	s.setSnajpagentLifecyclePage(ctx, &data, &summary)
 	data.ProtectedContinuity = snajpagentLandingContinuity(grant.audience, &data)
 	s.render(transport, "session", data)

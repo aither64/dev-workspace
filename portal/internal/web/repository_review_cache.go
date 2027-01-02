@@ -14,6 +14,7 @@ import (
 	"github.com/aither64/dev-workspace/portal/internal/session"
 )
 
+const repositoryDiscoveryTTL = 5 * time.Second
 const repositoryReviewCacheBytes = 64 * 1024 * 1024
 
 type reviewCacheEntry struct {
@@ -103,7 +104,7 @@ func (s *Server) discoverRepositories(ctx context.Context, force bool) (map[stri
 	service := s.reviews()
 	for {
 		service.discoveryMu.Lock()
-		if !force && !service.discoveryAt.IsZero() && time.Since(service.discoveryAt) < 5*time.Second {
+		if !force && !service.discoveryAt.IsZero() && time.Since(service.discoveryAt) < repositoryDiscoveryTTL {
 			value, err := service.discovery, service.discoveryErr
 			service.discoveryMu.Unlock()
 			return value, err
@@ -173,7 +174,7 @@ func (s *Server) loadRepositoryCheckoutPresence(data *pageData) {
 	service := s.reviews()
 	service.discoveryMu.Lock()
 	discovered := service.discovery[data.Session.Slug]
-	fresh := time.Since(service.discoveryAt) < 5*time.Second
+	fresh := time.Since(service.discoveryAt) < repositoryDiscoveryTTL
 	discoveryKnown := fresh && service.discoveryErr == nil
 	service.discoveryMu.Unlock()
 	if !fresh {
